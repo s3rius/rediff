@@ -29,6 +29,9 @@ diffy = "0.5"
 clap = { version = "4", features = ["derive"] }
 directories = "6"
 ratatui = "0.30"
+# The re-prompt popup's editor widget: visible cursor, Emacs-like bindings,
+# soft wrap. Built on the same ratatui 0.30 sub-crates — no version skew.
+ratatui-textarea = "0.9"
 sha2 = "0.10"
 lsp-types = "0.97"
 # rig-core, not the `rig` facade (whose defaults drag in the Bevy-based

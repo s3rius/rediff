@@ -2,11 +2,11 @@
 //! over the chunk titles; opening a chunk suspends the terminal and shells
 //! out to the pager over reconstructed scratch trees. `[` and `]` traverse
 //! the iteration history — every split the session produced, oldest first
-//! — and `r` opens a re-prompt input: a comment for the LLM, sent with
-//! Ctrl+Enter. The comment bases on the *viewed* iteration (everything
-//! newer drops out), the fresh split becomes the new tail, and the view
-//! jumps to it. The conversation lives in the splitter, so earlier
-//! comments ride along.
+//! — and `r` opens the re-prompt input: a real editor (`ratatui-textarea`)
+//! for the comment the LLM receives, sent with Ctrl+Enter. The comment
+//! bases on the *viewed* iteration (everything newer drops out), the fresh
+//! split becomes the new tail, and the view jumps to it. The conversation
+//! lives in the splitter, so earlier comments ride along.
 
 use std::io::{self, Stdout};
 use std::path::Path;
@@ -18,7 +18,8 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::crossterm::{execute, terminal};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui_textarea::{TextArea, WrapMode};
 use rediff_core::Iteration;
 
 use crate::error::CliError;
@@ -30,6 +31,10 @@ use crate::pager::{self, Pager};
 enum Action {
     Down,
     Up,
+    /// `gg`: jump to the first chunk.
+    First,
+    /// `G`: jump to the last chunk.
+    Last,
     /// Step to the previous iteration in the history.
     PrevIteration,
     /// Step to the next iteration in the history.
@@ -43,27 +48,42 @@ enum Action {
     Quit,
 }
 
-/// What the re-prompt input did with the current key press.
+/// What the re-prompt input did with the current key press. The input is a
+/// real editor (`ratatui-textarea`): everything but the two shortcuts
+/// below belongs to it — characters, cursor moves, deletes, selection.
 #[derive(Debug, PartialEq, Eq)]
 enum RepromptKey {
-    /// A printable character joins the comment.
-    Char(char),
-    /// Plain Enter: a line break — comments may span lines.
-    Newline,
-    Backspace,
-    /// Ctrl+Enter: send the comment to the LLM.
-    Submit,
     /// Esc: abandon the re-prompt, keep the current split.
     Cancel,
-    /// Anything else — ignored.
+    /// Ctrl+Enter: send the comment to the LLM.
+    Submit,
+    /// The editor handles it: its own bindings map the press.
+    Edit,
+    /// A release or repeat event: nothing happens.
     Ignored,
 }
 
-const HINT: &str = " ↑/↓ or j/k move · Enter open · r re-prompt · t tests · q/Esc quit ";
+/// What the `gg` sequence makes of a key press, given whether the first
+/// `g` already landed.
+#[derive(Debug, PartialEq, Eq)]
+enum GKey {
+    /// A lone `g`: arm the sequence — the press does nothing else.
+    Arm,
+    /// The second `g`: fire the jump to the first chunk.
+    Jump,
+    /// No part of the sequence: the armed `g` lapses and the press acts
+    /// on its own.
+    Pass,
+}
+
+const HINT: &str = " ↑/↓ j/k move · gg/G jump · Enter open · r re-prompt · t tests · q/Esc quit ";
 
 const ITERATIONS_HINT: &str = " [ / ] iteration ";
 
 const REPROMPT_HINT: &str = " re-prompt · Ctrl+Enter send · Esc cancel ";
+
+/// The re-prompt input's placeholder: the hint the empty editor shows.
+const REPROMPT_PLACEHOLDER: &str = "e.g. keep tests with their prod change";
 
 /// The longest comment the bottom hint shows, in characters — beyond
 /// that it trims with an ellipsis.
@@ -73,7 +93,9 @@ const COMMENT_HINT_MAX: usize = 40;
 /// as the viewer. An empty history — or one whose first split is empty —
 /// has nothing to review: say so and return. `[` and `]` step through the
 /// iterations (clamped at the ends); the tests mode (`t`) is a lens over
-/// whichever iteration is displayed — the stacks themselves never change.
+/// whichever iteration is displayed — the stacks themselves never change,
+/// and the selection follows its chunk through the lens wherever it still
+/// shows.
 /// The re-prompt (`r`) bases on the viewed iteration: `reprompt` takes the
 /// comment and the base index and returns the whole history — truncated
 /// to the base, the fresh iteration appended — which the loop swaps in
@@ -107,18 +129,22 @@ pub fn run(
     // always in range (navigation clamps, a fresh comment jumps to the
     // new tail).
     let mut viewed = 0;
-    // The re-prompt input's comment, when the input is open. `None`: the
+    // The re-prompt input's editor, when the input is open. `None`: the
     // list owns the keys.
-    let mut comment: Option<String> = None;
+    let mut comment: Option<TextArea<'static>> = None;
+    // Whether a lone `g` has armed the `gg` jump — the sequence's first
+    // press.
+    let mut pending_g = false;
+    // The selected chunk's title, remembered across a tests-mode switch.
+    let mut sticky_title: Option<String> = None;
 
     let result = loop {
         let views = filter::apply(&iterations[viewed].stack, mode);
-        // A mode switch (or an iteration swap) can shrink the view: clamp
-        // the selection into it.
-        let selected = state
-            .selected()
-            .unwrap_or(0)
-            .min(views.len().saturating_sub(1));
+        // A mode switch (or an iteration swap) can shrink the view: the
+        // selection follows the sticky chunk where it survives, clamps otherwise.
+        let previous = state.selected().unwrap_or(0);
+        let selected = selected_index(&views, sticky_title.as_deref(), previous);
+        sticky_title = None;
         state.select(Some(selected));
         if let Err(err) = session.terminal.draw(|frame| {
             ui(
@@ -126,7 +152,7 @@ pub fn run(
                 &views,
                 mode,
                 &mut state,
-                comment.as_deref(),
+                comment.as_ref(),
                 viewed,
                 iterations,
             );
@@ -143,15 +169,11 @@ pub fn run(
                 if comment.is_some() {
                     match reprompt_key(&key) {
                         RepromptKey::Cancel => comment = None,
-                        RepromptKey::Char(c) => comment.as_mut().expect("input open").push(c),
-                        RepromptKey::Newline => comment.as_mut().expect("input open").push('\n'),
-                        RepromptKey::Backspace => {
-                            comment.as_mut().expect("input open").pop();
-                        }
                         RepromptKey::Submit => {
                             // An empty comment has nothing to steer: the
                             // input just closes.
-                            let text = comment.take().expect("input open");
+                            let input = comment.take().expect("input open");
+                            let text = input.lines().join("\n");
                             let text = text.trim();
                             if text.is_empty() {
                                 comment = None;
@@ -169,24 +191,34 @@ pub fn run(
                                 state.select(Some(0));
                             }
                         }
+                        // The editor component owns every other press:
+                        // characters, cursor moves, deletes, selection.
+                        RepromptKey::Edit => {
+                            comment.as_mut().expect("input open").input(key);
+                        }
                         RepromptKey::Ignored => {}
                     }
                 } else {
-                    match action_for(&key) {
+                    match list_action(&mut pending_g, &key) {
                         Some(Action::Quit) => break Ok(()),
                         Some(Action::Down) => {
                             state.select(Some((selected + 1).min(views.len().saturating_sub(1))));
                         }
                         Some(Action::Up) => state.select(Some(selected.saturating_sub(1))),
+                        Some(Action::First) => state.select(Some(0)),
+                        Some(Action::Last) => {
+                            state.select(Some(views.len().saturating_sub(1)));
+                        }
                         Some(Action::PrevIteration) => viewed = viewed.saturating_sub(1),
                         Some(Action::NextIteration) => {
                             viewed = (viewed + 1).min(iterations.len() - 1);
                         }
                         Some(Action::ToggleTests) => {
                             mode = mode.next();
-                            state.select(Some(0));
+                            // The selection follows its chunk through the lens change.
+                            sticky_title = views.get(selected).map(|view| view.title.clone());
                         }
-                        Some(Action::Reprompt) => comment = Some(String::new()),
+                        Some(Action::Reprompt) => comment = Some(reprompt_input()),
                         // An empty view has nothing to open.
                         Some(Action::Open) if !views.is_empty() => {
                             if let Err(err) =
@@ -267,6 +299,9 @@ fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(Action::Quit),
         KeyCode::Down | KeyCode::Char('j') => Some(Action::Down),
         KeyCode::Up | KeyCode::Char('k') => Some(Action::Up),
+        // A lone `g` is no action — it only arms the `gg` sequence, which
+        // `g_key` resolves before this function is consulted.
+        KeyCode::Char('G') => Some(Action::Last),
         KeyCode::Char('[') => Some(Action::PrevIteration),
         KeyCode::Char(']') => Some(Action::NextIteration),
         KeyCode::Char('t') => Some(Action::ToggleTests),
@@ -276,11 +311,54 @@ fn action_for(key: &KeyEvent) -> Option<Action> {
     }
 }
 
-/// The action a key press maps to in the re-prompt input, if any. Printable
-/// characters join the comment; plain Enter breaks the line; Ctrl+Enter
-/// sends it; Esc abandons the re-prompt. Modified combos other than the send
-/// shortcut are ignored — the terminal's own bindings (Ctrl+D, Ctrl+Z, …)
-/// must not leak in as text.
+/// Whether a key press is part of the `gg` jump sequence. A lone `g`
+/// arms it; the second `g` fires it; anything else — including `G`, its
+/// own outright jump — passes through.
+fn g_key(pending: bool, key: &KeyEvent) -> GKey {
+    // Release/repeat events never fire on Unix but do on Windows.
+    if key.kind != KeyEventKind::Press || key.code != KeyCode::Char('g') {
+        return GKey::Pass;
+    }
+    if pending { GKey::Jump } else { GKey::Arm }
+}
+
+/// The action a key press maps to in the list, the `gg` sequence state
+/// included. `G` jumps to the last chunk outright; `gg` is a two-press
+/// sequence — a lone `g` arms it (no action yet), the second `g` jumps to
+/// the first chunk. Any press that is no part of the sequence lets an
+/// armed `g` lapse and maps through `action_for`.
+fn list_action(pending_g: &mut bool, key: &KeyEvent) -> Option<Action> {
+    match g_key(*pending_g, key) {
+        GKey::Arm => {
+            *pending_g = true;
+            None
+        }
+        GKey::Jump => {
+            *pending_g = false;
+            Some(Action::First)
+        }
+        GKey::Pass => {
+            *pending_g = false;
+            action_for(key)
+        }
+    }
+}
+
+/// The index the selection lands on over a freshly filtered view: the
+/// sticky chunk's new position when the lens still shows it, the clamped
+/// previous index otherwise — a vanished chunk or an iteration swap both
+/// land there.
+fn selected_index(views: &[ViewChunk], sticky: Option<&str>, previous: usize) -> usize {
+    let clamped = previous.min(views.len().saturating_sub(1));
+    sticky
+        .and_then(|title| views.iter().position(|view| view.title == title))
+        .unwrap_or(clamped)
+}
+
+/// The shortcut a key press maps to in the re-prompt input, if any. Esc
+/// abandons the re-prompt; Ctrl+Enter sends it. Every other press belongs
+/// to the editor component — it maps characters, cursor moves, and deletes
+/// itself (Emacs-like bindings included).
 fn reprompt_key(key: &KeyEvent) -> RepromptKey {
     // Release/repeat events never fire on Unix but do on Windows.
     if key.kind != KeyEventKind::Press {
@@ -289,17 +367,21 @@ fn reprompt_key(key: &KeyEvent) -> RepromptKey {
     match key.code {
         KeyCode::Esc => RepromptKey::Cancel,
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => RepromptKey::Submit,
-        KeyCode::Enter => RepromptKey::Newline,
-        KeyCode::Backspace => RepromptKey::Backspace,
-        KeyCode::Char(c)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
-        {
-            RepromptKey::Char(c)
-        }
-        _ => RepromptKey::Ignored,
+        _ => RepromptKey::Edit,
     }
+}
+
+/// The re-prompt input's editor: comments soft-wrap at word boundaries
+/// (long words fall back to grapheme wrapping), and the empty box shows
+/// the placeholder hint. The cursor line stays plain — the reversed cell
+/// at the cursor already marks it, and the widget's default line
+/// highlight only added noise.
+fn reprompt_input() -> TextArea<'static> {
+    let mut input = TextArea::default();
+    input.set_wrap_mode(WrapMode::WordOrGlyph);
+    input.set_placeholder_text(REPROMPT_PLACEHOLDER);
+    input.set_cursor_line_style(Style::default());
+    input
 }
 
 /// The bottom hint line: the list's bindings, plus the traversal keys
@@ -335,7 +417,7 @@ fn ui(
     views: &[ViewChunk],
     mode: TestsMode,
     state: &mut ListState,
-    comment: Option<&str>,
+    comment: Option<&TextArea<'_>>,
     viewed: usize,
     iterations: &[Iteration],
 ) {
@@ -392,22 +474,26 @@ fn ui(
     }
 }
 
-/// The re-prompt input: a bordered popup at the center of the screen — the
-/// comment typed so far over the hint line. `Clear` wipes the list beneath
-/// it so the popup reads as a layer, not as text bleeding through.
-fn render_reprompt_input(frame: &mut Frame<'_>, comment: &str) {
+/// The re-prompt input: a bordered popup at the center of the screen — a
+/// real editor with a visible cursor and the full set of editing bindings,
+/// the comment typed so far under the hint line. `Clear` wipes the list
+/// beneath it so the popup reads as a layer, not as text bleeding through.
+fn render_reprompt_input(frame: &mut Frame<'_>, input: &TextArea<'_>) {
     let area = centered_rect(64, 40, frame.area());
     frame.render_widget(Clear, area);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::default().add_modifier(Modifier::REVERSED))
+        // The border style flows under the title — subtract it back so
+        // the hint reads as plain text, not an inverted band.
+        .title_style(Style {
+            sub_modifier: Modifier::REVERSED,
+            ..Style::default()
+        })
         .title(REPROMPT_HINT);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    frame.render_widget(
-        Paragraph::new(comment.to_owned()).wrap(Wrap { trim: false }),
-        inner,
-    );
+    frame.render_widget(input, inner);
 }
 
 /// A rectangle centered in `r`: `percent` of its width and height.
@@ -505,6 +591,9 @@ mod tests {
         // Vim-style navigation.
         assert_eq!(action_for(&press(KeyCode::Char('j'))), Some(Action::Down));
         assert_eq!(action_for(&press(KeyCode::Char('k'))), Some(Action::Up));
+        // The vim jumps: `G` is outright, a lone `g` only arms `gg`.
+        assert_eq!(action_for(&press(KeyCode::Char('G'))), Some(Action::Last));
+        assert_eq!(action_for(&press(KeyCode::Char('g'))), None);
         // Iteration traversal.
         assert_eq!(
             action_for(&press(KeyCode::Char('['))),
@@ -548,33 +637,68 @@ mod tests {
     }
 
     #[test]
-    fn the_reprompt_input_maps_its_keys() {
-        // Printing joins the comment — Shift-carrying chars included.
-        assert_eq!(
-            reprompt_key(&press(KeyCode::Char('a'))),
-            RepromptKey::Char('a')
+    fn the_g_sequence_arms_fires_and_lapses() {
+        let g = press(KeyCode::Char('g'));
+        // A lone `g` arms the sequence.
+        assert_eq!(g_key(false, &g), GKey::Arm);
+        // The second `g` fires the jump to the first chunk.
+        assert_eq!(g_key(true, &g), GKey::Jump);
+        // Any other press lets the armed `g` lapse and acts on its own…
+        assert_eq!(g_key(true, &press(KeyCode::Char('j'))), GKey::Pass);
+        assert_eq!(g_key(false, &press(KeyCode::Char('j'))), GKey::Pass);
+        // …`G` included: it is its own jump, never a sequence member.
+        assert_eq!(g_key(true, &press(KeyCode::Char('G'))), GKey::Pass);
+        // Release events never act.
+        let released = KeyEvent::new_with_kind(
+            KeyCode::Char('g'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
         );
+        assert_eq!(g_key(false, &released), GKey::Pass);
+    }
+
+    #[test]
+    fn the_list_actions_fold_the_g_sequence() {
+        let g = press(KeyCode::Char('g'));
+        // A lone `g` arms the sequence and acts as no action.
+        let mut pending = false;
+        assert_eq!(list_action(&mut pending, &g), None);
+        assert!(pending, "the first `g` arms the sequence");
+        // The second `g` fires the jump and disarms.
+        assert_eq!(list_action(&mut pending, &g), Some(Action::First));
+        assert!(!pending);
+        // A non-`g` press disarms and maps through `action_for`.
+        let mut pending = true;
         assert_eq!(
-            reprompt_key(&KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)),
-            RepromptKey::Char('A')
+            list_action(&mut pending, &press(KeyCode::Down)),
+            Some(Action::Down)
         );
-        // Plain Enter breaks the line; Ctrl+Enter sends.
-        assert_eq!(reprompt_key(&press(KeyCode::Enter)), RepromptKey::Newline);
+        assert!(!pending, "an unrelated press lets the armed `g` lapse");
+        // `G` jumps outright — never part of the sequence.
+        let mut pending = false;
+        assert_eq!(
+            list_action(&mut pending, &press(KeyCode::Char('G'))),
+            Some(Action::Last)
+        );
+        assert!(!pending);
+    }
+
+    #[test]
+    fn the_reprompt_input_maps_its_shortcuts() {
+        // Esc cancels; Ctrl+Enter sends.
+        assert_eq!(reprompt_key(&press(KeyCode::Esc)), RepromptKey::Cancel);
         let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
         assert_eq!(reprompt_key(&ctrl_enter), RepromptKey::Submit);
-        // Esc cancels; Backspace deletes.
-        assert_eq!(reprompt_key(&press(KeyCode::Esc)), RepromptKey::Cancel);
+        // Everything else belongs to the editor component — printing,
+        // newlines, deletes, cursor moves: its own bindings map them.
+        assert_eq!(reprompt_key(&press(KeyCode::Char('a'))), RepromptKey::Edit);
         assert_eq!(
-            reprompt_key(&press(KeyCode::Backspace)),
-            RepromptKey::Backspace
+            reprompt_key(&KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)),
+            RepromptKey::Edit
         );
-        // Modified combos never leak in as text.
-        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(reprompt_key(&ctrl_d), RepromptKey::Ignored);
-        let alt_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT);
-        assert_eq!(reprompt_key(&alt_x), RepromptKey::Ignored);
-        // Everything else is ignored.
-        assert_eq!(reprompt_key(&press(KeyCode::Left)), RepromptKey::Ignored);
+        assert_eq!(reprompt_key(&press(KeyCode::Enter)), RepromptKey::Edit);
+        assert_eq!(reprompt_key(&press(KeyCode::Backspace)), RepromptKey::Edit);
+        assert_eq!(reprompt_key(&press(KeyCode::Left)), RepromptKey::Edit);
     }
 
     /// One history iteration without a comment: the initial split.
@@ -585,6 +709,33 @@ mod tests {
         }
     }
 
+    /// One chunk as the picker sees it under a mode.
+    fn view(title: &str) -> ViewChunk {
+        ViewChunk {
+            title: title.to_owned(),
+            diff: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_selection_follows_the_sticky_chunk_across_modes() {
+        let views = vec![view("Prod"), view("Tests"), view("More prod")];
+        // The sticky chunk survives the lens: its new position wins, even
+        // when earlier chunks dropped out and shifted it.
+        let shifted = vec![view("Prod"), view("More prod"), view("Tests")];
+        assert_eq!(selected_index(&shifted, Some("Tests"), 1), 2);
+        // Gone from the lens: the clamped previous index takes over.
+        let shrunk = vec![view("Prod"), view("More prod")];
+        assert_eq!(selected_index(&shrunk, Some("Tests"), 2), 1);
+        // No sticky chunk: the clamped previous index, as always — an
+        // iteration swap or a mode switch onto surviving items.
+        assert_eq!(selected_index(&shrunk, None, 5), 1);
+        assert_eq!(selected_index(&views, None, 1), 1);
+        // An empty view: nothing to select but the placeholder row.
+        assert_eq!(selected_index(&[], None, 3), 0);
+        assert_eq!(selected_index(&[], Some("Tests"), 3), 0);
+    }
+
     /// Render the picker over the history's first iteration through the
     /// test backend and return the frame's lines.
     fn render_mode(iterations: &[Iteration], mode: TestsMode) -> Vec<String> {
@@ -592,13 +743,13 @@ mod tests {
     }
 
     /// Render one picker frame — a viewed iteration of the history, with
-    /// an optional re-prompt comment — through the test backend and return
+    /// an optional re-prompt input — through the test backend and return
     /// the frame's lines.
     fn render_frame(
         iterations: &[Iteration],
         viewed: usize,
         mode: TestsMode,
-        comment: Option<&str>,
+        comment: Option<&TextArea<'_>>,
     ) -> Vec<String> {
         use ratatui::backend::TestBackend;
 
@@ -791,7 +942,8 @@ mod tests {
 
         // With it: the hint line and the typed comment render over the
         // list, and the list itself stays visible around the popup.
-        let framed = render_frame(&iterations, 0, TestsMode::With, Some("keep tests together"));
+        let input = TextArea::from(["keep tests together"]);
+        let framed = render_frame(&iterations, 0, TestsMode::With, Some(&input));
         assert!(
             framed.iter().any(|line| line.contains("Ctrl+Enter send")),
             "{framed:?}"
@@ -808,14 +960,66 @@ mod tests {
         );
 
         // A multi-line comment renders line by line.
-        let multiline = render_frame(&iterations, 0, TestsMode::With, Some("first\nsecond"));
+        let multiline = TextArea::from(["first", "second"]);
+        let lines = render_frame(&iterations, 0, TestsMode::With, Some(&multiline));
+        assert!(lines.iter().any(|line| line.contains("first")), "{lines:?}");
         assert!(
-            multiline.iter().any(|line| line.contains("first")),
-            "{multiline:?}"
+            lines.iter().any(|line| line.contains("second")),
+            "{lines:?}"
         );
+
+        // The empty editor shows its placeholder hint.
+        let empty = render_frame(&iterations, 0, TestsMode::With, Some(&reprompt_input()));
         assert!(
-            multiline.iter().any(|line| line.contains("second")),
-            "{multiline:?}"
+            empty.iter().any(|line| line.contains(REPROMPT_PLACEHOLDER)),
+            "{empty:?}"
+        );
+    }
+
+    #[test]
+    fn the_reprompt_input_draws_a_visible_cursor() {
+        use ratatui::backend::TestBackend;
+
+        let iterations = vec![iteration(sample_chunks())];
+        let views = filter::apply(&iterations[0].stack, TestsMode::With);
+        // Typing leaves the cursor at the end of the line — the position
+        // a reviewer actually lands in.
+        let mut input = reprompt_input();
+        input.insert_str("keep tests");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        let mut state = ListState::default();
+        let frame = terminal
+            .draw(|frame| {
+                ui(
+                    frame,
+                    &views,
+                    TestsMode::With,
+                    &mut state,
+                    Some(&input),
+                    0,
+                    &iterations,
+                );
+            })
+            .expect("draw");
+
+        // The popup's text area: the same centering and border the
+        // renderer uses, minus the border.
+        let area = centered_rect(64, 40, frame.area);
+        let inner = Block::new().borders(Borders::ALL).inner(area);
+        // One past the last character: the cursor cell, drawn reversed —
+        // a space when the cursor sits at the line's end.
+        let cursor = &frame.buffer[(inner.x + 10, inner.y)];
+        assert_eq!(cursor.symbol(), " ");
+        assert!(
+            cursor.modifier.contains(Modifier::REVERSED),
+            "the cursor must be visible: {cursor:?}"
+        );
+        // The text around it stays plain — no cursor-line highlight.
+        let letter = &frame.buffer[(inner.x, inner.y)];
+        assert_eq!(letter.symbol(), "k");
+        assert!(
+            letter.modifier.is_empty(),
+            "the comment text must stay plain: {letter:?}"
         );
     }
 }
