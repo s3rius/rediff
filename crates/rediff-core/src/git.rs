@@ -109,22 +109,27 @@ async fn untracked_files(repo: &Path) -> Result<Vec<PathBuf>, RediffError> {
 async fn synthesize_addition(repo: &Path, path: &Path) -> Result<String, RediffError> {
     let full_path = repo.join(path);
     let content = tokio::fs::read(&full_path).await.map_err(|err| {
-        RediffError::Git(format!("cannot read untracked file `{}`: {err}", path.display()))
+        RediffError::Git(format!(
+            "cannot read untracked file `{}`: {err}",
+            path.display()
+        ))
     })?;
     let mode = file_mode(&full_path).await?;
     let path_display = path.display();
-    let header = format!(
-        "diff --git a/{path_display} b/{path_display}\nnew file mode {mode}\n"
-    );
+    let header = format!("diff --git a/{path_display} b/{path_display}\nnew file mode {mode}\n");
 
     let Ok(text) = std::str::from_utf8(&content) else {
         // Invalid UTF-8 cannot flow through the `String`-bound pipeline;
         // it gets the marker form git uses for binary files.
-        return Ok(format!("{header}Binary files /dev/null and b/{path_display} differ\n"));
+        return Ok(format!(
+            "{header}Binary files /dev/null and b/{path_display} differ\n"
+        ));
     };
     if content.contains(&0) {
         // NUL byte: git's binary heuristic.
-        return Ok(format!("{header}Binary files /dev/null and b/{path_display} differ\n"));
+        return Ok(format!(
+            "{header}Binary files /dev/null and b/{path_display} differ\n"
+        ));
     }
     if text.is_empty() {
         // Empty file: git shows the header lines only — no `---`/`+++`, no
@@ -140,9 +145,7 @@ async fn synthesize_addition(repo: &Path, path: &Path) -> Result<String, RediffE
         format!("+1,{lines}")
     };
 
-    let mut diff = format!(
-        "{header}--- /dev/null\n+++ b/{path_display}\n@@ -0,0 {range} @@\n"
-    );
+    let mut diff = format!("{header}--- /dev/null\n+++ b/{path_display}\n@@ -0,0 {range} @@\n");
     for line in text.split_inclusive('\n') {
         diff.push('+');
         diff.push_str(line);
@@ -174,7 +177,10 @@ async fn file_mode(path: &Path) -> Result<&'static str, RediffError> {
         use std::os::unix::fs::PermissionsExt;
 
         let metadata = tokio::fs::metadata(path).await.map_err(|err| {
-            RediffError::Git(format!("cannot stat untracked file `{}`: {err}", path.display()))
+            RediffError::Git(format!(
+                "cannot stat untracked file `{}`: {err}",
+                path.display()
+            ))
         })?;
         Ok(if metadata.permissions().mode() & 0o111 != 0 {
             "100755"
@@ -270,12 +276,16 @@ mod tests {
 
         // Empty file: header lines only — no `---`/`+++`, no hunk.
         assert_eq!(
-            synthesize_addition(repo, Path::new("empty.txt")).await.expect("synth"),
+            synthesize_addition(repo, Path::new("empty.txt"))
+                .await
+                .expect("synth"),
             "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\n"
         );
         // Single line: git omits the `,1` count.
         assert_eq!(
-            synthesize_addition(repo, Path::new("one.txt")).await.expect("synth"),
+            synthesize_addition(repo, Path::new("one.txt"))
+                .await
+                .expect("synth"),
             "diff --git a/one.txt b/one.txt\nnew file mode 100644\n\
              --- /dev/null\n\
              +++ b/one.txt\n\
@@ -283,7 +293,9 @@ mod tests {
              +one\n"
         );
         assert_eq!(
-            synthesize_addition(repo, Path::new("many.txt")).await.expect("synth"),
+            synthesize_addition(repo, Path::new("many.txt"))
+                .await
+                .expect("synth"),
             "diff --git a/many.txt b/many.txt\nnew file mode 100644\n\
              --- /dev/null\n\
              +++ b/many.txt\n\
@@ -294,7 +306,9 @@ mod tests {
         );
         // Missing trailing newline: marker after the last `+` line.
         assert_eq!(
-            synthesize_addition(repo, Path::new("no-nl.txt")).await.expect("synth"),
+            synthesize_addition(repo, Path::new("no-nl.txt"))
+                .await
+                .expect("synth"),
             "diff --git a/no-nl.txt b/no-nl.txt\nnew file mode 100644\n\
              --- /dev/null\n\
              +++ b/no-nl.txt\n\
@@ -305,7 +319,9 @@ mod tests {
         // NUL byte and invalid UTF-8 both get git's binary marker form.
         for name in ["binary.dat", "invalid-utf8.bin"] {
             assert_eq!(
-                synthesize_addition(repo, Path::new(name)).await.expect("synth"),
+                synthesize_addition(repo, Path::new(name))
+                    .await
+                    .expect("synth"),
                 format!(
                     "diff --git a/{name} b/{name}\n\
                      new file mode 100644\n\
@@ -323,8 +339,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let repo = dir.path();
         write(repo, "script.sh", "#!/bin/sh\n");
-        std::fs::set_permissions(repo.join("script.sh"), std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
+        std::fs::set_permissions(
+            repo.join("script.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
 
         let diff = synthesize_addition(repo, Path::new("script.sh"))
             .await

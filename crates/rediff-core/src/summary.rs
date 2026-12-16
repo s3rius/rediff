@@ -380,7 +380,13 @@ mod tests {
             serde_json::from_value(serde_json::json!(999)).expect("out-of-range kind");
         let analysis = Analysis {
             candidates: vec![Candidate {
-                hunks: vec![hunk(0, "src/lib.rs", 1, 1, vec![symbol("MYSTERY", unknown, true)])],
+                hunks: vec![hunk(
+                    0,
+                    "src/lib.rs",
+                    1,
+                    1,
+                    vec![symbol("MYSTERY", unknown, true)],
+                )],
                 links: Vec::new(),
             }],
         };
@@ -461,7 +467,9 @@ mod tests {
 
     #[test]
     fn no_candidates_renders_no_blocks() {
-        let summaries = summarize(&Analysis { candidates: Vec::new() });
+        let summaries = summarize(&Analysis {
+            candidates: Vec::new(),
+        });
         assert_eq!(summaries, Vec::<String>::new());
     }
 }

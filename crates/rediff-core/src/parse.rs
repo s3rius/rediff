@@ -11,8 +11,8 @@
 //! the two views are zipped per section — each `diff --git` boundary yields
 //! exactly one [`ParsedFile`].
 
-use diffy::patch_set::{FileOperation, FilePatch, ParseOptions, PatchKind, PatchSet};
 use diffy::Line;
+use diffy::patch_set::{FileOperation, FilePatch, ParseOptions, PatchKind, PatchSet};
 
 use crate::error::RediffError;
 
@@ -117,8 +117,12 @@ pub fn parse_diff(raw: &str) -> Result<ParsedDiff, RediffError> {
         let file_patch = parse_section(&section, index)?;
 
         let (change, path, old_path) = match file_patch.operation() {
-            FileOperation::Create(new) => (FileChange::Created, strip_prefix(new).to_string(), None),
-            FileOperation::Delete(old) => (FileChange::Deleted, strip_prefix(old).to_string(), None),
+            FileOperation::Create(new) => {
+                (FileChange::Created, strip_prefix(new).to_string(), None)
+            }
+            FileOperation::Delete(old) => {
+                (FileChange::Deleted, strip_prefix(old).to_string(), None)
+            }
             FileOperation::Modify { original, modified } => {
                 let new_path = strip_prefix(modified);
                 let old_path = strip_prefix(original);
@@ -126,7 +130,11 @@ pub fn parse_diff(raw: &str) -> Result<ParsedDiff, RediffError> {
                     (FileChange::Modified, new_path.to_string(), None)
                 } else {
                     // Paths differ without rename headers: treat as rename.
-                    (FileChange::Renamed, new_path.to_string(), Some(old_path.to_string()))
+                    (
+                        FileChange::Renamed,
+                        new_path.to_string(),
+                        Some(old_path.to_string()),
+                    )
                 }
             }
             FileOperation::Rename { from, to } | FileOperation::Copy { from, to } => {
@@ -184,7 +192,9 @@ pub fn parse_diff(raw: &str) -> Result<ParsedDiff, RediffError> {
                                 .lines()
                                 .iter()
                                 .map(|line| match line {
-                                    Line::Context(content) => HunkLine::Context(content.to_string()),
+                                    Line::Context(content) => {
+                                        HunkLine::Context(content.to_string())
+                                    }
                                     Line::Delete(content) => HunkLine::Delete(content.to_string()),
                                     Line::Insert(content) => HunkLine::Insert(content.to_string()),
                                 })
@@ -476,7 +486,10 @@ mod tests {
 
     #[test]
     fn binary_files_are_flagged_without_hunks() {
-        for (name, path) in [("binary-new.diff", "b.dat"), ("binary-modify.diff", "b.dat")] {
+        for (name, path) in [
+            ("binary-new.diff", "b.dat"),
+            ("binary-modify.diff", "b.dat"),
+        ] {
             let parsed = parse_fixture(name);
             let file = &parsed.files[0];
             assert!(file.binary, "{name}");
@@ -551,7 +564,11 @@ mod tests {
             ]
         );
 
-        let ids: Vec<_> = parsed.files.iter().flat_map(|f| f.hunks.iter().map(|h| h.id)).collect();
+        let ids: Vec<_> = parsed
+            .files
+            .iter()
+            .flat_map(|f| f.hunks.iter().map(|h| h.id))
+            .collect();
         assert_eq!(ids, [0, 1, 2]);
     }
 

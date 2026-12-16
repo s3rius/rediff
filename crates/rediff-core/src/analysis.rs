@@ -18,15 +18,17 @@
 //! hard-fail, because a stack assembled from fiction is worse than none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use lsp_types::{Location, Position, Range, SymbolInformation, SymbolKind, Uri};
+use tokio::task::JoinSet;
 
 use crate::config::RediffConfig;
 use crate::error::RediffError;
 use crate::lsp::{LspClient, LspServer, path_to_uri, uri_to_path};
-use crate::parse::{HunkLine, HunkSpan, ParsedDiff, ParsedFile, ParsedHunk};
+use crate::parse::{HunkLine, HunkSpan, ParsedDiff, ParsedHunk};
 use crate::routing::FileRoute;
 
 /// Repo-relative path → `(hunk id, new_start, new_end exclusive)`, 1-based
@@ -98,7 +100,7 @@ struct Edge {
 }
 
 /// Per-hunk facts the analysis needs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct HunkInfo {
     id: usize,
     /// Repo-relative path (new side).
@@ -116,9 +118,9 @@ struct HunkInfo {
 }
 
 /// Run the structural analysis: one language server per `(entry, root)`
-/// group (groups run sequentially — indexing dominates the cost either
-/// way), resolve every analyzed hunk, and emit the graph's connected
-/// components.
+/// group — each group is a spawned task, so the servers index
+/// concurrently — resolve every analyzed hunk, and emit the graph's
+/// connected components.
 pub async fn analyze(
     config: &RediffConfig,
     diff: &ParsedDiff,
@@ -143,56 +145,51 @@ pub async fn analyze(
     })?;
 
     let (mut hunks, spans) = build_hunk_table(diff, routes);
+    let spans = Arc::new(spans);
+
+    // One spawned task per group: the servers are separate processes, so
+    // the groups index concurrently. Tasks own their plans — the hunk
+    // table is only touched once the results merge back in.
+    let mut join_set = JoinSet::new();
+    for plan in plan_groups(config, diff, routes, &hunks, &spans, &repo) {
+        join_set.spawn(resolve_group(plan));
+    }
+
+    // Drain as groups finish. A group's server-level failure fails the
+    // run — the remaining tasks are cancelled and their servers die with
+    // them (`kill_on_drop`); a stack assembled from fiction is worse than
+    // none.
     let mut edges: Vec<Edge> = Vec::new();
-
-    for ((entry, root), file_indices) in group_analyzed_files(routes) {
-        let cmd = &config.lsp[entry].cmd;
-        tracing::info!(
-            server = %cmd.join(" "),
-            root = %root.display(),
-            files = file_indices.len(),
-            "starting language server"
-        );
-        let started = Instant::now();
-        let mut server = LspServer::spawn(cmd, &root).await?;
-        // Server-level failure is a hard fail: readiness past the fallback
-        // would make the whole stack fiction.
-        server.wait_ready().await?;
-        tracing::info!(
-            server = %cmd.join(" "),
-            ready_ms = started.elapsed().as_millis(),
-            "language server ready"
-        );
-
-        for (position, file_index) in file_indices.iter().enumerate() {
-            tracing::info!(
-                file = %diff.files[*file_index].path,
-                index = position + 1,
-                total = file_indices.len(),
-                "indexing file"
-            );
-            let started = Instant::now();
-            if let Err(err) = resolve_file(
-                &mut server,
-                &diff.files[*file_index],
-                &mut hunks,
-                &spans,
-                &repo,
-                &mut edges,
-            )
-            .await
-            {
-                server.shutdown().await;
-                return Err(err);
+    let mut failure: Option<RediffError> = None;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            // Groups contribute disjoint hunk indices and independent
+            // edge lists, so the merge can't clash.
+            Ok(Ok(output)) => {
+                edges.extend(output.edges);
+                for (index, symbols) in output.touched {
+                    hunks[index].symbols = symbols;
+                }
             }
-            tracing::debug!(
-                file = %diff.files[*file_index].path,
-                ms = started.elapsed().as_millis(),
-                "hunks resolved"
-            );
+            Ok(Err(err)) => {
+                if failure.is_none() {
+                    failure = Some(err);
+                    join_set.abort_all();
+                }
+            }
+            Err(err) => {
+                // A panicking task — the first failure decides the run.
+                if failure.is_none() {
+                    failure = Some(RediffError::Lsp(format!(
+                        "language-server task failed: {err}"
+                    )));
+                    join_set.abort_all();
+                }
+            }
         }
-
-        server.shutdown().await;
+    }
+    if let Some(err) = failure {
+        return Err(err);
     }
 
     Ok(Analysis {
@@ -212,6 +209,170 @@ fn group_analyzed_files(routes: &[FileRoute]) -> BTreeMap<(usize, std::path::Pat
         }
     }
     groups
+}
+
+/// One group's work order: everything its spawned task needs, owned —
+/// servers are separate processes running concurrently, so a task borrows
+/// nothing from `analyze`'s locals.
+struct GroupPlan {
+    /// The server command, cloned from the config.
+    cmd: Vec<String>,
+    /// The group's root directory.
+    root: PathBuf,
+    /// The canonicalized repo root.
+    repo: PathBuf,
+    /// The hunk span index, shared read-only via one `Arc` handle.
+    spans: Arc<SpanIndex>,
+    /// The group's files, in diff order.
+    files: Vec<FilePlan>,
+}
+
+/// One file of a group: its path and its queryable hunks, cloned out of
+/// the hunk table.
+struct FilePlan {
+    /// Repo-relative path (new side).
+    path: String,
+    /// The file's queryable hunks: `(index in the caller's hunk table,
+    /// hunk)` — the index is where the hunk's touched symbols land after
+    /// the join.
+    hunks: Vec<(usize, HunkInfo)>,
+}
+
+/// What one group's run contributes to the merged analysis.
+struct GroupOutput {
+    /// The dependency edges its files produced.
+    edges: Vec<Edge>,
+    /// Its hunks' touched symbols, keyed by hunk-table index.
+    touched: Vec<(usize, Vec<TouchedSymbol>)>,
+}
+
+/// Build one [`GroupPlan`] per `(entry, root)` group, in deterministic
+/// group order.
+fn plan_groups(
+    config: &RediffConfig,
+    diff: &ParsedDiff,
+    routes: &[FileRoute],
+    hunks: &[HunkInfo],
+    spans: &Arc<SpanIndex>,
+    repo: &Path,
+) -> Vec<GroupPlan> {
+    group_analyzed_files(routes)
+        .into_iter()
+        .map(|((entry, root), file_indices)| GroupPlan {
+            cmd: config.lsp[entry].cmd.clone(),
+            root,
+            repo: repo.to_path_buf(),
+            spans: Arc::clone(spans),
+            files: file_indices
+                .iter()
+                .map(|&file_index| FilePlan {
+                    path: diff.files[file_index].path.clone(),
+                    hunks: queryable_hunks(hunks, &diff.files[file_index].path),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// The queryable hunks of one file, cloned from the hunk table with
+/// their indices: what a group task resolves.
+fn queryable_hunks(hunks: &[HunkInfo], path: &str) -> Vec<(usize, HunkInfo)> {
+    hunks
+        .iter()
+        .enumerate()
+        .filter(|(_, hunk)| hunk.path == path && hunk.queryable)
+        .map(|(index, hunk)| (index, hunk.clone()))
+        .collect()
+}
+
+/// One group's full run: spawn its server, wait for readiness, resolve
+/// its files against it, shut the server down. Spawned per group — the
+/// servers are separate processes, so groups index concurrently; the
+/// files of one group resolve in parallel too — the client pipelines
+/// requests, so a file's queries interleave with its siblings' instead of
+/// queueing behind them.
+async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
+    tracing::info!(
+        server = %plan.cmd.join(" "),
+        root = %plan.root.display(),
+        files = plan.files.len(),
+        "starting language server"
+    );
+    let started = Instant::now();
+    let server = Arc::new(LspServer::spawn(&plan.cmd, &plan.root).await?);
+    // Server-level failure is a hard fail: readiness past the fallback
+    // would make the whole stack fiction.
+    server.wait_ready().await?;
+    tracing::info!(
+        server = %plan.cmd.join(" "),
+        ready_ms = started.elapsed().as_millis(),
+        "language server ready"
+    );
+
+    // One task per file: each owns its file's plan and returns what it
+    // found; the group merges the findings once every file lands.
+    let total = plan.files.len();
+    let spans = Arc::clone(&plan.spans);
+    let repo = plan.repo.clone();
+    let mut join_set = JoinSet::new();
+    for (position, file) in plan.files.into_iter().enumerate() {
+        let server = Arc::clone(&server);
+        let spans = Arc::clone(&spans);
+        let repo = repo.clone();
+        join_set.spawn(async move {
+            tracing::info!(
+                file = %file.path,
+                index = position + 1,
+                total,
+                "indexing file"
+            );
+            let started = Instant::now();
+            let (edges, touched) = resolve_file(&*server, &file, &spans, &repo).await?;
+            tracing::debug!(
+                file = %file.path,
+                ms = started.elapsed().as_millis(),
+                "hunks resolved"
+            );
+            Ok::<_, RediffError>((edges, touched))
+        });
+    }
+
+    let mut output = GroupOutput {
+        edges: Vec::new(),
+        touched: Vec::new(),
+    };
+    // A file's failure is a server-level failure (the shared stream died):
+    // the first one decides the run — siblings are cancelled, and their
+    // in-flight queries die with the server at shutdown.
+    let mut failure: Option<RediffError> = None;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok((edges, touched))) => {
+                output.edges.extend(edges);
+                output.touched.extend(touched);
+            }
+            Ok(Err(err)) => {
+                if failure.is_none() {
+                    failure = Some(err);
+                    join_set.abort_all();
+                }
+            }
+            Err(err) => {
+                if failure.is_none() {
+                    failure = Some(RediffError::Lsp(format!(
+                        "file resolution task failed: {err}"
+                    )));
+                    join_set.abort_all();
+                }
+            }
+        }
+    }
+
+    server.shutdown().await;
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    Ok(output)
 }
 
 /// Build the hunk table and the span index (path → hunk new-side spans) for
@@ -293,18 +454,20 @@ struct FileResolution<'a> {
     edges: &'a mut Vec<Edge>,
 }
 
-/// Resolve one analyzed file's hunks into edges, recording each hunk's
-/// touched symbols on the hunk table for the summaries. Transient
-/// single-query failures cost the edge plus a warning; a dead stream
-/// propagates.
-async fn resolve_file<L: LspClient>(
-    client: &mut L,
-    file: &ParsedFile,
-    hunks: &mut [HunkInfo],
+/// Resolve one analyzed file's hunks into edges, returning the edges plus
+/// each hunk's touched symbols keyed by its hunk-table index — groups and
+/// files run concurrently, so neither the table nor a shared edge list is
+/// touched here; the caller merges what comes back. Transient single-query
+/// failures cost the edge plus a warning; a dead stream propagates.
+///
+/// `Sync` lets the spawned file tasks share the client by reference: the
+/// client pipelines, so many files query it at once.
+async fn resolve_file<L: LspClient + Sync>(
+    client: &L,
+    file: &FilePlan,
     spans: &SpanIndex,
     repo: &Path,
-    edges: &mut Vec<Edge>,
-) -> Result<(), RediffError> {
+) -> Result<(Vec<Edge>, Vec<(usize, Vec<TouchedSymbol>)>), RediffError> {
     let uri = path_to_uri(&repo.join(&file.path))?;
     let symbols = match client.document_symbol(&uri).await {
         Ok(symbols) => symbols,
@@ -326,7 +489,9 @@ async fn resolve_file<L: LspClient>(
     // comments, and the like answer `null`. Read lazily: only when a
     // queryable hunk exists. A missing file degrades to coarse positions
     // with a warning; the run continues.
-    let contents = if hunks.iter().any(|h| h.path == file.path && h.queryable) {
+    let contents = if file.hunks.is_empty() {
+        None
+    } else {
         match tokio::fs::read_to_string(repo.join(&file.path)).await {
             Ok(text) => Some(text),
             Err(err) => {
@@ -337,34 +502,32 @@ async fn resolve_file<L: LspClient>(
                 None
             }
         }
-    } else {
-        None
     };
     let lines: Option<Vec<&str>> = contents.as_deref().map(|text| text.lines().collect());
 
-    // Queryable hunks of this file, resolved one at a time; the indices let
-    // the touched symbols land back on the (mutably borrowed) table.
-    let targets: Vec<usize> = hunks
-        .iter()
-        .enumerate()
-        .filter(|(_, hunk)| hunk.path == file.path && hunk.queryable)
-        .map(|(index, _)| index)
-        .collect();
-
-    let mut resolution = FileResolution {
-        uri: &uri,
-        spans,
-        lines: lines.as_deref(),
-        repo,
-        ref_cache: HashMap::new(),
-        edges,
+    // The file's queryable hunks, resolved one at a time; the indices let
+    // the touched symbols land back on the caller's table after the join.
+    // The resolution state (and its edge list) is file-local and scoped to
+    // the hunk loop, so both move out with the results.
+    let mut edges = Vec::new();
+    let touched = {
+        let mut resolution = FileResolution {
+            uri: &uri,
+            spans,
+            lines: lines.as_deref(),
+            repo,
+            ref_cache: HashMap::new(),
+            edges: &mut edges,
+        };
+        let mut touched = Vec::with_capacity(file.hunks.len());
+        for (index, hunk) in &file.hunks {
+            let touched_symbols = resolve_hunk(client, hunk, &symbols, &mut resolution).await?;
+            touched.push((*index, touched_symbols));
+        }
+        touched
     };
-    for index in targets {
-        let touched = resolve_hunk(client, &hunks[index], &symbols, &mut resolution).await?;
-        hunks[index].symbols = touched;
-    }
 
-    Ok(())
+    Ok((edges, touched))
 }
 
 /// Resolve one queryable hunk: touched symbols via `documentSymbol` ranges,
@@ -377,8 +540,8 @@ async fn resolve_file<L: LspClient>(
 /// Returns the hunk's touched symbols for the summaries: a symbol whose
 /// whole range the hunk inserted counts as added, one the hunk only
 /// partially covers modified pre-existing code.
-async fn resolve_hunk<L: LspClient>(
-    client: &mut L,
+async fn resolve_hunk<L: LspClient + Sync>(
+    client: &L,
     hunk: &HunkInfo,
     symbols: &[SymbolInformation],
     resolution: &mut FileResolution<'_>,
@@ -469,8 +632,8 @@ async fn resolve_hunk<L: LspClient>(
 /// landing inside another hunk's new-side span means the hunks depend on
 /// each other. One query per distinct symbol — hunks sharing a symbol
 /// reuse the cached answer instead of paying the round-trip again.
-async fn record_reference_edges<L: LspClient>(
-    client: &mut L,
+async fn record_reference_edges<L: LspClient + Sync>(
+    client: &L,
     hunk: &HunkInfo,
     touched: &BTreeMap<(String, u32, u32), SymbolInformation>,
     resolution: &mut FileResolution<'_>,
@@ -785,17 +948,21 @@ fn dedupe_edges(edges: Vec<Edge>) -> Vec<Edge> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use tempfile::TempDir;
 
     use lsp_types::{Location, Range};
 
     use super::*;
+    use crate::config::LspConfig;
     use crate::parse::{FileChange, ParsedFile};
     use crate::testutil::config;
 
     /// Canned-response mock: scripted results per uri/position, every call
     /// recorded. `healthy` models the distinction between transient query
-    /// failures and a dead server stream.
+    /// failures and a dead server stream. The trait is `&self`, so the call
+    /// log rides a lock — the mock is driven from one thread at a time.
     #[derive(Default)]
     struct MockLsp {
         symbols: HashMap<String, Vec<SymbolInformation>>,
@@ -803,7 +970,7 @@ mod tests {
         definitions: HashMap<(String, u32), Option<(Uri, Range)>>,
         fail_document_symbol: bool,
         healthy: bool,
-        calls: Vec<String>,
+        calls: Mutex<Vec<String>>,
     }
 
     impl MockLsp {
@@ -813,22 +980,27 @@ mod tests {
                 ..Default::default()
             }
         }
+
+        /// The recorded calls so far, for assertions.
+        fn recorded(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
     }
 
     // Mock bodies are synchronous by design; the trait shape dictates
     // `async`.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     impl LspClient for MockLsp {
-        async fn wait_ready(&mut self) -> Result<(), RediffError> {
-            self.calls.push("wait_ready".to_string());
+        async fn wait_ready(&self) -> Result<(), RediffError> {
+            self.calls.lock().unwrap().push("wait_ready".to_string());
             Ok(())
         }
 
-        async fn document_symbol(
-            &mut self,
-            uri: &Uri,
-        ) -> Result<Vec<SymbolInformation>, RediffError> {
-            self.calls.push(format!("document_symbol:{}", uri.as_str()));
+        async fn document_symbol(&self, uri: &Uri) -> Result<Vec<SymbolInformation>, RediffError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("document_symbol:{}", uri.as_str()));
             if self.fail_document_symbol {
                 return Err(RediffError::Lsp("mock: documentSymbol failed".to_string()));
             }
@@ -836,11 +1008,11 @@ mod tests {
         }
 
         async fn references(
-            &mut self,
+            &self,
             uri: &Uri,
             position: Position,
         ) -> Result<Vec<Location>, RediffError> {
-            self.calls.push(format!(
+            self.calls.lock().unwrap().push(format!(
                 "references:{}:{}:{}",
                 uri.as_str(),
                 position.line,
@@ -857,11 +1029,11 @@ mod tests {
         }
 
         async fn definition(
-            &mut self,
+            &self,
             uri: &Uri,
             position: Position,
         ) -> Result<Option<(Uri, Range)>, RediffError> {
-            self.calls.push(format!(
+            self.calls.lock().unwrap().push(format!(
                 "definition:{}:{}:{}",
                 uri.as_str(),
                 position.line,
@@ -878,8 +1050,8 @@ mod tests {
             self.healthy
         }
 
-        async fn shutdown(&mut self) {
-            self.calls.push("shutdown".to_string());
+        async fn shutdown(&self) {
+            self.calls.lock().unwrap().push("shutdown".to_string());
         }
     }
 
@@ -948,10 +1120,10 @@ mod tests {
     }
 
     /// Resolve every file against the mock, exactly as `analyze` would for
-    /// one server group. Returns the edges plus the hunk table with its
-    /// touched symbols filled in.
+    /// one server group: plan per file, resolve, merge the edges and touched
+    /// symbols back. Returns the edges plus the filled hunk table.
     async fn resolve_all(
-        mock: &mut MockLsp,
+        mock: &MockLsp,
         diff: &ParsedDiff,
         routes: &[FileRoute],
         repo: &Path,
@@ -960,7 +1132,15 @@ mod tests {
         let mut edges = Vec::new();
         for (index, file) in diff.files.iter().enumerate() {
             if matches!(routes.get(index), Some(FileRoute::Analyzed { .. })) {
-                resolve_file(mock, file, &mut hunks, &spans, repo, &mut edges).await?;
+                let plan = FilePlan {
+                    path: file.path.clone(),
+                    hunks: queryable_hunks(&hunks, &file.path),
+                };
+                let (file_edges, touched) = resolve_file(mock, &plan, &spans, repo).await?;
+                edges.extend(file_edges);
+                for (hunk_index, symbols) in touched {
+                    hunks[hunk_index].symbols = symbols;
+                }
             }
         }
         Ok((edges, hunks))
@@ -1066,7 +1246,7 @@ mod tests {
             }]),
         );
 
-        let (edges, hunks) = resolve_all(&mut mock, &diff, &routes, repo)
+        let (edges, hunks) = resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect("resolve");
         let candidates = candidates_of(&hunks, edges);
@@ -1167,20 +1347,16 @@ mod tests {
             }]),
         );
 
-        let (edges, _hunks) = resolve_all(&mut mock, &diff, &routes, repo)
+        let (edges, _hunks) = resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect("resolve");
 
-        let references_calls = mock
-            .calls
+        let calls = mock.recorded();
+        let references_calls = calls
             .iter()
             .filter(|call| call.starts_with("references:"))
             .count();
-        assert_eq!(
-            references_calls, 1,
-            "one query per symbol: {:?}",
-            mock.calls
-        );
+        assert_eq!(references_calls, 1, "one query per symbol: {calls:?}");
         // Both touching hunks receive the edge from the referencing hunk.
         let mut pairs: Vec<(usize, usize)> =
             edges.iter().map(|edge| (edge.from, edge.to)).collect();
@@ -1215,8 +1391,8 @@ mod tests {
             2
         ];
 
-        let mut mock = MockLsp::new();
-        let (edges, hunks) = resolve_all(&mut mock, &diff, &routes, repo)
+        let mock = MockLsp::new();
+        let (edges, hunks) = resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect("resolve");
         let candidates = candidates_of(&hunks, edges);
@@ -1270,7 +1446,7 @@ mod tests {
             Some((uri_b.clone(), range(9, 2, 9, 7))),
         );
 
-        let (edges, hunks) = resolve_all(&mut mock, &diff, &routes, repo)
+        let (edges, hunks) = resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect("resolve");
         let candidates = candidates_of(&hunks, edges);
@@ -1314,17 +1490,14 @@ mod tests {
             FileRoute::Deletion,
         ];
 
-        let mut mock = MockLsp::new();
-        let (_edges, hunks) = resolve_all(&mut mock, &diff, &routes, repo)
+        let mock = MockLsp::new();
+        let (_edges, hunks) = resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect("resolve");
 
         // The deleted file is never touched by the client…
-        assert!(
-            !mock.calls.iter().any(|call| call.contains("gone")),
-            "{:?}",
-            mock.calls
-        );
+        let calls = mock.recorded();
+        assert!(!calls.iter().any(|call| call.contains("gone")), "{calls:?}");
         // …but it is a graph node: two standalone candidates.
         let gone = hunks.iter().find(|h| h.id == 1).expect("gone hunk");
         assert!(!gone.queryable);
@@ -1351,14 +1524,15 @@ mod tests {
             root: repo.to_path_buf(),
         }];
 
-        let mut mock = MockLsp::new();
-        resolve_all(&mut mock, &diff, &routes, repo)
+        let mock = MockLsp::new();
+        resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect("resolve");
 
         // File-level documentSymbol happens; no per-hunk queries follow.
-        assert_eq!(mock.calls.len(), 1, "{:?}", mock.calls);
-        assert!(mock.calls[0].starts_with("document_symbol:"));
+        let calls = mock.recorded();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("document_symbol:"));
     }
 
     #[tokio::test]
@@ -1406,7 +1580,7 @@ mod tests {
             Err("mock: transient failure".to_string()),
         );
 
-        let (edges, _hunks) = resolve_all(&mut mock, &diff, &routes, repo)
+        let (edges, _hunks) = resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect("resolve");
         assert_eq!(edges.len(), 0);
@@ -1446,7 +1620,7 @@ mod tests {
         );
         mock.healthy = false;
 
-        let err = resolve_all(&mut mock, &diff, &routes, repo)
+        let err = resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect_err("dead stream must propagate");
         assert!(matches!(err, RediffError::Lsp(_)), "{err:?}");
@@ -1472,7 +1646,7 @@ mod tests {
         let mut mock = MockLsp::new();
         mock.fail_document_symbol = true;
         // Healthy stream → the failure degrades to "no symbols", not a fail.
-        resolve_all(&mut mock, &diff, &routes, repo)
+        resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect("transient");
     }
@@ -1530,7 +1704,7 @@ mod tests {
             ],
         );
 
-        let (_edges, hunks) = resolve_all(&mut mock, &diff, &routes, repo)
+        let (_edges, hunks) = resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect("resolve");
 
@@ -1660,7 +1834,7 @@ mod tests {
             }]),
         );
 
-        let (edges, _hunks) = resolve_all(&mut mock, &diff, &routes, repo)
+        let (edges, _hunks) = resolve_all(&mock, &diff, &routes, repo)
             .await
             .expect("resolve");
 
@@ -1676,11 +1850,10 @@ mod tests {
         // The query landed on `foo` in `pub fn foo()` (line 1, column 7) —
         // not on the doc-comment range start (line 0), where servers answer
         // `null`.
+        let calls = mock.recorded();
         assert!(
-            mock.calls
-                .contains(&format!("references:{}:1:7", uri_a.as_str())),
-            "{:?}",
-            mock.calls
+            calls.contains(&format!("references:{}:1:7", uri_a.as_str())),
+            "{calls:?}"
         );
     }
 
@@ -1748,6 +1921,82 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[&(0, "/a".into())], vec![0, 1]);
         assert_eq!(groups[&(1, "/b".into())], vec![2]);
+    }
+
+    #[test]
+    fn plans_carry_each_groups_files_and_queryable_hunks() {
+        let diff = ParsedDiff {
+            files: vec![
+                file(
+                    "src/a.rs",
+                    FileChange::Modified,
+                    vec![hunk(0, 1, 1, vec![insert("x\n")])],
+                ),
+                file(
+                    "src/b.py",
+                    FileChange::Modified,
+                    vec![hunk(1, 1, 1, vec![insert("y\n")])],
+                ),
+                file(
+                    "src/gone.rs",
+                    FileChange::Deleted,
+                    vec![hunk(2, 0, 0, vec![delete("z\n")])],
+                ),
+            ],
+        };
+        let routes = vec![
+            FileRoute::Analyzed {
+                entry: 0,
+                root: "/repo/a".into(),
+            },
+            FileRoute::Analyzed {
+                entry: 1,
+                root: "/repo/b".into(),
+            },
+            FileRoute::Deletion,
+        ];
+        let (hunks, spans) = build_hunk_table(&diff, &routes);
+        let mut config = config();
+        config.lsp = vec![
+            LspConfig {
+                cmd: vec!["rust-analyzer".to_string()],
+                filetypes: vec!["rs".to_string()],
+                root_markers: vec!["Cargo.toml".to_string()],
+            },
+            LspConfig {
+                cmd: vec!["pylsp".to_string()],
+                filetypes: vec!["py".to_string()],
+                root_markers: vec!["pyproject.toml".to_string()],
+            },
+        ];
+
+        let plans = plan_groups(
+            &config,
+            &diff,
+            &routes,
+            &hunks,
+            &Arc::new(spans),
+            Path::new("/repo"),
+        );
+
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].cmd, vec!["rust-analyzer".to_string()]);
+        assert_eq!(plans[0].root, PathBuf::from("/repo/a"));
+        assert_eq!(plans[0].files.len(), 1);
+        assert_eq!(plans[0].files[0].path, "src/a.rs");
+        // The queryable hunk carries its table index, so the touched
+        // symbols land back on the right hunk after the join.
+        assert_eq!(plans[0].files[0].hunks.len(), 1);
+        assert_eq!(plans[0].files[0].hunks[0].0, 0);
+        assert_eq!(plans[1].cmd, vec!["pylsp".to_string()]);
+        assert_eq!(plans[1].files[0].path, "src/b.py");
+        // Deletion routes never reach a plan.
+        assert!(
+            plans
+                .iter()
+                .flat_map(|plan| &plan.files)
+                .all(|file| file.path != "src/gone.rs")
+        );
     }
 
     #[test]

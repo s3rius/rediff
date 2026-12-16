@@ -19,9 +19,12 @@ use crate::error::RediffError;
 
 /// The pluggable language-server seam.
 ///
-/// Every method takes `&mut self`: the thin client is sequential — exactly
-/// one request in flight — and readiness plus query handling share a single
-/// message inbox.
+/// Every method takes `&self`: the client pipelines — any number of
+/// requests in flight, replies routed to their callers by JSON-RPC id —
+/// so a root's files can be resolved concurrently. A dispatcher task owns
+/// the inbound stream: it routes replies, answers server→client requests
+/// with a permissive null without waiting for anything, and feeds the
+/// readiness watcher.
 pub trait LspClient {
     /// Block until the server considers the workspace indexed.
     ///
@@ -32,19 +35,20 @@ pub trait LspClient {
     /// Server-level failure (crash, deadline past fallback) ⇒ `Err` —
     /// callers hard-fail: a stack assembled without structural analysis
     /// would be fiction.
-    async fn wait_ready(&mut self) -> Result<(), RediffError>;
+    async fn wait_ready(&self) -> Result<(), RediffError>;
 
     /// `textDocument/documentSymbol`: the file's symbol list, flat.
-    async fn document_symbol(&mut self, uri: &Uri) -> Result<Vec<SymbolInformation>, RediffError>;
+    async fn document_symbol(&self, uri: &Uri) -> Result<Vec<SymbolInformation>, RediffError>;
 
     /// `textDocument/references` for `uri` at `position`, declarations
     /// included.
-    async fn references(&mut self, uri: &Uri, position: Position) -> Result<Vec<Location>, RediffError>;
+    async fn references(&self, uri: &Uri, position: Position)
+    -> Result<Vec<Location>, RediffError>;
 
     /// `textDocument/definition` for `uri` at `position`, normalized to the
     /// first target location.
     async fn definition(
-        &mut self,
+        &self,
         uri: &Uri,
         position: Position,
     ) -> Result<Option<(Uri, Range)>, RediffError>;
@@ -57,7 +61,7 @@ pub trait LspClient {
 
     /// Best-effort graceful shutdown (`shutdown` request, `exit`
     /// notification).
-    async fn shutdown(&mut self);
+    async fn shutdown(&self);
 }
 
 /// Build the `file://` URI for a path. Percent-encodes everything outside
@@ -77,7 +81,10 @@ pub fn path_to_uri(path: &Path) -> Result<Uri, RediffError> {
         }
     }
     encoded.parse::<Uri>().map_err(|err| {
-        RediffError::Lsp(format!("cannot build a `file://` URI for `{}`: {err}", path.display()))
+        RediffError::Lsp(format!(
+            "cannot build a `file://` URI for `{}`: {err}",
+            path.display()
+        ))
     })
 }
 
@@ -106,7 +113,9 @@ pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        Some(PathBuf::from(String::from_utf8_lossy(&decoded).into_owned()))
+        Some(PathBuf::from(
+            String::from_utf8_lossy(&decoded).into_owned(),
+        ))
     }
 }
 

@@ -1,11 +1,16 @@
 //! Thin JSON-RPC client over a language server's stdio.
 //!
 //! No heavy framework: a child process, `Content-Length` framing, and
-//! `lsp-types` message shapes. The client is strictly sequential — one
-//! request in flight at a time — which keeps dispatch simple: a reader task
-//! forwards inbound messages to an inbox that the waiting method consumes.
+//! `lsp-types` message shapes. The client pipelines — any number of
+//! requests in flight at once — with a dispatcher task owning the inbound
+//! stream: replies route to their waiting callers by JSON-RPC id,
+//! server→client requests get a permissive null answer, and everything
+//! else feeds the readiness watcher's activity clock.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use lsp_types::request::{
@@ -21,7 +26,7 @@ use lsp_types::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::error::RediffError;
 use crate::lsp::{LspClient, path_to_uri};
@@ -65,18 +70,44 @@ const KNOWN_SERVER_REQUESTS: &[&str] = &[
     "workspace/diagnostic/refresh",
 ];
 
+/// A message the readiness watcher hears about, stamped at arrival: the
+/// quiescence clocks run on arrival times, not on whenever the watcher gets
+/// around to processing them. `is_work` marks the progress machinery;
+/// chatter never counts.
+struct WorkEvent {
+    at: Instant,
+    is_work: bool,
+}
+
 /// The concrete [`LspClient`]: a spawned server process.
+///
+/// Internally concurrent: callers share `&self` and any number of requests
+/// can be in flight — the dispatcher routes each reply to the call that
+/// asked for it. Locks are never nested, and stdin writes are the only
+/// awaits held under a lock: frames must not interleave.
 pub struct LspServer {
-    child: Child,
-    stdin: ChildStdin,
-    inbox: mpsc::UnboundedReceiver<Value>,
-    next_id: u64,
-    initialize_id: u64,
-    initialized: bool,
-    /// Set when the reader task ends (stdout EOF or broken framing): the
-    /// server is gone, and every later "result" would be fiction —
-    /// server-level failure, callers hard-fail.
-    stream_dead: bool,
+    /// The server process, locked only for the shutdown reap.
+    child: Mutex<Child>,
+    /// The server's stdin, shared with the dispatcher so its null answers
+    /// to server→client requests never interleave with callers' frames.
+    stdin: Arc<Mutex<ChildStdin>>,
+    /// In-flight requests: request id → the caller's response channel. The
+    /// dispatcher removes an entry as it routes the reply; a call that
+    /// times out removes its own. An entry whose task was cancelled
+    /// mid-await leaks until the server dies — bounded by the server's
+    /// lifetime, and cancellation only happens on the fail-fast path, where
+    /// the server is dying anyway.
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    /// Numbers requests from 1; see [`LspServer::dispatch_request`].
+    next_id: AtomicU64,
+    /// The `initialize` reply receiver, stashed for [`LspClient::wait_ready`].
+    initialize_rx: Mutex<Option<oneshot::Receiver<Value>>>,
+    /// The dispatcher's message tap, stashed for [`LspClient::wait_ready`].
+    readiness_rx: Mutex<Option<mpsc::UnboundedReceiver<WorkEvent>>>,
+    /// Set when the inbound stream ends (stdout EOF, broken framing) or a
+    /// stdin write fails: the server is gone, and every later "result"
+    /// would be fiction — server-level failure, callers hard-fail.
+    stream_dead: Arc<AtomicBool>,
 }
 
 impl LspServer {
@@ -102,29 +133,39 @@ impl LspServer {
 
         let stdout = child.stdout.take().expect("stdout was piped");
         let stdin = child.stdin.take().expect("stdin was piped");
-        let (tx, inbox) = mpsc::unbounded_channel();
-        tokio::spawn(read_messages(stdout, tx));
 
-        let mut server = Self {
-            child,
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let stdin = Arc::new(Mutex::new(stdin));
+        let stream_dead = Arc::new(AtomicBool::new(false));
+        let (work_tx, work_rx) = mpsc::unbounded_channel();
+        tokio::spawn(dispatch_messages(
+            stdout,
+            Arc::clone(&stdin),
+            Arc::clone(&pending),
+            work_tx,
+            Arc::clone(&stream_dead),
+        ));
+
+        let server = Self {
+            child: Mutex::new(child),
             stdin,
-            inbox,
-            next_id: 0,
-            initialize_id: 0,
-            initialized: false,
-            stream_dead: false,
+            pending,
+            next_id: AtomicU64::new(0),
+            initialize_rx: Mutex::new(None),
+            readiness_rx: Mutex::new(Some(work_rx)),
+            stream_dead,
         };
         server.initialize(root).await?;
         Ok(server)
     }
 
-    /// Send `initialize` (declaring `window.workDoneProgress` support).
-    /// The reply is consumed by [`LspClient::wait_ready`], which then sends
+    /// Send `initialize` (declaring `window.workDoneProgress` support). The
+    /// reply is stashed for [`LspClient::wait_ready`], which then sends
     /// `initialized` — the reply only means "accepting requests".
     // `root_path`/`root_uri` are deprecated in favor of `workspace_folders`,
     // but servers still consume the root URI; both are sent.
     #[allow(deprecated)]
-    async fn initialize(&mut self, root: &Path) -> Result<(), RediffError> {
+    async fn initialize(&self, root: &Path) -> Result<(), RediffError> {
         let root_uri = path_to_uri(root)?;
         let folder_name = root
             .file_name()
@@ -161,159 +202,165 @@ impl LspServer {
         };
         let params = to_value(&params)?;
 
-        self.next_id += 1;
-        self.initialize_id = self.next_id;
-        self.send(&json!({
-            "jsonrpc": "2.0",
-            "id": self.initialize_id,
-            "method": Initialize::METHOD,
-            "params": params,
-        }))
-        .await
-    }
-
-    /// Write one framed message to the server's stdin.
-    async fn send(&mut self, message: &Value) -> Result<(), RediffError> {
-        let body = serde_json::to_vec(message)
-            .map_err(|err| RediffError::Lsp(format!("failed to serialize LSP message: {err}")))?;
-        let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
-        frame.extend_from_slice(&body);
-
-        // A write failure means the server is gone: mark the stream so
-        // callers hard-fail instead of degrading.
-        if self.stdin.write_all(&frame).await.is_err() || self.stdin.flush().await.is_err() {
-            self.stream_dead = true;
-            return Err(RediffError::Lsp(
-                "failed to write to the server's stdin — the server is gone".to_string(),
-            ));
-        }
+        let (_, rx) = self.dispatch_request(Initialize::METHOD, params).await?;
+        *self.initialize_rx.lock().await = Some(rx);
         Ok(())
     }
 
-    /// Send a request and await its response, handling inbound noise
-    /// (notifications, server→client requests) along the way.
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value, RediffError> {
-        if self.stream_dead {
+    /// Register an outbound request — its id goes into the pending map so
+    /// the dispatcher can route the reply — and write it to the server's
+    /// stdin. Returns the request id and the reply receiver. Callers own
+    /// the receiver: [`LspServer::call`] drops its registration on timeout;
+    /// the `initialize` receiver is stashed for [`LspClient::wait_ready`].
+    async fn dispatch_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(u64, oneshot::Receiver<Value>), RediffError> {
+        if self.stream_dead.load(Ordering::Relaxed) {
             return Err(RediffError::Lsp(format!(
                 "{method}: the server stream is dead"
             )));
         }
-        self.next_id += 1;
-        let id = self.next_id;
-        self.send(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))
-        .await?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        if let Err(err) = self
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await
+        {
+            // The request never went out: unregister it so a reply for this
+            // id can't reach anyone else later.
+            self.pending.lock().await.remove(&id);
+            return Err(err);
+        }
+        Ok((id, rx))
+    }
 
-        let deadline = Instant::now() + QUERY_TIMEOUT;
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(RediffError::Lsp(format!(
+    /// Write one framed message to the server's stdin.
+    async fn send(&self, message: &Value) -> Result<(), RediffError> {
+        if let Err(err) = write_frame(&self.stdin, message).await {
+            // A write failure means the server is gone: mark the stream so
+            // callers hard-fail instead of degrading.
+            self.stream_dead.store(true, Ordering::Relaxed);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Send a request and await its response. Other callers' requests may
+    /// be in flight; inbound noise never reaches here — the dispatcher
+    /// routes replies by id and answers server→client requests itself.
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RediffError> {
+        let (id, rx) = self.dispatch_request(method, params).await?;
+        match tokio::time::timeout(QUERY_TIMEOUT, rx).await {
+            Err(_elapsed) => {
+                // The deadline passed: unregister the request so a late
+                // reply can't reach anyone, and fail the call.
+                self.pending.lock().await.remove(&id);
+                Err(RediffError::Lsp(format!(
                     "{method}: timed out after {}s",
                     QUERY_TIMEOUT.as_secs()
-                )));
+                )))
             }
-            let message = match tokio::time::timeout(deadline - now, self.inbox.recv()).await {
-                Err(_elapsed) => continue, // Loop top re-checks the deadline.
-                Ok(None) => {
-                    self.stream_dead = true;
-                    return Err(RediffError::Lsp(format!(
-                        "{method}: the server closed its message stream (crash?)"
-                    )));
-                }
-                Ok(Some(message)) => message,
-            };
-
-            match classify(&message) {
-                Inbound::Response { id: response_id } if response_id == id => {
-                    if let Some(error) = message.get("error") {
-                        return Err(RediffError::Lsp(format!("{method} failed: {error}")));
-                    }
+            Ok(Err(_cancelled)) => {
+                // The dispatcher dropped the sender without sending: the
+                // inbound stream ended first.
+                self.stream_dead.store(true, Ordering::Relaxed);
+                Err(RediffError::Lsp(format!(
+                    "{method}: the server closed its message stream (crash?)"
+                )))
+            }
+            Ok(Ok(message)) => {
+                let Some(error) = message.get("error") else {
                     return Ok(message.get("result").cloned().unwrap_or(Value::Null));
-                }
-                Inbound::ServerRequest { id, method } => {
-                    self.respond_to_server_request(&id, &method).await;
-                }
-                // Stale responses and notifications are irrelevant here —
-                // the sequential client has nothing else in flight.
-                Inbound::Notification | Inbound::Response { .. } | Inbound::Other => {}
+                };
+                Err(RediffError::Lsp(format!("{method} failed: {error}")))
             }
         }
-    }
-
-    /// Handle one inbound message outside of [`LspServer::call`]: complete
-    /// the handshake, answer server requests.
-    async fn process(&mut self, message: &Value) -> Result<(), RediffError> {
-        match classify(message) {
-            Inbound::ServerRequest { id, method } => {
-                self.respond_to_server_request(&id, &method).await;
-                Ok(())
-            }
-            Inbound::Response { id } if !self.initialized && id == self.initialize_id => {
-                if let Some(error) = message.get("error") {
-                    return Err(RediffError::Lsp(format!("initialize failed: {error}")));
-                }
-                self.initialized = true;
-                self.send(&json!({
-                    "jsonrpc": "2.0",
-                    "method": "initialized",
-                    "params": null,
-                }))
-                .await
-            }
-            Inbound::Notification | Inbound::Response { .. } | Inbound::Other => Ok(()),
-        }
-    }
-
-    /// Permissive null reply to a server→client request (the thin-client
-    /// policy).
-    async fn respond_to_server_request(&mut self, id: &Value, method: &str) {
-        if !KNOWN_SERVER_REQUESTS.contains(&method) {
-            tracing::warn!(method, "unexpected LSP server request — answering null");
-        }
-        let _ = self
-            .send(&json!({ "jsonrpc": "2.0", "id": id, "result": null }))
-            .await;
     }
 }
 
 impl LspClient for LspServer {
-    async fn wait_ready(&mut self) -> Result<(), RediffError> {
+    async fn wait_ready(&self) -> Result<(), RediffError> {
         let deadline = Instant::now() + READY_DEADLINE;
-        let mut last_activity: Option<Instant> = None;
-        // When the initialize reply landed, and whether the server reported
-        // progress: progress switches readiness to the quiescence window;
-        // its absence keeps the grace short path.
-        let mut handshook: Option<Instant> = None;
-        let mut announced_work = false;
 
+        // One `wait_ready` per server: the stashed receivers are taken
+        // once, and a second call fails fast instead of watching nothing.
+        let Some(initialize) = self.initialize_rx.lock().await.take() else {
+            return Err(RediffError::Lsp(
+                "`wait_ready` called more than once".to_string(),
+            ));
+        };
+        let Some(mut events) = self.readiness_rx.lock().await.take() else {
+            return Err(RediffError::Lsp(
+                "`wait_ready` called more than once".to_string(),
+            ));
+        };
+
+        // Handshake first: block on the `initialize` reply. Only then do
+        // the readiness clocks matter.
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            initialize,
+        )
+        .await
+        {
+            Err(_elapsed) => {
+                return Err(RediffError::Lsp(format!(
+                    "initialize timeout: the server did not answer within {}s",
+                    READY_DEADLINE.as_secs()
+                )));
+            }
+            Ok(Err(_cancelled)) => {
+                // The dispatcher dropped the sender: the stream ended
+                // before the reply landed.
+                self.stream_dead.store(true, Ordering::Relaxed);
+                return Err(RediffError::Lsp(
+                    "the server closed its message stream before readiness (crash?)".to_string(),
+                ));
+            }
+            Ok(Ok(message)) => {
+                if let Some(error) = message.get("error") {
+                    return Err(RediffError::Lsp(format!("initialize failed: {error}")));
+                }
+            }
+        }
+
+        // The reply only means "accepting requests": say so, then watch for
+        // quiescence. Messages the server sent during the handshake are
+        // already buffered in the tap.
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "method": "initialized",
+            "params": null,
+        }))
+        .await?;
+
+        let handshook = Instant::now();
+        // Whether the server reported progress: progress switches readiness
+        // to the quiescence window; its absence keeps the grace short path.
+        let mut announced_work = false;
+        let mut last_activity: Option<Instant> = None;
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return Err(RediffError::Lsp(if self.initialized {
-                    format!(
-                        "indexing timeout: the server did not go quiet within {}s of its last message",
-                        READY_DEADLINE.as_secs()
-                    )
-                } else {
-                    format!(
-                        "initialize timeout: the server did not answer within {}s",
-                        READY_DEADLINE.as_secs()
-                    )
-                }));
+                return Err(RediffError::Lsp(format!(
+                    "indexing timeout: the server did not go quiet within {}s of its last message",
+                    READY_DEADLINE.as_secs()
+                )));
             }
 
-            // Handshake first: block on messages until `initialize` is
-            // answered. Only then do the readiness clocks matter.
-            let wait = match (self.initialized, handshook, announced_work, last_activity) {
-                (true, Some(handshake), false, _) => {
-                    // No progress reported since the handshake: the grace
-                    // says ready.
-                    let silent = now.saturating_duration_since(handshake);
+            let wait = match (announced_work, last_activity) {
+                // No progress reported since the handshake: the grace says
+                // ready.
+                (false, _) => {
+                    let silent = now.saturating_duration_since(handshook);
                     if silent >= READY_GRACE {
                         return Ok(());
                     }
@@ -321,7 +368,9 @@ impl LspClient for LspServer {
                         .saturating_sub(silent)
                         .min(deadline.saturating_duration_since(now))
                 }
-                (true, Some(_), true, Some(last)) => {
+                // Work announced: ready once the server stays silent for
+                // the quiescence window.
+                (true, Some(last)) => {
                     let quiet = now.saturating_duration_since(last);
                     if quiet >= READY_QUIET_WINDOW {
                         return Ok(());
@@ -330,26 +379,24 @@ impl LspClient for LspServer {
                         .saturating_sub(quiet)
                         .min(deadline.saturating_duration_since(now))
                 }
-                _ => deadline.saturating_duration_since(now),
+                // Announced work without a timestamp is unreachable — every
+                // event carries one — but watch the deadline rather than
+                // spin.
+                (true, None) => deadline.saturating_duration_since(now),
             };
 
-            match tokio::time::timeout(wait, self.inbox.recv()).await {
+            match tokio::time::timeout(wait, events.recv()).await {
                 // Timeout: loop top re-evaluates the readiness clocks.
                 Err(_elapsed) => {}
                 Ok(None) => {
-                    self.stream_dead = true;
                     return Err(RediffError::Lsp(
                         "the server closed its message stream before readiness (crash?)"
                             .to_string(),
                     ));
                 }
-                Ok(Some(message)) => {
-                    last_activity = Some(Instant::now());
-                    self.process(&message).await?;
-                    if self.initialized && handshook.is_none() {
-                        handshook = Some(Instant::now());
-                    }
-                    if announces_work(&message) {
+                Ok(Some(event)) => {
+                    last_activity = Some(event.at);
+                    if event.is_work {
                         announced_work = true;
                     }
                 }
@@ -357,7 +404,7 @@ impl LspClient for LspServer {
         }
     }
 
-    async fn document_symbol(&mut self, uri: &Uri) -> Result<Vec<SymbolInformation>, RediffError> {
+    async fn document_symbol(&self, uri: &Uri) -> Result<Vec<SymbolInformation>, RediffError> {
         let params = to_value(&DocumentSymbolParams {
             text_document: TextDocumentIdentifier::new(uri.clone()),
             work_done_progress_params: WorkDoneProgressParams {
@@ -382,7 +429,7 @@ impl LspClient for LspServer {
     }
 
     async fn references(
-        &mut self,
+        &self,
         uri: &Uri,
         position: Position,
     ) -> Result<Vec<Location>, RediffError> {
@@ -408,7 +455,7 @@ impl LspClient for LspServer {
     }
 
     async fn definition(
-        &mut self,
+        &self,
         uri: &Uri,
         position: Position,
     ) -> Result<Option<(Uri, Range)>, RediffError> {
@@ -441,10 +488,10 @@ impl LspClient for LspServer {
     }
 
     fn stream_healthy(&self) -> bool {
-        !self.stream_dead
+        !self.stream_dead.load(Ordering::Relaxed)
     }
 
-    async fn shutdown(&mut self) {
+    async fn shutdown(&self) {
         // Best effort: ask, say goodbye, reap. `kill_on_drop` covers the rest.
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
@@ -454,12 +501,13 @@ impl LspClient for LspServer {
         let _ = self
             .send(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null }))
             .await;
-        let _ = self.child.wait().await;
+        let _ = self.child.lock().await.wait().await;
     }
 }
 
 /// What kind of inbound JSON-RPC message this is. Our request ids are
 /// numeric, so responses to them classify cleanly.
+#[derive(Debug)]
 enum Inbound {
     /// A notification (`$/progress`, `window/logMessage`, …).
     Notification,
@@ -499,11 +547,71 @@ fn announces_work(message: &Value) -> bool {
         .is_some_and(|method| method == "$/progress" || method == "window/workDoneProgress/create")
 }
 
+/// Serialize, frame, and write one message to the server's stdin. The lock
+/// is held across the write by design: frames must not interleave, callers
+/// and the dispatcher share the pipe — and no other lock is ever taken
+/// while holding it.
+async fn write_frame(stdin: &Mutex<ChildStdin>, message: &Value) -> Result<(), RediffError> {
+    let body = serde_json::to_vec(message)
+        .map_err(|err| RediffError::Lsp(format!("failed to serialize LSP message: {err}")))?;
+    let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    frame.extend_from_slice(&body);
+
+    {
+        let mut stdin = stdin.lock().await;
+        if stdin.write_all(&frame).await.is_err() || stdin.flush().await.is_err() {
+            return Err(RediffError::Lsp(
+                "failed to write to the server's stdin — the server is gone".to_string(),
+            ));
+        }
+        // The lock is released as soon as the frame is on its way — the
+        // next writer queues up behind it.
+        drop(stdin);
+    }
+    Ok(())
+}
+
+/// Permissive null reply to a server→client request (the thin-client
+/// policy): permissive beats stalling the server.
+async fn respond_with_null(stdin: &Mutex<ChildStdin>, id: &Value) -> Result<(), RediffError> {
+    write_frame(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+    )
+    .await
+}
+
+/// Run the dispatcher until the inbound stream ends. Every exit from
+/// [`read_and_dispatch`] is a stream failure (stdout EOF, broken framing,
+/// an unparseable body, a dead stdin): once it returns, mark the stream
+/// dead and release every waiter — calls fail with "the server closed its
+/// message stream" instead of hanging until their deadline. The watcher's
+/// channel drops with this frame, failing `wait_ready` instead of letting
+/// it wait out the deadline.
+async fn dispatch_messages(
+    stdout: ChildStdout,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    work_tx: mpsc::UnboundedSender<WorkEvent>,
+    stream_dead: Arc<AtomicBool>,
+) {
+    read_and_dispatch(stdout, stdin, &pending, &work_tx).await;
+    stream_dead.store(true, Ordering::Relaxed);
+    pending.lock().await.clear();
+}
+
 /// Read `Content-Length`-framed JSON-RPC messages from the server's stdout
-/// and forward them to the inbox. Any framing or parse failure ends the
-/// stream — a server whose bytes can't be trusted is a server-level
-/// failure, detected via the closed inbox.
-async fn read_messages(stdout: ChildStdout, tx: mpsc::UnboundedSender<Value>) {
+/// and dispatch them: replies route to the waiting call by id, server→client
+/// requests get a permissive null answer, and everything else feeds the
+/// readiness watcher. Any framing or parse failure ends the stream — a
+/// server whose bytes can't be trusted is a server-level failure, detected
+/// by the caller's cleanup.
+async fn read_and_dispatch(
+    stdout: ChildStdout,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    work_tx: &mpsc::UnboundedSender<WorkEvent>,
+) {
     let mut reader = BufReader::new(stdout);
     loop {
         // Header lines until the blank separator.
@@ -536,13 +644,43 @@ async fn read_messages(stdout: ChildStdout, tx: mpsc::UnboundedSender<Value>) {
         if reader.read_exact(&mut body).await.is_err() {
             return;
         }
-        match serde_json::from_slice::<Value>(&body) {
-            Ok(message) => {
-                if tx.send(message).is_err() {
-                    return; // Receiver gone.
+        let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+            return; // Unparseable body: framing is out of sync.
+        };
+
+        match classify(&message) {
+            Inbound::Response { id } => {
+                let mut pending = pending.lock().await;
+                if let Some(sender) = pending.remove(&id) {
+                    // A receiver gone means the call timed out or was
+                    // cancelled: the send fails and the stale reply is
+                    // dropped — nobody is waiting for it.
+                    let _ = sender.send(message);
                 }
+                // No entry for this id: the call already gave up. Nothing
+                // to route the reply to.
             }
-            Err(_) => return, // Unparseable body: framing is out of sync.
+            Inbound::ServerRequest { id, method } => {
+                if !KNOWN_SERVER_REQUESTS.contains(&method.as_str()) {
+                    tracing::warn!(method = %method, "unexpected LSP server request — answering null");
+                }
+                if respond_with_null(&stdin, &id).await.is_err() {
+                    return; // The stdin is gone: the stream is over.
+                }
+                let _ = work_tx.send(WorkEvent {
+                    at: Instant::now(),
+                    is_work: announces_work(&message),
+                });
+            }
+            Inbound::Notification | Inbound::Other => {
+                // Everything that isn't a routed reply feeds the readiness
+                // watcher's activity clock; only the progress machinery
+                // counts as work.
+                let _ = work_tx.send(WorkEvent {
+                    at: Instant::now(),
+                    is_work: announces_work(&message),
+                });
+            }
         }
     }
 }
@@ -604,5 +742,32 @@ mod tests {
             "params": {}
         })));
         assert!(!announces_work(&json!({ "id": 1, "result": null })));
+    }
+
+    #[test]
+    fn classify_separates_replies_from_noise() {
+        // A reply to one of our numeric ids routes by id…
+        assert!(matches!(
+            classify(&json!({ "id": 7, "result": null })),
+            Inbound::Response { id: 7 }
+        ));
+        // …a server→client request carries both…
+        match classify(&json!({ "id": 3, "method": "window/workDoneProgress/create" })) {
+            Inbound::ServerRequest { method, .. } => {
+                assert_eq!(method, "window/workDoneProgress/create");
+            }
+            other => panic!("expected a server request, got {other:?}"),
+        }
+        // …a notification has only a method…
+        assert!(matches!(
+            classify(&json!({ "method": "$/progress" })),
+            Inbound::Notification
+        ));
+        // String ids and malformed shapes are ignorable.
+        assert!(matches!(
+            classify(&json!({ "id": "abc", "result": null })),
+            Inbound::Other
+        ));
+        assert!(matches!(classify(&json!({})), Inbound::Other));
     }
 }
