@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::config::RediffConfig;
 use crate::error::RediffError;
-use crate::{analysis, gate, git, llm, parse, routing, summary};
+use crate::{analysis, finalize, gate, git, llm, parse, routing, summary};
 use crate::model::{DiffChunk, DiffSource};
 
 /// Splits the diff described by `source` into an ordered stack of reviewable
@@ -39,8 +39,18 @@ pub async fn split_diffs(
     // under the §11 retry policy.
     let mut client = llm::rig::RigClient::new(&config.llm);
     let assignments = llm::assign(&summaries, &mut client).await?;
-    let _ = (parsed, routes, assignments);
-    todo!("chunk finalization is not implemented yet — see PLAN.md §16 roadmap")
+    // §7 step 7: validate & finalize — coverage enforcement (re-prompt
+    // once, then deterministic fallback), cycle merge, topological sort,
+    // reconstructed diffs, mechanical chunk last.
+    let universe = finalize::Universe::new(&analysis_result);
+    let assignments =
+        finalize::ensure_coverage(assignments, &universe, &summaries, &mut client).await?;
+    Ok(finalize::build_stack(
+        &assignments,
+        &analysis_result,
+        &parsed,
+        &routes,
+    ))
 }
 
 #[cfg(test)]
@@ -125,19 +135,23 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic(expected = "chunk finalization")]
-    async fn split_diffs_stops_at_the_finalization_seam() {
+    async fn split_diffs_returns_the_stack_for_a_mechanical_diff() {
         let dir = repo_with_commit();
         std::fs::write(dir.path().join("f.txt"), "after\n").expect("rewrite");
 
-        // Fetch, gate, parse, routing, the (server-free) analysis, summaries
-        // and the (call-skipping) LLM pass all succeed; the pipeline stops
-        // at the finalization seam.
-        let _ = split_diffs(config(None), DiffSource::Ref("HEAD".to_owned()), dir.path()).await;
+        // The whole pipeline runs: fetch, gate, parse, routing (mechanical
+        // only), the server-free analysis, empty summaries — so the LLM
+        // pass skips the call — and finalization emits the single mechanical
+        // chunk.
+        let stack = split_diffs(config(None), DiffSource::Ref("HEAD".to_owned()), dir.path())
+            .await
+            .expect("pipeline completes");
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].title, "Non-code changes");
+        assert!(stack[0].diff.contains("f.txt"), "{}", stack[0].diff);
     }
 
     #[tokio::test]
-    #[should_panic(expected = "chunk finalization")]
     async fn mechanical_only_diffs_never_spawn_a_server() {
         let dir = repo_with_commit();
         std::fs::write(dir.path().join("f.txt"), "after and longer now\n").expect("rewrite");
@@ -152,6 +166,10 @@ mod tests {
             root_markers: vec!["Cargo.toml".to_string()],
         }];
 
-        let _ = split_diffs(lsp_config, DiffSource::Ref("HEAD".to_owned()), dir.path()).await;
+        let stack = split_diffs(lsp_config, DiffSource::Ref("HEAD".to_owned()), dir.path())
+            .await
+            .expect("pipeline completes without a server");
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].title, "Non-code changes");
     }
 }

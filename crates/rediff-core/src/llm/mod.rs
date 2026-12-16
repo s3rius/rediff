@@ -110,8 +110,9 @@ pub async fn assign<C: LlmClient + ?Sized>(
 
 /// One completion under the §11 retry policy: transient failures retry with
 /// exponential backoff up to [`MAX_ATTEMPTS`]; fatal failures return at
-/// once — repeating them cannot help.
-async fn complete_with_retries<C: LlmClient + ?Sized>(
+/// once — repeating them cannot help. Shared by [`assign`] and the §9
+/// re-prompt, so both passes carry the policy.
+pub async fn complete_with_retries<C: LlmClient + ?Sized>(
     prompt: &str,
     client: &mut C,
 ) -> Result<LlmChunking, RediffError> {

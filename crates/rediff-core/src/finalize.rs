@@ -1,0 +1,979 @@
+//! Chunk finalization (PLAN.md §7 step 7, §9): turn the LLM's hunk
+//! assignments into the ordered stack.
+//!
+//! The LLM's answer is structurally validated before it becomes a stack
+//! (§9): coverage is enforced — validate, re-prompt once listing the
+//! violations, then fall back deterministically — dependency cycles are
+//! merged, and the final order is a topological sort (the LLM's proposed
+//! order is advisory only). Each chunk's diff is rebuilt from the verbatim
+//! header/hunk texts the parser preserved (§4), and the mechanical
+//! `Non-code changes` chunk is appended last (§7 step 3).
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::analysis::{Analysis, Link};
+use crate::error::RediffError;
+use crate::llm::{self, LlmChunking, LlmClient};
+use crate::model::DiffChunk;
+use crate::parse::ParsedDiff;
+use crate::routing::FileRoute;
+
+/// The hunk universe for coverage enforcement (§9): every analyzed hunk id,
+/// its file, and its component (candidate) membership. Mechanical hunks
+/// never appear — they stay out of the LLM path entirely (§7 step 3).
+pub struct Universe {
+    /// All hunk ids, ascending.
+    ids: Vec<usize>,
+    /// Hunk id → repo-relative path (the fallback chunk titles).
+    paths: HashMap<usize, String>,
+    /// One entry per candidate: its hunk ids, in id order.
+    components: Vec<Vec<usize>>,
+}
+
+impl Universe {
+    /// Collect the universe from the analysis: candidates' hunks are the
+    /// ids the LLM may assign (§9).
+    pub fn new(analysis: &Analysis) -> Self {
+        let mut ids = Vec::new();
+        let mut paths = HashMap::new();
+        let components: Vec<Vec<usize>> = analysis
+            .candidates
+            .iter()
+            .map(|candidate| {
+                candidate
+                    .hunks
+                    .iter()
+                    .map(|hunk| {
+                        ids.push(hunk.id);
+                        paths.insert(hunk.id, hunk.path.clone());
+                        hunk.id
+                    })
+                    .collect()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Self {
+            ids,
+            paths,
+            components,
+        }
+    }
+
+    fn path_of(&self, id: usize) -> Option<&str> {
+        self.paths.get(&id).map(String::as_str)
+    }
+
+    /// The component (candidate) `id` belongs to.
+    fn component_of(&self, id: usize) -> Option<&[usize]> {
+        self.components
+            .iter()
+            .find(|component| component.contains(&id))
+            .map(Vec::as_slice)
+    }
+}
+
+/// §9 coverage violations: hunk ids missing from every chunk or claimed by
+/// more than one.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Violations {
+    /// Hunk ids no chunk claims, ascending.
+    pub missing: Vec<usize>,
+    /// Hunk ids claimed more than once, ascending.
+    pub duplicated: Vec<usize>,
+}
+
+impl Violations {
+    const fn is_empty(&self) -> bool {
+        self.missing.is_empty() && self.duplicated.is_empty()
+    }
+}
+
+/// Check §9 coverage: every universe hunk id in exactly one chunk.
+fn coverage_violations(chunking: &LlmChunking, universe: &Universe) -> Violations {
+    let mut claims: HashMap<usize, usize> = HashMap::new();
+    for chunk in &chunking.chunks {
+        for &id in &chunk.hunks {
+            *claims.entry(id).or_default() += 1;
+        }
+    }
+    Violations {
+        missing: universe
+            .ids
+            .iter()
+            .copied()
+            .filter(|id| !claims.contains_key(id))
+            .collect(),
+        duplicated: {
+            let mut ids: Vec<usize> = claims
+                .iter()
+                .filter(|(_, count)| **count > 1)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        },
+    }
+}
+
+/// Deterministic coverage repair (§9 fallback): the first occurrence of a
+/// duplicated id wins; unassigned hunks join the chunk holding the most of
+/// their component-mates (ties go to the earliest chunk), or form their own
+/// chunk — titled with their file — when their whole component was dropped.
+fn repair(chunking: &LlmChunking, universe: &Universe) -> LlmChunking {
+    // First occurrence wins; unknown ids (no such hunk) are dropped.
+    let mut owner: HashMap<usize, usize> = HashMap::new();
+    let mut kept: Vec<Vec<usize>> = Vec::new();
+    for chunk in &chunking.chunks {
+        let mut kept_chunk = Vec::new();
+        for &id in &chunk.hunks {
+            if universe.path_of(id).is_none() {
+                tracing::warn!("chunk claims hunk #{id}, which is not in the diff — dropped");
+                continue;
+            }
+            if owner.insert(id, kept.len()).is_none() {
+                kept_chunk.push(id);
+            }
+        }
+        kept.push(kept_chunk);
+    }
+
+    let mut chunks: Vec<crate::llm::LlmChunk> = chunking
+        .chunks
+        .iter()
+        .zip(&kept)
+        .map(|(chunk, hunks)| crate::llm::LlmChunk {
+            hunks: hunks.clone(),
+            title: chunk.title.clone(),
+        })
+        .collect();
+
+    // Unassigned hunks, ascending: component-mates decide their chunk.
+    for &id in &universe.ids {
+        if owner.contains_key(&id) {
+            continue;
+        }
+        let Some(component) = universe.component_of(id) else {
+            continue;
+        };
+        let mut best: Option<(usize, usize)> = None; // (mate count, chunk index)
+        for (index, hunks) in kept.iter().enumerate() {
+            let mates = hunks
+                .iter()
+                .filter(|other| **other != id && component.contains(other))
+                .count();
+            if mates > 0 && best.is_none_or(|(best_count, _)| mates > best_count) {
+                best = Some((mates, index));
+            }
+        }
+        if let Some((_, index)) = best {
+            chunks[index].hunks.push(id);
+            owner.insert(id, index);
+        } else {
+            // The whole component was dropped: its own chunk.
+            let title = universe.path_of(id).unwrap_or_default().to_owned();
+            chunks.push(crate::llm::LlmChunk {
+                hunks: vec![id],
+                title,
+            });
+            owner.insert(id, chunks.len() - 1);
+        }
+    }
+
+    for chunk in &mut chunks {
+        chunk.hunks.sort_unstable();
+    }
+    LlmChunking { chunks }
+}
+
+/// Enforce §9 coverage: validate the answer, re-prompt once listing the
+/// violations, and fall back deterministically if the second attempt is
+/// still invalid.
+pub async fn ensure_coverage<C: LlmClient + ?Sized>(
+    chunking: LlmChunking,
+    universe: &Universe,
+    summaries: &[String],
+    client: &mut C,
+) -> Result<LlmChunking, RediffError> {
+    let violations = coverage_violations(&chunking, universe);
+    if violations.is_empty() {
+        return Ok(chunking);
+    }
+    tracing::warn!(
+        "coverage violated (missing: {:?}, duplicated: {:?}) — re-prompting once",
+        violations.missing,
+        violations.duplicated
+    );
+    let prompt = reprompt_prompt(summaries, &violations);
+    let retry = llm::complete_with_retries(&prompt, client).await?;
+    let violations = coverage_violations(&retry, universe);
+    if violations.is_empty() {
+        return Ok(retry);
+    }
+    tracing::warn!(
+        "re-prompted answer still violates coverage (missing: {:?}, duplicated: {:?}) — \
+         falling back deterministically",
+        violations.missing,
+        violations.duplicated
+    );
+    Ok(repair(&retry, universe))
+}
+
+/// The re-prompt (§9): the same summaries plus the violations listed.
+fn reprompt_prompt(summaries: &[String], violations: &Violations) -> String {
+    let mut sections = vec![
+        llm::build_prompt(summaries),
+        "Your previous response broke the coverage rule: every hunk id must \
+         appear in exactly one chunk."
+            .to_owned(),
+    ];
+    if !violations.missing.is_empty() {
+        sections.push(format!(
+            "Missing hunk ids: {}",
+            format_ids(&violations.missing)
+        ));
+    }
+    if !violations.duplicated.is_empty() {
+        sections.push(format!(
+            "Duplicated hunk ids: {}",
+            format_ids(&violations.duplicated)
+        ));
+    }
+    sections.push("Respond again so that every hunk id appears in exactly one chunk.".to_owned());
+    sections.join("\n\n")
+}
+
+fn format_ids(ids: &[usize]) -> String {
+    ids.iter()
+        .map(|id| format!("#{id}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Assemble the final stack (§7 step 7): order the chunks (cycle merge,
+/// topological sort), reconstruct each diff from the verbatim texts, and
+/// append the mechanical `Non-code changes` chunk last.
+pub fn build_stack(
+    assignments: &LlmChunking,
+    analysis: &Analysis,
+    diff: &ParsedDiff,
+    routes: &[FileRoute],
+) -> Vec<DiffChunk> {
+    // Every hunk edge lives inside exactly one candidate (components are
+    // connected by construction), so the candidates' links are the full
+    // dependency graph, deduplicated.
+    let links: Vec<Link> = analysis
+        .candidates
+        .iter()
+        .flat_map(|candidate| candidate.links.clone())
+        .collect();
+    let ordered = order_chunks(assignments, &links);
+    let index = hunk_index(diff);
+
+    let mut stack: Vec<DiffChunk> = ordered
+        .iter()
+        .map(|chunk| DiffChunk {
+            title: chunk.title.clone(),
+            diff: reconstruct(&chunk.hunks, &index, diff),
+        })
+        .collect();
+    if let Some(mechanical) = mechanical_chunk(diff, routes) {
+        stack.push(mechanical);
+    }
+    stack
+}
+
+/// A chunk for graph and ordering work: its hunks, title, and the position
+/// the LLM proposed (advisory only, §9).
+struct StackChunk {
+    hunks: Vec<usize>,
+    title: String,
+    origin: usize,
+}
+
+/// Order the chunks into the stack (§9): drop empty chunks, contract hunk
+/// dependencies into a chunk-level graph, merge every group caught in a
+/// cycle, then topologically sort — lowest proposed position first among
+/// the chunks whose dependencies are all placed.
+fn order_chunks(assignments: &LlmChunking, links: &[Link]) -> Vec<StackChunk> {
+    let mut chunks: Vec<StackChunk> = Vec::new();
+    for (origin, chunk) in assignments.chunks.iter().enumerate() {
+        if chunk.hunks.is_empty() {
+            tracing::warn!("LLM chunk {:?} has no hunks — dropped", chunk.title);
+            continue;
+        }
+        chunks.push(StackChunk {
+            hunks: chunk.hunks.clone(),
+            title: chunk.title.clone(),
+            origin,
+        });
+    }
+    if chunks.is_empty() {
+        return chunks;
+    }
+
+    // Chunk-level edges (§9): after coverage enforcement each hunk has
+    // exactly one owner, so `link from → to` contracts to a single edge.
+    // Self-edges (a chunk referencing its own hunks) carry no ordering
+    // information and are dropped.
+    let owner: HashMap<usize, usize> = chunks
+        .iter()
+        .enumerate()
+        .flat_map(|(index, chunk)| chunk.hunks.iter().map(move |&id| (id, index)))
+        .collect();
+    let mut adjacency: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); chunks.len()];
+    for link in links {
+        let (Some(from), Some(to)) = (owner.get(&link.from), owner.get(&link.to)) else {
+            continue;
+        };
+        if from != to {
+            adjacency[*from].insert(*to);
+        }
+    }
+
+    let (chunks, adjacency) = merge_cycle_groups(&chunks, &adjacency);
+    topological_sort(&chunks, &adjacency)
+}
+
+/// Merge every group of chunks caught in a dependency cycle (§9): mutual
+/// reachability groups them; a chunk that merely depends on another is
+/// never merged. The combined chunk takes the union of hunks (sorted), the
+/// combined title (duplicates dropped), and the earliest proposed position.
+fn merge_cycle_groups(
+    chunks: &[StackChunk],
+    adjacency: &[BTreeSet<usize>],
+) -> (Vec<StackChunk>, Vec<BTreeSet<usize>>) {
+    let reach = reachability(adjacency);
+    let mut union = UnionFind::new(chunks.len());
+    for i in 0..chunks.len() {
+        for j in (i + 1)..chunks.len() {
+            if reach[i][j] && reach[j][i] {
+                union.union(i, j);
+            }
+        }
+    }
+
+    // Groups in order of their lowest member — deterministic.
+    let mut roots: Vec<usize> = Vec::new();
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for index in 0..chunks.len() {
+        let root = union.find(index);
+        if !groups.contains_key(&root) {
+            roots.push(root);
+        }
+        groups.entry(root).or_default().push(index);
+    }
+
+    let mut merged: Vec<StackChunk> = Vec::new();
+    let mut new_index: HashMap<usize, usize> = HashMap::new();
+    for root in roots {
+        let members = &groups[&root];
+        let mut hunks: Vec<usize> = members
+            .iter()
+            .flat_map(|&member| chunks[member].hunks.clone())
+            .collect();
+        hunks.sort_unstable();
+        let mut titles: Vec<String> = Vec::new();
+        for &member in members {
+            let title = &chunks[member].title;
+            if !titles.iter().any(|existing| existing == title) {
+                titles.push(title.clone());
+            }
+        }
+        let origin = members
+            .iter()
+            .map(|&member| chunks[member].origin)
+            .min()
+            .expect("group has members");
+        for &member in members {
+            new_index.insert(member, merged.len());
+        }
+        merged.push(StackChunk {
+            hunks,
+            title: titles.join(", "),
+            origin,
+        });
+    }
+
+    // Rebuild the adjacency on the merged chunks; edges inside a merged
+    // chunk are gone with the merge.
+    let mut merged_adjacency: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); merged.len()];
+    for (from, deps) in adjacency.iter().enumerate() {
+        let new_from = new_index[&from];
+        for &to in deps {
+            let new_to = new_index[&to];
+            if new_from != new_to {
+                merged_adjacency[new_from].insert(new_to);
+            }
+        }
+    }
+    (merged, merged_adjacency)
+}
+
+/// BFS reachability: `reach[i][j]` when chunk `i` reaches chunk `j` through
+/// dependency edges (reflexive).
+fn reachability(adjacency: &[BTreeSet<usize>]) -> Vec<Vec<bool>> {
+    let mut reach = vec![vec![false; adjacency.len()]; adjacency.len()];
+    for (start, row) in reach.iter_mut().enumerate() {
+        row[start] = true;
+        let mut queue = vec![start];
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let current = queue[cursor];
+            cursor += 1;
+            for &next in &adjacency[current] {
+                if !row[next] {
+                    row[next] = true;
+                    queue.push(next);
+                }
+            }
+        }
+    }
+    reach
+}
+
+/// Tiny union-find over chunk indices, with path halving.
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut index: usize) -> usize {
+        while self.parent[index] != index {
+            self.parent[index] = self.parent[self.parent[index]];
+            index = self.parent[index];
+        }
+        index
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (root_a, root_b) = (self.find(a), self.find(b));
+        if root_a != root_b {
+            self.parent[root_b] = root_a;
+        }
+    }
+}
+
+/// Kahn's algorithm over the merged (acyclic) graph: a chunk's edge
+/// `i → j` means i depends on j, so j must precede i in the stack. Among
+/// the chunks whose dependencies are all placed, the lowest proposed
+/// position goes first (§9: the LLM's order is advisory).
+fn topological_sort(chunks: &[StackChunk], adjacency: &[BTreeSet<usize>]) -> Vec<StackChunk> {
+    // Unplaced dependencies per chunk (its out-edges), and who depends on
+    // whom (the reverse edges).
+    let mut remaining: Vec<usize> = adjacency.iter().map(BTreeSet::len).collect();
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); chunks.len()];
+    for (chunk, deps) in adjacency.iter().enumerate() {
+        for &dep in deps {
+            dependents[dep].push(chunk);
+        }
+    }
+
+    let mut ready: BTreeSet<usize> = (0..chunks.len()).filter(|&i| remaining[i] == 0).collect();
+    let mut order: Vec<usize> = Vec::with_capacity(chunks.len());
+    while !ready.is_empty() {
+        let index = *ready
+            .iter()
+            .min_by_key(|&&candidate| chunks[candidate].origin)
+            .expect("ready is non-empty");
+        ready.remove(&index);
+        order.push(index);
+        for &dependent in &dependents[index] {
+            remaining[dependent] -= 1;
+            if remaining[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+
+    // Post-merge the graph is acyclic (§9); should a cycle survive (it
+    // cannot), the remainder keeps its proposed order rather than vanishing.
+    if order.len() < chunks.len() {
+        let mut leftover: Vec<usize> = (0..chunks.len())
+            .filter(|index| !order.contains(index))
+            .collect();
+        leftover.sort_by_key(|&index| chunks[index].origin);
+        order.append(&mut leftover);
+    }
+
+    order
+        .into_iter()
+        .map(|index| StackChunk {
+            hunks: chunks[index].hunks.clone(),
+            title: chunks[index].title.clone(),
+            origin: chunks[index].origin,
+        })
+        .collect()
+}
+
+/// Hunk id → `(file index, hunk position)`. Ids are assigned in file order
+/// then hunk order (`parse.rs`), so the walk is the index.
+fn hunk_index(diff: &ParsedDiff) -> HashMap<usize, (usize, usize)> {
+    let mut index = HashMap::new();
+    for (file_index, file) in diff.files.iter().enumerate() {
+        for (position, hunk) in file.hunks.iter().enumerate() {
+            index.insert(hunk.id, (file_index, position));
+        }
+    }
+    index
+}
+
+/// Rebuild a chunk's git-diff text from its hunks (§4): file headers and
+/// hunk texts verbatim, in diff order. A file whose hunks land in different
+/// chunks appears in each chunk with its own subset — still a valid,
+/// applyable patch.
+fn reconstruct(
+    hunks: &[usize],
+    index: &HashMap<usize, (usize, usize)>,
+    diff: &ParsedDiff,
+) -> String {
+    let mut ordered: Vec<usize> = hunks.to_vec();
+    ordered.sort_unstable();
+    let mut out = String::new();
+    let mut current_file = None;
+    for id in ordered {
+        if let Some(&(file_index, position)) = index.get(&id) {
+            if current_file != Some(file_index) {
+                out.push_str(&diff.files[file_index].header);
+                current_file = Some(file_index);
+            }
+            out.push_str(&diff.files[file_index].hunks[position].raw);
+        } else {
+            tracing::warn!("chunk references hunk #{id}, which is not in the diff — skipped");
+        }
+    }
+    out
+}
+
+/// The mechanical `Non-code changes` chunk (§7 step 3): every Mechanical-
+/// routed file verbatim, always last. `None` when nothing is mechanical.
+fn mechanical_chunk(diff: &ParsedDiff, routes: &[FileRoute]) -> Option<DiffChunk> {
+    let mut out = String::new();
+    let mut any = false;
+    for (index, file) in diff.files.iter().enumerate() {
+        if matches!(routes.get(index), Some(FileRoute::Mechanical(_))) {
+            any = true;
+            out.push_str(&file.header);
+            for hunk in &file.hunks {
+                out.push_str(&hunk.raw);
+            }
+        }
+    }
+    any.then(|| DiffChunk {
+        title: "Non-code changes".to_owned(),
+        diff: out,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::analysis::{Candidate, HunkRef};
+    use crate::llm::{LlmChunk, LlmError};
+    use crate::parse::{FileChange, ParsedFile, ParsedHunk};
+    use crate::routing::MechanicalReason;
+
+    /// Canned-response mock (§13): scripted answers, every prompt recorded.
+    struct ScriptedLlm {
+        answers: VecDeque<Result<LlmChunking, LlmError>>,
+        prompts: Vec<String>,
+    }
+
+    impl ScriptedLlm {
+        fn new(answers: Vec<Result<LlmChunking, LlmError>>) -> Self {
+            Self {
+                answers: answers.into(),
+                prompts: Vec::new(),
+            }
+        }
+    }
+
+    // The mock body is synchronous by design; the trait shape dictates
+    // `async`.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    impl LlmClient for ScriptedLlm {
+        async fn complete(&mut self, prompt: &str) -> Result<LlmChunking, LlmError> {
+            self.prompts.push(prompt.to_owned());
+            self.answers
+                .pop_front()
+                .expect("no canned answer left for the call")
+        }
+    }
+
+    fn chunk(hunks: Vec<usize>, title: &str) -> LlmChunk {
+        LlmChunk {
+            hunks,
+            title: title.to_owned(),
+        }
+    }
+
+    fn candidate(hunks: &[(usize, &str)], links: Vec<Link>) -> Candidate {
+        Candidate {
+            hunks: hunks
+                .iter()
+                .map(|(id, path)| HunkRef {
+                    id: *id,
+                    path: (*path).to_owned(),
+                    old_start: 1,
+                    old_lines: 1,
+                    new_start: 1,
+                    new_lines: 1,
+                    symbols: Vec::new(),
+                })
+                .collect(),
+            links,
+        }
+    }
+
+    fn file(path: &str, header: &str, hunks: Vec<(usize, &str)>) -> ParsedFile {
+        ParsedFile {
+            change: FileChange::Modified,
+            path: path.to_owned(),
+            old_path: None,
+            binary: false,
+            header: header.to_owned(),
+            hunks: hunks
+                .into_iter()
+                .map(|(id, raw)| ParsedHunk {
+                    id,
+                    old_start: 1,
+                    old_lines: 1,
+                    new_start: 1,
+                    new_lines: 1,
+                    context: None,
+                    lines: Vec::new(),
+                    raw: raw.to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn coverage_flags_missing_and_duplicated_ids() {
+        let analysis = Analysis {
+            candidates: vec![candidate(
+                &[(0, "a.rs"), (1, "a.rs"), (2, "b.rs")],
+                Vec::new(),
+            )],
+        };
+        let universe = Universe::new(&analysis);
+
+        let chunking = LlmChunking {
+            chunks: vec![chunk(vec![0, 0], "Dup"), chunk(vec![1], "One")],
+        };
+        let violations = coverage_violations(&chunking, &universe);
+        assert_eq!(violations.missing, vec![2]);
+        assert_eq!(violations.duplicated, vec![0]);
+
+        // Full coverage: no violations.
+        let chunking = LlmChunking {
+            chunks: vec![chunk(vec![0, 1], "AB"), chunk(vec![2], "C")],
+        };
+        assert!(coverage_violations(&chunking, &universe).is_empty());
+    }
+
+    #[test]
+    fn repair_prefers_first_occurrence_and_component_mates() {
+        // Components: {0, 1} in a.rs, standalones 2 (b.rs), 3 (c.rs),
+        // 5 (d.rs).
+        let analysis = Analysis {
+            candidates: vec![
+                candidate(&[(0, "a.rs"), (1, "a.rs")], Vec::new()),
+                candidate(&[(2, "b.rs")], Vec::new()),
+                candidate(&[(3, "c.rs")], Vec::new()),
+                candidate(&[(5, "d.rs")], Vec::new()),
+            ],
+        };
+        let universe = Universe::new(&analysis);
+
+        // 0 claimed by both chunks (first wins), 1 and 5 missing.
+        let chunking = LlmChunking {
+            chunks: vec![chunk(vec![0, 2], "X"), chunk(vec![0, 3], "Y")],
+        };
+        let repaired = repair(&chunking, &universe);
+
+        // X keeps 0 and 2 and gains 1 (its component-mate); Y loses the
+        // duplicate 0 and keeps 3; 5's whole component was dropped, so it
+        // forms its own chunk titled with its file.
+        assert_eq!(
+            repaired.chunks,
+            vec![
+                chunk(vec![0, 1, 2], "X"),
+                chunk(vec![3], "Y"),
+                chunk(vec![5], "d.rs"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn coverage_passes_through_a_valid_answer() {
+        let analysis = Analysis {
+            candidates: vec![candidate(&[(0, "a.rs"), (1, "b.rs")], Vec::new())],
+        };
+        let universe = Universe::new(&analysis);
+        let mut client = ScriptedLlm::new(Vec::new());
+        let chunking = LlmChunking {
+            chunks: vec![chunk(vec![0], "A"), chunk(vec![1], "B")],
+        };
+
+        let result = ensure_coverage(chunking.clone(), &universe, &[], &mut client)
+            .await
+            .expect("pass");
+
+        assert_eq!(result, chunking);
+        assert_eq!(client.prompts.len(), 0, "a valid answer needs no re-prompt");
+    }
+
+    #[tokio::test]
+    async fn coverage_re_prompts_once_listing_the_violations() {
+        let analysis = Analysis {
+            candidates: vec![candidate(&[(0, "a.rs"), (1, "b.rs")], Vec::new())],
+        };
+        let universe = Universe::new(&analysis);
+        let summaries = vec!["Candidate 0\n  hunks:\n    #0 a.rs:1-1\n    #1 b.rs:1-1".to_owned()];
+        let mut client = ScriptedLlm::new(vec![
+            // The re-prompt covers both hunks.
+            Ok(LlmChunking {
+                chunks: vec![chunk(vec![0], "A"), chunk(vec![1], "B")],
+            }),
+        ]);
+
+        // The first answer drops hunk 1.
+        let result = ensure_coverage(
+            LlmChunking {
+                chunks: vec![chunk(vec![0], "A")],
+            },
+            &universe,
+            &summaries,
+            &mut client,
+        )
+        .await
+        .expect("re-prompt");
+
+        assert_eq!(result.chunks.len(), 2);
+        assert_eq!(client.prompts.len(), 1);
+        let prompt = &client.prompts[0];
+        assert!(prompt.contains("Candidate 0"), "{prompt}");
+        assert!(prompt.contains("Missing hunk ids: #1"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn coverage_falls_back_when_the_re_prompt_is_still_invalid() {
+        let analysis = Analysis {
+            candidates: vec![candidate(&[(0, "a.rs"), (1, "a.rs")], Vec::new())],
+        };
+        let universe = Universe::new(&analysis);
+        let mut client = ScriptedLlm::new(vec![
+            // The re-prompt still drops 1, and now duplicates 0.
+            Ok(LlmChunking {
+                chunks: vec![chunk(vec![0, 0], "A")],
+            }),
+        ]);
+
+        let result = ensure_coverage(
+            LlmChunking {
+                chunks: vec![chunk(vec![0], "A")],
+            },
+            &universe,
+            &[],
+            &mut client,
+        )
+        .await
+        .expect("fallback");
+
+        // First-wins dedup, then 1 joins the chunk holding its component-mate.
+        assert_eq!(result.chunks, vec![chunk(vec![0, 1], "A")]);
+        assert_eq!(client.prompts.len(), 1, "exactly one re-prompt (§9)");
+    }
+
+    #[test]
+    fn cyclic_chunks_merge_deterministically() {
+        let assignments = LlmChunking {
+            chunks: vec![
+                chunk(vec![0], "First"),
+                chunk(vec![2], "Second"),
+                chunk(vec![1], "Third"),
+            ],
+        };
+        // 0 ↔ 2 is a cycle; 1 is standalone.
+        let links = vec![link(0, 2), link(2, 0)];
+
+        let ordered = order_chunks(&assignments, &links);
+
+        assert_eq!(ordered.len(), 2);
+        // The cycle merges: union of hunks, combined title, earliest origin.
+        assert_eq!(ordered[0].hunks, vec![0, 2]);
+        assert_eq!(ordered[0].title, "First, Second");
+        assert_eq!(ordered[0].origin, 0);
+        assert_eq!(ordered[1].hunks, vec![1]);
+    }
+
+    #[test]
+    fn within_chunk_references_do_not_merge_anything() {
+        let assignments = LlmChunking {
+            chunks: vec![chunk(vec![0, 1], "Together")],
+        };
+        // Mutual references inside one chunk: already together, no cycle to
+        // merge across chunks.
+        let links = vec![link(0, 1), link(1, 0)];
+
+        let ordered = order_chunks(&assignments, &links);
+
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(ordered[0].hunks, vec![0, 1]);
+        assert_eq!(ordered[0].title, "Together");
+    }
+
+    #[test]
+    fn topological_order_beats_the_proposed_one() {
+        // The chunk calling hunk 0's symbol proposed first; the dependency
+        // puts the defining chunk ahead of it (§9: advisory only).
+        let assignments = LlmChunking {
+            chunks: vec![chunk(vec![2], "Call"), chunk(vec![0, 1], "Define")],
+        };
+        let links = vec![link(2, 0)];
+
+        let ordered = order_chunks(&assignments, &links);
+
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|chunk| chunk.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Define", "Call"]
+        );
+    }
+
+    #[test]
+    fn reconstruct_is_verbatim_and_splits_files_per_chunk() {
+        let diff = ParsedDiff {
+            files: vec![
+                file(
+                    "src/a.rs",
+                    "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n",
+                    vec![(0, "@@ -1 +1 @@\n-a\n+b\n"), (1, "@@ -5 +5 @@\n-c\n+d\n")],
+                ),
+                file(
+                    "src/b.rs",
+                    "diff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n",
+                    vec![(2, "@@ -1 +1 @@\n-e\n+f\n")],
+                ),
+            ],
+        };
+        let index = hunk_index(&diff);
+
+        // Hunks in proposal order come back in diff order.
+        assert_eq!(
+            reconstruct(&[1, 0], &index, &diff),
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n@@ -5 +5 @@\n-c\n+d\n"
+        );
+        // A file split across chunks carries its header in each — both stay
+        // valid, applyable patches (§4).
+        assert_eq!(
+            reconstruct(&[0], &index, &diff),
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n"
+        );
+        assert_eq!(
+            reconstruct(&[2], &index, &diff),
+            "diff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1 +1 @@\n-e\n+f\n"
+        );
+    }
+
+    #[test]
+    fn mechanical_chunk_collects_mechanical_files() {
+        let diff = ParsedDiff {
+            files: vec![
+                file("src/a.rs", "header-a\n", vec![(0, "raw-a\n")]),
+                file("README.md", "header-md\n", Vec::new()),
+            ],
+        };
+        let routes = vec![
+            FileRoute::Analyzed {
+                entry: 0,
+                root: "/repo".into(),
+            },
+            FileRoute::Mechanical(MechanicalReason::NoFiletype),
+        ];
+
+        let mechanical = mechanical_chunk(&diff, &routes).expect("mechanical exists");
+        assert_eq!(mechanical.title, "Non-code changes");
+        assert_eq!(mechanical.diff, "header-md\n");
+
+        // Nothing mechanical → no chunk.
+        let routes = vec![
+            FileRoute::Analyzed {
+                entry: 0,
+                root: "/repo".into(),
+            },
+            FileRoute::Deletion,
+        ];
+        assert!(mechanical_chunk(&diff, &routes).is_none());
+    }
+
+    #[test]
+    fn build_stack_orders_chunks_and_appends_the_mechanical_chunk() {
+        let diff = ParsedDiff {
+            files: vec![
+                file(
+                    "src/a.rs",
+                    "header-a\n",
+                    vec![(0, "raw-0\n"), (1, "raw-1\n")],
+                ),
+                file("src/b.rs", "header-b\n", vec![(2, "raw-2\n")]),
+                file("README.md", "header-md\n", Vec::new()),
+            ],
+        };
+        let analysis = Analysis {
+            candidates: vec![
+                candidate(&[(0, "src/a.rs"), (2, "src/b.rs")], vec![link(2, 0)]),
+                candidate(&[(1, "src/a.rs")], Vec::new()),
+            ],
+        };
+        let routes = vec![
+            FileRoute::Analyzed {
+                entry: 0,
+                root: "/repo".into(),
+            },
+            FileRoute::Analyzed {
+                entry: 0,
+                root: "/repo".into(),
+            },
+            FileRoute::Mechanical(MechanicalReason::NoFiletype),
+        ];
+        // The LLM proposed "Call" first — the dependency puts "Define"
+        // ahead of it.
+        let assignments = LlmChunking {
+            chunks: vec![chunk(vec![2], "Call"), chunk(vec![0, 1], "Define")],
+        };
+
+        let stack = build_stack(&assignments, &analysis, &diff, &routes);
+
+        assert_eq!(
+            stack
+                .iter()
+                .map(|chunk| chunk.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Define", "Call", "Non-code changes"]
+        );
+        assert_eq!(stack[0].diff, "header-a\nraw-0\nraw-1\n");
+        assert_eq!(stack[1].diff, "header-b\nraw-2\n");
+        assert_eq!(stack[2].diff, "header-md\n");
+    }
+
+    fn link(from: usize, to: usize) -> Link {
+        Link {
+            from,
+            to,
+            symbol: None,
+            symbol_file: None,
+        }
+    }
+}
