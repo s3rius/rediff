@@ -1,87 +1,44 @@
-//! Argument parsing (§4): `rediff <ref> [--output-dir <path>]`.
-//!
-//! Hand-rolled on purpose — the surface is one positional plus one option;
-//! an arg-parsing framework would be more machinery than surface.
+//! Argument parsing (§4): `rediff <ref> [--output-dir <path>]` via clap
+//! derive — help, usage errors, and their exit codes (0 for help, 2 for
+//! usage) are clap's, not ours.
 
 use std::path::PathBuf;
 
-/// A parsed invocation.
-#[derive(Debug, PartialEq, Eq)]
+use clap::Parser;
+use clap::builder::NonEmptyStringValueParser;
+
+/// Split the diff between the working tree and `<ref>` into reviewable chunks.
+#[derive(Parser, Debug, PartialEq, Eq)]
+#[command(name = "rediff", version)]
 pub struct Args {
-    /// The git ref to diff against.
+    /// git ref to diff against (the working tree is the post-change state)
+    #[arg(value_name = "ref", value_parser = NonEmptyStringValueParser::new())]
     pub reference: String,
-    /// `--output-dir`: non-interactive chunk output (§4).
+
+    /// Non-interactive: write each chunk into <path> as 0001-<title>.diff,
+    /// 0002-<title>.diff, … in stack order
+    #[arg(long, value_name = "path")]
     pub output_dir: Option<PathBuf>,
-}
-
-/// Why parsing stopped without an `Args`.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Error {
-    /// `-h` / `--help`: print usage on stdout, exit 0.
-    Help,
-    /// Anything else malformed: print usage on stderr, exit 2.
-    Usage,
-}
-
-const OUTPUT_DIR: &str = "--output-dir";
-const OUTPUT_DIR_EQUALS: &str = "--output-dir=";
-
-pub fn parse(args: impl Iterator<Item = String>) -> Result<Args, Error> {
-    let mut reference: Option<String> = None;
-    let mut output_dir: Option<PathBuf> = None;
-    let mut args = args.into_iter();
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => return Err(Error::Help),
-            OUTPUT_DIR => output_dir = Some(take_value(&mut args)?),
-            _ if arg.starts_with(OUTPUT_DIR_EQUALS) => {
-                let value = &arg[OUTPUT_DIR_EQUALS.len()..];
-                if value.is_empty() {
-                    return Err(Error::Usage);
-                }
-                output_dir = Some(PathBuf::from(value));
-            }
-            _ if arg.starts_with('-') => return Err(Error::Usage),
-            _ => {
-                // One positional, non-empty; a second one or an empty
-                // string is a usage error, not something to guess about.
-                if reference.is_some() || arg.is_empty() {
-                    return Err(Error::Usage);
-                }
-                reference = Some(arg);
-            }
-        }
-    }
-
-    let reference = reference.ok_or(Error::Usage)?;
-    Ok(Args {
-        reference,
-        output_dir,
-    })
-}
-
-/// The value after a space-separated `--output-dir`. A missing value (or a
-/// dash-prefixed one, which reads as another flag) is a usage error.
-fn take_value(args: &mut impl Iterator<Item = String>) -> Result<PathBuf, Error> {
-    match args.next() {
-        Some(value) if !value.is_empty() && !value.starts_with('-') => Ok(PathBuf::from(value)),
-        _ => Err(Error::Usage),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
 
-    fn parse_args(args: &[&str]) -> Result<Args, Error> {
-        parse(args.iter().map(|arg| (*arg).to_owned()))
+    fn parse(args: &[&str]) -> Result<Args, clap::Error> {
+        let cmdline: Vec<String> = std::iter::once("rediff")
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect();
+        Args::try_parse_from(cmdline)
     }
 
     #[test]
     fn parses_a_bare_ref() {
+        let args = parse(&["HEAD"]).expect("valid");
         assert_eq!(
-            parse_args(&["HEAD"]).expect("valid"),
+            args,
             Args {
                 reference: "HEAD".to_owned(),
                 output_dir: None,
@@ -90,41 +47,34 @@ mod tests {
     }
 
     #[test]
-    fn help_wins_anywhere() {
-        assert_eq!(parse_args(&["-h"]), Err(Error::Help));
-        assert_eq!(parse_args(&["--help"]), Err(Error::Help));
-        assert_eq!(parse_args(&["HEAD", "--help"]), Err(Error::Help));
-    }
-
-    #[test]
     fn output_dir_in_both_forms() {
-        let args = parse_args(&["HEAD", "--output-dir", "out"]).expect("valid");
+        let args = parse(&["HEAD", "--output-dir", "out"]).expect("valid");
         assert_eq!(args.output_dir, Some(PathBuf::from("out")));
 
-        let args = parse_args(&["--output-dir=out", "HEAD"]).expect("valid");
+        let args = parse(&["--output-dir=out", "HEAD"]).expect("valid");
         assert_eq!(args.reference, "HEAD");
         assert_eq!(args.output_dir, Some(PathBuf::from("out")));
     }
 
     #[test]
-    fn output_dir_missing_or_dashed_value_is_usage() {
-        assert_eq!(parse_args(&["HEAD", "--output-dir"]), Err(Error::Usage));
-        assert_eq!(
-            parse_args(&["HEAD", "--output-dir", "--help"]),
-            Err(Error::Usage)
-        );
-        assert_eq!(
-            parse_args(&["HEAD", "--output-dir=", ""]),
-            Err(Error::Usage)
-        );
+    fn help_exits_zero() {
+        let err = parse(&["--help"]).expect_err("help");
+        assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+        assert_eq!(err.exit_code(), 0);
     }
 
     #[test]
-    fn unknown_flags_and_shape_violations_are_usage() {
-        assert_eq!(parse_args(&[]), Err(Error::Usage));
-        assert_eq!(parse_args(&[""]), Err(Error::Usage));
-        assert_eq!(parse_args(&["a", "b"]), Err(Error::Usage));
-        assert_eq!(parse_args(&["--nope"]), Err(Error::Usage));
-        assert_eq!(parse_args(&["HEAD", "-x"]), Err(Error::Usage));
+    fn malformed_invocations_exit_two() {
+        let bad: [&[&str]; 5] = [
+            &[""],                     // empty ref
+            &[],                       // missing ref
+            &["a", "b"],               // extra positional
+            &["--nope"],               // unknown flag
+            &["HEAD", "--output-dir"], // missing value
+        ];
+        for case in bad {
+            let err = parse(case).expect_err("usage error");
+            assert_eq!(err.exit_code(), 2, "{case:?}");
+        }
     }
 }

@@ -37,39 +37,22 @@ mod xdg;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
+use clap::Parser;
+
 use rediff_core::{DiffSource, fetch_diff, split_diffs};
 
 use crate::error::CliError;
 
-/// Exit code for command-line usage errors.
-const USAGE_EXIT: u8 = 2;
-
-const USAGE: &str = "\
-usage: rediff <ref> [--output-dir <path>]
-
-Split the diff between the working tree and <ref> into reviewable chunks.
-
-Arguments:
-  <ref>                 git ref to diff against (the working tree is the post-change state)
-
-Options:
-      --output-dir <p>  non-interactive: write each chunk as <p>/0001-<title>.diff,
-                        0002-<title>.diff, … in stack order
-  -h, --help            print this help
-";
-
 fn main() -> ExitCode {
     init_logging();
 
-    let args = match args::parse(std::env::args().skip(1)) {
+    // clap owns help, usage errors, and their exit codes: 0 for help
+    // (stdout), 2 for usage errors (stderr).
+    let args = match args::Args::try_parse() {
         Ok(args) => args,
-        Err(args::Error::Help) => {
-            print!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Err(args::Error::Usage) => {
-            eprint!("{USAGE}");
-            return ExitCode::from(USAGE_EXIT);
+        Err(err) => {
+            let _ = err.print();
+            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(1));
         }
     };
 

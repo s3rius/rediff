@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 rediff-core = { path = "../rediff-core" }
+clap.workspace = true
 directories.workspace = true
 ratatui.workspace = true
 serde.workspace = true
