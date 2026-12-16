@@ -8,32 +8,43 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use lsp_types::request::{DocumentSymbolRequest, GotoDefinition, Initialize, References, Request, Shutdown};
+use lsp_types::request::{
+    DocumentSymbolRequest, GotoDefinition, Initialize, References, Request, Shutdown,
+};
 use lsp_types::{
     ClientCapabilities, ClientInfo, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
     GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, PartialResultParams,
-    Position, Range, ReferenceContext, ReferenceParams, SymbolInformation,
-    TextDocumentIdentifier, TextDocumentPositionParams, Uri, WindowClientCapabilities,
-    WorkspaceFolder, WorkDoneProgressParams,
+    Position, Range, ReferenceContext, ReferenceParams, SymbolInformation, TextDocumentIdentifier,
+    TextDocumentPositionParams, Uri, WindowClientCapabilities, WorkDoneProgressParams,
+    WorkspaceFolder,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
 use crate::error::RediffError;
-use crate::lsp::{path_to_uri, LspClient};
+use crate::lsp::{LspClient, path_to_uri};
 
 /// Readiness quiescence window (§8). rust-analyzer reports work through
 /// `$/progress` workDoneProgress events, but no stable token means "indexed":
 /// observed stages (rust-analyzer 1, 2026-12 build) are `Fetching`,
 /// `Building CrateGraph`, `Building compile-time-deps`, `Roots Scanned`,
 /// `Loading proc-macros`, `cachePriming` — plus later `flycheck` noise.
-/// So readiness is: the server must stay silent for this long after the
-/// initialize reply (or after its last message). Reports stream densely
-/// during active indexing, so silence is a solid done-signal — and unlike
-/// token matching, it survives server versions drifting.
+/// So readiness for a server that announces work is: it must stay silent
+/// for this long after its last message. Reports stream densely during
+/// active indexing, so silence is a solid done-signal — and unlike token
+/// matching, it survives server versions drifting.
 const READY_QUIET_WINDOW: Duration = Duration::from_secs(5);
+
+/// Post-handshake grace (§8): a server that reports no progress within it —
+/// silence on the progress machinery after the initialize reply — runs no
+/// announced background indexing and is ready now; waiting out
+/// [`READY_QUIET_WINDOW`] from such a server is pure stall. Chatter
+/// (`window/logMessage`, telemetry) never counts as work. A server whose
+/// first progress report arrives late only costs early queries — servers
+/// queue them until loaded, so answers stay correct.
+const READY_GRACE: Duration = Duration::from_millis(500);
 
 /// Overall readiness deadline. Past it, indexing counts as timed out —
 /// server-level failure, hard fail (§8 failure policy).
@@ -144,7 +155,9 @@ impl LspServer {
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
             }),
             locale: None,
-            work_done_progress_params: WorkDoneProgressParams { work_done_token: None },
+            work_done_progress_params: WorkDoneProgressParams {
+                work_done_token: None,
+            },
         };
         let params = to_value(&params)?;
 
@@ -181,7 +194,9 @@ impl LspServer {
     /// (notifications, server→client requests) along the way.
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, RediffError> {
         if self.stream_dead {
-            return Err(RediffError::Lsp(format!("{method}: the server stream is dead")));
+            return Err(RediffError::Lsp(format!(
+                "{method}: the server stream is dead"
+            )));
         }
         self.next_id += 1;
         let id = self.next_id;
@@ -269,6 +284,11 @@ impl LspClient for LspServer {
     async fn wait_ready(&mut self) -> Result<(), RediffError> {
         let deadline = Instant::now() + READY_DEADLINE;
         let mut last_activity: Option<Instant> = None;
+        // When the initialize reply landed, and whether the server reported
+        // progress: progress switches readiness to the quiescence window;
+        // its absence keeps the grace short path.
+        let mut handshook: Option<Instant> = None;
+        let mut announced_work = false;
 
         loop {
             let now = Instant::now();
@@ -287,31 +307,50 @@ impl LspClient for LspServer {
             }
 
             // Handshake first: block on messages until `initialize` is
-            // answered. Only then does the quiescence clock matter.
-            let wait = match (self.initialized, last_activity) {
-                (true, Some(last)) => {
-                    let quiet = last.elapsed();
+            // answered. Only then do the readiness clocks matter.
+            let wait = match (self.initialized, handshook, announced_work, last_activity) {
+                (true, Some(handshake), false, _) => {
+                    // No progress reported since the handshake: the grace
+                    // says ready.
+                    let silent = now.saturating_duration_since(handshake);
+                    if silent >= READY_GRACE {
+                        return Ok(());
+                    }
+                    READY_GRACE
+                        .saturating_sub(silent)
+                        .min(deadline.saturating_duration_since(now))
+                }
+                (true, Some(_), true, Some(last)) => {
+                    let quiet = now.saturating_duration_since(last);
                     if quiet >= READY_QUIET_WINDOW {
                         return Ok(());
                     }
-                    (READY_QUIET_WINDOW.saturating_sub(quiet))
+                    READY_QUIET_WINDOW
+                        .saturating_sub(quiet)
                         .min(deadline.saturating_duration_since(now))
                 }
                 _ => deadline.saturating_duration_since(now),
             };
 
             match tokio::time::timeout(wait, self.inbox.recv()).await {
-                // Timeout: loop top re-evaluates quiescence.
+                // Timeout: loop top re-evaluates the readiness clocks.
                 Err(_elapsed) => {}
                 Ok(None) => {
                     self.stream_dead = true;
                     return Err(RediffError::Lsp(
-                        "the server closed its message stream before readiness (crash?)".to_string(),
+                        "the server closed its message stream before readiness (crash?)"
+                            .to_string(),
                     ));
                 }
                 Ok(Some(message)) => {
                     last_activity = Some(Instant::now());
                     self.process(&message).await?;
+                    if self.initialized && handshook.is_none() {
+                        handshook = Some(Instant::now());
+                    }
+                    if announces_work(&message) {
+                        announced_work = true;
+                    }
                 }
             }
         }
@@ -320,14 +359,18 @@ impl LspClient for LspServer {
     async fn document_symbol(&mut self, uri: &Uri) -> Result<Vec<SymbolInformation>, RediffError> {
         let params = to_value(&DocumentSymbolParams {
             text_document: TextDocumentIdentifier::new(uri.clone()),
-            work_done_progress_params: WorkDoneProgressParams { work_done_token: None },
+            work_done_progress_params: WorkDoneProgressParams {
+                work_done_token: None,
+            },
             partial_result_params: PartialResultParams {
                 partial_result_token: None,
             },
         })?;
         let result = self.call(DocumentSymbolRequest::METHOD, params).await?;
-        let response: Option<DocumentSymbolResponse> = serde_json::from_value(result)
-            .map_err(|err| RediffError::Lsp(format!("unexpected documentSymbol response: {err}")))?;
+        let response: Option<DocumentSymbolResponse> =
+            serde_json::from_value(result).map_err(|err| {
+                RediffError::Lsp(format!("unexpected documentSymbol response: {err}"))
+            })?;
         Ok(match response {
             None => Vec::new(),
             Some(DocumentSymbolResponse::Flat(symbols)) => symbols,
@@ -337,13 +380,19 @@ impl LspClient for LspServer {
         })
     }
 
-    async fn references(&mut self, uri: &Uri, position: Position) -> Result<Vec<Location>, RediffError> {
+    async fn references(
+        &mut self,
+        uri: &Uri,
+        position: Position,
+    ) -> Result<Vec<Location>, RediffError> {
         let params = to_value(&ReferenceParams {
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier::new(uri.clone()),
                 position,
             },
-            work_done_progress_params: WorkDoneProgressParams { work_done_token: None },
+            work_done_progress_params: WorkDoneProgressParams {
+                work_done_token: None,
+            },
             partial_result_params: PartialResultParams {
                 partial_result_token: None,
             },
@@ -367,7 +416,9 @@ impl LspClient for LspServer {
                 text_document: TextDocumentIdentifier::new(uri.clone()),
                 position,
             },
-            work_done_progress_params: WorkDoneProgressParams { work_done_token: None },
+            work_done_progress_params: WorkDoneProgressParams {
+                work_done_token: None,
+            },
             partial_result_params: PartialResultParams {
                 partial_result_token: None,
             },
@@ -433,6 +484,18 @@ fn classify(message: &Value) -> Inbound {
         (None, Some(_)) => Inbound::Notification,
         (None, None) => Inbound::Other,
     }
+}
+
+/// Does this message report background work (§8)? Only the progress
+/// machinery counts — `$/progress` reports and the progress-create request.
+/// Chatter (`window/logMessage`, telemetry) must never count: it would
+/// keep resetting the readiness clocks from servers that announce no
+/// indexing at all.
+fn announces_work(message: &Value) -> bool {
+    message
+        .get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|method| method == "$/progress" || method == "window/workDoneProgress/create")
 }
 
 /// Read `Content-Length`-framed JSON-RPC messages from the server's stdout
@@ -516,4 +579,29 @@ fn flatten_symbol_tree(tree: &[DocumentSymbol], uri: &Uri) -> Vec<SymbolInformat
 fn to_value<T: serde::Serialize>(value: &T) -> Result<Value, RediffError> {
     serde_json::to_value(value)
         .map_err(|err| RediffError::Lsp(format!("failed to serialize LSP params: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_progress_messages_announce_work() {
+        // The progress machinery reports work…
+        assert!(announces_work(
+            &json!({ "method": "$/progress", "params": {} })
+        ));
+        assert!(announces_work(&json!({
+            "id": 5,
+            "method": "window/workDoneProgress/create"
+        })));
+        // …chatter and replies never do: they must not keep the readiness
+        // clocks alive for servers that announce no indexing (pyright's
+        // startup logMessages are the canonical chatter).
+        assert!(!announces_work(&json!({
+            "method": "window/logMessage",
+            "params": {}
+        })));
+        assert!(!announces_work(&json!({ "id": 1, "result": null })));
+    }
 }

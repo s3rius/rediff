@@ -21,8 +21,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::time::Instant;
 
-use lsp_types::{Position, Range, SymbolInformation, SymbolKind, Uri};
+use lsp_types::{Location, Position, Range, SymbolInformation, SymbolKind, Uri};
 
 use crate::config::RediffConfig;
 use crate::error::RediffError;
@@ -149,12 +150,20 @@ pub async fn analyze(
 
     for ((entry, root), file_indices) in group_analyzed_files(routes) {
         let cmd = &config.lsp[entry].cmd;
+        let started = Instant::now();
         let mut server = LspServer::spawn(cmd, &root).await?;
         // Server-level failure is a hard fail (§8): readiness past the
         // fallback would make the whole stack fiction.
         server.wait_ready().await?;
+        tracing::debug!(
+            server = %cmd.join(" "),
+            files = file_indices.len(),
+            ready_ms = started.elapsed().as_millis(),
+            "language server ready"
+        );
 
         for file_index in file_indices {
+            let started = Instant::now();
             if let Err(err) = resolve_file(
                 &mut server,
                 &diff.files[file_index],
@@ -168,6 +177,11 @@ pub async fn analyze(
                 server.shutdown().await;
                 return Err(err);
             }
+            tracing::debug!(
+                file = %diff.files[file_index].path,
+                ms = started.elapsed().as_millis(),
+                "hunks resolved"
+            );
         }
 
         server.shutdown().await;
@@ -315,6 +329,9 @@ async fn resolve_file<L: LspClient>(
         .filter(|(_, hunk)| hunk.path == file.path && hunk.queryable)
         .map(|(index, _)| index)
         .collect();
+    // References answers shared across the file's hunks: one query per
+    // distinct symbol, however many hunks touch it.
+    let mut ref_cache: HashMap<(String, u32, u32), Vec<Location>> = HashMap::new();
     for index in targets {
         let touched = resolve_hunk(
             client,
@@ -324,6 +341,7 @@ async fn resolve_file<L: LspClient>(
             spans,
             lines.as_deref(),
             repo,
+            &mut ref_cache,
             edges,
         )
         .await?;
@@ -352,6 +370,7 @@ async fn resolve_hunk<L: LspClient>(
     spans: &SpanIndex,
     lines: Option<&[&str]>,
     repo: &Path,
+    ref_cache: &mut HashMap<(String, u32, u32), Vec<Location>>,
     edges: &mut Vec<Edge>,
 ) -> Result<Vec<TouchedSymbol>, RediffError> {
     let mut touched: BTreeMap<(String, u32, u32), SymbolInformation> = BTreeMap::new();
@@ -412,43 +431,52 @@ async fn resolve_hunk<L: LspClient>(
     }
 
     // References per touched symbol: a reference landing inside another
-    // hunk's new-side span means the hunks depend on each other.
-    for symbol in touched.values() {
-        // Query at the symbol's name, not the range start: server ranges
-        // begin at preceding doc comments and attributes, where positions
-        // never resolve (§8).
-        let position = declaration_position(lines, symbol).unwrap_or(symbol.location.range.start);
-        match client.references(uri, position).await {
-            Ok(locations) => {
-                for location in locations {
-                    // The referencing side is `from`; the symbol's hunk is
-                    // `to` — §9 renders links pointing at the definition.
-                    let Some(target) =
-                        location_hunk(&location.uri, location.range.start.line, spans, repo)
-                    else {
-                        continue; // Outside the repo, or not inside any hunk.
-                    };
-                    if target == hunk.id {
-                        continue; // The declaration itself.
+    // hunk's new-side span means the hunks depend on each other. One query
+    // per distinct symbol — hunks sharing a symbol reuse the answer instead
+    // of paying the round-trip again.
+    for (key, symbol) in &touched {
+        let locations: Vec<Location> = if let Some(cached) = ref_cache.get(key) {
+            cached.clone()
+        } else {
+            // Query at the symbol's name, not the range start: server ranges
+            // begin at preceding doc comments and attributes, where positions
+            // never resolve (§8).
+            let position =
+                declaration_position(lines, symbol).unwrap_or(symbol.location.range.start);
+            match client.references(uri, position).await {
+                Ok(locations) => {
+                    ref_cache.insert(key.clone(), locations.clone());
+                    locations
+                }
+                Err(err) => {
+                    if !client.stream_healthy() {
+                        return Err(err);
                     }
-                    edges.push(Edge {
-                        from: target,
-                        to: hunk.id,
-                        symbol: Some(symbol.name.clone()),
-                        symbol_file: Some(hunk.path.clone()),
-                    });
+                    tracing::warn!(
+                        "references failed for `{}` symbol `{}` — a link is missing: {err}",
+                        hunk.path,
+                        symbol.name
+                    );
+                    continue;
                 }
             }
-            Err(err) => {
-                if !client.stream_healthy() {
-                    return Err(err);
-                }
-                tracing::warn!(
-                    "references failed for `{}` symbol `{}` — a link is missing: {err}",
-                    hunk.path,
-                    symbol.name
-                );
+        };
+        for location in locations {
+            // The referencing side is `from`; the symbol's hunk is
+            // `to` — §9 renders links pointing at the definition.
+            let Some(target) = location_hunk(&location.uri, location.range.start.line, spans, repo)
+            else {
+                continue; // Outside the repo, or not inside any hunk.
+            };
+            if target == hunk.id {
+                continue; // The declaration itself.
             }
+            edges.push(Edge {
+                from: target,
+                to: hunk.id,
+                symbol: Some(symbol.name.clone()),
+                symbol_file: Some(hunk.path.clone()),
+            });
         }
     }
 
@@ -1006,6 +1034,77 @@ mod tests {
                 symbol_file: Some("src/a.rs".to_string()),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn shared_symbols_query_references_once_per_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let repo = dir.path();
+        let uri_a = path_to_uri(&repo.join("src/a.rs")).expect("uri a");
+        let uri_b = path_to_uri(&repo.join("src/b.rs")).expect("uri b");
+
+        // `foo` spans 1-based lines 10-35; two hunks of a.rs insert inside
+        // it, so both touch the symbol. A reference to `foo` in b.rs links
+        // to both — but the references query runs once for the file.
+        let diff = ParsedDiff {
+            files: vec![
+                file(
+                    "src/a.rs",
+                    FileChange::Modified,
+                    vec![
+                        hunk(0, 10, 3, vec![insert("x0\n")]),
+                        hunk(1, 30, 2, vec![insert("x1\n")]),
+                    ],
+                ),
+                file(
+                    "src/b.rs",
+                    FileChange::Modified,
+                    vec![hunk(2, 20, 2, vec![insert("foo()\n"), context("tail\n")])],
+                ),
+            ],
+        };
+        let routes = vec![
+            FileRoute::Analyzed {
+                entry: 0,
+                root: repo.to_path_buf(),
+            };
+            2
+        ];
+
+        let mut mock = MockLsp::new();
+        // `foo` spans 0-based lines 9..=34. No working-tree file on disk, so
+        // query positions fall back to the range start (0-based line 9).
+        mock.symbols.insert(
+            uri_a.as_str().to_string(),
+            vec![symbol(&uri_a, "foo", 9, 34)],
+        );
+        mock.references.insert(
+            (uri_a.as_str().to_string(), 9),
+            Ok(vec![Location {
+                uri: uri_b.clone(),
+                range: range(19, 0, 19, 5),
+            }]),
+        );
+
+        let (edges, _hunks) = resolve_all(&mut mock, &diff, &routes, repo)
+            .await
+            .expect("resolve");
+
+        let references_calls = mock
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("references:"))
+            .count();
+        assert_eq!(
+            references_calls, 1,
+            "one query per symbol: {:?}",
+            mock.calls
+        );
+        // Both touching hunks receive the edge from the referencing hunk.
+        let mut pairs: Vec<(usize, usize)> =
+            edges.iter().map(|edge| (edge.from, edge.to)).collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, vec![(2, 0), (2, 1)]);
     }
 
     #[tokio::test]
@@ -1622,4 +1721,3 @@ mod tests {
         assert_eq!(candidates[1].links.len(), 0);
     }
 }
-

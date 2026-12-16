@@ -1,6 +1,7 @@
 //! The core entry point (PLAN.md §3).
 
 use std::path::Path;
+use std::time::Instant;
 
 use crate::config::RediffConfig;
 use crate::error::RediffError;
@@ -13,11 +14,13 @@ use crate::{analysis, finalize, gate, git, llm, parse, routing, summary};
 ///
 /// Pipeline (§7): fetch & parse → token gate → supported/unsupported routing
 /// → LSP components → per-hunk summaries → one LLM pass → validate & finalize.
+/// Stage costs land in the log (debug per stage, info for the total).
 pub async fn split_diffs(
     config: RediffConfig,
     source: DiffSource,
     repo: &Path,
 ) -> Result<Vec<DiffChunk>, RediffError> {
+    let started = Instant::now();
     // §7 step 1 (fetch): the raw diff — tracked changes plus synthesized
     // untracked-file additions.
     let raw_diff = git::fetch_diff(repo, &source).await?;
@@ -29,31 +32,42 @@ pub async fn split_diffs(
     // §7 step 3: route files into the analysis flow and the mechanical
     // `Non-code changes` bucket.
     let routes = routing::route_files(&config, &parsed, repo);
+    tracing::debug!(
+        stage = "fetch/gate/parse/routing",
+        ms = started.elapsed().as_millis()
+    );
+
     // §7 steps 3–4: structural analysis — language servers resolve hunks,
     // the dependency graph's connected components become candidates.
+    let stage = Instant::now();
     let analysis_result = analysis::analyze(&config, &parsed, &routes, repo).await?;
+    tracing::debug!(stage = "analysis", ms = stage.elapsed().as_millis());
+
     // §7 step 5: per-hunk summaries — the compact structural blocks (§9
     // input) the LLM pass will group; the LLM never sees raw diffs.
-    let summaries = summary::summarize(&analysis_result);
     // §7 step 6: one targeted LLM pass — structured chunk assignments out,
     // under the §11 retry policy.
+    let stage = Instant::now();
+    let summaries = summary::summarize(&analysis_result);
     let mut client = llm::rig::RigClient::new(&config.llm);
     let assignments = llm::assign(&summaries, &mut client).await?;
+    tracing::debug!(stage = "llm", ms = stage.elapsed().as_millis());
+
     // §7 step 7: validate & finalize — coverage enforcement (re-prompt
     // once, then deterministic fallback), one chance to split coarse
     // groupings, cycle merge, topological sort, reconstructed diffs,
     // mechanical chunk last.
+    let stage = Instant::now();
     let universe = finalize::Universe::new(&analysis_result);
     let assignments =
         finalize::ensure_coverage(assignments, &universe, &summaries, &mut client).await?;
     let assignments =
         finalize::ensure_reviewable(assignments, &universe, &summaries, &mut client).await?;
-    Ok(finalize::build_stack(
-        &assignments,
-        &analysis_result,
-        &parsed,
-        &routes,
-    ))
+    let stack = finalize::build_stack(&assignments, &analysis_result, &parsed, &routes);
+    tracing::debug!(stage = "finalize", ms = stage.elapsed().as_millis());
+
+    tracing::info!(ms = started.elapsed().as_millis(), "split done");
+    Ok(stack)
 }
 
 #[cfg(test)]
