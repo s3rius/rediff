@@ -1,9 +1,12 @@
 //! The interactive review loop: split once, then loop a ratatui picker
 //! over the chunk titles; opening a chunk suspends the terminal and shells
-//! out to the pager over reconstructed scratch trees. From the list, `r`
-//! opens a re-prompt input — a comment for the LLM, sent with Ctrl+Enter —
-//! and the split is regenerated with the cached analysis (no language
-//! servers) before the picker redraws over the new stack.
+//! out to the pager over reconstructed scratch trees. `[` and `]` traverse
+//! the iteration history — every split the session produced, oldest first
+//! — and `r` opens a re-prompt input: a comment for the LLM, sent with
+//! Ctrl+Enter. The comment bases on the *viewed* iteration (everything
+//! newer drops out), the fresh split becomes the new tail, and the view
+//! jumps to it. The conversation lives in the splitter, so earlier
+//! comments ride along.
 
 use std::io::{self, Stdout};
 use std::path::Path;
@@ -16,7 +19,7 @@ use ratatui::crossterm::{execute, terminal};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use rediff_core::DiffChunk;
+use rediff_core::Iteration;
 
 use crate::error::CliError;
 use crate::filter::{self, TestsMode, ViewChunk};
@@ -27,6 +30,10 @@ use crate::pager::{self, Pager};
 enum Action {
     Down,
     Up,
+    /// Step to the previous iteration in the history.
+    PrevIteration,
+    /// Step to the next iteration in the history.
+    NextIteration,
     Open,
     /// Cycle the tests view: with → without → only.
     ToggleTests,
@@ -54,22 +61,34 @@ enum RepromptKey {
 
 const HINT: &str = " ↑/↓ or j/k move · Enter open · r re-prompt · t tests · q/Esc quit ";
 
+const ITERATIONS_HINT: &str = " [ / ] iteration ";
+
 const REPROMPT_HINT: &str = " re-prompt · Ctrl+Enter send · Esc cancel ";
 
-/// Run the review loop over `chunks` with `pager` as the viewer. An empty
-/// stack has nothing to review — say so and return. The tests mode (`t`) is
-/// a lens over the split — the chunks themselves never change; only the
-/// re-prompt (`r`) replaces them, via `reprompt`: it takes the comment and
-/// returns the fresh one — the conversation lives in the splitter, so
-/// earlier comments ride along. A failing re-prompt keeps the current
-/// split — an error is logged, the loop goes on.
+/// The longest comment the bottom hint shows, in characters — beyond
+/// that it trims with an ellipsis.
+const COMMENT_HINT_MAX: usize = 40;
+
+/// Run the review loop over the session's iteration history with `pager`
+/// as the viewer. An empty history — or one whose first split is empty —
+/// has nothing to review: say so and return. `[` and `]` step through the
+/// iterations (clamped at the ends); the tests mode (`t`) is a lens over
+/// whichever iteration is displayed — the stacks themselves never change.
+/// The re-prompt (`r`) bases on the viewed iteration: `reprompt` takes the
+/// comment and the base index and returns the whole history — truncated
+/// to the base, the fresh iteration appended — which the loop swaps in
+/// and jumps to the tail. A failing re-prompt keeps the current history —
+/// an error is logged, the loop goes on.
 pub fn run(
     repo: &Path,
-    chunks: &mut Vec<DiffChunk>,
+    iterations: &mut Vec<Iteration>,
     pager: Pager,
-    mut reprompt: impl FnMut(&str) -> Result<Vec<DiffChunk>, CliError>,
+    mut reprompt: impl FnMut(&str, usize) -> Result<Vec<Iteration>, CliError>,
 ) -> Result<(), CliError> {
-    if chunks.is_empty() {
+    if iterations
+        .first()
+        .is_none_or(|iteration| iteration.stack.is_empty())
+    {
         println!("No changes to review.");
         return Ok(());
     }
@@ -84,22 +103,34 @@ pub fn run(
     // source of truth for the selection.
     state.select(Some(0));
     let mut mode = TestsMode::With;
+    // Which iteration the picker displays: 0-based into `iterations`,
+    // always in range (navigation clamps, a fresh comment jumps to the
+    // new tail).
+    let mut viewed = 0;
     // The re-prompt input's comment, when the input is open. `None`: the
     // list owns the keys.
     let mut comment: Option<String> = None;
 
     let result = loop {
-        let views = filter::apply(chunks, mode);
-        // A mode switch can shrink the view: clamp the selection into it.
+        let views = filter::apply(&iterations[viewed].stack, mode);
+        // A mode switch (or an iteration swap) can shrink the view: clamp
+        // the selection into it.
         let selected = state
             .selected()
             .unwrap_or(0)
             .min(views.len().saturating_sub(1));
         state.select(Some(selected));
-        if let Err(err) = session
-            .terminal
-            .draw(|frame| ui(frame, &views, mode, &mut state, comment.as_deref()))
-        {
+        if let Err(err) = session.terminal.draw(|frame| {
+            ui(
+                frame,
+                &views,
+                mode,
+                &mut state,
+                comment.as_deref(),
+                viewed,
+                iterations,
+            );
+        }) {
             break Err(err.into());
         }
         match event::read() {
@@ -125,32 +156,17 @@ pub fn run(
                             if text.is_empty() {
                                 comment = None;
                             } else {
-                                // The re-split runs with the terminal handed
-                                // back to the shell — its progress logs land
-                                // on stderr.
-                                if let Err(err) = session.suspend() {
+                                if let Err(err) = send_comment(
+                                    &mut session,
+                                    iterations,
+                                    &mut viewed,
+                                    text,
+                                    &mut reprompt,
+                                ) {
                                     break Err(err);
                                 }
-                                match reprompt(text) {
-                                    Ok(stack) => {
-                                        *chunks = stack;
-                                        // A fresh grouping starts the review
-                                        // over.
-                                        state.select(Some(0));
-                                        tracing::info!(
-                                            chunks = chunks.len(),
-                                            "the re-prompt replaced the split"
-                                        );
-                                    }
-                                    Err(err) => {
-                                        tracing::error!(
-                                            "the re-prompt failed — keeping the current split: {err}"
-                                        );
-                                    }
-                                }
-                                if let Err(err) = session.resume() {
-                                    break Err(err);
-                                }
+                                // A fresh grouping starts the review over.
+                                state.select(Some(0));
                             }
                         }
                         RepromptKey::Ignored => {}
@@ -162,6 +178,10 @@ pub fn run(
                             state.select(Some((selected + 1).min(views.len().saturating_sub(1))));
                         }
                         Some(Action::Up) => state.select(Some(selected.saturating_sub(1))),
+                        Some(Action::PrevIteration) => viewed = viewed.saturating_sub(1),
+                        Some(Action::NextIteration) => {
+                            viewed = (viewed + 1).min(iterations.len() - 1);
+                        }
                         Some(Action::ToggleTests) => {
                             mode = mode.next();
                             state.select(Some(0));
@@ -169,19 +189,9 @@ pub fn run(
                         Some(Action::Reprompt) => comment = Some(String::new()),
                         // An empty view has nothing to open.
                         Some(Action::Open) if !views.is_empty() => {
-                            // The viewer owns the terminal while it runs;
-                            // the scratch reconstruction and its cleanup
-                            // live behind `view_chunk`.
-                            if let Err(err) = session.suspend() {
-                                break Err(err);
-                            }
-                            let view = &views[selected];
                             if let Err(err) =
-                                pager::view_chunk(repo, &view.title, &view.diff, pager)
+                                open_chunk(&mut session, &views[selected], repo, pager)
                             {
-                                tracing::error!("cannot review {:?}: {err}", view.title);
-                            }
-                            if let Err(err) = session.resume() {
                                 break Err(err);
                             }
                         }
@@ -198,6 +208,54 @@ pub fn run(
     result
 }
 
+/// Open the viewed chunk in the pager: the viewer owns the terminal while
+/// it runs; the scratch reconstruction and its cleanup live behind
+/// `view_chunk`, and a viewer that fails is logged, not fatal.
+fn open_chunk(
+    session: &mut Session,
+    view: &ViewChunk,
+    repo: &Path,
+    pager: Pager,
+) -> Result<(), CliError> {
+    session.suspend()?;
+    if let Err(err) = pager::view_chunk(repo, &view.title, &view.diff, pager) {
+        tracing::error!("cannot review {:?}: {err}", view.title);
+    }
+    session.resume()?;
+    Ok(())
+}
+
+/// The re-prompt's send: hand the terminal to the shell so the re-split's
+/// progress logs land on stderr, run `reprompt` over the comment — based
+/// on the viewed iteration — and swap the fresh history in, the view
+/// jumping to the new tail (the comment truncated everything newer than
+/// the base). A failing re-prompt keeps the history as it stands: the
+/// error is logged, the loop goes on.
+fn send_comment(
+    session: &mut Session,
+    iterations: &mut Vec<Iteration>,
+    viewed: &mut usize,
+    text: &str,
+    reprompt: &mut impl FnMut(&str, usize) -> Result<Vec<Iteration>, CliError>,
+) -> Result<(), CliError> {
+    session.suspend()?;
+    match reprompt(text, *viewed) {
+        Ok(history) => {
+            *iterations = history;
+            *viewed = iterations.len() - 1;
+            tracing::info!(
+                iterations = iterations.len(),
+                "the re-prompt appended a new iteration"
+            );
+        }
+        Err(err) => {
+            tracing::error!("the re-prompt failed — keeping the current history: {err}");
+        }
+    }
+    session.resume()?;
+    Ok(())
+}
+
 /// The action a key press maps to in the list, if any.
 fn action_for(key: &KeyEvent) -> Option<Action> {
     // Release/repeat events never fire on Unix but do on Windows.
@@ -209,6 +267,8 @@ fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(Action::Quit),
         KeyCode::Down | KeyCode::Char('j') => Some(Action::Down),
         KeyCode::Up | KeyCode::Char('k') => Some(Action::Up),
+        KeyCode::Char('[') => Some(Action::PrevIteration),
+        KeyCode::Char(']') => Some(Action::NextIteration),
         KeyCode::Char('t') => Some(Action::ToggleTests),
         KeyCode::Char('r') => Some(Action::Reprompt),
         KeyCode::Enter => Some(Action::Open),
@@ -242,16 +302,42 @@ fn reprompt_key(key: &KeyEvent) -> RepromptKey {
     }
 }
 
-/// One picker frame: the numbered chunk list, the current tests mode in the
-/// title, and the key hint. An empty view says so instead of showing a bare
-/// border. With `comment` set, the re-prompt input floats over the list at
-/// the center of the screen.
+/// The bottom hint line: the list's bindings, plus the traversal keys
+/// when the history holds more than one iteration.
+fn bottom_hint(total: usize) -> String {
+    if total > 1 {
+        format!("{ITERATIONS_HINT}·{HINT}")
+    } else {
+        HINT.to_owned()
+    }
+}
+
+/// A comment as one line for the footer: whitespace collapsed, trimmed
+/// to [`COMMENT_HINT_MAX`] characters with an ellipsis.
+fn one_line(comment: &str) -> String {
+    let flat = comment.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= COMMENT_HINT_MAX {
+        return flat;
+    }
+    let cut: String = flat.chars().take(COMMENT_HINT_MAX).collect();
+    format!("{cut}…")
+}
+
+/// One picker frame: the numbered chunk list, the tests mode — and, when
+/// the history holds more than one iteration, the position within it — in
+/// the title, the hint line at the bottom. An iteration produced by a
+/// comment gets a dim footer row inside the border carrying that comment,
+/// so the reviewer sees *why* the split looks the way it does. An empty
+/// view says so instead of showing a bare border. With `comment` set, the
+/// re-prompt input floats over the list at the center of the screen.
 fn ui(
     frame: &mut Frame<'_>,
     views: &[ViewChunk],
     mode: TestsMode,
     state: &mut ListState,
     comment: Option<&str>,
+    viewed: usize,
+    iterations: &[Iteration],
 ) {
     let items: Vec<ListItem> = if views.is_empty() {
         vec![
@@ -265,15 +351,42 @@ fn ui(
             .map(|(index, view)| ListItem::new(format!("{:>3}  {}", index + 1, view.title)))
             .collect()
     };
-    let list = List::new(items)
-        .block(
-            Block::new()
-                .borders(Borders::ALL)
-                .title(format!(" rediff — review · tests: {} ", mode.label()))
-                .title_bottom(HINT),
+    let title = if iterations.len() > 1 {
+        format!(
+            " rediff — review · iteration {}/{} · tests: {} ",
+            viewed + 1,
+            iterations.len(),
+            mode.label()
         )
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(list, frame.area(), state);
+    } else {
+        format!(" rediff — review · tests: {} ", mode.label())
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .title(title)
+        .title_bottom(bottom_hint(iterations.len()));
+    let inner = block.inner(frame.area());
+    frame.render_widget(block, frame.area());
+    // The comment footer takes a row off the list's bottom — the list
+    // itself never loses a chunk to it (the selection scrolls).
+    let viewed_comment = iterations
+        .get(viewed)
+        .and_then(|iteration| iteration.comment.as_deref())
+        .map(one_line);
+    let [list_area, footer_area] = if viewed_comment.is_some() {
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner)
+    } else {
+        [inner, Rect::ZERO]
+    };
+    let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+    frame.render_stateful_widget(list, list_area, state);
+    if let Some(comment) = viewed_comment {
+        frame.render_widget(
+            Paragraph::new(format!(" comment: {comment} "))
+                .style(Style::default().add_modifier(Modifier::DIM)),
+            footer_area,
+        );
+    }
     if let Some(comment) = comment {
         render_reprompt_input(frame, comment);
     }
@@ -377,6 +490,8 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
+    use rediff_core::DiffChunk;
+
     use super::*;
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -390,6 +505,15 @@ mod tests {
         // Vim-style navigation.
         assert_eq!(action_for(&press(KeyCode::Char('j'))), Some(Action::Down));
         assert_eq!(action_for(&press(KeyCode::Char('k'))), Some(Action::Up));
+        // Iteration traversal.
+        assert_eq!(
+            action_for(&press(KeyCode::Char('['))),
+            Some(Action::PrevIteration)
+        );
+        assert_eq!(
+            action_for(&press(KeyCode::Char(']'))),
+            Some(Action::NextIteration)
+        );
         // The tests-mode cycle.
         assert_eq!(
             action_for(&press(KeyCode::Char('t'))),
@@ -453,22 +577,36 @@ mod tests {
         assert_eq!(reprompt_key(&press(KeyCode::Left)), RepromptKey::Ignored);
     }
 
-    /// Render the picker for a mode through the test backend and return the
-    /// frame's lines.
-    fn render_mode(chunks: &[DiffChunk], mode: TestsMode) -> Vec<String> {
-        render_frame(chunks, mode, None)
+    /// One history iteration without a comment: the initial split.
+    fn iteration(stack: Vec<DiffChunk>) -> Iteration {
+        Iteration {
+            comment: None,
+            stack,
+        }
     }
 
-    /// Render one picker frame — with an optional re-prompt comment — through
-    /// the test backend and return the frame's lines.
-    fn render_frame(chunks: &[DiffChunk], mode: TestsMode, comment: Option<&str>) -> Vec<String> {
+    /// Render the picker over the history's first iteration through the
+    /// test backend and return the frame's lines.
+    fn render_mode(iterations: &[Iteration], mode: TestsMode) -> Vec<String> {
+        render_frame(iterations, 0, mode, None)
+    }
+
+    /// Render one picker frame — a viewed iteration of the history, with
+    /// an optional re-prompt comment — through the test backend and return
+    /// the frame's lines.
+    fn render_frame(
+        iterations: &[Iteration],
+        viewed: usize,
+        mode: TestsMode,
+        comment: Option<&str>,
+    ) -> Vec<String> {
         use ratatui::backend::TestBackend;
 
-        let views = filter::apply(chunks, mode);
+        let views = filter::apply(&iterations[viewed].stack, mode);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
         let mut state = ListState::default();
         let frame = terminal
-            .draw(|frame| ui(frame, &views, mode, &mut state, comment))
+            .draw(|frame| ui(frame, &views, mode, &mut state, comment, viewed, iterations))
             .expect("draw");
         let width = usize::from(frame.area.width);
         frame
@@ -498,10 +636,10 @@ mod tests {
 
     #[test]
     fn the_picker_renders_every_mode_correctly() {
-        let chunks = sample_chunks();
+        let iterations = vec![iteration(sample_chunks())];
 
         // With: everything, mode in the title.
-        let with = render_mode(&chunks, TestsMode::With);
+        let with = render_mode(&iterations, TestsMode::With);
         assert!(
             with.iter().any(|line| line.contains("tests: with")),
             "{with:?}"
@@ -513,7 +651,7 @@ mod tests {
         );
 
         // Without: the test-only chunk drops out.
-        let without = render_mode(&chunks, TestsMode::Without);
+        let without = render_mode(&iterations, TestsMode::Without);
         assert!(without.iter().any(|line| line.contains("tests: without")));
         assert!(without.iter().any(|line| line.contains("Prod change")));
         assert!(
@@ -523,7 +661,7 @@ mod tests {
         );
 
         // Only: the production chunk drops out.
-        let only = render_mode(&chunks, TestsMode::Only);
+        let only = render_mode(&iterations, TestsMode::Only);
         assert!(only.iter().any(|line| line.contains("tests: only")));
         assert!(!only.iter().any(|line| line.contains("  1  Prod change")));
         assert!(
@@ -532,7 +670,8 @@ mod tests {
         );
 
         // An empty view says so instead of showing a bare border.
-        let prod_only = vec![sample_chunks().remove(0)];
+        let mut single = sample_chunks();
+        let prod_only = vec![iteration(vec![single.remove(0)])];
         let empty = render_mode(&prod_only, TestsMode::Only);
         assert!(
             empty
@@ -543,12 +682,108 @@ mod tests {
     }
 
     #[test]
+    fn the_title_counts_iterations_and_the_footer_shows_their_comment() {
+        let mut first = sample_chunks();
+        first[0].title = "First split".to_owned();
+        let mut second = sample_chunks();
+        second[0].title = "Second split".to_owned();
+        let iterations = vec![
+            iteration(first),
+            Iteration {
+                comment: Some("keep the tests together".to_owned()),
+                stack: second,
+            },
+        ];
+
+        // A single iteration: no counter in the title, no footer.
+        let single = render_mode(&iterations[..1], TestsMode::With);
+        assert!(
+            !single.iter().any(|line| line.contains("iteration")),
+            "{single:?}"
+        );
+        assert!(!single.iter().any(|line| line.contains("comment:")));
+
+        // Two iterations, viewing the commented second one: the counter
+        // in the title, the traversal keys in the hint, the comment that
+        // produced the view in the footer.
+        let framed = render_frame(&iterations, 1, TestsMode::With, None);
+        assert!(
+            framed.iter().any(|line| line.contains("iteration 2/2")),
+            "{framed:?}"
+        );
+        assert!(
+            framed.iter().any(|line| line.contains("[ / ] iteration")),
+            "{framed:?}"
+        );
+        assert!(
+            framed
+                .iter()
+                .any(|line| line.contains("comment: keep the tests together")),
+            "{framed:?}"
+        );
+
+        // Viewing the uncommented first one: no footer, but the counter
+        // and traversal keys stay — the history is still there to walk.
+        let base = render_frame(&iterations, 0, TestsMode::With, None);
+        assert!(
+            base.iter().any(|line| line.contains("iteration 1/2")),
+            "{base:?}"
+        );
+        assert!(!base.iter().any(|line| line.contains("comment:")));
+
+        // The comment renders as one line even across newlines.
+        let multiline = vec![Iteration {
+            comment: Some("first line\nsecond line".to_owned()),
+            stack: sample_chunks(),
+        }];
+        let lines = render_frame(&multiline, 0, TestsMode::With, None);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("comment: first line second line")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_comment_footer_trims_long_comments() {
+        let long = "ä".repeat(COMMENT_HINT_MAX + 10);
+        let iterations = vec![Iteration {
+            comment: Some(long.clone()),
+            stack: sample_chunks(),
+        }];
+        let lines = render_frame(&iterations, 0, TestsMode::With, None);
+        let footer = lines
+            .iter()
+            .find(|line| line.contains("comment:"))
+            .expect("the footer line");
+        // Trimmed to the cap with an ellipsis — and the whole footer fits
+        // the 80-column frame.
+        assert!(footer.contains('…'), "{footer}");
+        assert!(footer.contains(&"ä".repeat(COMMENT_HINT_MAX)), "{footer}");
+        assert!(!footer.contains(&long), "{footer}");
+    }
+
+    #[test]
+    fn one_line_collapses_whitespace_and_trims_at_the_cap() {
+        assert_eq!(
+            one_line("keep tests\n  together   please"),
+            "keep tests together please"
+        );
+        let exact = "a".repeat(COMMENT_HINT_MAX);
+        assert_eq!(one_line(&exact), exact, "at the cap: no ellipsis");
+        let over = one_line(&"a".repeat(COMMENT_HINT_MAX + 10));
+        assert_eq!(over.chars().count(), COMMENT_HINT_MAX + 1);
+        assert!(over.ends_with('…'));
+    }
+
+    #[test]
     fn the_reprompt_input_floats_over_the_list() {
-        let chunks = sample_chunks();
+        let iterations = vec![iteration(sample_chunks())];
 
         // Without the input: no popup chrome at all (the list hint may
         // still mention `r re-prompt`).
-        let plain = render_mode(&chunks, TestsMode::With);
+        let plain = render_mode(&iterations, TestsMode::With);
         assert!(
             !plain.iter().any(|line| line.contains("Ctrl+Enter send")),
             "{plain:?}"
@@ -556,7 +791,7 @@ mod tests {
 
         // With it: the hint line and the typed comment render over the
         // list, and the list itself stays visible around the popup.
-        let framed = render_frame(&chunks, TestsMode::With, Some("keep tests together"));
+        let framed = render_frame(&iterations, 0, TestsMode::With, Some("keep tests together"));
         assert!(
             framed.iter().any(|line| line.contains("Ctrl+Enter send")),
             "{framed:?}"
@@ -573,7 +808,7 @@ mod tests {
         );
 
         // A multi-line comment renders line by line.
-        let multiline = render_frame(&chunks, TestsMode::With, Some("first\nsecond"));
+        let multiline = render_frame(&iterations, 0, TestsMode::With, Some("first\nsecond"));
         assert!(
             multiline.iter().any(|line| line.contains("first")),
             "{multiline:?}"

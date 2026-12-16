@@ -22,7 +22,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use rediff_core::{DiffChunk, RigClient, Splitter, fetch_diff, repo_root};
+use rediff_core::{Iteration, RigClient, Splitter, fetch_diff, repo_root};
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::error::CliError;
@@ -49,9 +49,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// Config → repo root → cached split (key: raw diff + config) → one of the
-/// two output modes. `--clean` short-circuits everything: it purges the
-/// cache and exits — no repo, no config, no diff needed.
+/// Config → repo root → the splitting session (store-served or freshly
+/// computed) → one of the two output modes. `--clean` short-circuits
+/// everything: it purges the cache and exits — no repo, no config, no diff
+/// needed.
 fn run(args: &args::Args) -> Result<(), CliError> {
     if args.clean {
         return cache::clean();
@@ -79,48 +80,43 @@ fn run(args: &args::Args) -> Result<(), CliError> {
     // cache hit — milliseconds against the analysis it can skip. The
     // same fetch feeds the split on a miss: one `git diff` per run.
     let raw = runtime.block_on(fetch_diff(&repo, reference))?;
-    let key = cache::key(&raw, &config);
 
-    // One splitting session for the run: the conversation with the LLM
-    // lives in it, so every comment is the next turn — the model corrects
-    // its own grouping instead of starting from scratch. A cache hit
-    // resumes the session from the cached analysis and stack: no language
-    // server spawns, and the conversation is seeded with the grouping the
-    // reviewer already saw.
-    let mut splitter = Splitter::new(config, repo.clone(), client);
-    let mut stack = if let Some(cached) = cache::load(&key) {
-        tracing::info!("cache hit — {} chunks", cached.chunks.len());
-        runtime.block_on(splitter.resume(&raw, cached.analysis, &cached.chunks))?;
-        cached.chunks
-    } else {
-        tracing::info!("cache miss — running the split");
-        let split = runtime.block_on(splitter.split(&raw))?;
-        cache::store(&key, &split.stack, &split.analysis);
-        split.stack
-    };
+    // One splitting session for the run: it owns the iteration history
+    // (every comment is one more iteration — the model corrects its own
+    // grouping) and the persistence (the store serves a cached history,
+    // or takes every fresh one). The disk-backed store keeps them under
+    // the XDG cache directory.
+    let mut splitter = Splitter::new(config, repo.clone(), client, cache::DiskCache);
+    let mut iterations = vec![runtime.block_on(splitter.split(&raw))?];
 
-    // The re-prompt seam the review loop drives: the comment in, the fresh
-    // stack out. The re-prompted split replaces the cached entry — the
-    // comment stays out of the key; LLM groupings are non-deterministic
-    // anyway, and the latest split is the one the reviewer last saw.
-    let reprompt = |comment: &str| -> Result<Vec<DiffChunk>, CliError> {
-        let split = runtime.block_on(splitter.comment(comment))?;
-        cache::store(&key, &split.stack, &split.analysis);
-        Ok(split.stack)
+    // The re-prompt seam the review loop drives: the comment bases on the
+    // viewed iteration and the whole history — truncated to it, fresh
+    // iteration appended — comes back out. The session has already stored
+    // it.
+    let reprompt = |comment: &str, base: usize| -> Result<Vec<Iteration>, CliError> {
+        runtime.block_on(splitter.comment(comment, base))?;
+        Ok(splitter.iterations().to_vec())
     };
 
     // Interactive review is the default; --output-dir is the scripting
     // mode. The pager is decided once for the loop: --git-diff pins
     // git's viewer even when difftastic is on PATH.
     if let Some(dir) = args.output_dir.as_deref() {
-        output::write_chunks(dir, &stack)
+        // The newest iteration: a cache hit may carry a whole history.
+        output::write_chunks(
+            dir,
+            &iterations
+                .last()
+                .expect("the split always yields one iteration")
+                .stack,
+        )
     } else {
         let pager = if args.git_diff {
             Pager::Git
         } else {
             Pager::detect()
         };
-        review::run(&repo, &mut stack, pager, reprompt)
+        review::run(&repo, &mut iterations, pager, reprompt)
     }
 }
 

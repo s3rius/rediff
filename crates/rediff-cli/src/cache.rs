@@ -1,23 +1,25 @@
-//! Split-result caching: the expensive part of a run — LSP indexing and the
-//! LLM pass — is a function of the raw diff and the config. Cache the final
-//! stack *and* the structural analysis under a digest of both, and reopening
-//! rediff on the same work is instant — and a re-prompt from the review
-//! loop reuses the analysis, so it spends only the LLM pass, never the
-//! language servers. The diff fetch itself stays unconditional
-//! (milliseconds) — it is what the key is computed from.
+//! Split-history caching: the disk-backed [`SplitStore`] implementation.
+//!
+//! The session (core's `Splitter`) drives the store — it loads its history
+//! and stores every fresh iteration — while this module owns *where the
+//! bytes live*: JSON files under the XDG cache directory, keyed by the
+//! opaque token the session computed. The expensive part of a run — LSP
+//! indexing and the LLM pass — is a function of the raw diff and the
+//! config; storing the history under that identity makes reopening rediff
+//! on the same work instant, keeps every commented iteration traversable,
+//! and lets a cache-hit session spend only the LLM pass on comments,
+//! never the language servers.
 //!
 //! Cache problems are never fatal: a miss, a broken file, or an unwritable
 //! directory just means recomputing, with a warning.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rediff_core::{Analysis, DiffChunk, RediffConfig};
+use rediff_core::{Analysis, Iteration, SplitHistory, SplitStore};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::error::CliError;
 use crate::xdg;
@@ -26,57 +28,50 @@ use crate::xdg;
 /// convenience, not an archive.
 const PRUNE_AFTER_SECS: u64 = 30 * 24 * 3600;
 
+/// The on-disk shape: a timestamp plus the [`SplitHistory`] halves. The
+/// iterations verbatim: every type is serde-ready in core, and mirror
+/// types here would only triple every field change.
 #[derive(Serialize, Deserialize)]
 struct CacheEntry {
     created_unix: u64,
-    /// The chunks verbatim: `DiffChunk` is serde-ready in core, and a
-    /// mirror type here would only triple every field change.
-    chunks: Vec<DiffChunk>,
-    /// The structural analysis behind the chunks, verbatim: a re-prompt
-    /// reuses it instead of spawning the language servers again.
     analysis: Analysis,
+    iterations: Vec<Iteration>,
 }
 
-/// Cache-key version: bump whenever the cached shape or the split
-/// semantics change, so entries written by an older code shape can never
-/// be served for a new one. (v8: entries carry the analysis beside the
-/// chunks, so re-prompts skip the LSP pass.)
-const KEY_VERSION: &[u8] = b"rediff-cache-v8\n";
+/// The disk-backed [`SplitStore`]: one JSON file per session key under the
+/// XDG cache directory. The key is the session's opaque token — this
+/// module neither computes nor interprets it.
+pub struct DiskCache;
 
-/// The cache key: the version, the raw diff, and the whole config — LSP
-/// entries, LLM settings, the token gate; any of it can change the result.
-pub fn key(raw_diff: &str, config: &RediffConfig) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(KEY_VERSION);
-    hasher.update(raw_diff.as_bytes());
-    hasher.update([0]);
-    // Serialization cannot fail for this shape; hitting it would be a bug.
-    let config = toml::to_string(config).expect("config serializes to TOML");
-    hasher.update(config.as_bytes());
-    // A sha256 digest: 64 lowercase hex digits.
-    let mut hex = String::with_capacity(64);
-    for byte in hasher.finalize() {
-        // Writing to a `String` never fails.
-        let _ = write!(hex, "{byte:02x}");
+impl SplitStore for DiskCache {
+    fn load(&self, key: &str) -> Option<SplitHistory> {
+        let dir = cache_dir()?;
+        let entry = read_entry(&dir.join(format!("{key}.json")))?;
+        Some(SplitHistory {
+            analysis: entry.analysis,
+            iterations: entry.iterations,
+        })
     }
-    hex
-}
 
-/// A cached split result: the stack plus the analysis behind it — the
-/// re-prompt in the review loop lives off the analysis half.
-pub struct CachedSplit {
-    pub chunks: Vec<DiffChunk>,
-    pub analysis: Analysis,
-}
-
-/// The cached split for `key`, when a healthy one exists.
-pub fn load(key: &str) -> Option<CachedSplit> {
-    let dir = cache_dir()?;
-    let entry = read_entry(&dir.join(format!("{key}.json")))?;
-    Some(CachedSplit {
-        chunks: entry.chunks,
-        analysis: entry.analysis,
-    })
+    fn store(&self, key: &str, history: &SplitHistory) {
+        let Some(dir) = cache_dir() else {
+            return;
+        };
+        if let Err(err) = fs::create_dir_all(&dir) {
+            tracing::warn!("cannot create cache directory {}: {err}", dir.display());
+            return;
+        }
+        // A commented iteration replaces the entry: the comment stays out
+        // of the key — LLM groupings are non-deterministic anyway — and
+        // the whole history, every iteration included, rides along.
+        let entry = CacheEntry {
+            created_unix: now_unix(),
+            analysis: history.analysis.clone(),
+            iterations: history.iterations.clone(),
+        };
+        write_entry(&dir.join(format!("{key}.json")), &entry);
+        prune(&dir);
+    }
 }
 
 /// Purge the whole cache directory (`--clean`). A missing directory is
@@ -98,28 +93,6 @@ pub fn clean() -> Result<(), CliError> {
         }
         Err(err) => Err(err.into()),
     }
-}
-
-/// Persist `chunks` and the `analysis` behind them under `key`, and prune
-/// stale entries. A re-prompted split overwrites the entry: the comment
-/// stays out of the key — LLM groupings are non-deterministic anyway, and
-/// the latest split is the one the reviewer last saw. Failures are warnings
-/// only — a failed write just costs the next run its shortcut.
-pub fn store(key: &str, chunks: &[DiffChunk], analysis: &Analysis) {
-    let Some(dir) = cache_dir() else {
-        return;
-    };
-    if let Err(err) = fs::create_dir_all(&dir) {
-        tracing::warn!("cannot create cache directory {}: {err}", dir.display());
-        return;
-    }
-    let entry = CacheEntry {
-        created_unix: now_unix(),
-        chunks: chunks.to_vec(),
-        analysis: analysis.clone(),
-    };
-    write_entry(&dir.join(format!("{key}.json")), &entry);
-    prune(&dir);
 }
 
 /// The XDG cache directory (`~/.cache/rediff`); `None` when the platform
@@ -209,55 +182,37 @@ fn now_unix() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use rediff_core::DiffChunk;
+
     use super::*;
-
-    fn config() -> RediffConfig {
-        toml::from_str(
-            r"
-lsp = []
-
-[llm]
-api_type = 'openai'
-base_url = 'https://example.com/v1'
-reasoning = 'medium'
-api_key = 'sk-test'
-model = 'test-model'
-
-[diffs]
-max_tokens = 200000
-",
-        )
-        .expect("valid config")
-    }
 
     fn entry(age_secs: u64) -> CacheEntry {
         CacheEntry {
             created_unix: now_unix().saturating_sub(age_secs),
-            chunks: vec![DiffChunk {
-                title: "A chunk".to_owned(),
-                diff: "diff --git a/f b/f\n".to_owned(),
-                hunk_ids: vec![0, 1],
-                test_hunks: vec![1],
-            }],
             analysis: Analysis {
                 candidates: Vec::new(),
             },
+            iterations: vec![
+                Iteration {
+                    comment: None,
+                    stack: vec![DiffChunk {
+                        title: "First".to_owned(),
+                        diff: "diff --git a/f b/f\n".to_owned(),
+                        hunk_ids: vec![0],
+                        test_hunks: Vec::new(),
+                    }],
+                },
+                Iteration {
+                    comment: Some("keep them apart".to_owned()),
+                    stack: vec![DiffChunk {
+                        title: "A chunk".to_owned(),
+                        diff: "diff --git a/f b/f\n".to_owned(),
+                        hunk_ids: vec![0, 1],
+                        test_hunks: vec![1],
+                    }],
+                },
+            ],
         }
-    }
-
-    #[test]
-    fn the_key_follows_diff_and_config() {
-        let config = config();
-        let base = key("diff one", &config);
-        assert_eq!(base, key("diff one", &config), "stable across calls");
-        assert_ne!(base, key("diff two", &config), "a changed diff re-keys");
-
-        let mut other = config;
-        other.llm.model = "other-model".to_owned();
-        assert_ne!(base, key("diff one", &other), "a changed config re-keys");
-
-        assert_eq!(base.len(), 64);
-        assert!(base.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
@@ -272,11 +227,17 @@ max_tokens = 200000
             "the atomic write leaves no temp file behind"
         );
         let loaded = read_entry(&path).expect("entry");
-        assert_eq!(loaded.chunks.len(), 1);
-        assert_eq!(loaded.chunks[0].title, "A chunk");
-        assert_eq!(loaded.chunks[0].hunk_ids, vec![0, 1]);
-        assert_eq!(loaded.chunks[0].test_hunks, vec![1]);
-        // The analysis rides along: the re-prompt's LSP shortcut.
+        // The whole history rides along: every iteration, the comment
+        // that produced it, and the analysis beneath.
+        assert_eq!(loaded.iterations.len(), 2);
+        assert_eq!(loaded.iterations[0].comment, None);
+        assert_eq!(
+            loaded.iterations[1].comment.as_deref(),
+            Some("keep them apart")
+        );
+        assert_eq!(loaded.iterations[1].stack[0].title, "A chunk");
+        assert_eq!(loaded.iterations[1].stack[0].hunk_ids, vec![0, 1]);
+        assert_eq!(loaded.iterations[1].stack[0].test_hunks, vec![1]);
         assert_eq!(
             loaded.analysis,
             Analysis {
@@ -293,8 +254,8 @@ max_tokens = 200000
     #[test]
     fn the_analysis_round_trips_with_its_symbols() {
         // A populated analysis — candidates, links, touched symbols — must
-        // survive the JSON round trip untouched: the re-prompt rebuilds its
-        // summaries from the deserialized copy.
+        // survive the JSON round trip untouched: the cache-hit session
+        // rebuilds its summaries from the deserialized copy.
         use lsp_types::SymbolKind;
         use rediff_core::{Candidate, HunkRef, HunkSpan, Link, TouchedSymbol};
 

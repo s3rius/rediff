@@ -25,4 +25,4 @@ pub use git::{fetch_diff, repo_root};
 pub use llm::rig::RigClient;
 pub use model::DiffChunk;
 pub use parse::HunkSpan;
-pub use split::{Split, Splitter};
+pub use split::{Iteration, SplitHistory, SplitStore, Splitter};
