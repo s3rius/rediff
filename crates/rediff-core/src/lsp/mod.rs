@@ -54,6 +54,20 @@ pub trait LspClient {
         position: Position,
     ) -> Result<Option<(Uri, Range)>, RediffError>;
 
+    /// `textDocument/didOpen`: register `uri` with its working-tree `text`,
+    /// tagging it with the server's expected `language_id`. Document-store
+    /// servers — the terraform-ls family — only answer queries for files
+    /// the client opened; workspace-indexing servers never need this (the
+    /// config's `language_ids` map decides per entry). A write failure is
+    /// a dead stream: server-level failure.
+    async fn did_open(&self, uri: &Uri, language_id: &str, text: &str) -> Result<(), RediffError>;
+
+    /// `textDocument/didClose`: release a document opened with
+    /// [`LspClient::did_open`]. Cleanup only — best effort, like
+    /// [`LspClient::shutdown`]; a failure changes nothing that already
+    /// resolved.
+    async fn did_close(&self, uri: &Uri);
+
     /// Whether the server's message stream is still alive.
     ///
     /// Transient single-query failures continue with a missing edge plus a

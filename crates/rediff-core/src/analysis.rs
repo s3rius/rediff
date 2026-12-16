@@ -33,7 +33,7 @@ use crate::config::RediffConfig;
 use crate::error::RediffError;
 use crate::lsp::{LspClient, LspServer, path_to_uri, uri_to_path};
 use crate::parse::{HunkLine, HunkSpan, ParsedDiff, ParsedHunk};
-use crate::routing::FileRoute;
+use crate::routing::{self, FileRoute};
 
 /// Repo-relative path → `(hunk id, new_start, new_end exclusive)`, 1-based
 /// lines. Maps server-reported locations back to hunks.
@@ -236,6 +236,10 @@ struct GroupPlan {
 struct FilePlan {
     /// Repo-relative path (new side).
     path: String,
+    /// The server's expected `languageId` for the file's extension — the
+    /// entry's `language_ids` map decides. `None`: the server reads the
+    /// tree itself and rediff never `didOpen`s.
+    language_id: Option<String>,
     /// The file's queryable hunks: `(index in the caller's hunk table,
     /// hunk)` — the index is where the hunk's touched symbols land after
     /// the join.
@@ -265,18 +269,27 @@ fn plan_groups(
 ) -> Vec<GroupPlan> {
     group_analyzed_files(routes)
         .into_iter()
-        .map(|((entry, root), file_indices)| GroupPlan {
-            cmd: config.lsp[entry].cmd.clone(),
-            root,
-            repo: repo.to_path_buf(),
-            spans: Arc::clone(spans),
-            files: file_indices
-                .iter()
-                .map(|&file_index| FilePlan {
-                    path: diff.files[file_index].path.clone(),
-                    hunks: queryable_hunks(hunks, &diff.files[file_index].path),
-                })
-                .collect(),
+        .map(|((entry, root), file_indices)| {
+            let entry_config = &config.lsp[entry];
+            GroupPlan {
+                cmd: entry_config.cmd.clone(),
+                root,
+                repo: repo.to_path_buf(),
+                spans: Arc::clone(spans),
+                files: file_indices
+                    .iter()
+                    .map(|&file_index| {
+                        let path = diff.files[file_index].path.clone();
+                        FilePlan {
+                            path: path.clone(),
+                            language_id: routing::extension_of(&path)
+                                .and_then(|ext| entry_config.language_ids.get(ext))
+                                .cloned(),
+                            hunks: queryable_hunks(hunks, &path),
+                        }
+                    })
+                    .collect(),
+            }
         })
         .collect()
 }
@@ -496,25 +509,11 @@ async fn resolve_file<L: LspClient + Sync>(
     repo: &Path,
 ) -> Result<(Vec<Edge>, Vec<(usize, Vec<TouchedSymbol>)>), RediffError> {
     let uri = path_to_uri(&repo.join(&file.path))?;
-    let symbols = match client.document_symbol(&uri).await {
-        Ok(symbols) => symbols,
-        Err(err) => {
-            if !client.stream_healthy() {
-                return Err(err);
-            }
-            tracing::warn!(
-                "documentSymbol failed for `{}` — its hunks will link by definition only: {err}",
-                file.path
-            );
-            Vec::new()
-        }
-    };
 
-    // Position resolution needs the working-tree text: servers resolve
-    // positions against what they read from disk (rediff never `didOpen`s),
-    // and query positions must land on tokens that resolve — keywords, doc
-    // comments, and the like answer `null`. Read lazily: only when a
-    // queryable hunk exists. A missing file degrades to coarse positions
+    // The working-tree text serves two masters: position resolution needs
+    // it (servers resolve positions against what they read from disk), and
+    // document-store servers need it for `didOpen`. Read lazily: only when
+    // a queryable hunk exists. A missing file degrades to coarse positions
     // with a warning; the run continues.
     let contents = if file.hunks.is_empty() {
         None
@@ -522,14 +521,48 @@ async fn resolve_file<L: LspClient + Sync>(
         match tokio::fs::read_to_string(repo.join(&file.path)).await {
             Ok(text) => Some(text),
             Err(err) => {
-                tracing::warn!(
-                    "cannot read `{}` for position resolution — links may be missing: {err}",
-                    file.path
-                );
+                tracing::warn!("cannot read `{}` — links may be missing: {err}", file.path);
                 None
             }
         }
     };
+
+    // Document-store servers — the terraform-ls family — only answer
+    // queries for files the client opened: register this one with the
+    // languageId its entry maps, before any query. Entries without a
+    // mapping leave the tree to the server — workspace-indexing servers
+    // read it themselves and never see a `didOpen`. An unreadable file
+    // cannot be opened either; its queries fail into the degrade paths
+    // below.
+    let opened = match (file.language_id.as_deref(), contents.as_deref()) {
+        (Some(language_id), Some(text)) => {
+            client.did_open(&uri, language_id, text).await?;
+            true
+        }
+        _ => false,
+    };
+
+    // Symbols only feed the hunk loop: a file without queryable hunks has
+    // nothing to place them on — don't spend a query (and a warning on
+    // servers that need an open document) on it.
+    let symbols = if file.hunks.is_empty() {
+        Vec::new()
+    } else {
+        match client.document_symbol(&uri).await {
+            Ok(symbols) => symbols,
+            Err(err) => {
+                if !client.stream_healthy() {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    "documentSymbol failed for `{}` — its hunks will link by definition only: {err}",
+                    file.path
+                );
+                Vec::new()
+            }
+        }
+    };
+
     let lines: Option<Vec<&str>> = contents.as_deref().map(|text| text.lines().collect());
 
     // The file's queryable hunks, resolved one at a time; the indices let
@@ -553,6 +586,12 @@ async fn resolve_file<L: LspClient + Sync>(
         }
         touched
     };
+
+    // Release the document once its hunks are resolved. A propagated error
+    // above skips this: a dead stream takes the server with it anyway.
+    if opened {
+        client.did_close(&uri).await;
+    }
 
     Ok((edges, touched))
 }
@@ -998,6 +1037,9 @@ mod tests {
         fail_document_symbol: bool,
         healthy: bool,
         calls: Mutex<Vec<String>>,
+        /// `didOpen` payloads, by uri — for asserting what a file's open
+        /// carried.
+        opened: Mutex<HashMap<String, String>>,
     }
 
     impl MockLsp {
@@ -1071,6 +1113,30 @@ mod tests {
                 .get(&(uri.as_str().to_string(), position.line))
                 .cloned()
                 .flatten())
+        }
+
+        async fn did_open(
+            &self,
+            uri: &Uri,
+            language_id: &str,
+            text: &str,
+        ) -> Result<(), RediffError> {
+            self.opened
+                .lock()
+                .unwrap()
+                .insert(uri.as_str().to_string(), text.to_string());
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("did_open:{}:{}", uri.as_str(), language_id));
+            Ok(())
+        }
+
+        async fn did_close(&self, uri: &Uri) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("did_close:{}", uri.as_str()));
         }
 
         fn stream_healthy(&self) -> bool {
@@ -1161,6 +1227,7 @@ mod tests {
             if matches!(routes.get(index), Some(FileRoute::Analyzed { .. })) {
                 let plan = FilePlan {
                     path: file.path.clone(),
+                    language_id: None,
                     hunks: queryable_hunks(&hunks, &file.path),
                 };
                 let (file_edges, touched) = resolve_file(mock, &plan, &spans, repo).await?;
@@ -1556,10 +1623,12 @@ mod tests {
             .await
             .expect("resolve");
 
-        // File-level documentSymbol happens; no per-hunk queries follow.
+        // The file's only hunk is a pure deletion: no queryable hunk means
+        // nothing to place symbols on — not even the file-level
+        // documentSymbol is spent (servers that need an open document must
+        // not be queried for it either).
         let calls = mock.recorded();
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(calls[0].starts_with("document_symbol:"));
+        assert!(calls.is_empty(), "{calls:?}");
     }
 
     #[tokio::test]
@@ -1989,11 +2058,13 @@ mod tests {
                 cmd: vec!["rust-analyzer".to_string()],
                 filetypes: vec!["rs".to_string()],
                 root_markers: vec!["Cargo.toml".to_string()],
+                language_ids: BTreeMap::from([("rs".to_string(), "rust".to_string())]),
             },
             LspConfig {
                 cmd: vec!["pylsp".to_string()],
                 filetypes: vec!["py".to_string()],
                 root_markers: vec!["pyproject.toml".to_string()],
+                language_ids: BTreeMap::new(),
             },
         ];
 
@@ -2015,14 +2086,100 @@ mod tests {
         // symbols land back on the right hunk after the join.
         assert_eq!(plans[0].files[0].hunks.len(), 1);
         assert_eq!(plans[0].files[0].hunks[0].0, 0);
+        // The entry's language_ids map the filetype: the plan carries the
+        // mapped languageId, and an entry without a mapping carries none.
+        assert_eq!(plans[0].files[0].language_id.as_deref(), Some("rust"));
         assert_eq!(plans[1].cmd, vec!["pylsp".to_string()]);
         assert_eq!(plans[1].files[0].path, "src/b.py");
+        assert_eq!(plans[1].files[0].language_id, None);
         // Deletion routes never reach a plan.
         assert!(
             plans
                 .iter()
                 .flat_map(|plan| &plan.files)
                 .all(|file| file.path != "src/gone.rs")
+        );
+    }
+
+    #[tokio::test]
+    async fn mapped_files_are_opened_around_their_queries() {
+        // Document-store servers — the terraform-ls family — only answer
+        // queries for files the client opened: a file whose extension maps
+        // a languageId gets `didOpen`ed with its working-tree text before
+        // its first query and `didClose`d after its last. An unmapped file
+        // never sees one: workspace-indexing servers read the tree
+        // themselves.
+        let dir = TempDir::new().expect("temp dir");
+        let repo = dir.path();
+        let text = "resource \"x\" \"y\" {}\n";
+        std::fs::write(repo.join("main.tf"), text).expect("write");
+
+        let uri = path_to_uri(&repo.join("main.tf")).expect("uri");
+        let spans: SpanIndex = HashMap::new();
+        let hunk = || {
+            (
+                0usize,
+                HunkInfo {
+                    id: 0,
+                    path: "main.tf".to_string(),
+                    span: HunkSpan {
+                        old_start: 1,
+                        old_lines: 0,
+                        new_start: 1,
+                        new_lines: 1,
+                    },
+                    inserts: vec![(1, text.to_string())],
+                    queryable: true,
+                    symbols: Vec::new(),
+                },
+            )
+        };
+
+        // Mapped: open → query → close, in that order, carrying the
+        // working-tree text under the mapped languageId.
+        let mock = MockLsp::new();
+        let plan = FilePlan {
+            path: "main.tf".to_string(),
+            language_id: Some("terraform".to_string()),
+            hunks: vec![hunk()],
+        };
+        resolve_file(&mock, &plan, &spans, repo)
+            .await
+            .expect("resolve");
+        let calls = mock.recorded();
+        let open = calls
+            .iter()
+            .position(|call| call.starts_with("did_open:"))
+            .expect("did_open");
+        let symbol = calls
+            .iter()
+            .position(|call| call.starts_with("document_symbol:"))
+            .expect("document_symbol");
+        let close = calls
+            .iter()
+            .position(|call| call.starts_with("did_close:"))
+            .expect("did_close");
+        assert!(open < symbol && symbol < close, "{calls:?}");
+        assert_eq!(calls[open], format!("did_open:{}:terraform", uri.as_str()));
+        assert_eq!(
+            mock.opened.lock().unwrap().get(uri.as_str()),
+            Some(&text.to_string())
+        );
+
+        // Unmapped: no lifecycle calls at all.
+        let unmapped = MockLsp::new();
+        let plan = FilePlan {
+            path: "main.tf".to_string(),
+            language_id: None,
+            hunks: vec![hunk()],
+        };
+        resolve_file(&unmapped, &plan, &spans, repo)
+            .await
+            .expect("resolve");
+        let calls = unmapped.recorded();
+        assert!(
+            calls.iter().all(|call| !call.starts_with("did_")),
+            "{calls:?}"
         );
     }
 

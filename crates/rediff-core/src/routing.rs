@@ -95,7 +95,9 @@ async fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> Fi
 /// The filetype of a repo-relative path — its extension, verbatim: config
 /// `filetypes` *are* extensions (`rs`, `py`), matched directly, no
 /// language-name bridging. Dotfiles (`.gitignore`) carry no extension.
-fn extension_of(path: &str) -> Option<&str> {
+/// `pub` inside the private `routing` module: crate-internal by the
+/// module gate.
+pub fn extension_of(path: &str) -> Option<&str> {
     let name = match path.rsplit_once('/') {
         Some((_, last)) => last,
         None => path,
@@ -134,6 +136,8 @@ async fn find_root(repo: &Path, file_path: &str, entry: &LspConfig) -> Option<Pa
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -146,6 +150,7 @@ mod tests {
             cmd: vec!["rust-analyzer".to_string()],
             filetypes: vec!["rs".to_string()],
             root_markers: markers.iter().map(ToString::to_string).collect(),
+            language_ids: BTreeMap::new(),
         }];
         config
     }

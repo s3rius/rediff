@@ -28,6 +28,12 @@ model = ""
 # a matching file shows up in a diff. Edit or comment out an entry to
 # change what rediff does for its filetypes.
 #
+# `language_ids` is optional: extension → the `languageId` the server
+# expects for `textDocument/didOpen`. Most servers index the tree
+# themselves and never need it; document-store servers (the terraform-ls
+# family) answer queries only for files the client opened, and reject an
+# extension as a languageId — hence the explicit mapping.
+#
 # No built-in server — files there stay mechanical: Apex (its server needs
 # a JAR path), Common Lisp, Emacs Lisp, Make, Newick. Extension-less names
 # (Makefile, a bare Dockerfile) can't match either — routing goes by
@@ -340,6 +346,7 @@ root_markers = [".git"]
 cmd = ["terraform-ls", "serve"]
 filetypes = ["hcl", "tf", "tfvars", "nomad"]
 root_markers = [".terraform", ".git"]
+language_ids = { tf = "terraform", tfvars = "terraform-vars" }
 
 # OpenTofu — tofu-ls reads the same .tf/.tfvars as Terraform plus
 # OpenTofu's own .tofu. The first matching entry wins, so .tf/.tfvars go
@@ -349,6 +356,7 @@ root_markers = [".terraform", ".git"]
 cmd = ["tofu-ls", "serve"]
 filetypes = ["tf", "tfvars", "tofu"]
 root_markers = [".terraform", ".git"]
+language_ids = { tf = "opentofu", tfvars = "opentofu-vars", tofu = "opentofu" }
 
 # Dockerfiles (*.dockerfile; a bare Dockerfile carries no extension to
 # match).

@@ -7,6 +7,8 @@
 //! config into its cache keys — the API key excepted: secrecy refuses to
 //! serialize it, and the credential changes no split result.
 
+use std::collections::BTreeMap;
+
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +85,16 @@ pub struct LspConfig {
     pub cmd: Vec<String>,
     pub filetypes: Vec<String>,
     pub root_markers: Vec<String>,
+    /// Extension → the LSP `languageId` the server expects for it, for
+    /// `textDocument/didOpen`. Workspace-indexing servers (rust-analyzer,
+    /// gopls, …) read the tree themselves and never need this — absent
+    /// means rediff never `didOpen`s for the entry. Document-store
+    /// servers do need it: the terraform-ls family only sees files the
+    /// client opened, and rejects an extension as a `languageId` ("no
+    /// feature found for language tf") — hence the explicit mapping.
+    /// `BTreeMap` so serialization (the cache key) is deterministic.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub language_ids: BTreeMap<String, String>,
 }
 
 #[cfg(test)]
@@ -170,6 +182,48 @@ root_markers = ['Cargo.toml']
         // up there, or LSP and --no-lsp runs would share entries.
         let serialized = toml::to_string(&config).expect("serializes");
         assert!(serialized.contains("no_lsp = true"), "{serialized}");
+    }
+
+    #[test]
+    fn language_ids_default_to_empty_and_survive_a_round_trip() {
+        let base = r"
+[llm]
+api_type = 'openai'
+base_url = 'https://example.com/v1'
+reasoning = 'medium'
+api_key  = 'sk-test'
+model    = 'some-model'
+
+[diffs]
+
+[[lsp]]
+cmd = ['tofu-ls', 'serve']
+filetypes = ['tf', 'tfvars', 'tofu']
+root_markers = ['.terraform']
+";
+        // Absent ⇒ no didOpen mapping for the entry.
+        let config: RediffConfig = toml::from_str(base).expect("valid config");
+        assert!(config.lsp[0].language_ids.is_empty());
+
+        // Set ⇒ parsed, and the serialization keeps it (the cache key
+        // digests it) — deterministically ordered.
+        let raw =
+            format!("{base}language_ids = {{ tf = 'terraform', tfvars = 'terraform-vars' }}\n");
+        let config: RediffConfig = toml::from_str(&raw).expect("language_ids parses");
+        assert_eq!(config.lsp[0].language_ids["tf"], "terraform");
+        assert_eq!(config.lsp[0].language_ids["tfvars"], "terraform-vars");
+
+        let serialized = toml::to_string(&config).expect("serializes");
+        assert!(serialized.contains("language_ids"), "{serialized}");
+        let tf_pos = serialized.find("\"tf\"").expect("tf key");
+        let tfvars_pos = serialized.find("\"tfvars\"").expect("tfvars key");
+        assert!(tf_pos < tfvars_pos, "BTreeMap order: {serialized}");
+
+        // Empty maps stay out of the serialization: entries that never
+        // didOpen keep their exact cache-key shape.
+        let plain: RediffConfig = toml::from_str(base).expect("valid config");
+        let serialized = toml::to_string(&plain).expect("serializes");
+        assert!(!serialized.contains("language_ids"), "{serialized}");
     }
 
     #[test]

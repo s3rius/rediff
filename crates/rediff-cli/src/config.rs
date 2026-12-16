@@ -235,6 +235,41 @@ mod tests {
     }
 
     #[test]
+    fn document_store_servers_carry_their_language_ids() {
+        // terraform-ls and tofu-ls answer queries only for files the
+        // client opened — the built-in entries must map their filetypes
+        // to languageIds, or every query fails with "document not found".
+        let config = defaults();
+        for (program, expected) in [
+            (
+                "terraform-ls",
+                vec![("tf", "terraform"), ("tfvars", "terraform-vars")],
+            ),
+            (
+                "tofu-ls",
+                vec![
+                    ("tf", "opentofu"),
+                    ("tfvars", "opentofu-vars"),
+                    ("tofu", "opentofu"),
+                ],
+            ),
+        ] {
+            let entry = config
+                .lsp
+                .iter()
+                .find(|entry| entry.cmd.first().is_some_and(|cmd| cmd == program))
+                .unwrap_or_else(|| panic!("no built-in entry for {program}"));
+            for (filetype, language_id) in expected {
+                assert_eq!(
+                    entry.language_ids.get(filetype),
+                    Some(&language_id.to_string()),
+                    "{program} is missing the {filetype} languageId"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn generate_default_writes_the_template() {
         let dir = tempfile::tempdir().expect("tempdir");
         // A nested path: the parent directory is created on the way.

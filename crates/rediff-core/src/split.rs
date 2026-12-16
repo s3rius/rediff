@@ -105,6 +105,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -229,6 +231,7 @@ mod tests {
             cmd: vec!["rust-analyzer".to_string()],
             filetypes: vec!["rs".to_string()],
             root_markers: vec!["Cargo.toml".to_string()],
+            language_ids: BTreeMap::new(),
         }];
 
         let stack = split_diffs(

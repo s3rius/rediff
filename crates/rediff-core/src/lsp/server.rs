@@ -17,9 +17,10 @@ use lsp_types::request::{
     DocumentSymbolRequest, GotoDefinition, Initialize, References, Request, Shutdown,
 };
 use lsp_types::{
-    ClientCapabilities, ClientInfo, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
-    GotoDefinitionParams, GotoDefinitionResponse, InitializeParams, Location, PartialResultParams,
-    Position, Range, ReferenceContext, ReferenceParams, SymbolInformation, TextDocumentIdentifier,
+    ClientCapabilities, ClientInfo, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, GotoDefinitionParams,
+    GotoDefinitionResponse, InitializeParams, Location, PartialResultParams, Position, Range,
+    ReferenceContext, ReferenceParams, SymbolInformation, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentPositionParams, Uri, WindowClientCapabilities, WorkDoneProgressParams,
     WorkspaceFolder,
 };
@@ -57,6 +58,12 @@ const READY_DEADLINE: Duration = Duration::from_secs(300);
 
 /// Generous cap for a single query round-trip.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Grace for a server to exit after `shutdown`/`exit` before rediff kills
+/// it. Servers that honour `exit` leave in milliseconds; the terraform-ls
+/// family answers it but keeps running until stdin EOF — a handle the
+/// dispatcher holds — so an unbounded reap would hang the run forever.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Server→client requests a thin client answers with a permissive null
 /// result: rust-analyzer asks `window/workDoneProgress/create` per progress
@@ -252,6 +259,23 @@ impl LspServer {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// Send one notification (no id, no reply awaited): `textDocument/
+    /// didOpen`, `textDocument/didClose`, `initialized`. A dead stream
+    /// fails the same way a request's write does.
+    async fn notify(&self, method: &str, params: Value) -> Result<(), RediffError> {
+        if self.stream_dead.load(Ordering::Relaxed) {
+            return Err(RediffError::Lsp(format!(
+                "{method}: the server stream is dead"
+            )));
+        }
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }))
+        .await
     }
 
     /// Send a request and await its response. Other callers' requests may
@@ -488,12 +512,38 @@ impl LspClient for LspServer {
         })
     }
 
+    async fn did_open(&self, uri: &Uri, language_id: &str, text: &str) -> Result<(), RediffError> {
+        let params = to_value(&DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: uri.clone(),
+                language_id: language_id.to_string(),
+                version: 1,
+                text: text.to_string(),
+            },
+        })?;
+        self.notify("textDocument/didOpen", params).await
+    }
+
+    async fn did_close(&self, uri: &Uri) {
+        // Best effort: cleanup only, everything the file needed has been
+        // resolved by now. A write failure means the server is gone — its
+        // `kill_on_drop` reap takes it from there.
+        let params = DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier::new(uri.clone()),
+        };
+        let Ok(params) = to_value(&params) else {
+            return;
+        };
+        let _ = self.notify("textDocument/didClose", params).await;
+    }
+
     fn stream_healthy(&self) -> bool {
         !self.stream_dead.load(Ordering::Relaxed)
     }
 
     async fn shutdown(&self) {
-        // Best effort: ask, say goodbye, reap. `kill_on_drop` covers the rest.
+        // Best effort: ask, say goodbye, reap. `kill_on_drop` covers the
+        // rest — as long as the reap below returns.
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             self.call(Shutdown::METHOD, Value::Null),
@@ -502,7 +552,19 @@ impl LspClient for LspServer {
         let _ = self
             .send(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null }))
             .await;
-        let _ = self.child.lock().await.wait().await;
+        // `exit` is a promise some servers don't keep: the terraform-ls
+        // family stops its session but lives on until stdin EOF — which
+        // the dispatcher's handle prevents. Give them [`EXIT_GRACE`] to
+        // leave, then kill: an orphaned server would outlive the run.
+        let mut child = self.child.lock().await;
+        if tokio::time::timeout(EXIT_GRACE, child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(child);
+        }
     }
 }
 
