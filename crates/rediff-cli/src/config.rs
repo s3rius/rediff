@@ -11,6 +11,7 @@ use std::io;
 use std::path::PathBuf;
 
 use rediff_core::{ApiType, DiffsConfig, LlmConfig, Reasoning, RediffConfig};
+use secrecy::SecretString;
 use thiserror::Error;
 
 use crate::xdg;
@@ -81,7 +82,7 @@ fn apply_overrides(
     model: Option<String>,
 ) {
     if let Some(api_key) = api_key.filter(|value| !value.is_empty()) {
-        config.llm.api_key = api_key;
+        config.llm.api_key = SecretString::from(api_key);
     }
     if let Some(base_url) = base_url.filter(|value| !value.is_empty()) {
         config.llm.base_url = base_url;
@@ -101,7 +102,7 @@ fn defaults() -> RediffConfig {
             api_type: ApiType::OpenAi,
             base_url: "https://api.openai.com/v1".to_owned(),
             reasoning: Reasoning::Medium,
-            api_key: String::new(),
+            api_key: SecretString::default(),
             model: String::new(),
         },
         diffs: DiffsConfig { max_tokens: None },
@@ -113,13 +114,14 @@ fn defaults() -> RediffConfig {
 #[cfg(test)]
 mod tests {
     use rediff_core::LspConfig;
+    use secrecy::ExposeSecret;
 
     use super::*;
 
     #[test]
     fn env_overrides_win_over_the_file() {
         let mut config = defaults();
-        config.llm.api_key = "file-key".to_owned();
+        config.llm.api_key = SecretString::from("file-key");
         config.llm.base_url = "https://file.example/v1".to_owned();
         config.llm.model = "file-model".to_owned();
 
@@ -130,7 +132,7 @@ mod tests {
             Some("env-model".to_owned()),
         );
 
-        assert_eq!(config.llm.api_key, "env-key");
+        assert_eq!(config.llm.api_key.expose_secret(), "env-key");
         assert_eq!(config.llm.base_url, "https://env.example/v1");
         assert_eq!(config.llm.model, "env-model");
     }
@@ -138,11 +140,11 @@ mod tests {
     #[test]
     fn absent_and_empty_overrides_leave_the_file_alone() {
         let mut config = defaults();
-        config.llm.api_key = "file-key".to_owned();
+        config.llm.api_key = SecretString::from("file-key");
 
         apply_overrides(&mut config, None, Some(String::new()), None);
 
-        assert_eq!(config.llm.api_key, "file-key");
+        assert_eq!(config.llm.api_key.expose_secret(), "file-key");
         assert_eq!(config.llm.base_url, "https://api.openai.com/v1");
     }
 

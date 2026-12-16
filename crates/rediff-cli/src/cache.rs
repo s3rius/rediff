@@ -66,9 +66,10 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Cache-key version: bump whenever the cached shape or the split
 /// semantics change, so entries written by an older code shape can never
-/// be served for a new one. (v5: the config carries `no_lsp` — LSP runs
-/// and `--no-lsp` runs must never share entries.)
-const KEY_VERSION: &[u8] = b"rediff-cache-v5\n";
+/// be served for a new one. (v6: the API key is a `SecretString` secrecy
+/// refuses to serialize — it no longer feeds the digest, and rotating
+/// credentials no longer invalidates cached stacks.)
+const KEY_VERSION: &[u8] = b"rediff-cache-v6\n";
 
 /// The cache key: the version, the raw diff, and the whole config — LSP
 /// entries, LLM settings, the token gate; any of it can change the result.

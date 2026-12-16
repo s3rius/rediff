@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use secrecy::SecretString;
+
 use crate::config::{ApiType, DiffsConfig, LlmConfig, Reasoning, RediffConfig};
 
 /// A baseline config for unit tests: an OpenAI-shaped LLM at a placeholder
@@ -15,7 +17,7 @@ pub fn config() -> RediffConfig {
             api_type: ApiType::OpenAi,
             base_url: "https://example.com".to_owned(),
             reasoning: Reasoning::Medium,
-            api_key: "test".to_owned(),
+            api_key: SecretString::from("test"),
             model: "test-model".to_owned(),
         },
         diffs: DiffsConfig { max_tokens: None },

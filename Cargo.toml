@@ -34,6 +34,9 @@ lsp-types = "0.97"
 # PLAN.md §11: rig-core, not the `rig` facade (whose defaults drag in the
 # Bevy-based agent harness); Chat Completions / Messages wires, rustls TLS.
 rig-core = { version = "0.47", default-features = false, features = ["reqwest", "rustls"] }
+# Core: the LLM API key rides as a SecretString — redacted Debug, no
+# plaintext Serialize, zeroized on drop.
+secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = { version = "1", features = ["derive"] }

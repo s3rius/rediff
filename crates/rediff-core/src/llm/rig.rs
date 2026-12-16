@@ -10,6 +10,7 @@ use rig_core::error::ProviderError;
 use rig_core::providers::anthropic::{AnthropicConfig, Messages};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::wire::Chat;
+use secrecy::ExposeSecret;
 
 use crate::config::{ApiType, LlmConfig, Reasoning};
 use crate::llm::{LlmChunking, LlmClient, LlmError, SYSTEM_PROMPT};
@@ -41,13 +42,13 @@ impl RigClient {
             // §11: Chat Completions via `chat` — whatever the dialect's
             // default route is, the wire stays the one every gateway serves.
             ApiType::OpenAi => RigWire::OpenAi(Box::new(
-                OpenAIConfig::new(config.api_key.as_str())
+                OpenAIConfig::new(config.api_key.expose_secret())
                     .with_base_url(&config.base_url)
                     .client()
                     .chat(&config.model),
             )),
             ApiType::Anthropic => RigWire::Anthropic(Box::new(
-                AnthropicConfig::new(config.api_key.as_str())
+                AnthropicConfig::new(config.api_key.expose_secret())
                     .with_base_url(&config.base_url)
                     .client()
                     .completion(&config.model),

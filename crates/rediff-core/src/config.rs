@@ -4,10 +4,10 @@
 //! [`RediffConfig`] and passes it in. The derives only lock the TOML
 //! shape (`snake_case` keys, `openai`/`anthropic`, `low`…`xhigh`);
 //! `Serialize` mirrors `Deserialize` so the frontend can fold the whole
-//! config into its cache keys.
+//! config into its cache keys — the API key excepted: secrecy refuses to
+//! serialize it, and the credential changes no split result.
 
-use std::fmt;
-
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 /// Everything the core needs to split a diff.
@@ -23,28 +23,36 @@ pub struct RediffConfig {
     pub no_lsp: bool,
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LlmConfig {
     pub api_type: ApiType,
     pub base_url: String,
     pub reasoning: Reasoning,
-    pub api_key: String,
+    /// The provider credential — a `SecretString`: redacted in `Debug`
+    /// output, refused by `Serialize`, zeroized on drop. It is skipped
+    /// from serialization entirely: the cache key digests the config, and
+    /// the credential changes no split result — rotating keys must not
+    /// invalidate cached stacks.
+    #[serde(skip_serializing)]
+    pub api_key: SecretString,
     pub model: String,
 }
 
-/// Manual [`fmt::Debug`]: the API key is a secret — it never appears in
-/// debug output, so logging or dumping a config cannot leak it.
-impl fmt::Debug for LlmConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LlmConfig")
-            .field("api_type", &self.api_type)
-            .field("base_url", &self.base_url)
-            .field("reasoning", &self.reasoning)
-            .field("api_key", &"<redacted>")
-            .field("model", &self.model)
-            .finish()
+/// Manual [`PartialEq`]/[`Eq`]: `SecretString` deliberately provides no
+/// equality impl. The key compares on its exposed value — these
+/// comparisons feed tests and cache bookkeeping, never an authentication
+/// decision, so plain string equality is the right tool.
+impl PartialEq for LlmConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.api_type == other.api_type
+            && self.base_url == other.base_url
+            && self.reasoning == other.reasoning
+            && self.api_key.expose_secret() == other.api_key.expose_secret()
+            && self.model == other.model
     }
 }
+
+impl Eq for LlmConfig {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -170,11 +178,24 @@ root_markers = ['Cargo.toml']
             api_type: ApiType::OpenAi,
             base_url: "https://example.com".to_owned(),
             reasoning: Reasoning::Medium,
-            api_key: "sk-secret".to_owned(),
+            api_key: SecretString::from("sk-secret"),
             model: "test-model".to_owned(),
         };
         let debug = format!("{config:?}");
         assert!(!debug.contains("sk-secret"), "{debug}");
-        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    #[test]
+    fn the_api_key_is_never_serialized() {
+        let config = LlmConfig {
+            api_type: ApiType::OpenAi,
+            base_url: "https://example.com".to_owned(),
+            reasoning: Reasoning::Medium,
+            api_key: SecretString::from("sk-secret"),
+            model: "test-model".to_owned(),
+        };
+        let serialized = toml::to_string(&config).expect("serializes");
+        assert!(!serialized.contains("sk-secret"), "{serialized}");
     }
 }
