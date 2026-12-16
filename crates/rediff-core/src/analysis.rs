@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use lsp_types::{Position, SymbolInformation, Uri};
+use lsp_types::{Position, Range, SymbolInformation, SymbolKind, Uri};
 
 use crate::config::RediffConfig;
 use crate::error::RediffError;
@@ -52,12 +52,34 @@ pub struct Candidate {
     pub links: Vec<Link>,
 }
 
-/// A hunk reference inside a candidate.
+/// A hunk reference inside a candidate — carries everything the summary
+/// renderer needs (PLAN.md §7 step 5, §9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HunkRef {
     pub id: usize,
     /// Repo-relative path of the hunk's file (new side).
     pub path: String,
+    /// Old-side range (1-based first line, line count) — the only lines a
+    /// pure deletion has (§7 step 4).
+    pub old_start: usize,
+    pub old_lines: usize,
+    /// New-side range (1-based first line, line count); zero for pure
+    /// deletions.
+    pub new_start: usize,
+    pub new_lines: usize,
+    /// Symbols the hunk touches (§7 step 5), in deterministic order. Empty
+    /// for hunks that are never queried.
+    pub symbols: Vec<TouchedSymbol>,
+}
+
+/// A symbol a hunk touches, classified for summary rendering (§7 step 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TouchedSymbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    /// True when the symbol's whole range is newly inserted by the hunk —
+    /// the hunk added it; false when it modified pre-existing code.
+    pub added: bool,
 }
 
 /// `from` depends on `to` through `symbol` — the rendering input for §9's
@@ -82,15 +104,27 @@ struct Edge {
 }
 
 /// Per-hunk facts the analysis needs.
+#[derive(Debug)]
 struct HunkInfo {
     id: usize,
     /// Repo-relative path (new side).
     path: String,
+    /// Old-side range (1-based first line, line count) — the only lines a
+    /// pure deletion has (§7 step 4).
+    old_start: usize,
+    old_lines: usize,
+    /// New-side range (1-based first line, line count); zero for pure
+    /// deletions.
+    new_start: usize,
+    new_lines: usize,
     /// `(1-based new-side line, line content)` for inserted lines — the
     /// positions §8 per-line resolution queries. Empty for pure deletions.
     inserts: Vec<(usize, String)>,
     /// Whether the hunk may be queried at all (§7 step 4).
     queryable: bool,
+    /// Symbols the hunk touches, classified for summaries (§7 step 5).
+    /// Filled during resolution; empty for hunks never queried.
+    symbols: Vec<TouchedSymbol>,
 }
 
 /// Run the structural analysis: one language server per `(entry, root)`
@@ -110,7 +144,7 @@ pub async fn analyze(
         RediffError::Git(format!("cannot access repo `{}`: {err}", repo.display()))
     })?;
 
-    let (hunks, spans) = build_hunk_table(diff, routes);
+    let (mut hunks, spans) = build_hunk_table(diff, routes);
     let mut edges: Vec<Edge> = Vec::new();
 
     for ((entry, root), file_indices) in group_analyzed_files(routes) {
@@ -124,7 +158,7 @@ pub async fn analyze(
             if let Err(err) = resolve_file(
                 &mut server,
                 &diff.files[file_index],
-                &hunks,
+                &mut hunks,
                 &spans,
                 &repo,
                 &mut edges,
@@ -187,8 +221,13 @@ fn build_hunk_table(diff: &ParsedDiff, routes: &[FileRoute]) -> (Vec<HunkInfo>, 
             hunks.push(HunkInfo {
                 id: hunk.id,
                 path: file.path.clone(),
+                old_start: hunk.old_start,
+                old_lines: hunk.old_lines,
+                new_start: hunk.new_start,
+                new_lines: hunk.new_lines,
                 inserts,
                 queryable,
+                symbols: Vec::new(),
             });
         }
     }
@@ -219,12 +258,14 @@ fn hunk_inserts(hunk: &ParsedHunk) -> Vec<(usize, String)> {
     inserts
 }
 
-/// Resolve one analyzed file's hunks into edges. Transient single-query
-/// failures cost the edge plus a warning (§8); a dead stream propagates.
+/// Resolve one analyzed file's hunks into edges, recording each hunk's
+/// touched symbols on the hunk table for the summaries (§7 step 5).
+/// Transient single-query failures cost the edge plus a warning (§8); a dead
+/// stream propagates.
 async fn resolve_file<L: LspClient>(
     client: &mut L,
     file: &ParsedFile,
-    hunks: &[HunkInfo],
+    hunks: &mut [HunkInfo],
     spans: &SpanIndex,
     repo: &Path,
     edges: &mut Vec<Edge>,
@@ -266,14 +307,19 @@ async fn resolve_file<L: LspClient>(
     };
     let lines: Option<Vec<&str>> = contents.as_deref().map(|text| text.lines().collect());
 
-    for hunk in hunks.iter().filter(|h| h.path == file.path) {
-        if !hunk.queryable {
-            continue;
-        }
-        resolve_hunk(
+    // Queryable hunks of this file, resolved one at a time; the indices let
+    // the touched symbols land back on the (mutably borrowed) table.
+    let targets: Vec<usize> = hunks
+        .iter()
+        .enumerate()
+        .filter(|(_, hunk)| hunk.path == file.path && hunk.queryable)
+        .map(|(index, _)| index)
+        .collect();
+    for index in targets {
+        let touched = resolve_hunk(
             client,
             &uri,
-            hunk,
+            &hunks[index],
             &symbols,
             spans,
             lines.as_deref(),
@@ -281,6 +327,7 @@ async fn resolve_file<L: LspClient>(
             edges,
         )
         .await?;
+        hunks[index].symbols = touched;
     }
 
     Ok(())
@@ -292,6 +339,10 @@ async fn resolve_file<L: LspClient>(
 /// that resolve (§8): keywords, doc comments, and attributes answer `null`,
 /// so touched symbols are queried at their name and anonymous lines walk
 /// their identifier tokens in order.
+///
+/// Returns the hunk's touched symbols for the §7 step 5 summaries: a symbol
+/// whose whole range the hunk inserted counts as added, one the hunk only
+/// partially covers modified pre-existing code.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_hunk<L: LspClient>(
     client: &mut L,
@@ -302,7 +353,7 @@ async fn resolve_hunk<L: LspClient>(
     lines: Option<&[&str]>,
     repo: &Path,
     edges: &mut Vec<Edge>,
-) -> Result<(), RediffError> {
+) -> Result<Vec<TouchedSymbol>, RediffError> {
     let mut touched: BTreeMap<(String, u32, u32), SymbolInformation> = BTreeMap::new();
 
     for (line, content) in &hunk.inserts {
@@ -401,7 +452,30 @@ async fn resolve_hunk<L: LspClient>(
         }
     }
 
-    Ok(())
+    // The hunk's touched symbols for the §7 step 5 summaries. BTreeMap order
+    // keeps the rendering deterministic.
+    let inserted: HashSet<usize> = hunk.inserts.iter().map(|(line, _)| *line).collect();
+    Ok(touched
+        .into_values()
+        .map(|symbol| TouchedSymbol {
+            name: symbol.name.clone(),
+            kind: symbol.kind,
+            added: fully_inserted(&symbol.location.range, &inserted),
+        })
+        .collect())
+}
+
+/// True when every line of `range` (0-based, inclusive) is among the hunk's
+/// inserted new-side lines (1-based `inserted`) — the symbol is an addition.
+fn fully_inserted(range: &Range, inserted: &HashSet<usize>) -> bool {
+    // LSP lines are 0-based; diff lines are 1-based (§8).
+    let Ok(first) = usize::try_from(range.start.line) else {
+        return false;
+    };
+    let Ok(last) = usize::try_from(range.end.line) else {
+        return false;
+    };
+    (first + 1..=last + 1).all(|line| inserted.contains(&line))
 }
 
 /// Map a definition target back to the hunk containing it.
@@ -577,7 +651,7 @@ fn build_candidates(hunks: &[HunkInfo], edges: &[Edge]) -> Vec<Candidate> {
         adjacency.entry(edge.to).or_default().insert(edge.from);
     }
 
-    let path_by_id: HashMap<usize, &str> = hunks.iter().map(|h| (h.id, h.path.as_str())).collect();
+    let hunk_by_id: HashMap<usize, &HunkInfo> = hunks.iter().map(|h| (h.id, h)).collect();
 
     let mut visited: HashSet<usize> = HashSet::new();
     let mut seeds: Vec<usize> = adjacency.keys().copied().collect();
@@ -618,9 +692,17 @@ fn build_candidates(hunks: &[HunkInfo], edges: &[Edge]) -> Vec<Candidate> {
         candidates.push(Candidate {
             hunks: component
                 .iter()
-                .map(|id| HunkRef {
-                    id: *id,
-                    path: path_by_id[id].to_string(),
+                .map(|id| {
+                    let info = hunk_by_id[id];
+                    HunkRef {
+                        id: *id,
+                        path: info.path.clone(),
+                        old_start: info.old_start,
+                        old_lines: info.old_lines,
+                        new_start: info.new_start,
+                        new_lines: info.new_lines,
+                        symbols: info.symbols.clone(),
+                    }
                 })
                 .collect(),
             links,
@@ -805,21 +887,22 @@ mod tests {
     }
 
     /// Resolve every file against the mock, exactly as `analyze` would for
-    /// one server group.
+    /// one server group. Returns the edges plus the hunk table with its
+    /// touched symbols filled in (§7 step 5).
     async fn resolve_all(
         mock: &mut MockLsp,
         diff: &ParsedDiff,
         routes: &[FileRoute],
         repo: &Path,
-    ) -> Result<Vec<Edge>, RediffError> {
-        let (hunks, spans) = build_hunk_table(diff, routes);
+    ) -> Result<(Vec<Edge>, Vec<HunkInfo>), RediffError> {
+        let (mut hunks, spans) = build_hunk_table(diff, routes);
         let mut edges = Vec::new();
         for (index, file) in diff.files.iter().enumerate() {
             if matches!(routes.get(index), Some(FileRoute::Analyzed { .. })) {
-                resolve_file(mock, file, &hunks, &spans, repo, &mut edges).await?;
+                resolve_file(mock, file, &mut hunks, &spans, repo, &mut edges).await?;
             }
         }
-        Ok(edges)
+        Ok((edges, hunks))
     }
 
     fn candidates_of(hunks: &[HunkInfo], edges: Vec<Edge>) -> Vec<Candidate> {
@@ -878,10 +961,9 @@ mod tests {
             }]),
         );
 
-        let edges = resolve_all(&mut mock, &diff, &routes, repo)
+        let (edges, hunks) = resolve_all(&mut mock, &diff, &routes, repo)
             .await
             .expect("resolve");
-        let (hunks, _) = build_hunk_table(&diff, &routes);
         let candidates = candidates_of(&hunks, edges);
 
         assert_eq!(candidates.len(), 1);
@@ -891,10 +973,27 @@ mod tests {
                 HunkRef {
                     id: 0,
                     path: "src/a.rs".to_string(),
+                    old_start: 1,
+                    old_lines: 1,
+                    new_start: 10,
+                    new_lines: 3,
+                    // `foo`'s range (lines 10-13) is only partly inserted —
+                    // the hunk modified it.
+                    symbols: vec![TouchedSymbol {
+                        name: "foo".to_string(),
+                        kind: lsp_types::SymbolKind::FUNCTION,
+                        added: false,
+                    }],
                 },
                 HunkRef {
                     id: 1,
                     path: "src/b.rs".to_string(),
+                    old_start: 1,
+                    old_lines: 1,
+                    new_start: 20,
+                    new_lines: 2,
+                    // b.rs has no symbols in the mock — nothing touched.
+                    symbols: Vec::new(),
                 },
             ]
         );
@@ -937,10 +1036,9 @@ mod tests {
         ];
 
         let mut mock = MockLsp::new();
-        let edges = resolve_all(&mut mock, &diff, &routes, repo)
+        let (edges, hunks) = resolve_all(&mut mock, &diff, &routes, repo)
             .await
             .expect("resolve");
-        let (hunks, _) = build_hunk_table(&diff, &routes);
         let candidates = candidates_of(&hunks, edges);
 
         assert_eq!(candidates.len(), 2);
@@ -992,10 +1090,9 @@ mod tests {
             Some((uri_b.clone(), range(9, 2, 9, 7))),
         );
 
-        let edges = resolve_all(&mut mock, &diff, &routes, repo)
+        let (edges, hunks) = resolve_all(&mut mock, &diff, &routes, repo)
             .await
             .expect("resolve");
-        let (hunks, _) = build_hunk_table(&diff, &routes);
         let candidates = candidates_of(&hunks, edges);
 
         assert_eq!(candidates.len(), 1);
@@ -1038,7 +1135,7 @@ mod tests {
         ];
 
         let mut mock = MockLsp::new();
-        resolve_all(&mut mock, &diff, &routes, repo)
+        let (_edges, hunks) = resolve_all(&mut mock, &diff, &routes, repo)
             .await
             .expect("resolve");
 
@@ -1049,7 +1146,6 @@ mod tests {
             mock.calls
         );
         // …but it is a graph node: two standalone candidates.
-        let (hunks, _spans) = build_hunk_table(&diff, &routes);
         let gone = hunks.iter().find(|h| h.id == 1).expect("gone hunk");
         assert!(!gone.queryable);
         assert_eq!(gone.inserts.len(), 0);
@@ -1130,7 +1226,7 @@ mod tests {
             Err("mock: transient failure".to_string()),
         );
 
-        let edges = resolve_all(&mut mock, &diff, &routes, repo)
+        let (edges, _hunks) = resolve_all(&mut mock, &diff, &routes, repo)
             .await
             .expect("resolve");
         assert_eq!(edges.len(), 0);
@@ -1199,6 +1295,81 @@ mod tests {
         resolve_all(&mut mock, &diff, &routes, repo)
             .await
             .expect("transient");
+    }
+
+    #[tokio::test]
+    async fn touched_symbols_classify_additions_vs_modifications() {
+        let dir = TempDir::new().expect("temp dir");
+        let repo = dir.path();
+        let uri_a = path_to_uri(&repo.join("src/a.rs")).expect("uri a");
+
+        // Hunk 0 inserts one line inside `existing_fn` (lines 1-3, where
+        // line 1 is context): the symbol predates the hunk → modified. Hunk
+        // 1 inserts a whole new function (lines 5-7): every line of its
+        // range is new → added.
+        let diff = ParsedDiff {
+            files: vec![file(
+                "src/a.rs",
+                FileChange::Modified,
+                vec![
+                    hunk(
+                        0,
+                        1,
+                        3,
+                        vec![
+                            context("fn existing_fn() {\n"),
+                            insert("    changed();\n"),
+                            context("}\n"),
+                        ],
+                    ),
+                    hunk(
+                        1,
+                        5,
+                        3,
+                        vec![
+                            insert("fn added_fn() {\n"),
+                            insert("    }\n"),
+                            insert("}\n"),
+                        ],
+                    ),
+                ],
+            )],
+        };
+        let routes = vec![FileRoute::Analyzed {
+            entry: 0,
+            root: repo.to_path_buf(),
+        }];
+
+        let mut mock = MockLsp::new();
+        // 0-based ranges: `existing_fn` spans lines 0..=2, `added_fn` 4..=6.
+        mock.symbols.insert(
+            uri_a.as_str().to_string(),
+            vec![
+                symbol(&uri_a, "existing_fn", 0, 2),
+                symbol(&uri_a, "added_fn", 4, 6),
+            ],
+        );
+
+        let (_edges, hunks) = resolve_all(&mut mock, &diff, &routes, repo)
+            .await
+            .expect("resolve");
+
+        assert_eq!(
+            hunks.iter().find(|h| h.id == 0).expect("hunk 0").symbols,
+            vec![TouchedSymbol {
+                name: "existing_fn".to_string(),
+                kind: lsp_types::SymbolKind::FUNCTION,
+                added: false,
+            }]
+        );
+        assert_eq!(
+            hunks.iter().find(|h| h.id == 1).expect("hunk 1").symbols,
+            vec![TouchedSymbol {
+                name: "added_fn".to_string(),
+                kind: lsp_types::SymbolKind::FUNCTION,
+                added: true,
+            }]
+        );
     }
 
     #[test]
@@ -1309,7 +1480,7 @@ mod tests {
             }]),
         );
 
-        let edges = resolve_all(&mut mock, &diff, &routes, repo)
+        let (edges, _hunks) = resolve_all(&mut mock, &diff, &routes, repo)
             .await
             .expect("resolve");
 
@@ -1404,8 +1575,13 @@ mod tests {
         let info = |id: usize, path: &str| HunkInfo {
             id,
             path: path.to_string(),
+            old_start: 1,
+            old_lines: 1,
+            new_start: 1,
+            new_lines: 1,
             inserts: vec![(1, "x\n".to_string())],
             queryable: true,
+            symbols: Vec::new(),
         };
         let hunks = vec![
             info(0, "a.rs"),

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::config::RediffConfig;
 use crate::error::RediffError;
-use crate::{analysis, gate, git, parse, routing};
+use crate::{analysis, gate, git, parse, routing, summary};
 use crate::model::{DiffChunk, DiffSource};
 
 /// Splits the diff described by `source` into an ordered stack of reviewable
@@ -32,8 +32,11 @@ pub async fn split_diffs(
     // §7 steps 3–4: structural analysis — language servers resolve hunks,
     // the dependency graph's connected components become candidates.
     let analysis_result = analysis::analyze(&config, &parsed, &routes, repo).await?;
-    let _ = (parsed, routes, analysis_result);
-    todo!("chunking pipeline is not implemented yet — see PLAN.md §16 roadmap")
+    // §7 step 5: per-hunk summaries — the compact structural blocks (§9
+    // input) the LLM pass will group; the LLM never sees raw diffs.
+    let summaries = summary::summarize(&analysis_result);
+    let _ = (parsed, routes, summaries);
+    todo!("LLM chunking pass is not implemented yet — see PLAN.md §16 roadmap")
 }
 
 #[cfg(test)]
@@ -118,17 +121,18 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic(expected = "chunking pipeline")]
-    async fn split_diffs_stops_at_the_chunking_seam() {
+    #[should_panic(expected = "LLM chunking pass")]
+    async fn split_diffs_stops_at_the_llm_seam() {
         let dir = repo_with_commit();
         std::fs::write(dir.path().join("f.txt"), "after\n").expect("rewrite");
 
-        // Fetch, gate and parse all succeed; the pipeline stops at the seam.
+        // Fetch, gate, parse, routing and the (server-free) analysis with
+        // summaries all succeed; the pipeline stops at the LLM seam.
         let _ = split_diffs(config(None), DiffSource::Ref("HEAD".to_owned()), dir.path()).await;
     }
 
     #[tokio::test]
-    #[should_panic(expected = "chunking pipeline")]
+    #[should_panic(expected = "LLM chunking pass")]
     async fn mechanical_only_diffs_never_spawn_a_server() {
         let dir = repo_with_commit();
         std::fs::write(dir.path().join("f.txt"), "after and longer now\n").expect("rewrite");
