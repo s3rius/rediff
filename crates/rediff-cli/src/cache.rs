@@ -40,9 +40,8 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Cache-key version: bump whenever the cached shape or the split
 /// semantics change, so entries written by an older code shape can never
-/// be served for a new one. (v3: tests ride with their functionality and
-/// chunks carry `hunk_ids`.)
-const KEY_VERSION: &[u8] = b"rediff-cache-v3\n";
+/// be served for a new one. (v4: coarse chunks get one split re-prompt.)
+const KEY_VERSION: &[u8] = b"rediff-cache-v4\n";
 
 /// The cache key: the version, the raw diff, and the whole config — LSP
 /// entries, LLM settings, the token gate; any of it can change the result.

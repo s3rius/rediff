@@ -52,8 +52,12 @@ can understand and approve on its own.
 Each candidate lists its hunks with ids (#N), the files and line ranges they \
 touch, the symbols they add or modify, and the links between them. Keep \
 linked hunks together where they form one change; split a candidate whose \
-hunks belong to different changes. Propose an order a reviewer can follow — \
-structural validation has the final say.
+hunks belong to different changes. A chunk is one change, not a whole area: \
+a candidate spanning many hunks or files usually contains several changes — \
+split it into them instead of grouping everything about one feature or \
+module together. When in doubt, split: a reviewer should be able to take in \
+a chunk in one sitting. Propose an order a reviewer can follow — structural \
+validation has the final say.
 
 Every hunk id must appear in exactly one chunk. Give each chunk a short \
 title naming the change.

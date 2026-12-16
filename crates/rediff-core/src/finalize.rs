@@ -3,9 +3,10 @@
 //!
 //! The LLM's answer is structurally validated before it becomes a stack
 //! (§9): coverage is enforced — validate, re-prompt once listing the
-//! violations, then fall back deterministically — dependency cycles are
-//! merged, and the final order is a topological sort (the LLM's proposed
-//! order is advisory only). Each chunk's diff is rebuilt from the verbatim
+//! violations, then fall back deterministically — coarse groupings get one
+//! chance to split ([`ensure_reviewable`]), dependency cycles are merged,
+//! and the final order is a topological sort (the LLM's proposed order is
+//! advisory only). Each chunk's diff is rebuilt from the verbatim
 //! header/hunk texts the parser preserved (§4), and the mechanical
 //! `Non-code changes` chunk is appended last (§7 step 3).
 
@@ -26,6 +27,9 @@ pub struct Universe {
     ids: Vec<usize>,
     /// Hunk id → repo-relative path (the fallback chunk titles).
     paths: HashMap<usize, String>,
+    /// Hunk id → the lines its diff spans (old side + new side) — the
+    /// review-size signal [`ensure_reviewable`] measures chunks by.
+    lines: HashMap<usize, usize>,
     /// One entry per candidate: its hunk ids, in id order.
     components: Vec<Vec<usize>>,
 }
@@ -36,6 +40,7 @@ impl Universe {
     pub fn new(analysis: &Analysis) -> Self {
         let mut ids = Vec::new();
         let mut paths = HashMap::new();
+        let mut lines = HashMap::new();
         let components: Vec<Vec<usize>> = analysis
             .candidates
             .iter()
@@ -46,6 +51,7 @@ impl Universe {
                     .map(|hunk| {
                         ids.push(hunk.id);
                         paths.insert(hunk.id, hunk.path.clone());
+                        lines.insert(hunk.id, hunk.old_lines + hunk.new_lines);
                         hunk.id
                     })
                     .collect()
@@ -56,6 +62,7 @@ impl Universe {
         Self {
             ids,
             paths,
+            lines,
             components,
         }
     }
@@ -253,6 +260,150 @@ fn format_ids(ids: &[usize]) -> String {
         .map(|id| format!("#{id}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Review-ergonomics limits (§9 reviewability): a chunk holding more than
+/// [`MAX_CHUNK_HUNKS`] hunks — or spanning [`MAX_CHUNK_LINES`] lines —
+/// groups too much for one review pass. Heuristics to iterate against real
+/// output (§9); they only trigger a re-prompt, never a mechanical cut.
+const MAX_CHUNK_HUNKS: usize = 10;
+const MAX_CHUNK_LINES: usize = 400;
+
+/// One chunk too big to review as a single unit.
+#[derive(Debug, PartialEq, Eq)]
+struct Oversize {
+    title: String,
+    hunks: usize,
+    files: usize,
+    lines: usize,
+}
+
+/// `1 file` / `7 files` — the counts read better pluralized.
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        noun.to_owned()
+    } else {
+        format!("{noun}s")
+    }
+}
+
+/// The chunks over the review limits: more than [`MAX_CHUNK_HUNKS`] hunks
+/// or spanning [`MAX_CHUNK_LINES`] lines. Coverage-clean input only
+/// (callers run coverage enforcement first), so the counts are exact.
+fn oversize_chunks(chunking: &LlmChunking, universe: &Universe) -> Vec<Oversize> {
+    chunking
+        .chunks
+        .iter()
+        .filter_map(|chunk| {
+            let hunks = chunk.hunks.len();
+            let lines: usize = chunk
+                .hunks
+                .iter()
+                .map(|id| universe.lines.get(id).copied().unwrap_or(0))
+                .sum();
+            if hunks <= MAX_CHUNK_HUNKS && lines <= MAX_CHUNK_LINES {
+                return None;
+            }
+            let mut files: Vec<&str> = Vec::new();
+            for &id in &chunk.hunks {
+                if let Some(path) = universe.path_of(id)
+                    && !files.contains(&path)
+                {
+                    files.push(path);
+                }
+            }
+            Some(Oversize {
+                title: chunk.title.clone(),
+                hunks,
+                files: files.len(),
+                lines,
+            })
+        })
+        .collect()
+}
+
+/// Push back on coarse groupings (§9 reviewability): a chunk over the
+/// limits holds several changes, not one. Re-prompt once listing the
+/// oversized chunks; the retry is coverage-repaired if needed (the
+/// documented deterministic fix — no further call), and kept only when it
+/// leaves fewer oversized chunks. Splitting stays the model's call: an
+/// answer that will not split ships with a warning rather than a mechanical
+/// cut (§9: cutting at hunk boundaries produces arbitrary pieces).
+pub async fn ensure_reviewable<C: LlmClient + ?Sized>(
+    chunking: LlmChunking,
+    universe: &Universe,
+    summaries: &[String],
+    client: &mut C,
+) -> Result<LlmChunking, RediffError> {
+    let oversize = oversize_chunks(&chunking, universe);
+    if oversize.is_empty() {
+        return Ok(chunking);
+    }
+    for entry in &oversize {
+        tracing::warn!(
+            "chunk {:?} is too big to review: {} {} across {} {}, {} lines",
+            entry.title,
+            entry.hunks,
+            plural(entry.hunks, "hunk"),
+            entry.files,
+            plural(entry.files, "file"),
+            entry.lines
+        );
+    }
+    let retry = llm::complete_with_retries(&split_prompt(summaries, &oversize), client).await?;
+    // A coverage-violating retry cannot be compared as-is; repair is the
+    // deterministic fix (§9) and costs no extra call.
+    let violations = coverage_violations(&retry, universe);
+    let retry = if violations.is_empty() {
+        retry
+    } else {
+        repair(&retry, universe)
+    };
+    let retry_oversize = oversize_chunks(&retry, universe);
+    let (best, remaining) = if retry_oversize.len() < oversize.len() {
+        (retry, retry_oversize)
+    } else {
+        (chunking, oversize)
+    };
+    if remaining.is_empty() {
+        tracing::debug!("the split re-prompt made every chunk reviewable");
+    } else {
+        tracing::warn!(
+            "{} chunk(s) still too big to review after the split re-prompt — \
+             shipping as-is",
+            remaining.len()
+        );
+    }
+    Ok(best)
+}
+
+/// The split re-prompt: the same summaries plus the oversized chunks
+/// listed, so the model sees exactly what to take apart.
+fn split_prompt(summaries: &[String], oversize: &[Oversize]) -> String {
+    let listed = oversize
+        .iter()
+        .map(|entry| {
+            format!(
+                "- {:?}: {} {} across {} {}, {} lines",
+                entry.title,
+                entry.hunks,
+                plural(entry.hunks, "hunk"),
+                entry.files,
+                plural(entry.files, "file"),
+                entry.lines
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    [
+        llm::build_prompt(summaries),
+        format!("Your previous grouping kept chunks too big to review:\n{listed}"),
+        "Split each oversized chunk into smaller coherent chunks — one change \
+         per chunk. Every hunk id must still appear in exactly one chunk, and \
+         tests stay in the same chunk as the functionality they test."
+            .to_owned(),
+    ]
+    .join("\n\n")
 }
 
 /// Assemble the final stack (§7 step 7): order the chunks (cycle merge,
@@ -839,6 +990,185 @@ mod tests {
         // First-wins dedup, then 1 joins the chunk holding its component-mate.
         assert_eq!(result.chunks, vec![chunk(vec![0, 1], "A")]);
         assert_eq!(client.prompts.len(), 1, "exactly one re-prompt (§9)");
+    }
+
+    /// A candidate whose hunks carry explicit changed-line counts — the
+    /// review-size signal needs more than the default single line per side.
+    fn sized_candidate(hunks: &[(usize, &str, usize)]) -> Candidate {
+        Candidate {
+            hunks: hunks
+                .iter()
+                .map(|(id, path, lines)| HunkRef {
+                    id: *id,
+                    path: (*path).to_owned(),
+                    old_start: 1,
+                    old_lines: *lines / 2,
+                    new_start: 1,
+                    new_lines: *lines - *lines / 2,
+                    symbols: Vec::new(),
+                })
+                .collect(),
+            links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn oversize_flags_chunks_over_the_review_limits() {
+        // Twelve standalone hunks, two changed lines each: over the hunk
+        // limit but far under the line limit.
+        let hunks: Vec<(usize, &str, usize)> = (0..12).map(|id| (id, "a.rs", 2)).collect();
+        let analysis = Analysis {
+            candidates: vec![sized_candidate(&hunks)],
+        };
+        let universe = Universe::new(&analysis);
+
+        let all_together = LlmChunking {
+            chunks: vec![chunk((0..12).collect(), "The whole area")],
+        };
+        let oversize = oversize_chunks(&all_together, &universe);
+        assert_eq!(oversize.len(), 1);
+        assert_eq!(oversize[0].title, "The whole area");
+        assert_eq!(oversize[0].hunks, 12);
+        assert_eq!(oversize[0].lines, 24);
+
+        // Split below the limit: nothing flagged.
+        let split = LlmChunking {
+            chunks: vec![
+                chunk((0..6).collect(), "First half"),
+                chunk((6..12).collect(), "Second half"),
+            ],
+        };
+        assert_eq!(oversize_chunks(&split, &universe), Vec::<Oversize>::new());
+    }
+
+    #[test]
+    fn oversize_flags_line_heavy_chunks_too() {
+        // Three hunks, 450 changed lines: under the hunk limit, over the
+        // line limit.
+        let hunks = vec![(0, "big.rs", 150), (1, "big.rs", 150), (2, "big.rs", 150)];
+        let analysis = Analysis {
+            candidates: vec![sized_candidate(&hunks)],
+        };
+        let universe = Universe::new(&analysis);
+
+        let chunking = LlmChunking {
+            chunks: vec![chunk(vec![0, 1, 2], "One big change")],
+        };
+        let oversize = oversize_chunks(&chunking, &universe);
+        assert_eq!(oversize.len(), 1);
+        assert_eq!(oversize[0].hunks, 3);
+        assert_eq!(oversize[0].files, 1);
+        assert_eq!(oversize[0].lines, 450);
+    }
+
+    #[tokio::test]
+    async fn reviewable_answers_pass_without_a_call() {
+        let analysis = Analysis {
+            candidates: vec![sized_candidate(&[(0, "a.rs", 2), (1, "b.rs", 2)])],
+        };
+        let universe = Universe::new(&analysis);
+        let mut client = ScriptedLlm::new(Vec::new());
+        let chunking = LlmChunking {
+            chunks: vec![chunk(vec![0], "A"), chunk(vec![1], "B")],
+        };
+
+        let result = ensure_reviewable(chunking.clone(), &universe, &[], &mut client)
+            .await
+            .expect("pass");
+
+        assert_eq!(result, chunking);
+        assert!(
+            client.prompts.is_empty(),
+            "a reviewable answer needs no re-prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn coarse_answers_get_one_chance_to_split() {
+        let hunks: Vec<(usize, &str, usize)> = (0..12).map(|id| (id, "a.rs", 2)).collect();
+        let analysis = Analysis {
+            candidates: vec![sized_candidate(&hunks)],
+        };
+        let universe = Universe::new(&analysis);
+        let summaries = vec!["Candidate 0".to_owned()];
+        let mut client = ScriptedLlm::new(vec![Ok(LlmChunking {
+            chunks: vec![
+                chunk((0..6).collect(), "First half"),
+                chunk((6..12).collect(), "Second half"),
+            ],
+        })]);
+
+        let result = ensure_reviewable(
+            LlmChunking {
+                chunks: vec![chunk((0..12).collect(), "The whole area")],
+            },
+            &universe,
+            &summaries,
+            &mut client,
+        )
+        .await
+        .expect("split");
+
+        assert_eq!(result.chunks.len(), 2);
+        assert_eq!(client.prompts.len(), 1);
+        let prompt = &client.prompts[0];
+        assert!(prompt.contains("\"The whole area\""), "{prompt}");
+        assert!(prompt.contains("12 hunks"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_does_not_improve_loses() {
+        let hunks: Vec<(usize, &str, usize)> = (0..12).map(|id| (id, "a.rs", 2)).collect();
+        let analysis = Analysis {
+            candidates: vec![sized_candidate(&hunks)],
+        };
+        let universe = Universe::new(&analysis);
+        let mut client = ScriptedLlm::new(vec![Ok(LlmChunking {
+            // Same single area-sized chunk, differently titled.
+            chunks: vec![chunk((0..12).collect(), "Area, split in spirit")],
+        })]);
+
+        let first = LlmChunking {
+            chunks: vec![chunk((0..12).collect(), "The whole area")],
+        };
+        let result = ensure_reviewable(first.clone(), &universe, &[], &mut client)
+            .await
+            .expect("keep");
+
+        assert_eq!(result, first, "a retry with the same count loses");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_retry_is_repaired_before_it_is_compared() {
+        let hunks: Vec<(usize, &str, usize)> = (0..12).map(|id| (id, "a.rs", 2)).collect();
+        let analysis = Analysis {
+            candidates: vec![sized_candidate(&hunks)],
+        };
+        let universe = Universe::new(&analysis);
+        let mut client = ScriptedLlm::new(vec![Ok(LlmChunking {
+            // Splits below the limit but drops hunks 0 and 11.
+            chunks: vec![
+                chunk((1..5).collect(), "First"),
+                chunk((5..11).collect(), "Second"),
+            ],
+        })]);
+
+        let result = ensure_reviewable(
+            LlmChunking {
+                chunks: vec![chunk((0..12).collect(), "The whole area")],
+            },
+            &universe,
+            &[],
+            &mut client,
+        )
+        .await
+        .expect("repair");
+
+        // Coverage repaired (the dropped hunks rejoin), and the split wins.
+        assert_eq!(result.chunks.len(), 2);
+        assert_eq!(oversize_chunks(&result, &universe), Vec::<Oversize>::new());
+        let violations = coverage_violations(&result, &universe);
+        assert!(violations.is_empty(), "{violations:?}");
     }
 
     #[test]

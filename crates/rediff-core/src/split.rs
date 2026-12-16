@@ -4,8 +4,8 @@ use std::path::Path;
 
 use crate::config::RediffConfig;
 use crate::error::RediffError;
-use crate::{analysis, finalize, gate, git, llm, parse, routing, summary};
 use crate::model::{DiffChunk, DiffSource};
+use crate::{analysis, finalize, gate, git, llm, parse, routing, summary};
 
 /// Splits the diff described by `source` into an ordered stack of reviewable
 /// chunks. The returned `Vec` is the stack order: chunk N builds on the
@@ -40,11 +40,14 @@ pub async fn split_diffs(
     let mut client = llm::rig::RigClient::new(&config.llm);
     let assignments = llm::assign(&summaries, &mut client).await?;
     // §7 step 7: validate & finalize — coverage enforcement (re-prompt
-    // once, then deterministic fallback), cycle merge, topological sort,
-    // reconstructed diffs, mechanical chunk last.
+    // once, then deterministic fallback), one chance to split coarse
+    // groupings, cycle merge, topological sort, reconstructed diffs,
+    // mechanical chunk last.
     let universe = finalize::Universe::new(&analysis_result);
     let assignments =
         finalize::ensure_coverage(assignments, &universe, &summaries, &mut client).await?;
+    let assignments =
+        finalize::ensure_reviewable(assignments, &universe, &summaries, &mut client).await?;
     Ok(finalize::build_stack(
         &assignments,
         &analysis_result,
@@ -86,7 +89,11 @@ mod tests {
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .status()
             .expect("git is installed");
-        assert!(status.success(), "`git {args:?}` failed in {}", dir.display());
+        assert!(
+            status.success(),
+            "`git {args:?}` failed in {}",
+            dir.display()
+        );
     }
 
     /// A minimal repo: one committed file, ready for worktree changes.
@@ -122,9 +129,13 @@ mod tests {
 
         // Limit of 1 token; any real diff exceeds it. Proves the gate runs
         // after fetch (repo must be valid) and before the chunking seam.
-        let err = split_diffs(config(Some(1)), DiffSource::Ref("HEAD".to_owned()), dir.path())
-            .await
-            .expect_err("gate must fire");
+        let err = split_diffs(
+            config(Some(1)),
+            DiffSource::Ref("HEAD".to_owned()),
+            dir.path(),
+        )
+        .await
+        .expect_err("gate must fire");
         match err {
             RediffError::TooLarge { got, limit } => {
                 assert_eq!(limit, 1);
