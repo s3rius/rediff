@@ -1,6 +1,6 @@
-//! The chunk viewer (§4): `difft` when it is available, otherwise git's own
+//! The chunk viewer: `difft` when it is available, otherwise git's own
 //! diff viewer. Both run over reconstructed before/after trees in a scratch
-//! dir — never against the real working tree (§2, §4).
+//! dir — never against the real working tree.
 //!
 //! Reconstruction: copy the affected files' final state into `after/`, copy
 //! the same files into `before/`, then `git apply -R` the chunk's patch in
@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use crate::error::CliError;
 use crate::sections;
 
-/// Which viewer opens a chunk (§4): `difft` when it is on PATH, otherwise
+/// Which viewer opens a chunk: `difft` when it is on PATH, otherwise
 /// `git diff --no-index` — git's default diff rendering, pager included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pager {
@@ -48,7 +48,7 @@ impl Pager {
             }
             Self::Git => {
                 // --no-ext-diff: the fallback must be git's own rendering,
-                // whatever `diff.external` says (§4 hardening spirit).
+                // whatever `diff.external` says.
                 let mut command = Command::new("git");
                 command.args(["diff", "--no-index", "--no-ext-diff", "before", "after"]);
                 command
@@ -58,7 +58,7 @@ impl Pager {
 }
 
 /// Reconstruct the chunk's before/after trees in a scratch dir and open the
-/// viewer on them (§4). The scratch dir is discarded when this returns.
+/// viewer on them. The scratch dir is discarded when this returns.
 pub fn view_chunk(repo: &Path, title: &str, diff: &str, pager: Pager) -> Result<(), CliError> {
     let scratch = reconstruct(repo, title, diff)?;
     tracing::debug!(?pager, "viewing chunk {title:?}");
@@ -152,7 +152,7 @@ fn less_available() -> bool {
     Command::new("less").arg("--version").output().is_ok()
 }
 
-/// Rebuild one chunk's before/after trees (§4) in a fresh scratch dir.
+/// Rebuild one chunk's before/after trees in a fresh scratch dir.
 fn reconstruct(repo: &Path, title: &str, diff: &str) -> Result<TempDir, CliError> {
     let scratch = tempfile::tempdir()?;
     let before = scratch.path().join("before");
@@ -220,8 +220,8 @@ fn strip_carriage_returns(bytes: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// The repo-relative paths a chunk's diff touches, in order (§4: the
-/// before/after trees mirror them). Headers are read only outside hunks —
+/// The repo-relative paths a chunk's diff touches, in order — the
+/// before/after trees mirror them. Headers are read only outside hunks —
 /// an added line starting with `++ ` would otherwise masquerade as one.
 /// The `a/`- and `b/`-prefixed sides collapse to the one path.
 fn touched_paths(diff: &str) -> Vec<String> {

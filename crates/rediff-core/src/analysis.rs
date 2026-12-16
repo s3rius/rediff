@@ -1,8 +1,7 @@
-//! Structural analysis (PLAN.md §7 steps 3–4): route files, resolve hunks
-//! against language servers, build the hunk dependency graph, and emit its
-//! connected components as candidates.
+//! Structural analysis: resolve hunks against language servers, build the
+//! hunk dependency graph, and emit its connected components as candidates.
 //!
-//! Per queryable hunk (§8 per-line resolution):
+//! Per queryable hunk:
 //! - inserted lines map to the innermost enclosing `documentSymbol` — the
 //!   hunk's touched symbols;
 //! - `references` on each touched symbol link the symbol's hunk to whichever
@@ -10,12 +9,11 @@
 //! - inserted lines without an enclosing symbol (module-level statements)
 //!   fall back to `definition`.
 //!
-//! Whole-file deletions and pure-deletion hunks are never queried (§7 step
-//! 4: no post-change content exists to resolve against) — they enter as
-//! standalone candidates. Mechanical files are excluded entirely (§7 step
-//! 3).
+//! Whole-file deletions and pure-deletion hunks are never queried — no
+//! post-change content exists to resolve against — they enter as standalone
+//! candidates. Mechanical files are excluded entirely.
 //!
-//! Failure policy (§8): transient single-query failures cost the edge plus a
+//! Failure policy: transient single-query failures cost the edge plus a
 //! warning and the run continues; a dead server stream propagates — callers
 //! hard-fail, because a stack assembled from fiction is worse than none.
 
@@ -35,7 +33,7 @@ use crate::routing::FileRoute;
 /// lines. Maps server-reported locations back to hunks.
 type SpanIndex = HashMap<String, Vec<(usize, usize, usize)>>;
 
-/// The grouped analysis feeding §7 steps 5–7.
+/// The grouped analysis the summaries and finalization consume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Analysis {
     /// Connected components of the hunk dependency graph, ordered by lowest
@@ -44,7 +42,7 @@ pub struct Analysis {
     pub candidates: Vec<Candidate>,
 }
 
-/// One connected component: a candidate set of changes (§7 step 4, §9).
+/// One connected component: a candidate set of changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// The candidate's hunks, sorted by id.
@@ -54,21 +52,21 @@ pub struct Candidate {
 }
 
 /// A hunk reference inside a candidate — carries everything the summary
-/// renderer needs (PLAN.md §7 step 5, §9).
+/// renderer needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HunkRef {
     pub id: usize,
     /// Repo-relative path of the hunk's file (new side).
     pub path: String,
     /// The hunk's line ranges on both sides — a pure deletion's only lines
-    /// are its old-side range (§7 step 4); its new-side range is empty.
+    /// are its old-side range; its new-side range is empty.
     pub span: HunkSpan,
-    /// Symbols the hunk touches (§7 step 5), in deterministic order. Empty
-    /// for hunks that are never queried.
+    /// Symbols the hunk touches, in deterministic order. Empty for hunks
+    /// that are never queried.
     pub symbols: Vec<TouchedSymbol>,
 }
 
-/// A symbol a hunk touches, classified for summary rendering (§7 step 5).
+/// A symbol a hunk touches, classified for summary rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TouchedSymbol {
     pub name: String,
@@ -78,8 +76,8 @@ pub struct TouchedSymbol {
     pub added: bool,
 }
 
-/// `from` depends on `to` through `symbol` — the rendering input for §9's
-/// link lines (`#8, #9 -> #7 (validate_user defined in validation.rs)`).
+/// `from` depends on `to` through `symbol` — the rendering input for link
+/// lines (`#8, #9 -> #7 (validate_user defined in validation.rs)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     pub from: usize,
@@ -108,19 +106,19 @@ struct HunkInfo {
     /// The hunk's line ranges on both sides.
     span: HunkSpan,
     /// `(1-based new-side line, line content)` for inserted lines — the
-    /// positions §8 per-line resolution queries. Empty for pure deletions.
+    /// positions per-line resolution queries. Empty for pure deletions.
     inserts: Vec<(usize, String)>,
-    /// Whether the hunk may be queried at all (§7 step 4).
+    /// Whether the hunk may be queried at all.
     queryable: bool,
-    /// Symbols the hunk touches, classified for summaries (§7 step 5).
-    /// Filled during resolution; empty for hunks never queried.
+    /// Symbols the hunk touches, classified for summaries. Filled during
+    /// resolution; empty for hunks never queried.
     symbols: Vec<TouchedSymbol>,
 }
 
 /// Run the structural analysis: one language server per `(entry, root)`
-/// group (§6: several servers may run; v1 processes groups sequentially —
-/// indexing dominates the cost either way), resolve every analyzed hunk,
-/// and emit the graph's connected components.
+/// group (groups run sequentially — indexing dominates the cost either
+/// way), resolve every analyzed hunk, and emit the graph's connected
+/// components.
 pub async fn analyze(
     config: &RediffConfig,
     diff: &ParsedDiff,
@@ -157,8 +155,8 @@ pub async fn analyze(
         );
         let started = Instant::now();
         let mut server = LspServer::spawn(cmd, &root).await?;
-        // Server-level failure is a hard fail (§8): readiness past the
-        // fallback would make the whole stack fiction.
+        // Server-level failure is a hard fail: readiness past the fallback
+        // would make the whole stack fiction.
         server.wait_ready().await?;
         tracing::info!(
             server = %cmd.join(" "),
@@ -218,7 +216,7 @@ fn group_analyzed_files(routes: &[FileRoute]) -> BTreeMap<(usize, std::path::Pat
 
 /// Build the hunk table and the span index (path → hunk new-side spans) for
 /// every file that reaches the analysis flow. Mechanical files are excluded
-/// entirely (§7 step 3).
+/// entirely.
 fn build_hunk_table(diff: &ParsedDiff, routes: &[FileRoute]) -> (Vec<HunkInfo>, SpanIndex) {
     let mut hunks = Vec::new();
     let mut spans: SpanIndex = HashMap::new();
@@ -257,7 +255,7 @@ fn build_hunk_table(diff: &ParsedDiff, routes: &[FileRoute]) -> (Vec<HunkInfo>, 
 
 /// Inserted lines with their new-side line numbers (1-based). The walk
 /// mirrors how the hunk covers the new file: context and insertions consume
-/// new-side lines, deletions don't (§8: diff lines are 1-based).
+/// new-side lines, deletions don't — diff lines are 1-based.
 fn hunk_inserts(hunk: &ParsedHunk) -> Vec<(usize, String)> {
     let mut inserts = Vec::new();
     if hunk.span.new_lines == 0 {
@@ -278,15 +276,15 @@ fn hunk_inserts(hunk: &ParsedHunk) -> Vec<(usize, String)> {
     inserts
 }
 
-/// One analyzed file's resolution state (§8), shared across its hunks: the
+/// One analyzed file's resolution state, shared across its hunks: the
 /// file's URI and working-tree lines, the span index and repo root every
 /// location mapping needs, plus the mutable accumulators — the reference
 /// cache and the edge list — the per-hunk pass feeds.
 struct FileResolution<'a> {
     uri: &'a Uri,
     spans: &'a SpanIndex,
-    /// Working-tree lines for declaration positions (§8); `None` when the
-    /// file could not be read.
+    /// Working-tree lines for declaration positions; `None` when the file
+    /// could not be read.
     lines: Option<&'a [&'a str]>,
     repo: &'a Path,
     /// References answers shared across the file's hunks: one query per
@@ -296,9 +294,9 @@ struct FileResolution<'a> {
 }
 
 /// Resolve one analyzed file's hunks into edges, recording each hunk's
-/// touched symbols on the hunk table for the summaries (§7 step 5).
-/// Transient single-query failures cost the edge plus a warning (§8); a dead
-/// stream propagates.
+/// touched symbols on the hunk table for the summaries. Transient
+/// single-query failures cost the edge plus a warning; a dead stream
+/// propagates.
 async fn resolve_file<L: LspClient>(
     client: &mut L,
     file: &ParsedFile,
@@ -325,7 +323,7 @@ async fn resolve_file<L: LspClient>(
     // Position resolution needs the working-tree text: servers resolve
     // positions against what they read from disk (rediff never `didOpen`s),
     // and query positions must land on tokens that resolve — keywords, doc
-    // comments, and the like answer `null` (§8). Read lazily: only when a
+    // comments, and the like answer `null`. Read lazily: only when a
     // queryable hunk exists. A missing file degrades to coarse positions
     // with a warning; the run continues.
     let contents = if hunks.iter().any(|h| h.path == file.path && h.queryable) {
@@ -372,12 +370,12 @@ async fn resolve_file<L: LspClient>(
 /// Resolve one queryable hunk: touched symbols via `documentSymbol` ranges,
 /// edges via `references` from each symbol's declaration position, and a
 /// definition walk for anonymous lines. Query positions must land on tokens
-/// that resolve (§8): keywords, doc comments, and attributes answer `null`,
-/// so touched symbols are queried at their name and anonymous lines walk
-/// their identifier tokens in order.
+/// that resolve: keywords, doc comments, and attributes answer `null`, so
+/// touched symbols are queried at their name and anonymous lines walk their
+/// identifier tokens in order.
 ///
-/// Returns the hunk's touched symbols for the §7 step 5 summaries: a symbol
-/// whose whole range the hunk inserted counts as added, one the hunk only
+/// Returns the hunk's touched symbols for the summaries: a symbol whose
+/// whole range the hunk inserted counts as added, one the hunk only
 /// partially covers modified pre-existing code.
 async fn resolve_hunk<L: LspClient>(
     client: &mut L,
@@ -388,7 +386,7 @@ async fn resolve_hunk<L: LspClient>(
     let mut touched: BTreeMap<(String, u32, u32), SymbolInformation> = BTreeMap::new();
 
     for (line, content) in &hunk.inserts {
-        // §8 coordinates: diff lines are 1-based, LSP lines 0-based;
+        // Coordinates: diff lines are 1-based, LSP lines 0-based;
         // `character` counts UTF-16 code units. The checked walk also
         // rejects a 0 line — malformed input the parse boundary should
         // have caught — instead of underflowing.
@@ -413,7 +411,7 @@ async fn resolve_hunk<L: LspClient>(
             None => {
                 // Definition fallback: module-level or otherwise anonymous
                 // changes still carry dependency information. Keyword and
-                // non-token positions answer `null` (§8), so walk the line's
+                // non-token positions answer `null`, so walk the line's
                 // identifier tokens and query until one resolves.
                 for (character, _) in identifier_tokens(content) {
                     let position = Position {
@@ -454,8 +452,8 @@ async fn resolve_hunk<L: LspClient>(
     // hunk's new-side span means the hunks depend on each other.
     record_reference_edges(client, hunk, &touched, resolution).await?;
 
-    // The hunk's touched symbols for the §7 step 5 summaries. BTreeMap order
-    // keeps the rendering deterministic.
+    // The hunk's touched symbols for the summaries. BTreeMap order keeps
+    // the rendering deterministic.
     let inserted: HashSet<usize> = hunk.inserts.iter().map(|(line, _)| *line).collect();
     Ok(touched
         .into_values()
@@ -467,10 +465,10 @@ async fn resolve_hunk<L: LspClient>(
         .collect())
 }
 
-/// One `references` query per touched symbol, feeding the resolution's edge
-/// list: a reference landing inside another hunk's new-side span means the
-/// hunks depend on each other. One query per distinct symbol — hunks sharing
-/// a symbol reuse the cached answer instead of paying the round-trip again.
+/// Feed the resolution's edge list with `references` answers: a reference
+/// landing inside another hunk's new-side span means the hunks depend on
+/// each other. One query per distinct symbol — hunks sharing a symbol
+/// reuse the cached answer instead of paying the round-trip again.
 async fn record_reference_edges<L: LspClient>(
     client: &mut L,
     hunk: &HunkInfo,
@@ -483,7 +481,7 @@ async fn record_reference_edges<L: LspClient>(
         } else {
             // Query at the symbol's name, not the range start: server ranges
             // begin at preceding doc comments and attributes, where positions
-            // never resolve (§8).
+            // never resolve.
             let position = declaration_position(resolution.lines, symbol)
                 .unwrap_or(symbol.location.range.start);
             match client.references(resolution.uri, position).await {
@@ -505,8 +503,8 @@ async fn record_reference_edges<L: LspClient>(
             }
         };
         for location in locations {
-            // The referencing side is `from`; the symbol's hunk is
-            // `to` — §9 renders links pointing at the definition.
+            // The referencing side is `from`; the symbol's hunk is `to` —
+            // links render pointing at the definition.
             let Some(target) = location_hunk(
                 &location.uri,
                 location.range.start.line,
@@ -532,7 +530,7 @@ async fn record_reference_edges<L: LspClient>(
 /// True when every line of `range` (0-based, inclusive) is among the hunk's
 /// inserted new-side lines (1-based `inserted`) — the symbol is an addition.
 fn fully_inserted(range: &Range, inserted: &HashSet<usize>) -> bool {
-    // LSP lines are 0-based; diff lines are 1-based (§8).
+    // LSP lines are 0-based; diff lines are 1-based.
     let Ok(first) = usize::try_from(range.start.line) else {
         return false;
     };
@@ -586,9 +584,8 @@ fn hunk_at(spans: &SpanIndex, path: &str, line: usize) -> Option<usize> {
 }
 
 /// Rust keywords: positions on them never resolve to a symbol, so the
-/// definition walk skips them (§8 probe: servers answer `null` outside real
-/// tokens). Reserved words only — contextual ones still form queryable
-/// tokens.
+/// definition walk skips them (servers answer `null` outside real tokens).
+/// Reserved words only — contextual ones still form queryable tokens.
 const RUST_KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
     "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
@@ -597,7 +594,7 @@ const RUST_KEYWORDS: &[&str] = &[
 ];
 
 /// Word-boundary identifier tokens of one source line, as `(UTF-16 column,
-/// token)` — the positions the definition walk queries (§8). Keywords are
+/// token)` — the positions the definition walk queries. Keywords are
 /// skipped; tokens inside strings or comments may be yielded, but positions
 /// there simply don't resolve and the walk moves on.
 fn identifier_tokens(line: &str) -> Vec<(u32, &str)> {
@@ -653,7 +650,7 @@ fn is_identifier_char(ch: char) -> bool {
 }
 
 /// UTF-16 code units before `byte_index` in `line`: LSP `character` counts
-/// UTF-16 units (§8), so astral characters count double.
+/// UTF-16 units, so astral characters count double.
 fn utf16_column(line: &str, byte_index: usize) -> u32 {
     line[..byte_index]
         .chars()
@@ -663,8 +660,8 @@ fn utf16_column(line: &str, byte_index: usize) -> u32 {
 
 /// A position on a symbol's declaration: the first whole-word occurrence of
 /// its name within the symbol's range, skipping comment lines. Server ranges
-/// start at preceding doc comments and attributes (§8 probe), where positions
-/// never resolve — the name is the reliable anchor. `None` without the
+/// start at preceding doc comments and attributes, where positions never
+/// resolve — the name is the reliable anchor. `None` without the
 /// working-tree text or when the name is absent.
 fn declaration_position(lines: Option<&[&str]>, symbol: &SymbolInformation) -> Option<Position> {
     let lines = lines?;
@@ -689,8 +686,8 @@ fn declaration_position(lines: Option<&[&str]>, symbol: &SymbolInformation) -> O
 
 /// The innermost (narrowest) symbol whose range covers the 1-based `line`.
 fn innermost_symbol(symbols: &[SymbolInformation], line: usize) -> Option<&SymbolInformation> {
-    // 1-based → 0-based (§8); diff lines always fit `u32` in practice —
-    // the token gate bounds diff size (§7 step 2).
+    // 1-based → 0-based; diff lines always fit `u32` in practice — the
+    // token gate bounds diff size.
     let line = u32::try_from(line.checked_sub(1)?).ok()?;
     symbols
         .iter()
@@ -796,9 +793,9 @@ mod tests {
     use crate::parse::{FileChange, ParsedFile};
     use crate::testutil::config;
 
-    /// Canned-response mock (§13): scripted results per uri/position, every
-    /// call recorded. `healthy` models the §8 distinction between transient
-    /// query failures and a dead server stream.
+    /// Canned-response mock: scripted results per uri/position, every call
+    /// recorded. `healthy` models the distinction between transient query
+    /// failures and a dead server stream.
     #[derive(Default)]
     struct MockLsp {
         symbols: HashMap<String, Vec<SymbolInformation>>,
@@ -952,7 +949,7 @@ mod tests {
 
     /// Resolve every file against the mock, exactly as `analyze` would for
     /// one server group. Returns the edges plus the hunk table with its
-    /// touched symbols filled in (§7 step 5).
+    /// touched symbols filled in.
     async fn resolve_all(
         mock: &mut MockLsp,
         diff: &ParsedDiff,
@@ -1402,8 +1399,8 @@ mod tests {
             uri_a.as_str().to_string(),
             vec![symbol(&uri_a, "foo", 9, 12)],
         );
-        // The references call fails — transiently (§8): warning, missing
-        // edge, run continues.
+        // The references call fails — transiently: warning, missing edge,
+        // run continues.
         mock.references.insert(
             (uri_a.as_str().to_string(), 9),
             Err("mock: transient failure".to_string()),
@@ -1559,7 +1556,7 @@ mod tests {
     fn utf16_column_counts_astral_characters_double() {
         assert_eq!(utf16_column("    fn x()\n", 4), 4); // ASCII: byte == column.
         assert_eq!(utf16_column("\tfoo", 1), 1);
-        // An emoji is two UTF-16 code units (§8): `x` sits at byte 6 → column 4.
+        // An emoji is two UTF-16 code units: `x` sits at byte 6 → column 4.
         assert_eq!(utf16_column("  🦀x\n", 6), 4);
         // 3-byte CJK characters count one unit each: byte 6 is the third char.
         assert_eq!(utf16_column("日本語\n", 6), 2);
@@ -1593,7 +1590,7 @@ mod tests {
     #[test]
     fn declaration_position_lands_on_the_name_past_comment_lines() {
         let uri: Uri = "file:///x.rs".parse().expect("uri");
-        // Server-style range: starts at the doc comment (0-based), per the probe.
+        // Server-style range: starts at the doc comment (0-based).
         let foo = symbol(&uri, "foo", 0, 2);
         let lines = vec!["/// Doc mentions foo.", "pub fn foo() {", "}"];
 
@@ -1678,7 +1675,7 @@ mod tests {
         );
         // The query landed on `foo` in `pub fn foo()` (line 1, column 7) —
         // not on the doc-comment range start (line 0), where servers answer
-        // `null` (§8 probe).
+        // `null`.
         assert!(
             mock.calls
                 .contains(&format!("references:{}:1:7", uri_a.as_str())),

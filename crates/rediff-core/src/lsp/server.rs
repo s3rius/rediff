@@ -1,4 +1,4 @@
-//! Thin JSON-RPC client over a language server's stdio (PLAN.md §8).
+//! Thin JSON-RPC client over a language server's stdio.
 //!
 //! No heavy framework: a child process, `Content-Length` framing, and
 //! `lsp-types` message shapes. The client is strictly sequential — one
@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 use crate::error::RediffError;
 use crate::lsp::{LspClient, path_to_uri};
 
-/// Readiness quiescence window (§8). rust-analyzer reports work through
+/// Readiness quiescence window. rust-analyzer reports work through
 /// `$/progress` workDoneProgress events, but no stable token means "indexed":
 /// observed stages (rust-analyzer 1, 2026-12 build) are `Fetching`,
 /// `Building CrateGraph`, `Building compile-time-deps`, `Roots Scanned`,
@@ -37,7 +37,7 @@ use crate::lsp::{LspClient, path_to_uri};
 /// matching, it survives server versions drifting.
 const READY_QUIET_WINDOW: Duration = Duration::from_secs(5);
 
-/// Post-handshake grace (§8): a server that reports no progress within it —
+/// Post-handshake grace: a server that reports no progress within it —
 /// silence on the progress machinery after the initialize reply — runs no
 /// announced background indexing and is ready now; waiting out
 /// [`READY_QUIET_WINDOW`] from such a server is pure stall. Chatter
@@ -47,7 +47,7 @@ const READY_QUIET_WINDOW: Duration = Duration::from_secs(5);
 const READY_GRACE: Duration = Duration::from_millis(500);
 
 /// Overall readiness deadline. Past it, indexing counts as timed out —
-/// server-level failure, hard fail (§8 failure policy).
+/// server-level failure, hard fail.
 const READY_DEADLINE: Duration = Duration::from_secs(300);
 
 /// Generous cap for a single query round-trip.
@@ -65,7 +65,7 @@ const KNOWN_SERVER_REQUESTS: &[&str] = &[
     "workspace/diagnostic/refresh",
 ];
 
-/// The concrete [`LspClient`]: a spawned server process (§8).
+/// The concrete [`LspClient`]: a spawned server process.
 pub struct LspServer {
     child: Child,
     stdin: ChildStdin,
@@ -74,13 +74,13 @@ pub struct LspServer {
     initialize_id: u64,
     initialized: bool,
     /// Set when the reader task ends (stdout EOF or broken framing): the
-    /// server is gone, and every later "result" would be fiction (§8:
-    /// server-level failure — callers hard-fail).
+    /// server is gone, and every later "result" would be fiction —
+    /// server-level failure, callers hard-fail.
     stream_dead: bool,
 }
 
 impl LspServer {
-    /// Spawn `cmd` (program + args, §6) with `root` as working directory and
+    /// Spawn `cmd` (program + args) with `root` as working directory and
     /// root URI, then send the `initialize` request. Call
     /// [`LspClient::wait_ready`] before querying.
     pub async fn spawn(cmd: &[String], root: &Path) -> Result<Self, RediffError> {
@@ -118,7 +118,7 @@ impl LspServer {
         Ok(server)
     }
 
-    /// Send `initialize` (§8: declare `window.workDoneProgress` support).
+    /// Send `initialize` (declaring `window.workDoneProgress` support).
     /// The reply is consumed by [`LspClient::wait_ready`], which then sends
     /// `initialized` — the reply only means "accepting requests".
     // `root_path`/`root_uri` are deprecated in favor of `workspace_folders`,
@@ -180,7 +180,7 @@ impl LspServer {
         frame.extend_from_slice(&body);
 
         // A write failure means the server is gone: mark the stream so
-        // callers hard-fail instead of degrading (§8).
+        // callers hard-fail instead of degrading.
         if self.stdin.write_all(&frame).await.is_err() || self.stdin.flush().await.is_err() {
             self.stream_dead = true;
             return Err(RediffError::Lsp(
@@ -269,7 +269,8 @@ impl LspServer {
         }
     }
 
-    /// Permissive null reply to a server→client request (§8: thin client).
+    /// Permissive null reply to a server→client request (the thin-client
+    /// policy).
     async fn respond_to_server_request(&mut self, id: &Value, method: &str) {
         if !KNOWN_SERVER_REQUESTS.contains(&method) {
             tracing::warn!(method, "unexpected LSP server request — answering null");
@@ -295,12 +296,12 @@ impl LspClient for LspServer {
             if now >= deadline {
                 return Err(RediffError::Lsp(if self.initialized {
                     format!(
-                        "indexing timeout: the server did not go quiet within {}s of its last message (§8)",
+                        "indexing timeout: the server did not go quiet within {}s of its last message",
                         READY_DEADLINE.as_secs()
                     )
                 } else {
                     format!(
-                        "initialize timeout: the server did not answer within {}s (§8)",
+                        "initialize timeout: the server did not answer within {}s",
                         READY_DEADLINE.as_secs()
                     )
                 }));
@@ -374,8 +375,8 @@ impl LspClient for LspServer {
         Ok(match response {
             None => Vec::new(),
             Some(DocumentSymbolResponse::Flat(symbols)) => symbols,
-            // Hierarchical support isn't declared (§8 capabilities), so the
-            // server should answer flat; flatten defensively anyway.
+            // Hierarchical support isn't declared in the client capabilities,
+            // so the server should answer flat; flatten defensively anyway.
             Some(DocumentSymbolResponse::Nested(tree)) => flatten_symbol_tree(&tree, uri),
         })
     }
@@ -486,7 +487,7 @@ fn classify(message: &Value) -> Inbound {
     }
 }
 
-/// Does this message report background work (§8)? Only the progress
+/// Does this message report background work? Only the progress
 /// machinery counts — `$/progress` reports and the progress-create request.
 /// Chatter (`window/logMessage`, telemetry) must never count: it would
 /// keep resetting the readiness clocks from servers that announce no
@@ -500,8 +501,8 @@ fn announces_work(message: &Value) -> bool {
 
 /// Read `Content-Length`-framed JSON-RPC messages from the server's stdout
 /// and forward them to the inbox. Any framing or parse failure ends the
-/// stream — a server whose bytes can't be trusted is a server-level failure
-/// (§8), detected via the closed inbox.
+/// stream — a server whose bytes can't be trusted is a server-level
+/// failure, detected via the closed inbox.
 async fn read_messages(stdout: ChildStdout, tx: mpsc::UnboundedSender<Value>) {
     let mut reader = BufReader::new(stdout);
     loop {

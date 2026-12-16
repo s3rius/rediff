@@ -1,5 +1,5 @@
-//! The CLI's error surface (PLAN.md §12): everything that can end a run
-//! outside of usage errors, plus the exit-code mapping.
+//! The CLI's error surface: everything that can end a run outside of usage
+//! errors, plus the exit-code mapping.
 
 use rediff_core::RediffError;
 use thiserror::Error;
@@ -30,7 +30,7 @@ pub enum CliError {
 }
 
 impl CliError {
-    /// The exit code for this failure (§12): 1 for everything except the
+    /// The exit code for this failure: 1 for everything except the
     /// too-large diff; usage (2) never reaches here.
     pub const fn exit_code(&self) -> u8 {
         match self {

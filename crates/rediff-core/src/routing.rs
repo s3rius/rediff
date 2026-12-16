@@ -1,26 +1,26 @@
-//! File routing (PLAN.md §7 step 3): which files the LSP analysis flow sees,
-//! and which land in the mechanical `Non-code changes` bucket.
+//! File routing: which files the LSP analysis flow sees, and which land in
+//! the mechanical `Non-code changes` bucket.
 //!
 //! A file is **supported** when an `[[lsp]]` entry matches its filetype *and*
 //! one of the entry's `root_markers` resolves within the repo — the marker's
 //! directory becomes the language server's root. Everything else (binary,
 //! no filetype match, unresolvable root, or no hunks at all) is mechanical.
 //! Whole-file deletions of supported files form their own candidate-flow
-//! bucket: they never get queried (§7 step 4 — no post-change content to
-//! resolve against), but they do reach the LLM as standalone candidates.
+//! bucket: they never get queried — no post-change content to resolve
+//! against — but they do reach the LLM as standalone candidates.
 
 use std::path::{Path, PathBuf};
 
 use crate::config::{LspConfig, RediffConfig};
 use crate::parse::{FileChange, ParsedDiff, ParsedFile};
 
-/// Why a file landed in the mechanical bucket (§7 step 3).
+/// Why a file landed in the mechanical bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MechanicalReason {
     /// git reported only a binary marker.
     Binary,
     /// No hunks exist (mode-only change, empty new file): the LLM contract
-    /// assigns *hunks* (§9), so a hunkless file can't participate.
+    /// assigns *hunks*, so a hunkless file can't participate.
     NoHunks,
     /// The file's extension matches no `[[lsp]]` entry's `filetypes`.
     NoFiletype,
@@ -35,17 +35,17 @@ pub enum FileRoute {
     /// Analyzed through the matched entry's language server, rooted at
     /// `root` (the nearest ancestor directory holding a `root_marker`).
     Analyzed { entry: usize, root: PathBuf },
-    /// Whole-file deletion: candidate flow, never queried (§7 step 4).
+    /// Whole-file deletion: candidate flow, never queried.
     Deletion,
     /// Mechanical `Non-code changes` bucket — always last in the stack,
-    /// excluded from analysis and the LLM call entirely (§7 step 3).
+    /// excluded from analysis and the LLM call entirely.
     Mechanical(MechanicalReason),
 }
 
 impl FileRoute {
     /// True when the file's hunks enter the candidate flow — analyzed
-    /// through a language server, or a whole-file deletion (§7 step 4);
-    /// mechanical files never do (§7 step 3).
+    /// through a language server, or a whole-file deletion; mechanical
+    /// files never do.
     pub const fn enters_candidate_flow(&self) -> bool {
         matches!(self, Self::Analyzed { .. } | Self::Deletion)
     }
@@ -80,8 +80,8 @@ async fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> Fi
         return FileRoute::Mechanical(MechanicalReason::NoFiletype);
     };
 
-    // Deletions are never queried (§7 step 4), so root resolution would be
-    // pointless — and the file's directories may not even exist anymore.
+    // Deletions are never queried, so root resolution would be pointless —
+    // and the file's directories may not even exist anymore.
     if file.change == FileChange::Deleted {
         return FileRoute::Deletion;
     }
@@ -92,8 +92,8 @@ async fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> Fi
     )
 }
 
-/// The filetype of a repo-relative path — its extension, verbatim (§6):
-/// config `filetypes` *are* extensions (`rs`, `py`), matched directly, no
+/// The filetype of a repo-relative path — its extension, verbatim: config
+/// `filetypes` *are* extensions (`rs`, `py`), matched directly, no
 /// language-name bridging. Dotfiles (`.gitignore`) carry no extension.
 fn extension_of(path: &str) -> Option<&str> {
     let name = match path.rsplit_once('/') {

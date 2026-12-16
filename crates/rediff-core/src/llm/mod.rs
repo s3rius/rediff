@@ -1,10 +1,9 @@
-//! The LLM pass (PLAN.md §7 step 6, §9, §11): one targeted completion over
-//! the per-hunk summaries — never raw diffs (§2) — whose structured answer
-//! assigns every hunk to a chunk.
+//! The LLM pass: one targeted completion over the per-hunk summaries —
+//! never raw diffs — whose structured answer assigns every hunk to a chunk.
 //!
-//! The seam is the [`LlmClient`] trait (§13): tests drive canned responses
+//! The seam is the [`LlmClient`] trait: tests drive canned responses
 //! through it; [`rig`](rig) is the real implementation on `rig-core`. The
-//! retry policy (§11) lives here, above the seam: transient failures
+//! retry policy lives here, above the seam: transient failures
 //! (429/5xx/network) get up to two retries with exponential backoff,
 //! everything else fails the run at once.
 
@@ -17,16 +16,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::RediffError;
 
-/// The LLM's answer (§9 output contract): chunk assignments. Structured
-/// output enforces the shape at the provider, so prose is never parsed.
+/// The LLM's answer: chunk assignments. Structured output enforces the
+/// shape at the provider, so prose is never parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LlmChunking {
     /// The proposed chunks, in the LLM's order — advisory only; structural
-    /// validation (§9) has the final say.
+    /// validation has the final say.
     pub chunks: Vec<LlmChunk>,
 }
 
-/// One proposed chunk (§9): hunks, a title, and the test markers.
+/// One proposed chunk: hunks, a title, and the test markers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LlmChunk {
     /// The hunk ids assigned to this chunk — the summaries' `#N` ids. Every
@@ -37,11 +36,11 @@ pub struct LlmChunk {
     /// the markers; an empty list means no test changes.
     pub test_hunks: Vec<usize>,
     /// A short title naming the change; the CLI slugifies titles for
-    /// filenames (§4).
+    /// filenames.
     pub title: String,
 }
 
-/// The system preamble (§9): the goal, not "split this". The output shape is
+/// The system preamble: the goal, not "split this". The output shape is
 /// machine-enforced through the request schema, so the prose carries the
 /// grouping intent and nothing else.
 const SYSTEM_PROMPT: &str = "\
@@ -69,13 +68,13 @@ For each chunk, list in test_hunks the ids of its hunks that are test \
 changes — tests, fixtures, snapshots — and leave test_hunks empty when the \
 chunk changes no tests.";
 
-/// The user-side prompt (§9 input): the per-hunk summary blocks, one per
-/// candidate, separated by blank lines.
+/// The user-side prompt: the per-hunk summary blocks, one per candidate,
+/// separated by blank lines.
 pub fn build_prompt(summaries: &[String]) -> String {
     summaries.join("\n\n")
 }
 
-/// Why an LLM call failed, classified for the retry policy (§11).
+/// Why an LLM call failed, classified for the retry policy.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LlmError {
     /// 429/5xx/network: the same request may succeed on a later attempt.
@@ -96,9 +95,9 @@ impl From<LlmError> for RediffError {
     }
 }
 
-/// The seam the chunking pass drives (§13): one completion pass over one
-/// prompt, the structured answer out. [`rig::RigClient`] is the real
-/// implementation; tests drive canned responses through this trait.
+/// The seam the chunking pass drives: one completion pass over one prompt,
+/// the structured answer out. [`rig::RigClient`] is the real implementation;
+/// tests drive canned responses through this trait.
 // AFIT on purpose: the trait has one implementation family (rig plus the
 // test mocks), and nothing requires `Send` on the futures it produces.
 #[allow(async_fn_in_trait)]
@@ -106,16 +105,16 @@ pub trait LlmClient {
     async fn complete(&mut self, prompt: &str) -> Result<LlmChunking, LlmError>;
 }
 
-/// Attempt cap (§11): the first try plus two retries.
+/// Attempt cap: the first try plus two retries.
 const MAX_ATTEMPTS: usize = 3;
 
-/// Backoff base (§11): the wait doubles per failed attempt — 1 s, then 2 s.
+/// Backoff base: the wait doubles per failed attempt — 1 s, then 2 s.
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 
-/// The LLM pass (§7 step 6): build the prompt from the per-hunk summaries
-/// and run one completion through the retry policy. An empty summary list
-/// has nothing to group and skips the call entirely — mechanical-only diffs
-/// never reach a provider.
+/// The LLM pass: build the prompt from the per-hunk summaries and run one
+/// completion through the retry policy. An empty summary list has nothing
+/// to group and skips the call entirely — mechanical-only diffs never reach
+/// a provider.
 pub async fn assign<C: LlmClient + ?Sized>(
     summaries: &[String],
     client: &mut C,
@@ -126,10 +125,10 @@ pub async fn assign<C: LlmClient + ?Sized>(
     complete_with_retries(&build_prompt(summaries), client).await
 }
 
-/// One completion under the §11 retry policy: transient failures retry with
+/// One completion under the retry policy: transient failures retry with
 /// exponential backoff up to [`MAX_ATTEMPTS`]; fatal failures return at
-/// once — repeating them cannot help. Shared by [`assign`] and the §9
-/// re-prompt, so both passes carry the policy.
+/// once — repeating them cannot help. Shared by [`assign`] and the
+/// finalize re-prompts, so both passes carry the policy.
 pub async fn complete_with_retries<C: LlmClient + ?Sized>(
     prompt: &str,
     client: &mut C,
@@ -157,7 +156,7 @@ pub async fn complete_with_retries<C: LlmClient + ?Sized>(
     }
 }
 
-/// The wait after `failed` consecutive transient failures (§11): the base
+/// The wait after `failed` consecutive transient failures: the base
 /// doubling — 1 s, 2 s, …
 fn backoff(failed: usize) -> Duration {
     let exponent = u32::try_from(failed.saturating_sub(1)).unwrap_or(u32::MAX);
@@ -170,7 +169,7 @@ mod tests {
 
     use super::*;
 
-    /// Canned-response mock (§13): scripted answers, every prompt recorded.
+    /// Canned-response mock: scripted answers, every prompt recorded.
     struct MockLlm {
         answers: VecDeque<Result<LlmChunking, LlmError>>,
         calls: Vec<String>,
@@ -230,7 +229,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_summaries_skip_the_call() {
-        // Mechanical-only diffs have nothing to group (§7 step 3): no call.
+        // Mechanical-only diffs have nothing to group: no call.
         let mut client = MockLlm::new(Vec::new());
 
         let result = assign(&[], &mut client).await.expect("assign");

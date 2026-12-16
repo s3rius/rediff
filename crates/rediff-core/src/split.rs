@@ -1,4 +1,4 @@
-//! The core entry points (PLAN.md §3).
+//! The core entry points.
 
 use std::path::Path;
 use std::time::Instant;
@@ -27,17 +27,15 @@ pub async fn split_diffs<C>(
 where
     C: LlmClient + ?Sized,
 {
-    // §7 step 1 (fetch): the raw diff — tracked changes plus synthesized
-    // untracked-file additions.
     let raw_diff = git::fetch_diff(repo, &source).await?;
     split_raw(config, &raw_diff, repo, client).await
 }
 
 /// Splits an already-fetched raw diff into an ordered stack of reviewable
-/// chunks (§7 steps 2–7): token gate → parse → routing → LSP components →
-/// per-hunk summaries → one LLM pass → validate & finalize.
+/// chunks: token gate → parse → routing → LSP components → per-hunk
+/// summaries → one LLM pass → validate & finalize.
 ///
-/// `client` drives the LLM pass through the [`LlmClient`] seam (§13). The
+/// `client` drives the LLM pass through the [`LlmClient`] seam. The
 /// returned `Vec` is the stack order: chunk N builds on the prior chunks.
 /// Stage costs land in the log (debug per stage, info for the total).
 pub async fn split_raw<C>(
@@ -50,13 +48,8 @@ where
     C: LlmClient + ?Sized,
 {
     let started = Instant::now();
-    // §7 step 2: the token gate — fail before expensive analysis on a
-    // hopeless diff.
     gate::check_token_gate(config.diffs.max_tokens, raw_diff)?;
-    // §7 step 1 (parse): hunks with file/line info, verbatim text preserved.
     let parsed = parse::parse_diff(raw_diff)?;
-    // §7 step 3: route files into the analysis flow and the mechanical
-    // `Non-code changes` bucket.
     let routes = routing::route_files(&config, &parsed, repo).await;
     let analyzed = routes
         .iter()
@@ -78,16 +71,11 @@ where
         ms = started.elapsed().as_millis()
     );
 
-    // §7 steps 3–4: structural analysis — language servers resolve hunks,
-    // the dependency graph's connected components become candidates.
     let stage = Instant::now();
     let analysis_result = analysis::analyze(&config, &parsed, &routes, repo).await?;
     tracing::debug!(stage = "analysis", ms = stage.elapsed().as_millis());
 
-    // §7 step 5: per-hunk summaries — the compact structural blocks (§9
-    // input) the LLM pass will group; the LLM never sees raw diffs.
-    // §7 step 6: one targeted LLM pass — structured chunk assignments out,
-    // under the §11 retry policy.
+    // The LLM never sees raw diffs — only the compact structural summaries.
     let stage = Instant::now();
     let summaries = summary::summarize(&analysis_result);
     tracing::info!(
@@ -98,10 +86,6 @@ where
     tracing::info!(chunks = assignments.chunks.len(), "the LLM answered");
     tracing::debug!(stage = "llm", ms = stage.elapsed().as_millis());
 
-    // §7 step 7: validate & finalize — coverage enforcement (re-prompt
-    // once, then deterministic fallback), one chance to split coarse
-    // groupings, cycle merge, topological sort, reconstructed diffs,
-    // mechanical chunk last.
     let stage = Instant::now();
     let universe = finalize::Universe::new(&analysis_result);
     let assignments =
@@ -239,7 +223,7 @@ mod tests {
 
         // A rust server is configured, but the diff only touches a
         // filetype-less file — everything routes mechanical, so no server
-        // may spawn (this test must stay live-free per §13).
+        // may spawn (this test must stay free of live servers).
         let mut lsp_config = config(None);
         lsp_config.lsp = vec![LspConfig {
             cmd: vec!["rust-analyzer".to_string()],

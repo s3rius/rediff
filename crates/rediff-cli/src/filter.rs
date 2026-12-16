@@ -1,7 +1,7 @@
 //! Review modes over the cached stack: tests ride with their functionality
-//! in the split (the LLM decides — PLAN §9), and the markers let the review
-//! loop show the changes **with**, **without**, or **only** the tests. The
-//! split runs once; the modes are a lens over it.
+//! in the split (the LLM decides), and the markers let the review loop show
+//! the changes **with**, **without**, or **only** the tests. The split runs
+//! once; the modes are a lens over it.
 //!
 //! Slicing a chunk's diff by hunk works positionally: `DiffChunk.hunk_ids`
 //! is ascending and matches the order of the diff's `@@` sections, so the

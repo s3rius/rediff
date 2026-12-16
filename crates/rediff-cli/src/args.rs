@@ -1,4 +1,4 @@
-//! Argument parsing (§4): `rediff <ref> [options]` via clap derive — help,
+//! Argument parsing: `rediff <ref> [options]` via clap derive — help,
 //! usage errors, and their exit codes (0 for help, 2 for usage) are clap's,
 //! not ours.
 

@@ -1,4 +1,4 @@
-//! The interactive review loop (§4): split once, then loop a ratatui picker
+//! The interactive review loop: split once, then loop a ratatui picker
 //! over the chunk titles; opening a chunk suspends the terminal and shells
 //! out to the pager over reconstructed scratch trees.
 
@@ -31,9 +31,9 @@ enum Action {
 
 const HINT: &str = " ↑/↓ or j/k move · Enter open · t tests · q/Esc quit ";
 
-/// Run the review loop over `chunks` (§4) with `pager` as the viewer. An
-/// empty stack has nothing to review — say so and return. The tests mode
-/// (`t`) is a lens over the split — the chunks themselves never change.
+/// Run the review loop over `chunks` with `pager` as the viewer. An empty
+/// stack has nothing to review — say so and return. The tests mode (`t`) is
+/// a lens over the split — the chunks themselves never change.
 pub fn run(repo: &Path, chunks: &[DiffChunk], pager: Pager) -> Result<(), CliError> {
     if chunks.is_empty() {
         println!("No changes to review.");

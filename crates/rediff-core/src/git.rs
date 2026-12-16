@@ -1,7 +1,6 @@
-//! Read-only git access (PLAN.md §4): diff fetching and untracked-file
-//! synthesis.
+//! Read-only git access: diff fetching and untracked-file synthesis.
 //!
-//! Everything here reads only — the tool never modifies repository state (§2).
+//! Everything here reads only — the tool never modifies repository state.
 
 use std::path::{Path, PathBuf};
 
@@ -11,14 +10,14 @@ use crate::error::RediffError;
 use crate::model::DiffSource;
 
 /// Fetch the raw diff for `source` against the working tree: `git diff <ref>`
-/// (§4) plus synthesized whole-file additions for untracked files.
+/// plus synthesized whole-file additions for untracked files.
 ///
 /// The result is raw git-diff text — exported for the frontend's cache
 /// key (the split result is cached under a digest of it); parsing happens
 /// inside [`split_diffs`](crate::split_diffs).
-/// The invocation is hardened against the user's gitconfig — same spirit as
-/// the plan's explicit `-M --find-renames` (rename detection must not depend
-/// on gitconfig):
+/// The invocation is hardened against the user's gitconfig: every flag
+/// that shapes the output is passed explicitly (rename detection
+/// included), so no gitconfig setting can alter the result:
 ///
 /// * `--no-ext-diff` — an external diff tool (`diff.external`, e.g. difft)
 ///   would replace the unified diff entirely.
@@ -103,7 +102,7 @@ async fn untracked_files(repo: &Path) -> Result<Vec<PathBuf>, RediffError> {
 }
 
 /// Build the git-diff entry git itself would show for a brand-new file: a
-/// whole-file addition from `/dev/null` (§4). The shapes match git's
+/// whole-file addition from `/dev/null`. The shapes match git's
 /// canonical output (verified against git 2.56) — except for the
 /// `index <old>..<new>` line, which is informational; computing blob IDs
 /// would mean hashing every untracked file for zero functional value.
@@ -119,8 +118,8 @@ async fn synthesize_addition(repo: &Path, path: &Path) -> Result<String, RediffE
     );
 
     let Ok(text) = std::str::from_utf8(&content) else {
-        // Invalid UTF-8 cannot flow through the `String`-bound pipeline
-        // (§5); it gets the marker form git uses for binary files.
+        // Invalid UTF-8 cannot flow through the `String`-bound pipeline;
+        // it gets the marker form git uses for binary files.
         return Ok(format!("{header}Binary files /dev/null and b/{path_display} differ\n"));
     };
     if content.contains(&0) {

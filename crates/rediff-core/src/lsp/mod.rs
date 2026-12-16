@@ -1,10 +1,9 @@
-//! Language-server client plumbing (PLAN.md §8).
+//! Language-server client plumbing.
 //!
 //! [`LspClient`] is the pluggable seam: the diff/chunking logic sits above
 //! it, language-agnostic. [`LspServer`] is the thin concrete implementation —
 //! a child process speaking JSON-RPC over stdio with `Content-Length`
-//! framing and `lsp-types` message shapes. rust-analyzer is the first server
-//! flavor (§8); more follow as `[[lsp]]` configs prove their worth.
+//! framing and `lsp-types` message shapes.
 
 mod server;
 
@@ -18,7 +17,7 @@ use lsp_types::{Location, Position, Range, SymbolInformation, Uri};
 
 use crate::error::RediffError;
 
-/// The pluggable language-server seam (PLAN.md §8).
+/// The pluggable language-server seam.
 ///
 /// Every method takes `&mut self`: the thin client is sequential — exactly
 /// one request in flight — and readiness plus query handling share a single
@@ -26,13 +25,13 @@ use crate::error::RediffError;
 pub trait LspClient {
     /// Block until the server considers the workspace indexed.
     ///
-    /// Readiness is quiescence-based (§8): no stable "indexing finished"
+    /// Readiness is quiescence-based: no stable "indexing finished"
     /// progress token exists across rust-analyzer versions, so the server
     /// must simply go quiet for a while after the `initialize` reply.
     ///
     /// Server-level failure (crash, deadline past fallback) ⇒ `Err` —
-    /// callers hard-fail (§8 failure policy): a stack assembled without
-    /// structural analysis would be fiction.
+    /// callers hard-fail: a stack assembled without structural analysis
+    /// would be fiction.
     async fn wait_ready(&mut self) -> Result<(), RediffError>;
 
     /// `textDocument/documentSymbol`: the file's symbol list, flat.
@@ -53,8 +52,7 @@ pub trait LspClient {
     /// Whether the server's message stream is still alive.
     ///
     /// Transient single-query failures continue with a missing edge plus a
-    /// warning (§8); a dead stream is server-level failure — callers
-    /// hard-fail.
+    /// warning; a dead stream is server-level failure — callers hard-fail.
     fn stream_healthy(&self) -> bool;
 
     /// Best-effort graceful shutdown (`shutdown` request, `exit`
@@ -63,7 +61,7 @@ pub trait LspClient {
 }
 
 /// Build the `file://` URI for a path. Percent-encodes everything outside
-/// the RFC 3986 unreserved set and `/` — servers identify files by URI (§8).
+/// the RFC 3986 unreserved set and `/` — servers identify files by URI.
 pub fn path_to_uri(path: &Path) -> Result<Uri, RediffError> {
     let text = path.to_string_lossy();
     let mut encoded = String::from("file://");

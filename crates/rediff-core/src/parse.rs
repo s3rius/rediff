@@ -1,4 +1,4 @@
-//! Diff parsing (PLAN.md §7 step 1).
+//! Diff parsing.
 //!
 //! [`parse_diff`] turns the raw git diff from the git module into a structured
 //! [`ParsedDiff`]: per-file operations, hunks with line ranges, and owned line
@@ -6,10 +6,10 @@
 //!
 //! A lightweight line scanner slices the input into verbatim sections first
 //! (file headers and hunk texts): diffy doesn't expose source offsets, and
-//! chunk reconstruction (§4: `git apply -R` on copies, difft) needs
-//! byte-exact diff text. So structure comes from diffy, raw text from the
-//! scanner, and the two views are zipped per section — each `diff --git`
-//! boundary yields exactly one [`ParsedFile`].
+//! chunk reconstruction (`git apply -R` on copies, difft) needs byte-exact
+//! diff text. So structure comes from diffy, raw text from the scanner, and
+//! the two views are zipped per section — each `diff --git` boundary yields
+//! exactly one [`ParsedFile`].
 
 use diffy::patch_set::{FileOperation, FilePatch, ParseOptions, PatchKind, PatchSet};
 use diffy::Line;
@@ -50,7 +50,7 @@ pub struct ParsedFile {
     /// Verbatim header lines of the file section: everything from the
     /// `diff --git` line up to (excluding) the first hunk — extended headers,
     /// `---`/`+++` lines, binary markers. Kept for byte-exact chunk
-    /// reconstruction (§4).
+    /// reconstruction.
     pub header: String,
     /// The file's hunks, in diff order. Empty for binary files, empty new
     /// files, and mode-only changes.
@@ -74,7 +74,7 @@ pub struct HunkSpan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHunk {
     /// Global sequential ID (file order, then hunk order), starting at 0.
-    /// The LLM contract (§9) refers to hunks by these IDs.
+    /// The LLM contract refers to hunks by these IDs.
     pub id: usize,
     /// The hunk's line ranges on both diff sides.
     pub span: HunkSpan,
@@ -86,7 +86,7 @@ pub struct ParsedHunk {
     pub lines: Vec<HunkLine>,
     /// Verbatim hunk text: the `@@` line, all content lines, and any
     /// `\ No newline at end of file` markers. Kept for byte-exact chunk
-    /// reconstruction (§4).
+    /// reconstruction.
     pub raw: String,
 }
 
@@ -133,7 +133,7 @@ pub fn parse_diff(raw: &str) -> Result<ParsedDiff, RediffError> {
                 // Rename/copy paths come from the `rename from`/`copy from`
                 // extended headers and carry no `a/`/`b/` prefix. Git only
                 // emits copy headers with `--find-copies`, which we never
-                // pass (§4); treating them as renames is defensive.
+                // pass; treating them as renames is defensive.
                 (FileChange::Renamed, to.to_string(), Some(from.to_string()))
             }
         };
@@ -335,7 +335,7 @@ mod tests {
 
     /// Concatenate every verbatim slice back into diff text. For well-formed
     /// git output this must reproduce the input byte-for-byte — that's what
-    /// makes chunk reconstruction (§4) lossless.
+    /// makes chunk reconstruction lossless.
     fn reconstruct(parsed: &ParsedDiff) -> String {
         let mut out = String::new();
         for file in &parsed.files {

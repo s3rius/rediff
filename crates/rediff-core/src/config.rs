@@ -1,4 +1,4 @@
-//! Configuration types (PLAN.md §6).
+//! Configuration types.
 //!
 //! The core never reads config from disk — the frontend (CLI) populates
 //! [`RediffConfig`] and passes it in. The derives only lock the TOML
@@ -72,14 +72,14 @@ pub enum Reasoning {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DiffsConfig {
-    /// Absent ⇒ unlimited (§6 decision 1; TOML has no `null`).
+    /// Absent ⇒ unlimited (TOML has no `null`).
     pub max_tokens: Option<usize>,
 }
 
 /// One language server entry; Neovim-style `[[lsp]]` array of tables.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LspConfig {
-    /// Program + args (a list, not a string — §6 decision 3).
+    /// Program + args (a list, not a string).
     pub cmd: Vec<String>,
     pub filetypes: Vec<String>,
     pub root_markers: Vec<String>,
@@ -90,7 +90,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_the_plan_example_config() {
+    fn parses_a_full_config() {
         let raw = r"
 [llm]
 api_type = 'openai'

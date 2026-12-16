@@ -1,4 +1,4 @@
-//! `--output-dir` mode (§4): non-interactive chunk writing for scripting —
+//! `--output-dir` mode: non-interactive chunk writing for scripting —
 //! `0001-<title>.diff`, `0002-<title>.diff`, … in stack order. The index
 //! prefix keeps the names unique even when two chunks share a title.
 
@@ -9,7 +9,7 @@ use rediff_core::DiffChunk;
 
 use crate::error::CliError;
 
-/// Write every chunk into `dir` in stack order (§4).
+/// Write every chunk into `dir` in stack order.
 pub fn write_chunks(dir: &Path, chunks: &[DiffChunk]) -> Result<(), CliError> {
     fs::create_dir_all(dir)?;
     for (index, chunk) in chunks.iter().enumerate() {
@@ -23,10 +23,10 @@ pub fn write_chunks(dir: &Path, chunks: &[DiffChunk]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Filenames from titles (§4): lowercase, dashes, nothing else survives —
-/// so no title can smuggle a path separator (or anything else) into the
-/// output name. Runs of separators collapse to one dash; leading and
-/// trailing separators drop.
+/// Filenames from titles: lowercase, dashes, nothing else survives — so no
+/// title can smuggle a path separator (or anything else) into the output
+/// name. Runs of separators collapse to one dash; leading and trailing
+/// separators drop.
 pub fn slugify(title: &str) -> String {
     let mut slug = String::new();
     let mut pending_separator = false;

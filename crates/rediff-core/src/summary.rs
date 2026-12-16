@@ -1,9 +1,9 @@
-//! Per-hunk summaries (PLAN.md §7 step 5): the compact structural blocks the
-//! LLM pass (§9 input) groups into reviewable chunks. One block per
-//! candidate — hunk ids, locations, touched symbols and links — never raw
-//! diffs (§2): the LLM's context stays small and structural.
+//! Per-hunk summaries: the compact structural blocks the LLM pass groups
+//! into reviewable chunks. One block per candidate — hunk ids, locations,
+//! touched symbols and links — never raw diffs: the LLM's context stays
+//! small and structural.
 //!
-//! Rendering shape (§9 locked; exact wording iterates):
+//! Rendering shape (exact wording iterates):
 //!
 //! ```text
 //! Candidate 0
@@ -20,7 +20,7 @@ use lsp_types::SymbolKind;
 
 use crate::analysis::{Analysis, Candidate, HunkRef, Link, TouchedSymbol};
 
-/// Render one summary block per candidate (§9 input), in candidate order.
+/// Render one summary block per candidate, in candidate order.
 pub fn summarize(analysis: &Analysis) -> Vec<String> {
     analysis
         .candidates
@@ -58,7 +58,7 @@ fn render_candidate(index: usize, candidate: &Candidate) -> String {
 
 /// One hunk line: `#id  location` plus its touched symbols. Pure deletions
 /// carry their old-side range and a `(deleted)` marker — there is no
-/// new-side content to point at or query (§7 step 4).
+/// new-side content to point at or query.
 fn render_hunk(hunk: &HunkRef) -> String {
     // Pure deletions have no new-side lines: the old-side range is the only
     // location that exists.
@@ -96,8 +96,8 @@ fn render_range(path: &str, start: usize, lines: usize) -> String {
 }
 
 /// `+struct UserValidator` for an addition, `~function signup_handler` for
-/// a modification of existing code (§9). Kinds outside the label table fall
-/// back to the bare name.
+/// a modification of existing code. Kinds outside the label table fall back
+/// to the bare name.
 fn render_symbol(symbol: &TouchedSymbol) -> String {
     let sign = if symbol.added { "+" } else { "~" };
     let kind = kind_label(symbol.kind);
@@ -218,8 +218,7 @@ mod tests {
 
     #[test]
     fn renders_a_candidate_block() {
-        // The §9 example shape: hunks across three files, two of them linked
-        // through one symbol.
+        // Hunks across three files, two of them linked through one symbol.
         let analysis = Analysis {
             candidates: vec![Candidate {
                 hunks: vec![

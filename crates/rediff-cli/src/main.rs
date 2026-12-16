@@ -1,10 +1,9 @@
-//! `rediff` — CLI presentation layer (PLAN.md §4).
+//! `rediff` — CLI presentation layer.
 //!
-//! The whole file is frontend wiring: argument parsing, config loading (§6),
-//! the `split_diffs` call, and one of the two output modes — the interactive
+//! The whole file is frontend wiring: argument parsing, config loading, the
+//! `split_diffs` call, and one of the two output modes — the interactive
 //! review loop (ratatui picker + difft/git viewer) or `--output-dir`.
-//! Exit codes (§12): 0 success, 1 runtime failure, 2 usage, 3 diff too
-//! large.
+//! Exit codes: 0 success, 1 runtime failure, 2 usage, 3 diff too large.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 mod args;
@@ -50,9 +49,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Config (§6) → repo root → cached split (key: raw diff + config) → one
-/// of the two output modes (§4). `--clean` short-circuits everything: it
-/// purges the cache and exits — no repo, no config, no diff needed.
+/// Config → repo root → cached split (key: raw diff + config) → one of the
+/// two output modes. `--clean` short-circuits everything: it purges the
+/// cache and exits — no repo, no config, no diff needed.
 fn run(args: &args::Args) -> Result<(), CliError> {
     if args.clean {
         return cache::clean();
@@ -69,7 +68,7 @@ fn run(args: &args::Args) -> Result<(), CliError> {
     };
     let source = DiffSource::Ref(reference);
     let runtime = tokio::runtime::Runtime::new()?;
-    // The LLM client rides through the core's seam (§13): rig is the real
+    // The LLM client rides through the core's seam: rig is the real
     // implementation, and construction is offline.
     let mut client = RigClient::new(&config.llm);
 
@@ -95,7 +94,7 @@ fn run(args: &args::Args) -> Result<(), CliError> {
     };
 
     // Interactive review is the default; --output-dir is the scripting
-    // mode (§4). The pager is decided once for the loop: --git-diff pins
+    // mode. The pager is decided once for the loop: --git-diff pins
     // git's viewer even when difftastic is on PATH.
     args.output_dir.as_deref().map_or_else(
         || {

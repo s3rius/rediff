@@ -1,14 +1,13 @@
-//! Chunk finalization (PLAN.md §7 step 7, §9): turn the LLM's hunk
-//! assignments into the ordered stack.
+//! Chunk finalization: turn the LLM's hunk assignments into the ordered stack.
 //!
-//! The LLM's answer is structurally validated before it becomes a stack
-//! (§9): coverage is enforced — validate, re-prompt once listing the
-//! violations, then fall back deterministically — coarse groupings get one
-//! chance to split ([`ensure_reviewable`]), dependency cycles are merged,
-//! and the final order is a topological sort (the LLM's proposed order is
-//! advisory only). Each chunk's diff is rebuilt from the verbatim
-//! header/hunk texts the parser preserved (§4), and the mechanical
-//! `Non-code changes` chunk is appended last (§7 step 3).
+//! The LLM's answer is structurally validated before it becomes a stack:
+//! coverage is enforced — validate, re-prompt once listing the violations,
+//! then fall back deterministically — coarse groupings get one chance to
+//! split ([`ensure_reviewable`]), dependency cycles are merged, and the
+//! final order is a topological sort (the LLM's proposed order is advisory
+//! only). Each chunk's diff is rebuilt from the verbatim header/hunk texts
+//! the parser preserved, and the mechanical `Non-code changes` chunk is
+//! appended last.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -19,9 +18,9 @@ use crate::model::DiffChunk;
 use crate::parse::ParsedDiff;
 use crate::routing::FileRoute;
 
-/// The hunk universe for coverage enforcement (§9): every analyzed hunk id,
-/// its file, and its component (candidate) membership. Mechanical hunks
-/// never appear — they stay out of the LLM path entirely (§7 step 3).
+/// The hunk universe for coverage enforcement: every analyzed hunk id, its
+/// file, and its component (candidate) membership. Mechanical hunks never
+/// appear — they stay out of the LLM path entirely.
 pub struct Universe {
     /// All hunk ids, ascending.
     ids: Vec<usize>,
@@ -36,7 +35,7 @@ pub struct Universe {
 
 impl Universe {
     /// Collect the universe from the analysis: candidates' hunks are the
-    /// ids the LLM may assign (§9).
+    /// ids the LLM may assign.
     pub fn new(analysis: &Analysis) -> Self {
         let mut ids = Vec::new();
         let mut paths = HashMap::new();
@@ -80,7 +79,7 @@ impl Universe {
     }
 }
 
-/// §9 coverage violations: hunk ids missing from every chunk or claimed by
+/// Coverage violations: hunk ids missing from every chunk or claimed by
 /// more than one.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Violations {
@@ -96,7 +95,7 @@ impl Violations {
     }
 }
 
-/// Check §9 coverage: every universe hunk id in exactly one chunk.
+/// Check coverage: every universe hunk id in exactly one chunk.
 fn coverage_violations(chunking: &LlmChunking, universe: &Universe) -> Violations {
     let mut claims: HashMap<usize, usize> = HashMap::new();
     for chunk in &chunking.chunks {
@@ -123,7 +122,7 @@ fn coverage_violations(chunking: &LlmChunking, universe: &Universe) -> Violation
     }
 }
 
-/// Deterministic coverage repair (§9 fallback): the first occurrence of a
+/// Deterministic coverage repair (the fallback): the first occurrence of a
 /// duplicated id wins; unassigned hunks join the chunk holding the most of
 /// their component-mates (ties go to the earliest chunk), or form their own
 /// chunk — titled with their file — when their whole component was dropped.
@@ -198,7 +197,7 @@ fn repair(chunking: &LlmChunking, universe: &Universe) -> LlmChunking {
     LlmChunking { chunks }
 }
 
-/// Enforce §9 coverage: validate the answer, re-prompt once listing the
+/// Enforce coverage: validate the answer, re-prompt once listing the
 /// violations, and fall back deterministically if the second attempt is
 /// still invalid.
 pub async fn ensure_coverage<C: LlmClient + ?Sized>(
@@ -231,7 +230,7 @@ pub async fn ensure_coverage<C: LlmClient + ?Sized>(
     Ok(repair(&retry, universe))
 }
 
-/// The re-prompt (§9): the same summaries plus the violations listed.
+/// The re-prompt: the same summaries plus the violations listed.
 fn reprompt_prompt(summaries: &[String], violations: &Violations) -> String {
     let mut sections = vec![
         llm::build_prompt(summaries),
@@ -262,10 +261,10 @@ fn format_ids(ids: &[usize]) -> String {
         .join(", ")
 }
 
-/// Review-ergonomics limits (§9 reviewability): a chunk holding more than
-/// [`MAX_CHUNK_HUNKS`] hunks — or spanning [`MAX_CHUNK_LINES`] lines —
-/// groups too much for one review pass. Heuristics to iterate against real
-/// output (§9); they only trigger a re-prompt, never a mechanical cut.
+/// Review-ergonomics limits: a chunk holding more than [`MAX_CHUNK_HUNKS`]
+/// hunks — or spanning [`MAX_CHUNK_LINES`] lines — groups too much for one
+/// review pass. Heuristics to iterate against real output; they only
+/// trigger a re-prompt, never a mechanical cut.
 const MAX_CHUNK_HUNKS: usize = 10;
 const MAX_CHUNK_LINES: usize = 400;
 
@@ -336,13 +335,13 @@ fn oversize_chunks(chunking: &LlmChunking, universe: &Universe) -> Vec<Oversize>
         .collect()
 }
 
-/// Push back on coarse groupings (§9 reviewability): a chunk over the
-/// limits holds several changes, not one. Re-prompt once listing the
-/// oversized chunks; the retry is coverage-repaired if needed (the
-/// documented deterministic fix — no further call), and kept only when it
-/// leaves fewer oversized chunks. Splitting stays the model's call: an
-/// answer that will not split ships with a warning rather than a mechanical
-/// cut (§9: cutting at hunk boundaries produces arbitrary pieces).
+/// Push back on coarse groupings: a chunk over the limits holds several
+/// changes, not one. Re-prompt once listing the oversized chunks; the retry
+/// is coverage-repaired if needed (the documented deterministic fix — no
+/// further call), and kept only when it leaves fewer oversized chunks.
+/// Splitting stays the model's call: an answer that will not split ships
+/// with a warning rather than a mechanical cut (cutting at hunk boundaries
+/// produces arbitrary pieces).
 pub async fn ensure_reviewable<C: LlmClient + ?Sized>(
     chunking: LlmChunking,
     universe: &Universe,
@@ -362,7 +361,7 @@ pub async fn ensure_reviewable<C: LlmClient + ?Sized>(
     }
     let retry = llm::complete_with_retries(&split_prompt(summaries, &oversize), client).await?;
     // A coverage-violating retry cannot be compared as-is; repair is the
-    // deterministic fix (§9) and costs no extra call.
+    // deterministic fix and costs no extra call.
     let violations = coverage_violations(&retry, universe);
     let retry = if violations.is_empty() {
         retry
@@ -406,9 +405,9 @@ fn split_prompt(summaries: &[String], oversize: &[Oversize]) -> String {
     .join("\n\n")
 }
 
-/// Assemble the final stack (§7 step 7): order the chunks (cycle merge,
-/// topological sort), reconstruct each diff from the verbatim texts, and
-/// append the mechanical `Non-code changes` chunk last.
+/// Assemble the final stack: order the chunks (cycle merge, topological
+/// sort), reconstruct each diff from the verbatim texts, and append the
+/// mechanical `Non-code changes` chunk last.
 pub fn build_stack(
     assignments: &LlmChunking,
     analysis: &Analysis,
@@ -451,17 +450,17 @@ pub fn build_stack(
 }
 
 /// A chunk for graph and ordering work: its hunks, the test markers, title,
-/// and the position the LLM proposed (advisory only, §9).
+/// and the position the LLM proposed (advisory only).
 struct StackChunk {
     hunks: Vec<usize>,
-    /// The LLM's test markers restricted to `hunks`, sorted (§9): markers
-    /// ride along to the output.
+    /// The LLM's test markers restricted to `hunks`, sorted: they ride
+    /// along to the output.
     test_hunks: Vec<usize>,
     title: String,
     origin: usize,
 }
 
-/// Order the chunks into the stack (§9): drop empty chunks, contract hunk
+/// Order the chunks into the stack: drop empty chunks, contract hunk
 /// dependencies into a chunk-level graph, merge every group caught in a
 /// cycle, then topologically sort — lowest proposed position first among
 /// the chunks whose dependencies are all placed.
@@ -493,10 +492,10 @@ fn order_chunks(assignments: &LlmChunking, links: &[Link]) -> Vec<StackChunk> {
         return chunks;
     }
 
-    // Chunk-level edges (§9): after coverage enforcement each hunk has
-    // exactly one owner, so `link from → to` contracts to a single edge.
-    // Self-edges (a chunk referencing its own hunks) carry no ordering
-    // information and are dropped.
+    // Chunk-level edges: after coverage enforcement each hunk has exactly
+    // one owner, so `link from → to` contracts to a single edge. Self-edges
+    // (a chunk referencing its own hunks) carry no ordering information and
+    // are dropped.
     let owner: HashMap<usize, usize> = chunks
         .iter()
         .enumerate()
@@ -516,7 +515,7 @@ fn order_chunks(assignments: &LlmChunking, links: &[Link]) -> Vec<StackChunk> {
     topological_sort(&chunks, &adjacency)
 }
 
-/// Merge every group of chunks caught in a dependency cycle (§9): mutual
+/// Merge every group of chunks caught in a dependency cycle: mutual
 /// reachability groups them; a chunk that merely depends on another is
 /// never merged. The combined chunk takes the union of hunks (sorted), the
 /// combined title (duplicates dropped), and the earliest proposed position.
@@ -651,7 +650,7 @@ impl UnionFind {
 /// Kahn's algorithm over the merged (acyclic) graph: a chunk's edge
 /// `i → j` means i depends on j, so j must precede i in the stack. Among
 /// the chunks whose dependencies are all placed, the lowest proposed
-/// position goes first (§9: the LLM's order is advisory).
+/// position goes first (the LLM's order is advisory).
 fn topological_sort(chunks: &[StackChunk], adjacency: &[BTreeSet<usize>]) -> Vec<StackChunk> {
     // Unplaced dependencies per chunk (its out-edges), and who depends on
     // whom (the reverse edges).
@@ -680,8 +679,8 @@ fn topological_sort(chunks: &[StackChunk], adjacency: &[BTreeSet<usize>]) -> Vec
         }
     }
 
-    // Post-merge the graph is acyclic (§9); should a cycle survive (it
-    // cannot), the remainder keeps its proposed order rather than vanishing.
+    // Post-merge the graph is acyclic; should a cycle survive (it cannot),
+    // the remainder keeps its proposed order rather than vanishing.
     if order.len() < chunks.len() {
         let mut leftover: Vec<usize> = (0..chunks.len())
             .filter(|index| !order.contains(index))
@@ -713,7 +712,7 @@ fn hunk_index(diff: &ParsedDiff) -> HashMap<usize, (usize, usize)> {
     index
 }
 
-/// Rebuild a chunk's git-diff text from its hunks (§4): file headers and
+/// Rebuild a chunk's git-diff text from its hunks: file headers and
 /// hunk texts verbatim, in diff order. A file whose hunks land in different
 /// chunks appears in each chunk with its own subset — still a valid,
 /// applyable patch.
@@ -740,8 +739,8 @@ fn reconstruct(
     out
 }
 
-/// The mechanical `Non-code changes` chunk (§7 step 3): every Mechanical-
-/// routed file verbatim, always last. `None` when nothing is mechanical.
+/// The mechanical `Non-code changes` chunk: every Mechanical-routed file
+/// verbatim, always last. `None` when nothing is mechanical.
 fn mechanical_chunk(diff: &ParsedDiff, routes: &[FileRoute]) -> Option<DiffChunk> {
     let mut out = String::new();
     let mut any = false;
@@ -757,8 +756,8 @@ fn mechanical_chunk(diff: &ParsedDiff, routes: &[FileRoute]) -> Option<DiffChunk
     any.then(|| DiffChunk {
         title: "Non-code changes".to_owned(),
         diff: out,
-        // Mechanical files never reach the LLM pass (§7 step 3): their text
-        // hunks have no ids, and there are no markers.
+        // Mechanical files never reach the LLM pass: their text hunks have
+        // no ids, and there are no markers.
         hunk_ids: Vec::new(),
         test_hunks: Vec::new(),
     })
@@ -774,7 +773,7 @@ mod tests {
     use crate::parse::{FileChange, HunkSpan, ParsedFile, ParsedHunk};
     use crate::routing::MechanicalReason;
 
-    /// Canned-response mock (§13): scripted answers, every prompt recorded.
+    /// Canned-response mock: scripted answers, every prompt recorded.
     struct ScriptedLlm {
         answers: VecDeque<Result<LlmChunking, LlmError>>,
         prompts: Vec<String>,
@@ -993,7 +992,7 @@ mod tests {
 
         // First-wins dedup, then 1 joins the chunk holding its component-mate.
         assert_eq!(result.chunks, vec![chunk(vec![0, 1], "A")]);
-        assert_eq!(client.prompts.len(), 1, "exactly one re-prompt (§9)");
+        assert_eq!(client.prompts.len(), 1, "exactly one re-prompt");
     }
 
     /// A candidate whose hunks carry explicit changed-line counts — the
@@ -1218,7 +1217,7 @@ mod tests {
     #[test]
     fn topological_order_beats_the_proposed_one() {
         // The chunk calling hunk 0's symbol proposed first; the dependency
-        // puts the defining chunk ahead of it (§9: advisory only).
+        // puts the defining chunk ahead of it (the proposed order is advisory).
         let assignments = LlmChunking {
             chunks: vec![chunk(vec![2], "Call"), chunk(vec![0, 1], "Define")],
         };
@@ -1259,7 +1258,7 @@ mod tests {
             "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n@@ -5 +5 @@\n-c\n+d\n"
         );
         // A file split across chunks carries its header in each — both stay
-        // valid, applyable patches (§4).
+        // valid, applyable patches.
         assert_eq!(
             reconstruct(&[0], &index, &diff),
             "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n"

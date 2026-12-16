@@ -1,4 +1,4 @@
-//! Error surface of the core (PLAN.md §12).
+//! Error surface of the core.
 
 /// Every failure mode the pipeline can produce.
 #[derive(thiserror::Error, Debug)]

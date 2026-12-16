@@ -1,5 +1,5 @@
-//! Config loading — a frontend concern (PLAN.md §6): the core never reads
-//! config from disk, it just receives a populated [`RediffConfig`].
+//! Config loading — a frontend concern: the core never reads config from
+//! disk, it just receives a populated [`RediffConfig`].
 //!
 //! The file lives at the XDG config location (`~/.config/rediff/config.toml`),
 //! `REDIFF_CONFIG` overrides the path, and the `REDIFF_LLM_*` env vars
@@ -37,7 +37,7 @@ pub enum ConfigError {
     },
 }
 
-/// The config for this run: the file (when present) plus env overrides (§6).
+/// The config for this run: the file (when present) plus env overrides.
 pub fn load() -> Result<RediffConfig, ConfigError> {
     let from_env = env::var("REDIFF_CONFIG")
         .ok()
@@ -74,7 +74,7 @@ pub fn load() -> Result<RediffConfig, ConfigError> {
     Ok(config)
 }
 
-/// Env overrides (§6): each non-empty `REDIFF_LLM_*` wins over the file.
+/// Env overrides: each non-empty `REDIFF_LLM_*` wins over the file.
 fn apply_overrides(
     config: &mut RediffConfig,
     api_key: Option<String>,

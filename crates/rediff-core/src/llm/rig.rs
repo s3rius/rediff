@@ -1,8 +1,8 @@
-//! The real [`LlmClient`](super::LlmClient) on `rig-core` (§11): `OpenAI` on
-//! the Chat Completions wire — the one endpoint every OpenAI-shaped gateway
+//! The real [`LlmClient`](super::LlmClient) on `rig-core`: `OpenAI` on the
+//! Chat Completions wire — the one endpoint every OpenAI-shaped gateway
 //! serves, not Responses — and Anthropic on the Messages wire. Structured
 //! output rides the request schema derived from the response type, so prose
-//! is never parsed (§9).
+//! is never parsed.
 
 use rig_core::Model;
 use rig_core::completion::{CompletionRequest, Effort};
@@ -15,7 +15,7 @@ use secrecy::ExposeSecret;
 use crate::config::{ApiType, LlmConfig, Reasoning};
 use crate::llm::{LlmChunking, LlmClient, LlmError, SYSTEM_PROMPT};
 
-/// The configured provider's model on its wire (§11). Boxed: the two wires
+/// The configured provider's model on its wire. Boxed: the two wires
 /// differ greatly in size.
 enum RigWire {
     /// Chat Completions — broadest proxy/dialect compatibility.
@@ -25,9 +25,8 @@ enum RigWire {
 }
 
 /// rig-core's [`LlmClient`]: the configured provider, model, reasoning
-/// level and output schema (§6 config, §11 integration). Construction is
-/// offline; the network is touched only by a [`complete`](LlmClient::complete)
-/// call.
+/// level and output schema. Construction is offline; the network is touched
+/// only by a [`complete`](LlmClient::complete) call.
 pub struct RigClient {
     wire: RigWire,
     reasoning: rig_core::completion::Reasoning,
@@ -39,8 +38,8 @@ impl RigClient {
     #[must_use]
     pub fn new(config: &LlmConfig) -> Self {
         let wire = match config.api_type {
-            // §11: Chat Completions via `chat` — whatever the dialect's
-            // default route is, the wire stays the one every gateway serves.
+            // Chat Completions via `chat` — whatever the dialect's default
+            // route is, the wire stays the one every gateway serves.
             ApiType::OpenAi => RigWire::OpenAi(Box::new(
                 OpenAIConfig::new(config.api_key.expose_secret())
                     .with_base_url(&config.base_url)
@@ -77,14 +76,14 @@ impl LlmClient for RigClient {
 
         // Structured output constrains the answer where the provider honours
         // the schema; a provider that ignored it answers prose, and prose is
-        // never parsed (§9) — that failure is fatal.
+        // never parsed — that failure is fatal.
         serde_json::from_str(&response.text())
             .map_err(|err| LlmError::Fatal(format!("the model answered outside its schema: {err}")))
     }
 }
 
-/// rig's provider error → §11's classification: a context window the request
-/// outgrew is fatal with a clear message (§11), transient failures
+/// rig's provider error → the retry classification: a context window the
+/// request outgrew is fatal with a clear message, transient failures
 /// (429/5xx/network) are retryable, everything else is fatal.
 fn map_provider_error(err: &ProviderError) -> LlmError {
     let report = err.report();
@@ -101,9 +100,9 @@ fn map_provider_error(err: &ProviderError) -> LlmError {
     }
 }
 
-/// §6's level → rig's portable effort (§11 maps through rig's typed
-/// options). Model/level combos a provider cannot honour surface through
-/// rig's default `OnUnsupported::Error` policy as a clear error.
+/// The config's reasoning level → rig's portable effort. Model/level
+/// combos a provider cannot honour surface through rig's default
+/// `OnUnsupported::Error` policy as a clear error.
 fn map_reasoning(reasoning: Reasoning) -> rig_core::completion::Reasoning {
     match reasoning {
         Reasoning::Low => Effort::Low.into(),
@@ -113,8 +112,8 @@ fn map_reasoning(reasoning: Reasoning) -> rig_core::completion::Reasoning {
     }
 }
 
-/// The output schema (§9): derived from the response type, so the contract
-/// and its enforcement cannot drift.
+/// The output schema: derived from the response type, so the contract and
+/// its enforcement cannot drift.
 fn schema() -> schemars::Schema {
     let generator = schemars::generate::SchemaGenerator::default();
     generator.into_root_schema_for::<LlmChunking>()
@@ -157,7 +156,7 @@ mod tests {
     #[test]
     fn rig_diagnostics_are_fatal_not_retryable() {
         // A rig diagnostic (`ProviderError::Provider`) is never classified
-        // retryable (§11): it surfaces at once.
+        // retryable: it surfaces at once.
         let err = map_provider_error(&ProviderError::Provider("boom".to_owned()));
         match err {
             LlmError::Fatal(message) => assert!(message.contains("boom"), "{message}"),

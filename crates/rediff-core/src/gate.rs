@@ -1,16 +1,16 @@
-//! The token gate (PLAN.md §7 step 2).
+//! The token gate.
 
 use crate::error::RediffError;
 
-/// Rough token estimate for raw diff text: ~4 characters per token (§7 step
-/// 2). Deliberately coarse — the gate exists to catch hopeless diffs before
+/// Rough token estimate for raw diff text: ~4 characters per token.
+/// Deliberately coarse — the gate exists to catch hopeless diffs before
 /// expensive LSP indexing, not to be precise.
 pub fn estimate_tokens(diff: &str) -> usize {
     diff.chars().count().div_ceil(4)
 }
 
-/// Hard-fail when the raw diff exceeds `[diffs].max_tokens` (§7 step 2).
-/// Absence of a limit means unlimited (§6 decision 1).
+/// Hard-fail when the raw diff exceeds `[diffs].max_tokens`. No limit means
+/// unlimited.
 pub fn check_token_gate(max_tokens: Option<usize>, diff: &str) -> Result<(), RediffError> {
     let got = estimate_tokens(diff);
     match max_tokens {
