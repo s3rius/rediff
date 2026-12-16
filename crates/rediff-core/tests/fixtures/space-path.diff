@@ -1,0 +1,7 @@
+diff --git a/my file.txt b/my file.txt
+index d95f3ad..5ea2ed4 100644
+--- a/my file.txt	
++++ b/my file.txt	
+@@ -1 +1 @@
+-content
++changed

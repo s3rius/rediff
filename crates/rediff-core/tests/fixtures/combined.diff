@@ -1,0 +1,37 @@
+diff --git a/f.txt b/f.txt
+index 01f84f8..1192ccd 100644
+--- a/f.txt
++++ b/f.txt
+@@ -1,10 +1,10 @@
+ l1
+-l2
++CHANGED
+ l3
+ l4
+ l5
+ l6
+ l7
+ l8
+-l9
++CHANGED2
+ l10
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+index 85e62d4..0000000
+--- a/gone.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-gone
+-soon
+diff --git a/synth-new.txt b/synth-new.txt
+new file mode 100644
+--- /dev/null
++++ b/synth-new.txt
+@@ -0,0 +1,2 @@
++alpha
++beta
+diff --git a/synth-bin.dat b/synth-bin.dat
+new file mode 100644
+Binary files /dev/null and b/synth-bin.dat differ
+diff --git a/synth-empty.txt b/synth-empty.txt
+new file mode 100644

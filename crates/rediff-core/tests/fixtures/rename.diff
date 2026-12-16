@@ -1,0 +1,13 @@
+diff --git a/old.txt b/new.txt
+similarity index 63%
+rename from old.txt
+rename to new.txt
+index 71ac1b5..9cfce75 100644
+--- a/old.txt
++++ b/new.txt
+@@ -5,4 +5,4 @@ d
+ e
+ f
+ g
+-h
++CHANGED

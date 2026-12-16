@@ -1,0 +1,17 @@
+diff --git a/f.txt b/f.txt
+index 01f84f8..1192ccd 100644
+--- a/f.txt
++++ b/f.txt
+@@ -1,10 +1,10 @@
+ l1
+-l2
++CHANGED
+ l3
+ l4
+ l5
+ l6
+ l7
+ l8
+-l9
++CHANGED2
+ l10
