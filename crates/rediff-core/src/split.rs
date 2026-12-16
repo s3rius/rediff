@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::config::RediffConfig;
 use crate::error::RediffError;
-use crate::{analysis, gate, git, parse, routing, summary};
+use crate::{analysis, gate, git, llm, parse, routing, summary};
 use crate::model::{DiffChunk, DiffSource};
 
 /// Splits the diff described by `source` into an ordered stack of reviewable
@@ -35,8 +35,12 @@ pub async fn split_diffs(
     // §7 step 5: per-hunk summaries — the compact structural blocks (§9
     // input) the LLM pass will group; the LLM never sees raw diffs.
     let summaries = summary::summarize(&analysis_result);
-    let _ = (parsed, routes, summaries);
-    todo!("LLM chunking pass is not implemented yet — see PLAN.md §16 roadmap")
+    // §7 step 6: one targeted LLM pass — structured chunk assignments out,
+    // under the §11 retry policy.
+    let mut client = llm::rig::RigClient::new(&config.llm);
+    let assignments = llm::assign(&summaries, &mut client).await?;
+    let _ = (parsed, routes, assignments);
+    todo!("chunk finalization is not implemented yet — see PLAN.md §16 roadmap")
 }
 
 #[cfg(test)]
@@ -121,18 +125,19 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic(expected = "LLM chunking pass")]
-    async fn split_diffs_stops_at_the_llm_seam() {
+    #[should_panic(expected = "chunk finalization")]
+    async fn split_diffs_stops_at_the_finalization_seam() {
         let dir = repo_with_commit();
         std::fs::write(dir.path().join("f.txt"), "after\n").expect("rewrite");
 
-        // Fetch, gate, parse, routing and the (server-free) analysis with
-        // summaries all succeed; the pipeline stops at the LLM seam.
+        // Fetch, gate, parse, routing, the (server-free) analysis, summaries
+        // and the (call-skipping) LLM pass all succeed; the pipeline stops
+        // at the finalization seam.
         let _ = split_diffs(config(None), DiffSource::Ref("HEAD".to_owned()), dir.path()).await;
     }
 
     #[tokio::test]
-    #[should_panic(expected = "LLM chunking pass")]
+    #[should_panic(expected = "chunk finalization")]
     async fn mechanical_only_diffs_never_spawn_a_server() {
         let dir = repo_with_commit();
         std::fs::write(dir.path().join("f.txt"), "after and longer now\n").expect("rewrite");

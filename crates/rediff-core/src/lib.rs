@@ -21,14 +21,15 @@
 //! Core library for rediff — git diff → LSP structural analysis → LLM-driven chunk splitting.
 //!
 //! Roadmap in progress (PLAN.md §16): fetch, parsing, the token gate, file
-//! routing, LSP structural analysis and the per-hunk summaries are real;
-//! the LLM-driven chunking lands with later steps.
+//! routing, LSP structural analysis, the per-hunk summaries and the LLM
+//! pass are real; chunk finalization lands with later steps.
 
 mod analysis;
 mod config;
 mod error;
 mod gate;
 mod git;
+mod llm;
 mod lsp;
 mod model;
 mod parse;
