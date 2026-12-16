@@ -3,15 +3,19 @@
 //!
 //! The file lives at the XDG config location (`~/.config/rediff/config.toml`),
 //! `REDIFF_CONFIG` overrides the path, and the `REDIFF_LLM_*` env vars
-//! override individual values (env > file). Parse errors are frontend-only.
+//! override individual values (env > file). A first run with no file at the
+//! default location writes a documented template there. The run then demands
+//! a configured LLM: an empty credential or model would only surface as a
+//! provider error deep inside the split, so it fails here, at the boundary.
+//! Parse errors are frontend-only.
 
 use std::env;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rediff_core::{ApiType, DiffsConfig, LlmConfig, Reasoning, RediffConfig};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 
 use crate::xdg;
@@ -35,6 +39,11 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
+    #[error(
+        "the LLM is not configured (missing: {missing}) — set it in {path} or via \
+         REDIFF_LLM_API_KEY / REDIFF_LLM_BASE_URL / REDIFF_LLM_MODEL"
+    )]
+    LlmNotConfigured { path: PathBuf, missing: String },
 }
 
 /// The config for this run: the file (when present) plus env overrides.
@@ -50,17 +59,21 @@ pub fn load() -> Result<RediffConfig, ConfigError> {
     };
 
     // An explicit REDIFF_CONFIG must exist; the default location may be
-    // absent — a mechanical-only diff needs no config at all.
+    // absent on a first run — then the documented template is written there
+    // and the in-memory defaults stand in for this run.
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => Some(raw),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(source) => return Err(ConfigError::Read { path, source }),
     };
     let mut config = match raw {
-        Some(raw) => toml::from_str(&raw).map_err(|source| ConfigError::Parse { path, source })?,
+        Some(raw) => match toml::from_str(&raw) {
+            Ok(config) => config,
+            Err(source) => return Err(ConfigError::Parse { path, source }),
+        },
         None if from_env.is_some() => return Err(ConfigError::Missing { path }),
         None => {
-            tracing::warn!("no config at {} — using defaults", path.display());
+            generate_default(&path);
             defaults()
         }
     };
@@ -71,6 +84,7 @@ pub fn load() -> Result<RediffConfig, ConfigError> {
         env::var("REDIFF_LLM_BASE_URL").ok(),
         env::var("REDIFF_LLM_MODEL").ok(),
     );
+    ensure_llm_configured(&config, &path)?;
     Ok(config)
 }
 
@@ -92,10 +106,93 @@ fn apply_overrides(
     }
 }
 
-/// The stand-in for a missing default config: nothing routes to an LSP
-/// server, and the LLM defaults to `OpenAI`'s official endpoint — so
-/// mechanical-only diffs still run end to end, and an LLM-needing diff
-/// fails with a provider error rather than a confusing empty URL.
+/// First run at the default location: write the documented template so
+/// there is a file to edit. Failure is not fatal — the in-memory defaults
+/// stand in for this run, and [`ensure_llm_configured`] reports what is
+/// missing.
+fn generate_default(path: &Path) {
+    // Rust 2024 let chains: a missing parent (a bare relative path) skips
+    // straight to the write; a failed directory creation aborts the attempt.
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        tracing::warn!("cannot create {}: {err}", parent.display());
+        return;
+    }
+    match fs::write(path, DEFAULT_CONFIG_TEMPLATE) {
+        Ok(()) => tracing::info!("wrote the default config to {}", path.display()),
+        Err(err) => tracing::warn!("cannot write the default config {}: {err}", path.display()),
+    }
+}
+
+/// The run needs a working LLM: an empty credential or model would only
+/// surface as a provider error deep inside the split — far from its cause.
+/// Fail at the boundary instead, listing what is missing and where to put
+/// it. Env overrides have already been applied, so env-only setups pass.
+fn ensure_llm_configured(config: &RediffConfig, path: &Path) -> Result<(), ConfigError> {
+    let mut missing = Vec::new();
+    if config.llm.base_url.is_empty() {
+        missing.push("base_url");
+    }
+    if config.llm.api_key.expose_secret().is_empty() {
+        missing.push("api_key");
+    }
+    if config.llm.model.is_empty() {
+        missing.push("model");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ConfigError::LlmNotConfigured {
+        path: path.to_owned(),
+        missing: missing.join(", "),
+    })
+}
+
+/// The template written on a first run: the same values [`defaults`] holds,
+/// with comments explaining each knob. A test pins the two together.
+const DEFAULT_CONFIG_TEMPLATE: &str = "\
+# rediff configuration.
+#
+# The [llm] section points rediff at the model that groups your diff's hunks
+# into reviewable chunks — fill in `api_key` and `model`, or rediff refuses
+# to run. REDIFF_LLM_API_KEY, REDIFF_LLM_BASE_URL and REDIFF_LLM_MODEL
+# override these values for a single run.
+
+# Language servers feed the structural summaries the LLM groups. Each server
+# is one [[lsp]] table (see the example at the bottom); the empty list means
+# hunk-level summaries only. TOML puts plain keys before any [table] header.
+lsp = []
+
+[llm]
+# 'openai' (any OpenAI-shaped gateway) or 'anthropic'.
+api_type = 'openai'
+base_url = 'https://api.openai.com/v1'
+# Reasoning effort: 'low', 'medium', 'high' or 'xhigh'.
+reasoning = 'medium'
+# Provider credential, e.g. 'sk-...'.
+api_key = ''
+# Model name, e.g. 'gpt-5.1' or 'claude-sonnet-4-5'.
+model = ''
+
+[diffs]
+# Diffs above this many tokens are rejected; absent means unlimited.
+# max_tokens = 200000
+
+# One [[lsp]] table looks like this — replace the `lsp = []` line above:
+#
+# [[lsp]]
+# cmd = ['rust-analyzer']
+# filetypes = ['rs']
+# root_markers = ['Cargo.toml']
+";
+
+/// The stand-in for a first run whose template was just written: nothing
+/// routes to an LSP server, and the LLM holds the template's placeholders —
+/// [`ensure_llm_configured`] rejects them until a credential and a model are
+/// filled in, in the file or through the `REDIFF_LLM_*` env vars.
 fn defaults() -> RediffConfig {
     RediffConfig {
         llm: LlmConfig {
@@ -113,6 +210,8 @@ fn defaults() -> RediffConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use rediff_core::LspConfig;
     use secrecy::ExposeSecret;
 
@@ -154,5 +253,62 @@ mod tests {
         assert_eq!(config.lsp, Vec::<LspConfig>::new());
         assert_eq!(config.diffs.max_tokens, None);
         assert_eq!(config.llm.api_type, ApiType::OpenAi);
+    }
+
+    #[test]
+    fn the_template_parses_into_the_defaults() {
+        // The first run writes the template and stands in `defaults()` for
+        // it — the two must not drift.
+        let from_template: RediffConfig =
+            toml::from_str(DEFAULT_CONFIG_TEMPLATE).expect("the template is valid TOML");
+        assert_eq!(from_template, defaults());
+    }
+
+    #[test]
+    fn generate_default_writes_the_template() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A nested path: the parent directory is created on the way.
+        let path = dir.path().join("rediff").join("config.toml");
+
+        generate_default(&path);
+
+        assert_eq!(
+            fs::read_to_string(&path).expect("written"),
+            DEFAULT_CONFIG_TEMPLATE
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_llm_is_rejected() {
+        // `defaults()` holds the template's placeholders: empty key, model.
+        let err = ensure_llm_configured(&defaults(), Path::new("/rediff/config.toml"))
+            .expect_err("placeholders must not pass");
+        let message = err.to_string();
+        assert!(message.contains("api_key"), "{message}");
+        assert!(message.contains("model"), "{message}");
+        assert!(!message.contains("base_url"), "{message}");
+    }
+
+    #[test]
+    fn a_configured_llm_passes() {
+        let mut config = defaults();
+        config.llm.api_key = SecretString::from("sk-test");
+        config.llm.model = "test-model".to_owned();
+
+        ensure_llm_configured(&config, Path::new("/rediff/config.toml")).expect("configured");
+    }
+
+    #[test]
+    fn env_overrides_can_complete_the_template() {
+        // Env alone satisfies the check: the file keeps its placeholders.
+        let mut config = defaults();
+        apply_overrides(
+            &mut config,
+            Some("env-key".to_owned()),
+            None,
+            Some("env-model".to_owned()),
+        );
+
+        ensure_llm_configured(&config, Path::new("/rediff/config.toml")).expect("env completes");
     }
 }
