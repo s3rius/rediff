@@ -8,6 +8,9 @@ edition = "2024"
 
 [workspace.dependencies]
 diffy = "0.5"
+# CLI: XDG config location (§6) and the review picker (§4).
+directories = "6"
+ratatui = "0.30"
 lsp-types = "0.97"
 # PLAN.md §11: rig-core, not the `rig` facade (whose defaults drag in the
 # Bevy-based agent harness); Chat Completions / Messages wires, rustls TLS.
