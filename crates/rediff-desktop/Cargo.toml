@@ -1,0 +1,11 @@
+[package]
+name = "rediff-desktop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpui = "0.3.0"
+gpui-kit = "1.0.0"
+
+[lints]
+workspace = true
