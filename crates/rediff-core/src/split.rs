@@ -1,45 +1,66 @@
-//! The core entry point (PLAN.md §3).
+//! The core entry points (PLAN.md §3).
 
 use std::path::Path;
 use std::time::Instant;
 
 use crate::config::RediffConfig;
 use crate::error::RediffError;
+use crate::llm::LlmClient;
 use crate::model::{DiffChunk, DiffSource};
 use crate::{analysis, finalize, gate, git, llm, parse, routing, summary};
 
 /// Splits the diff described by `source` into an ordered stack of reviewable
-/// chunks. The returned `Vec` is the stack order: chunk N builds on the
-/// prior chunks.
+/// chunks.
 ///
-/// Pipeline (§7): fetch & parse → token gate → supported/unsupported routing
-/// → LSP components → per-hunk summaries → one LLM pass → validate & finalize.
-/// Stage costs land in the log (debug per stage, info for the total).
-pub async fn split_diffs(
+/// Fetches the raw text with the git module's `fetch_diff`, then runs
+/// [`split_raw`]. Callers that already hold the raw diff (the CLI keys its
+/// cache under the diff's digest) call [`split_raw`] directly, so the fetch
+/// runs only once.
+///
+/// The returned `Vec` is the stack order: chunk N builds on the prior chunks.
+pub async fn split_diffs<C>(
     config: RediffConfig,
     source: DiffSource,
     repo: &Path,
-) -> Result<Vec<DiffChunk>, RediffError> {
-    let started = Instant::now();
+    client: &mut C,
+) -> Result<Vec<DiffChunk>, RediffError>
+where
+    C: LlmClient + ?Sized,
+{
     // §7 step 1 (fetch): the raw diff — tracked changes plus synthesized
     // untracked-file additions.
     let raw_diff = git::fetch_diff(repo, &source).await?;
+    split_raw(config, &raw_diff, repo, client).await
+}
+
+/// Splits an already-fetched raw diff into an ordered stack of reviewable
+/// chunks (§7 steps 2–7): token gate → parse → routing → LSP components →
+/// per-hunk summaries → one LLM pass → validate & finalize.
+///
+/// `client` drives the LLM pass through the [`LlmClient`] seam (§13). The
+/// returned `Vec` is the stack order: chunk N builds on the prior chunks.
+/// Stage costs land in the log (debug per stage, info for the total).
+pub async fn split_raw<C>(
+    config: RediffConfig,
+    raw_diff: &str,
+    repo: &Path,
+    client: &mut C,
+) -> Result<Vec<DiffChunk>, RediffError>
+where
+    C: LlmClient + ?Sized,
+{
+    let started = Instant::now();
     // §7 step 2: the token gate — fail before expensive analysis on a
     // hopeless diff.
-    gate::check_token_gate(config.diffs.max_tokens, &raw_diff)?;
+    gate::check_token_gate(config.diffs.max_tokens, raw_diff)?;
     // §7 step 1 (parse): hunks with file/line info, verbatim text preserved.
-    let parsed = parse::parse_diff(&raw_diff)?;
+    let parsed = parse::parse_diff(raw_diff)?;
     // §7 step 3: route files into the analysis flow and the mechanical
     // `Non-code changes` bucket.
-    let routes = routing::route_files(&config, &parsed, repo);
+    let routes = routing::route_files(&config, &parsed, repo).await;
     let analyzed = routes
         .iter()
-        .filter(|route| {
-            matches!(
-                route,
-                routing::FileRoute::Analyzed { .. } | routing::FileRoute::Deletion
-            )
-        })
+        .filter(|route| route.enters_candidate_flow())
         .count();
     tracing::info!(
         files = parsed.files.len(),
@@ -73,8 +94,7 @@ pub async fn split_diffs(
         candidates = summaries.len(),
         "asking the LLM to group the changes"
     );
-    let mut client = llm::rig::RigClient::new(&config.llm);
-    let assignments = llm::assign(&summaries, &mut client).await?;
+    let assignments = llm::assign(&summaries, &mut *client).await?;
     tracing::info!(chunks = assignments.chunks.len(), "the LLM answered");
     tracing::debug!(stage = "llm", ms = stage.elapsed().as_millis());
 
@@ -85,9 +105,9 @@ pub async fn split_diffs(
     let stage = Instant::now();
     let universe = finalize::Universe::new(&analysis_result);
     let assignments =
-        finalize::ensure_coverage(assignments, &universe, &summaries, &mut client).await?;
+        finalize::ensure_coverage(assignments, &universe, &summaries, &mut *client).await?;
     let assignments =
-        finalize::ensure_reviewable(assignments, &universe, &summaries, &mut client).await?;
+        finalize::ensure_reviewable(assignments, &universe, &summaries, &mut *client).await?;
     let stack = finalize::build_stack(&assignments, &analysis_result, &parsed, &routes);
     tracing::debug!(stage = "finalize", ms = stage.elapsed().as_millis());
 
@@ -101,43 +121,30 @@ pub async fn split_diffs(
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command as StdCommand;
-
     use tempfile::TempDir;
 
     use super::*;
-    use crate::config::{ApiType, DiffsConfig, LlmConfig, LspConfig, Reasoning};
+    use crate::config::{LspConfig, RediffConfig};
+    use crate::llm::{LlmChunking, LlmError};
+    use crate::testutil::{config as base_config, git};
 
-    fn config(max_tokens: Option<usize>) -> RediffConfig {
-        RediffConfig {
-            llm: LlmConfig {
-                api_type: ApiType::OpenAi,
-                base_url: "https://example.com".to_owned(),
-                reasoning: Reasoning::Medium,
-                api_key: "test".to_owned(),
-                model: "test-model".to_owned(),
-            },
-            diffs: DiffsConfig { max_tokens },
-            lsp: vec![],
-            no_lsp: false,
+    /// Every pipeline test here runs a mechanical-only diff: the LLM pass
+    /// must never be reached, so any call is a test failure.
+    struct UnusedLlm;
+
+    // The mock body is synchronous by design; the trait shape dictates
+    // `async`.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    impl LlmClient for UnusedLlm {
+        async fn complete(&mut self, _prompt: &str) -> Result<LlmChunking, LlmError> {
+            panic!("a mechanical-only diff must never reach the LLM");
         }
     }
 
-    /// Isolated `git` invocation for test setup (see the git module's tests).
-    fn git(dir: &std::path::Path, args: &[&str]) {
-        let status = StdCommand::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .status()
-            .expect("git is installed");
-        assert!(
-            status.success(),
-            "`git {args:?}` failed in {}",
-            dir.display()
-        );
+    fn config(max_tokens: Option<usize>) -> RediffConfig {
+        let mut config = base_config();
+        config.diffs.max_tokens = max_tokens;
+        config
     }
 
     /// A minimal repo: one committed file, ready for worktree changes.
@@ -148,10 +155,7 @@ mod tests {
         git(dir.path(), &["config", "user.name", "Test"]);
         std::fs::write(dir.path().join("f.txt"), "before\n").expect("write");
         git(dir.path(), &["add", "-A"]);
-        git(
-            dir.path(),
-            &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
-        );
+        git(dir.path(), &["commit", "-qm", "base"]);
         dir
     }
 
@@ -160,10 +164,26 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         // Not even a git repo — the fetch stage must surface that as a Git
         // error (before the gate and parse stages are reached).
-        let err = split_diffs(config(None), DiffSource::Ref("HEAD".to_owned()), dir.path())
-            .await
-            .expect_err("fetch fails outside a repo");
+        let err = split_diffs(
+            config(None),
+            DiffSource::Ref("HEAD".to_owned()),
+            dir.path(),
+            &mut UnusedLlm,
+        )
+        .await
+        .expect_err("fetch fails outside a repo");
         assert!(matches!(err, RediffError::Git(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn split_raw_of_an_empty_diff_returns_an_empty_stack() {
+        let dir = TempDir::new().expect("temp dir");
+        // Nothing to parse, nothing to route, no candidates: the pipeline
+        // runs end to end and the stack comes back empty.
+        let stack = split_raw(config(None), "", dir.path(), &mut UnusedLlm)
+            .await
+            .expect("empty diff splits");
+        assert_eq!(stack, Vec::<DiffChunk>::new());
     }
 
     #[tokio::test]
@@ -177,6 +197,7 @@ mod tests {
             config(Some(1)),
             DiffSource::Ref("HEAD".to_owned()),
             dir.path(),
+            &mut UnusedLlm,
         )
         .await
         .expect_err("gate must fire");
@@ -198,9 +219,14 @@ mod tests {
         // only), the server-free analysis, empty summaries — so the LLM
         // pass skips the call — and finalization emits the single mechanical
         // chunk.
-        let stack = split_diffs(config(None), DiffSource::Ref("HEAD".to_owned()), dir.path())
-            .await
-            .expect("pipeline completes");
+        let stack = split_diffs(
+            config(None),
+            DiffSource::Ref("HEAD".to_owned()),
+            dir.path(),
+            &mut UnusedLlm,
+        )
+        .await
+        .expect("pipeline completes");
         assert_eq!(stack.len(), 1);
         assert_eq!(stack[0].title, "Non-code changes");
         assert!(stack[0].diff.contains("f.txt"), "{}", stack[0].diff);
@@ -221,9 +247,14 @@ mod tests {
             root_markers: vec!["Cargo.toml".to_string()],
         }];
 
-        let stack = split_diffs(lsp_config, DiffSource::Ref("HEAD".to_owned()), dir.path())
-            .await
-            .expect("pipeline completes without a server");
+        let stack = split_diffs(
+            lsp_config,
+            DiffSource::Ref("HEAD".to_owned()),
+            dir.path(),
+            &mut UnusedLlm,
+        )
+        .await
+        .expect("pipeline completes without a server");
         assert_eq!(stack.len(), 1);
         assert_eq!(stack[0].title, "Non-code changes");
     }

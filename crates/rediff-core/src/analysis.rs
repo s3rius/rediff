@@ -28,7 +28,7 @@ use lsp_types::{Location, Position, Range, SymbolInformation, SymbolKind, Uri};
 use crate::config::RediffConfig;
 use crate::error::RediffError;
 use crate::lsp::{LspClient, LspServer, path_to_uri, uri_to_path};
-use crate::parse::{HunkLine, ParsedDiff, ParsedFile, ParsedHunk};
+use crate::parse::{HunkLine, HunkSpan, ParsedDiff, ParsedFile, ParsedHunk};
 use crate::routing::FileRoute;
 
 /// Repo-relative path → `(hunk id, new_start, new_end exclusive)`, 1-based
@@ -60,14 +60,9 @@ pub struct HunkRef {
     pub id: usize,
     /// Repo-relative path of the hunk's file (new side).
     pub path: String,
-    /// Old-side range (1-based first line, line count) — the only lines a
-    /// pure deletion has (§7 step 4).
-    pub old_start: usize,
-    pub old_lines: usize,
-    /// New-side range (1-based first line, line count); zero for pure
-    /// deletions.
-    pub new_start: usize,
-    pub new_lines: usize,
+    /// The hunk's line ranges on both sides — a pure deletion's only lines
+    /// are its old-side range (§7 step 4); its new-side range is empty.
+    pub span: HunkSpan,
     /// Symbols the hunk touches (§7 step 5), in deterministic order. Empty
     /// for hunks that are never queried.
     pub symbols: Vec<TouchedSymbol>,
@@ -110,14 +105,8 @@ struct HunkInfo {
     id: usize,
     /// Repo-relative path (new side).
     path: String,
-    /// Old-side range (1-based first line, line count) — the only lines a
-    /// pure deletion has (§7 step 4).
-    old_start: usize,
-    old_lines: usize,
-    /// New-side range (1-based first line, line count); zero for pure
-    /// deletions.
-    new_start: usize,
-    new_lines: usize,
+    /// The hunk's line ranges on both sides.
+    span: HunkSpan,
     /// `(1-based new-side line, line content)` for inserted lines — the
     /// positions §8 per-line resolution queries. Empty for pure deletions.
     inserts: Vec<(usize, String)>,
@@ -151,7 +140,7 @@ pub async fn analyze(
     // Canonicalize once: servers report `file://` URIs derived from their
     // canonicalized working directory (the OS `getcwd` resolves `..` and
     // symlinks), so every repo-relative comparison must line up with that.
-    let repo = std::fs::canonicalize(repo).map_err(|err| {
+    let repo = tokio::fs::canonicalize(repo).await.map_err(|err| {
         RediffError::Git(format!("cannot access repo `{}`: {err}", repo.display()))
     })?;
 
@@ -238,28 +227,24 @@ fn build_hunk_table(diff: &ParsedDiff, routes: &[FileRoute]) -> (Vec<HunkInfo>, 
         let Some(route) = routes.get(index) else {
             continue;
         };
-        let in_analysis_flow = matches!(route, FileRoute::Analyzed { .. } | FileRoute::Deletion);
-        if !in_analysis_flow {
+        if !route.enters_candidate_flow() {
             continue;
         }
 
         for hunk in &file.hunks {
             let inserts = hunk_inserts(hunk);
             let queryable = matches!(route, FileRoute::Analyzed { .. }) && !inserts.is_empty();
-            if hunk.new_lines > 0 {
+            if hunk.span.new_lines > 0 {
                 spans.entry(file.path.clone()).or_default().push((
                     hunk.id,
-                    hunk.new_start,
-                    hunk.new_start + hunk.new_lines,
+                    hunk.span.new_start,
+                    hunk.span.new_start + hunk.span.new_lines,
                 ));
             }
             hunks.push(HunkInfo {
                 id: hunk.id,
                 path: file.path.clone(),
-                old_start: hunk.old_start,
-                old_lines: hunk.old_lines,
-                new_start: hunk.new_start,
-                new_lines: hunk.new_lines,
+                span: hunk.span,
                 inserts,
                 queryable,
                 symbols: Vec::new(),
@@ -275,11 +260,11 @@ fn build_hunk_table(diff: &ParsedDiff, routes: &[FileRoute]) -> (Vec<HunkInfo>, 
 /// new-side lines, deletions don't (§8: diff lines are 1-based).
 fn hunk_inserts(hunk: &ParsedHunk) -> Vec<(usize, String)> {
     let mut inserts = Vec::new();
-    if hunk.new_lines == 0 {
+    if hunk.span.new_lines == 0 {
         // Pure deletion: no new-side lines exist.
         return inserts;
     }
-    let mut new_line = hunk.new_start;
+    let mut new_line = hunk.span.new_start;
     for line in &hunk.lines {
         match line {
             HunkLine::Context(_) => new_line += 1,
@@ -291,6 +276,23 @@ fn hunk_inserts(hunk: &ParsedHunk) -> Vec<(usize, String)> {
         }
     }
     inserts
+}
+
+/// One analyzed file's resolution state (§8), shared across its hunks: the
+/// file's URI and working-tree lines, the span index and repo root every
+/// location mapping needs, plus the mutable accumulators — the reference
+/// cache and the edge list — the per-hunk pass feeds.
+struct FileResolution<'a> {
+    uri: &'a Uri,
+    spans: &'a SpanIndex,
+    /// Working-tree lines for declaration positions (§8); `None` when the
+    /// file could not be read.
+    lines: Option<&'a [&'a str]>,
+    repo: &'a Path,
+    /// References answers shared across the file's hunks: one query per
+    /// distinct symbol, however many hunks touch it.
+    ref_cache: HashMap<(String, u32, u32), Vec<Location>>,
+    edges: &'a mut Vec<Edge>,
 }
 
 /// Resolve one analyzed file's hunks into edges, recording each hunk's
@@ -327,7 +329,7 @@ async fn resolve_file<L: LspClient>(
     // queryable hunk exists. A missing file degrades to coarse positions
     // with a warning; the run continues.
     let contents = if hunks.iter().any(|h| h.path == file.path && h.queryable) {
-        match std::fs::read_to_string(repo.join(&file.path)) {
+        match tokio::fs::read_to_string(repo.join(&file.path)).await {
             Ok(text) => Some(text),
             Err(err) => {
                 tracing::warn!(
@@ -350,22 +352,17 @@ async fn resolve_file<L: LspClient>(
         .filter(|(_, hunk)| hunk.path == file.path && hunk.queryable)
         .map(|(index, _)| index)
         .collect();
-    // References answers shared across the file's hunks: one query per
-    // distinct symbol, however many hunks touch it.
-    let mut ref_cache: HashMap<(String, u32, u32), Vec<Location>> = HashMap::new();
+
+    let mut resolution = FileResolution {
+        uri: &uri,
+        spans,
+        lines: lines.as_deref(),
+        repo,
+        ref_cache: HashMap::new(),
+        edges,
+    };
     for index in targets {
-        let touched = resolve_hunk(
-            client,
-            &uri,
-            &hunks[index],
-            &symbols,
-            spans,
-            lines.as_deref(),
-            repo,
-            &mut ref_cache,
-            edges,
-        )
-        .await?;
+        let touched = resolve_hunk(client, &hunks[index], &symbols, &mut resolution).await?;
         hunks[index].symbols = touched;
     }
 
@@ -382,25 +379,27 @@ async fn resolve_file<L: LspClient>(
 /// Returns the hunk's touched symbols for the §7 step 5 summaries: a symbol
 /// whose whole range the hunk inserted counts as added, one the hunk only
 /// partially covers modified pre-existing code.
-#[allow(clippy::too_many_arguments)]
 async fn resolve_hunk<L: LspClient>(
     client: &mut L,
-    uri: &Uri,
     hunk: &HunkInfo,
     symbols: &[SymbolInformation],
-    spans: &SpanIndex,
-    lines: Option<&[&str]>,
-    repo: &Path,
-    ref_cache: &mut HashMap<(String, u32, u32), Vec<Location>>,
-    edges: &mut Vec<Edge>,
+    resolution: &mut FileResolution<'_>,
 ) -> Result<Vec<TouchedSymbol>, RediffError> {
     let mut touched: BTreeMap<(String, u32, u32), SymbolInformation> = BTreeMap::new();
 
     for (line, content) in &hunk.inserts {
         // §8 coordinates: diff lines are 1-based, LSP lines 0-based;
-        // `character` counts UTF-16 code units.
-        let lsp_line = u32::try_from(line - 1)
-            .map_err(|_| RediffError::Parse(format!("line {line} exceeds LSP's u32 range")))?;
+        // `character` counts UTF-16 code units. The checked walk also
+        // rejects a 0 line — malformed input the parse boundary should
+        // have caught — instead of underflowing.
+        let lsp_line = line
+            .checked_sub(1)
+            .and_then(|line| u32::try_from(line).ok())
+            .ok_or_else(|| {
+                RediffError::Parse(format!(
+                    "insert line {line} is outside LSP's addressable range"
+                ))
+            })?;
 
         match innermost_symbol(symbols, *line) {
             Some(symbol) => {
@@ -421,16 +420,16 @@ async fn resolve_hunk<L: LspClient>(
                         line: lsp_line,
                         character,
                     };
-                    match client.definition(uri, position).await {
+                    match client.definition(resolution.uri, position).await {
                         Ok(Some((target_uri, target_range))) => {
                             if let Some(edge) = definition_edge(
                                 &target_uri,
                                 target_range.start.line,
                                 hunk.id,
-                                spans,
-                                repo,
+                                resolution.spans,
+                                resolution.repo,
                             ) {
-                                edges.push(edge);
+                                resolution.edges.push(edge);
                             }
                             break; // The first resolving token wins.
                         }
@@ -452,21 +451,44 @@ async fn resolve_hunk<L: LspClient>(
     }
 
     // References per touched symbol: a reference landing inside another
-    // hunk's new-side span means the hunks depend on each other. One query
-    // per distinct symbol — hunks sharing a symbol reuse the answer instead
-    // of paying the round-trip again.
-    for (key, symbol) in &touched {
-        let locations: Vec<Location> = if let Some(cached) = ref_cache.get(key) {
+    // hunk's new-side span means the hunks depend on each other.
+    record_reference_edges(client, hunk, &touched, resolution).await?;
+
+    // The hunk's touched symbols for the §7 step 5 summaries. BTreeMap order
+    // keeps the rendering deterministic.
+    let inserted: HashSet<usize> = hunk.inserts.iter().map(|(line, _)| *line).collect();
+    Ok(touched
+        .into_values()
+        .map(|symbol| TouchedSymbol {
+            name: symbol.name.clone(),
+            kind: symbol.kind,
+            added: fully_inserted(&symbol.location.range, &inserted),
+        })
+        .collect())
+}
+
+/// One `references` query per touched symbol, feeding the resolution's edge
+/// list: a reference landing inside another hunk's new-side span means the
+/// hunks depend on each other. One query per distinct symbol — hunks sharing
+/// a symbol reuse the cached answer instead of paying the round-trip again.
+async fn record_reference_edges<L: LspClient>(
+    client: &mut L,
+    hunk: &HunkInfo,
+    touched: &BTreeMap<(String, u32, u32), SymbolInformation>,
+    resolution: &mut FileResolution<'_>,
+) -> Result<(), RediffError> {
+    for (key, symbol) in touched {
+        let locations: Vec<Location> = if let Some(cached) = resolution.ref_cache.get(key) {
             cached.clone()
         } else {
             // Query at the symbol's name, not the range start: server ranges
             // begin at preceding doc comments and attributes, where positions
             // never resolve (§8).
-            let position =
-                declaration_position(lines, symbol).unwrap_or(symbol.location.range.start);
-            match client.references(uri, position).await {
+            let position = declaration_position(resolution.lines, symbol)
+                .unwrap_or(symbol.location.range.start);
+            match client.references(resolution.uri, position).await {
                 Ok(locations) => {
-                    ref_cache.insert(key.clone(), locations.clone());
+                    resolution.ref_cache.insert(key.clone(), locations.clone());
                     locations
                 }
                 Err(err) => {
@@ -485,14 +507,18 @@ async fn resolve_hunk<L: LspClient>(
         for location in locations {
             // The referencing side is `from`; the symbol's hunk is
             // `to` — §9 renders links pointing at the definition.
-            let Some(target) = location_hunk(&location.uri, location.range.start.line, spans, repo)
-            else {
+            let Some(target) = location_hunk(
+                &location.uri,
+                location.range.start.line,
+                resolution.spans,
+                resolution.repo,
+            ) else {
                 continue; // Outside the repo, or not inside any hunk.
             };
             if target == hunk.id {
                 continue; // The declaration itself.
             }
-            edges.push(Edge {
+            resolution.edges.push(Edge {
                 from: target,
                 to: hunk.id,
                 symbol: Some(symbol.name.clone()),
@@ -500,18 +526,7 @@ async fn resolve_hunk<L: LspClient>(
             });
         }
     }
-
-    // The hunk's touched symbols for the §7 step 5 summaries. BTreeMap order
-    // keeps the rendering deterministic.
-    let inserted: HashSet<usize> = hunk.inserts.iter().map(|(line, _)| *line).collect();
-    Ok(touched
-        .into_values()
-        .map(|symbol| TouchedSymbol {
-            name: symbol.name.clone(),
-            kind: symbol.kind,
-            added: fully_inserted(&symbol.location.range, &inserted),
-        })
-        .collect())
+    Ok(())
 }
 
 /// True when every line of `range` (0-based, inclusive) is among the hunk's
@@ -746,10 +761,7 @@ fn build_candidates(hunks: &[HunkInfo], edges: &[Edge]) -> Vec<Candidate> {
                     HunkRef {
                         id: *id,
                         path: info.path.clone(),
-                        old_start: info.old_start,
-                        old_lines: info.old_lines,
-                        new_start: info.new_start,
-                        new_lines: info.new_lines,
+                        span: info.span,
                         symbols: info.symbols.clone(),
                     }
                 })
@@ -781,8 +793,8 @@ mod tests {
     use lsp_types::{Location, Range};
 
     use super::*;
-    use crate::config::{ApiType, DiffsConfig, LlmConfig, Reasoning};
     use crate::parse::{FileChange, ParsedFile};
+    use crate::testutil::config;
 
     /// Canned-response mock (§13): scripted results per uri/position, every
     /// call recorded. `healthy` models the §8 distinction between transient
@@ -915,10 +927,12 @@ mod tests {
     fn hunk(id: usize, new_start: usize, new_lines: usize, lines: Vec<HunkLine>) -> ParsedHunk {
         ParsedHunk {
             id,
-            old_start: 1,
-            old_lines: 1,
-            new_start,
-            new_lines,
+            span: HunkSpan {
+                old_start: 1,
+                old_lines: 1,
+                new_start,
+                new_lines,
+            },
             context: None,
             lines,
             raw: String::new(),
@@ -957,21 +971,6 @@ mod tests {
 
     fn candidates_of(hunks: &[HunkInfo], edges: Vec<Edge>) -> Vec<Candidate> {
         build_candidates(hunks, &dedupe_edges(edges))
-    }
-
-    fn config() -> RediffConfig {
-        RediffConfig {
-            llm: LlmConfig {
-                api_type: ApiType::OpenAi,
-                base_url: "https://example.com".to_owned(),
-                reasoning: Reasoning::Medium,
-                api_key: "test".to_owned(),
-                model: "test-model".to_owned(),
-            },
-            diffs: DiffsConfig { max_tokens: None },
-            lsp: vec![],
-            no_lsp: false,
-        }
     }
 
     #[tokio::test]
@@ -1082,10 +1081,12 @@ mod tests {
                 HunkRef {
                     id: 0,
                     path: "src/a.rs".to_string(),
-                    old_start: 1,
-                    old_lines: 1,
-                    new_start: 10,
-                    new_lines: 3,
+                    span: HunkSpan {
+                        old_start: 1,
+                        old_lines: 1,
+                        new_start: 10,
+                        new_lines: 3,
+                    },
                     // `foo`'s range (lines 10-13) is only partly inserted —
                     // the hunk modified it.
                     symbols: vec![TouchedSymbol {
@@ -1097,10 +1098,12 @@ mod tests {
                 HunkRef {
                     id: 1,
                     path: "src/b.rs".to_string(),
-                    old_start: 1,
-                    old_lines: 1,
-                    new_start: 20,
-                    new_lines: 2,
+                    span: HunkSpan {
+                        old_start: 1,
+                        old_lines: 1,
+                        new_start: 20,
+                        new_lines: 2,
+                    },
                     // b.rs has no symbols in the mock — nothing touched.
                     symbols: Vec::new(),
                 },
@@ -1755,10 +1758,12 @@ mod tests {
         let info = |id: usize, path: &str| HunkInfo {
             id,
             path: path.to_string(),
-            old_start: 1,
-            old_lines: 1,
-            new_start: 1,
-            new_lines: 1,
+            span: HunkSpan {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 1,
+            },
             inserts: vec![(1, "x\n".to_string())],
             queryable: true,
             symbols: Vec::new(),

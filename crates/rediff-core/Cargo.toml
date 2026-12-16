@@ -3,6 +3,9 @@ name = "rediff-core"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 diffy.workspace = true
 lsp-types.workspace = true

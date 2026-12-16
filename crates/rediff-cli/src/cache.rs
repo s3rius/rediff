@@ -8,7 +8,7 @@
 //! directory just means recomputing, with a warning.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,12 +29,37 @@ struct CacheEntry {
     chunks: Vec<CachedChunk>,
 }
 
+/// The on-disk mirror of a [`DiffChunk`]. Kept as its own type so the
+/// cached shape stays decoupled from the core's — the conversions below
+/// are the only place the two meet.
 #[derive(Serialize, Deserialize)]
 struct CachedChunk {
     title: String,
     diff: String,
     hunk_ids: Vec<usize>,
     test_hunks: Vec<usize>,
+}
+
+impl From<&DiffChunk> for CachedChunk {
+    fn from(chunk: &DiffChunk) -> Self {
+        Self {
+            title: chunk.title.clone(),
+            diff: chunk.diff.clone(),
+            hunk_ids: chunk.hunk_ids.clone(),
+            test_hunks: chunk.test_hunks.clone(),
+        }
+    }
+}
+
+impl From<CachedChunk> for DiffChunk {
+    fn from(chunk: CachedChunk) -> Self {
+        Self {
+            title: chunk.title,
+            diff: chunk.diff,
+            hunk_ids: chunk.hunk_ids,
+            test_hunks: chunk.test_hunks,
+        }
+    }
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -67,18 +92,7 @@ pub fn key(raw_diff: &str, config: &RediffConfig) -> String {
 pub fn load(key: &str) -> Option<Vec<DiffChunk>> {
     let dir = cache_dir()?;
     let entry = read_entry(&dir.join(format!("{key}.json")))?;
-    Some(
-        entry
-            .chunks
-            .into_iter()
-            .map(|chunk| DiffChunk {
-                title: chunk.title,
-                diff: chunk.diff,
-                hunk_ids: chunk.hunk_ids,
-                test_hunks: chunk.test_hunks,
-            })
-            .collect(),
-    )
+    Some(entry.chunks.into_iter().map(DiffChunk::from).collect())
 }
 
 /// Purge the whole cache directory (`--clean`). A missing directory is
@@ -114,15 +128,7 @@ pub fn store(key: &str, chunks: &[DiffChunk]) {
     }
     let entry = CacheEntry {
         created_unix: now_unix(),
-        chunks: chunks
-            .iter()
-            .map(|chunk| CachedChunk {
-                title: chunk.title.clone(),
-                diff: chunk.diff.clone(),
-                hunk_ids: chunk.hunk_ids.clone(),
-                test_hunks: chunk.test_hunks.clone(),
-            })
-            .collect(),
+        chunks: chunks.iter().map(CachedChunk::from).collect(),
     };
     write_entry(&dir.join(format!("{key}.json")), &entry);
     prune(&dir);
@@ -152,14 +158,39 @@ fn read_entry(path: &Path) -> Option<CacheEntry> {
     }
 }
 
+/// Atomic replace: serialize into a unique temp file in the cache
+/// directory, then rename over the target — std's rename replaces
+/// atomically on Unix and Windows, so an interrupted or concurrent write
+/// can never leave a truncated entry behind. Every failure step just
+/// warns; the temp file removes itself when dropped.
 fn write_entry(path: &Path, entry: &CacheEntry) {
-    match serde_json::to_string(entry) {
-        Ok(raw) => {
-            if let Err(err) = fs::write(path, raw) {
-                tracing::warn!("cannot write cache {}: {err}", path.display());
-            }
+    let raw = match serde_json::to_string(entry) {
+        Ok(raw) => raw,
+        Err(err) => {
+            tracing::warn!("cannot serialize cache entry: {err}");
+            return;
         }
-        Err(err) => tracing::warn!("cannot serialize cache entry: {err}"),
+    };
+    let Some(dir) = path.parent() else {
+        tracing::warn!("cannot determine the cache directory of {}", path.display());
+        return;
+    };
+    let mut tmp = match tempfile::NamedTempFile::new_in(dir) {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            tracing::warn!(
+                "cannot create a temp cache file in {}: {err}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    if let Err(err) = tmp.write_all(raw.as_bytes()) {
+        tracing::warn!("cannot write temp cache file: {err}");
+        return;
+    }
+    if let Err(err) = fs::rename(tmp.path(), path) {
+        tracing::warn!("cannot replace cache {}: {err}", path.display());
     }
 }
 
@@ -244,6 +275,11 @@ max_tokens = 200000
         let path = dir.path().join("deadbeef.json");
 
         write_entry(&path, &entry(0));
+        assert_eq!(
+            fs::read_dir(dir.path()).expect("read dir").count(),
+            1,
+            "the atomic write leaves no temp file behind"
+        );
         let loaded = read_entry(&path).expect("entry");
         assert_eq!(loaded.chunks.len(), 1);
         assert_eq!(loaded.chunks[0].title, "A chunk");

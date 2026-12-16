@@ -6,6 +6,8 @@
 //! `Serialize` mirrors `Deserialize` so the frontend can fold the whole
 //! config into its cache keys.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// Everything the core needs to split a diff.
@@ -21,13 +23,27 @@ pub struct RediffConfig {
     pub no_lsp: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LlmConfig {
     pub api_type: ApiType,
     pub base_url: String,
     pub reasoning: Reasoning,
     pub api_key: String,
     pub model: String,
+}
+
+/// Manual [`fmt::Debug`]: the API key is a secret — it never appears in
+/// debug output, so logging or dumping a config cannot leak it.
+impl fmt::Debug for LlmConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmConfig")
+            .field("api_type", &self.api_type)
+            .field("base_url", &self.base_url)
+            .field("reasoning", &self.reasoning)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -146,5 +162,19 @@ root_markers = ['Cargo.toml']
         // up there, or LSP and --no-lsp runs would share entries.
         let serialized = toml::to_string(&config).expect("serializes");
         assert!(serialized.contains("no_lsp = true"), "{serialized}");
+    }
+
+    #[test]
+    fn debug_output_redacts_the_api_key() {
+        let config = LlmConfig {
+            api_type: ApiType::OpenAi,
+            base_url: "https://example.com".to_owned(),
+            reasoning: Reasoning::Medium,
+            api_key: "sk-secret".to_owned(),
+            model: "test-model".to_owned(),
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("sk-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 }

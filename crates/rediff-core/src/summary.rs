@@ -62,14 +62,14 @@ fn render_candidate(index: usize, candidate: &Candidate) -> String {
 fn render_hunk(hunk: &HunkRef) -> String {
     // Pure deletions have no new-side lines: the old-side range is the only
     // location that exists.
-    let (mut location, deleted) = if hunk.new_lines == 0 {
+    let (mut location, deleted) = if hunk.span.new_lines == 0 {
         (
-            render_range(&hunk.path, hunk.old_start, hunk.old_lines),
+            render_range(&hunk.path, hunk.span.old_start, hunk.span.old_lines),
             true,
         )
     } else {
         (
-            render_range(&hunk.path, hunk.new_start, hunk.new_lines),
+            render_range(&hunk.path, hunk.span.new_start, hunk.span.new_lines),
             false,
         )
     };
@@ -186,6 +186,7 @@ fn render_links(links: &[Link]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse::HunkSpan;
 
     fn symbol(name: &str, kind: SymbolKind, added: bool) -> TouchedSymbol {
         TouchedSymbol {
@@ -205,10 +206,12 @@ mod tests {
         HunkRef {
             id,
             path: path.to_owned(),
-            old_start: 1,
-            old_lines: new_lines.max(1),
-            new_start,
-            new_lines,
+            span: HunkSpan {
+                old_start: 1,
+                old_lines: new_lines.max(1),
+                new_start,
+                new_lines,
+            },
             symbols,
         }
     }
@@ -280,10 +283,12 @@ mod tests {
                 hunks: vec![HunkRef {
                     id: 3,
                     path: "src/gone.rs".to_owned(),
-                    old_start: 1,
-                    old_lines: 40,
-                    new_start: 0,
-                    new_lines: 0,
+                    span: HunkSpan {
+                        old_start: 1,
+                        old_lines: 40,
+                        new_start: 0,
+                        new_lines: 0,
+                    },
                     symbols: Vec::new(),
                 }],
                 links: Vec::new(),

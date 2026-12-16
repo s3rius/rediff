@@ -51,7 +51,7 @@ impl Universe {
                     .map(|hunk| {
                         ids.push(hunk.id);
                         paths.insert(hunk.id, hunk.path.clone());
-                        lines.insert(hunk.id, hunk.old_lines + hunk.new_lines);
+                        lines.insert(hunk.id, hunk.span.old_lines + hunk.span.new_lines);
                         hunk.id
                     })
                     .collect()
@@ -287,6 +287,20 @@ fn plural(count: usize, noun: &str) -> String {
     }
 }
 
+/// The size clause describing one oversized chunk — `12 hunks across 3
+/// files, 240 lines`. Shared by the warning and the re-prompt list so the
+/// two renderings can never drift apart.
+fn size_clause(entry: &Oversize) -> String {
+    format!(
+        "{} {} across {} {}, {} lines",
+        entry.hunks,
+        plural(entry.hunks, "hunk"),
+        entry.files,
+        plural(entry.files, "file"),
+        entry.lines
+    )
+}
+
 /// The chunks over the review limits: more than [`MAX_CHUNK_HUNKS`] hunks
 /// or spanning [`MAX_CHUNK_LINES`] lines. Coverage-clean input only
 /// (callers run coverage enforcement first), so the counts are exact.
@@ -341,13 +355,9 @@ pub async fn ensure_reviewable<C: LlmClient + ?Sized>(
     }
     for entry in &oversize {
         tracing::warn!(
-            "chunk {:?} is too big to review: {} {} across {} {}, {} lines",
+            "chunk {:?} is too big to review: {}",
             entry.title,
-            entry.hunks,
-            plural(entry.hunks, "hunk"),
-            entry.files,
-            plural(entry.files, "file"),
-            entry.lines
+            size_clause(entry)
         );
     }
     let retry = llm::complete_with_retries(&split_prompt(summaries, &oversize), client).await?;
@@ -382,17 +392,7 @@ pub async fn ensure_reviewable<C: LlmClient + ?Sized>(
 fn split_prompt(summaries: &[String], oversize: &[Oversize]) -> String {
     let listed = oversize
         .iter()
-        .map(|entry| {
-            format!(
-                "- {:?}: {} {} across {} {}, {} lines",
-                entry.title,
-                entry.hunks,
-                plural(entry.hunks, "hunk"),
-                entry.files,
-                plural(entry.files, "file"),
-                entry.lines
-            )
-        })
+        .map(|entry| format!("- {:?}: {}", entry.title, size_clause(entry)))
         .collect::<Vec<_>>()
         .join("\n");
     [
@@ -771,7 +771,7 @@ mod tests {
     use super::*;
     use crate::analysis::{Candidate, HunkRef};
     use crate::llm::{LlmChunk, LlmError};
-    use crate::parse::{FileChange, ParsedFile, ParsedHunk};
+    use crate::parse::{FileChange, HunkSpan, ParsedFile, ParsedHunk};
     use crate::routing::MechanicalReason;
 
     /// Canned-response mock (§13): scripted answers, every prompt recorded.
@@ -820,10 +820,12 @@ mod tests {
                 .map(|(id, path)| HunkRef {
                     id: *id,
                     path: (*path).to_owned(),
-                    old_start: 1,
-                    old_lines: 1,
-                    new_start: 1,
-                    new_lines: 1,
+                    span: HunkSpan {
+                        old_start: 1,
+                        old_lines: 1,
+                        new_start: 1,
+                        new_lines: 1,
+                    },
                     symbols: Vec::new(),
                 })
                 .collect(),
@@ -842,10 +844,12 @@ mod tests {
                 .into_iter()
                 .map(|(id, raw)| ParsedHunk {
                     id,
-                    old_start: 1,
-                    old_lines: 1,
-                    new_start: 1,
-                    new_lines: 1,
+                    span: HunkSpan {
+                        old_start: 1,
+                        old_lines: 1,
+                        new_start: 1,
+                        new_lines: 1,
+                    },
                     context: None,
                     lines: Vec::new(),
                     raw: raw.to_owned(),
@@ -1001,10 +1005,12 @@ mod tests {
                 .map(|(id, path, lines)| HunkRef {
                     id: *id,
                     path: (*path).to_owned(),
-                    old_start: 1,
-                    old_lines: *lines / 2,
-                    new_start: 1,
-                    new_lines: *lines - *lines / 2,
+                    span: HunkSpan {
+                        old_start: 1,
+                        old_lines: *lines / 2,
+                        new_start: 1,
+                        new_lines: *lines - *lines / 2,
+                    },
                     symbols: Vec::new(),
                 })
                 .collect(),

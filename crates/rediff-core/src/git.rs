@@ -22,6 +22,8 @@ use crate::model::DiffSource;
 ///
 /// * `--no-ext-diff` — an external diff tool (`diff.external`, e.g. difft)
 ///   would replace the unified diff entirely.
+/// * `--no-textconv` — a text conversion (`diff.*.textconv`) would
+///   silently rewrite the hunk content.
 /// * `--src-prefix=a/ --dst-prefix=b/` — `diff.mnemonicprefix` /
 ///   `diff.noprefix` would rewrite the `a/`/`b/` prefixes that the
 ///   synthesized additions and the future parser rely on.
@@ -33,6 +35,7 @@ pub async fn fetch_diff(repo: &Path, source: &DiffSource) -> Result<String, Redi
         &[
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "-M",
@@ -190,28 +193,11 @@ async fn file_mode(path: &Path) -> Result<&'static str, RediffError> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::process::Command as StdCommand;
 
     use tempfile::TempDir;
 
     use super::*;
-
-    /// Isolated `git` invocation for test setup: no user/system config leaks
-    /// in (the test machine may have `diff.external`, GPG signing, etc.
-    /// configured globally).
-    fn git(dir: &Path, args: &[&str]) {
-        let status = StdCommand::new("git")
-            .arg("-C")
-            .arg(dir)
-            .arg("-c")
-            .arg("commit.gpgsign=false")
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .status()
-            .expect("git is installed");
-        assert!(status.success(), "`git {args:?}` failed in {}", dir.display());
-    }
+    use crate::testutil::git;
 
     fn write(dir: &Path, name: &str, content: &str) {
         std::fs::write(dir.join(name), content).expect("write test file");

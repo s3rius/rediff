@@ -35,6 +35,7 @@ pub struct RigClient {
 
 impl RigClient {
     /// The client for `config`'s provider, model, reasoning and schema.
+    #[must_use]
     pub fn new(config: &LlmConfig) -> Self {
         let wire = match config.api_type {
             // §11: Chat Completions via `chat` — whatever the dialect's

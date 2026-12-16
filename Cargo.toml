@@ -6,6 +6,22 @@ members = ["crates/rediff-core/", "crates/rediff-cli/"]
 version = "0.1.0"
 edition = "2024"
 
+# Lints for every member: the crates' own attributes could drift apart;
+# one place keeps them uniform. Groups sit at priority -1 so the allows
+# below override them.
+[workspace.lints.rust]
+unexpected_cfgs = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+# I don't care about this.
+module_name_repetitions = "allow"
+# Yo, the hell you should put
+# it in docs, if signature is clear as sky.
+missing_errors_doc = "allow"
+
 [workspace.dependencies]
 diffy = "0.5"
 # CLI: clap derive for argument parsing (§4), XDG config/cache locations
@@ -23,8 +39,19 @@ serde_json = "1"
 schemars = { version = "1", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"
-# test-util: paused-time tests for the retry backoff (§11).
-tokio = { version = "1.54.2", features = ["full", "test-util"] }
+# Only the features the workspace actually uses: multi-thread runtime and
+# test macros, tokio fs/process/io/time/sync for the git module and the LSP
+# server. test-util: paused-time tests for the retry backoff (§11).
+tokio = { version = "1.54.2", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "fs",
+    "io-util",
+    "time",
+    "sync",
+    "test-util",
+] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

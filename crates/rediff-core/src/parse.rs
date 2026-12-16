@@ -57,20 +57,27 @@ pub struct ParsedFile {
     pub hunks: Vec<ParsedHunk>,
 }
 
+/// A hunk's line ranges on both diff sides — the span it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HunkSpan {
+    /// First line of the hunk on the old side (1-based; 0 for an empty side).
+    pub old_start: usize,
+    /// Number of old-side lines the hunk covers.
+    pub old_lines: usize,
+    /// First line of the hunk on the new side (1-based; 0 for an empty side).
+    pub new_start: usize,
+    /// Number of new-side lines the hunk covers.
+    pub new_lines: usize,
+}
+
 /// One hunk of one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHunk {
     /// Global sequential ID (file order, then hunk order), starting at 0.
     /// The LLM contract (§9) refers to hunks by these IDs.
     pub id: usize,
-    /// First line of the hunk on the old side (1-based; 0 for empty sides).
-    pub old_start: usize,
-    /// Number of old-side lines the hunk covers.
-    pub old_lines: usize,
-    /// First line of the hunk on the new side (1-based; 0 for empty sides).
-    pub new_start: usize,
-    /// Number of new-side lines the hunk covers.
-    pub new_lines: usize,
+    /// The hunk's line ranges on both diff sides.
+    pub span: HunkSpan,
     /// Function/context text from the `@@` header, if git emitted any
     /// (trailing newline stripped).
     pub context: Option<String>,
@@ -147,12 +154,29 @@ pub fn parse_diff(raw: &str) -> Result<ParsedDiff, RediffError> {
                     .map(|(hunk, raw)| {
                         let id = next_hunk_id;
                         next_hunk_id += 1;
-                        ParsedHunk {
-                            id,
+                        let span = HunkSpan {
                             old_start: hunk.old_range().start(),
                             old_lines: hunk.old_range().len(),
                             new_start: hunk.new_range().start(),
                             new_lines: hunk.new_range().len(),
+                        };
+                        // Git writes a 0 start only for an empty side (the
+                        // `,0` of a deletion or addition); a side claiming
+                        // lines from line 0 describes no real file position.
+                        // Reject here rather than carry line numbers
+                        // downstream that nothing can resolve against.
+                        if (span.old_lines > 0 && span.old_start == 0)
+                            || (span.new_lines > 0 && span.new_start == 0)
+                        {
+                            return Err(RediffError::Parse(format!(
+                                "section {index}: hunk claims lines from 0 \
+                                 (`@@ -{},{} +{},{} @@`)",
+                                span.old_start, span.old_lines, span.new_start, span.new_lines
+                            )));
+                        }
+                        Ok(ParsedHunk {
+                            id,
+                            span,
                             context: hunk
                                 .function_context()
                                 .map(|context| context.trim_end_matches('\n').to_string()),
@@ -166,9 +190,9 @@ pub fn parse_diff(raw: &str) -> Result<ParsedDiff, RediffError> {
                                 })
                                 .collect(),
                             raw,
-                        }
+                        })
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>, RediffError>>()?
             }
             PatchKind::Binary(_) => Vec::new(),
         };
@@ -346,8 +370,15 @@ mod tests {
         assert_eq!(file.hunks.len(), 1);
         let hunk = &file.hunks[0];
         assert_eq!(hunk.id, 0);
-        assert_eq!((hunk.old_start, hunk.old_lines), (1, 10));
-        assert_eq!((hunk.new_start, hunk.new_lines), (1, 10));
+        assert_eq!(
+            hunk.span,
+            HunkSpan {
+                old_start: 1,
+                old_lines: 10,
+                new_start: 1,
+                new_lines: 10,
+            }
+        );
         assert_eq!(hunk.context, None);
         assert!(hunk.raw.starts_with("@@ "));
 
@@ -383,8 +414,15 @@ mod tests {
         assert!(file.header.contains("+++ b/new.txt\n"));
         assert_eq!(file.hunks.len(), 1);
         let hunk = &file.hunks[0];
-        assert_eq!((hunk.old_start, hunk.old_lines), (0, 0));
-        assert_eq!((hunk.new_start, hunk.new_lines), (1, 2));
+        assert_eq!(
+            hunk.span,
+            HunkSpan {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 2,
+            }
+        );
         assert_eq!(hunk.lines[0], HunkLine::Insert("hello\n".to_string()));
 
         // Empty new file: header lines only, no hunks (that's git's shape).
@@ -403,8 +441,15 @@ mod tests {
         assert_eq!(file.path, "gone.txt");
         assert_eq!(file.hunks.len(), 1);
         let hunk = &file.hunks[0];
-        assert_eq!((hunk.old_start, hunk.old_lines), (1, 2));
-        assert_eq!((hunk.new_start, hunk.new_lines), (0, 0));
+        assert_eq!(
+            hunk.span,
+            HunkSpan {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 0,
+                new_lines: 0,
+            }
+        );
         assert_eq!(hunk.lines[0], HunkLine::Delete("gone\n".to_string()));
     }
 
@@ -418,8 +463,15 @@ mod tests {
         assert_eq!(file.hunks.len(), 1);
         let hunk = &file.hunks[0];
         assert_eq!(hunk.context.as_deref(), Some("d"));
-        assert_eq!((hunk.old_start, hunk.old_lines), (5, 4));
-        assert_eq!((hunk.new_start, hunk.new_lines), (5, 4));
+        assert_eq!(
+            hunk.span,
+            HunkSpan {
+                old_start: 5,
+                old_lines: 4,
+                new_start: 5,
+                new_lines: 4,
+            }
+        );
     }
 
     #[test]
@@ -519,6 +571,16 @@ mod tests {
     fn broken_hunks_are_rejected() {
         // The hunk header claims five lines per side; only one follows.
         let broken = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,5 +1,5 @@\n+only\n";
+        let err = parse_diff(broken).expect_err("must fail");
+        assert!(matches!(err, RediffError::Parse(_)), "{err:?}");
+    }
+
+    #[test]
+    fn hunks_claiming_lines_from_zero_are_rejected() {
+        // `+0,2`: a side starting at line 0 with content describes no real
+        // file position (git writes 0 only for empty sides) — carried
+        // downstream it would underflow every 1-based → 0-based mapping.
+        let broken = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +0,2 @@\n-a\n+b\n+c\n";
         let err = parse_diff(broken).expect_err("must fail");
         assert!(matches!(err, RediffError::Parse(_)), "{err:?}");
     }

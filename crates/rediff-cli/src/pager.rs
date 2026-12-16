@@ -10,12 +10,13 @@
 //! carry, and there is no structural content to show for them anyway).
 
 use std::env;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 
 use tempfile::TempDir;
 
 use crate::error::CliError;
+use crate::sections;
 
 /// Which viewer opens a chunk (§4): `difft` when it is on PATH, otherwise
 /// `git diff --no-index` — git's default diff rendering, pager included.
@@ -225,13 +226,8 @@ fn strip_carriage_returns(bytes: &[u8]) -> Vec<u8> {
 /// The `a/`- and `b/`-prefixed sides collapse to the one path.
 fn touched_paths(diff: &str) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
-    let mut in_hunk = false;
-    for line in diff.lines() {
-        if line.starts_with("diff --git ") {
-            in_hunk = false;
-        } else if line.starts_with("@@") {
-            in_hunk = true;
-        } else if !in_hunk {
+    for section in sections::parse(diff) {
+        for line in &section.header {
             if let Some(path) = side_path(line, "--- ") {
                 push_unique(&mut paths, path);
             } else if let Some(path) = side_path(line, "+++ ") {
@@ -244,18 +240,27 @@ fn touched_paths(diff: &str) -> Vec<String> {
 
 /// One `--- `/`+++ ` header side as a repo-relative path, or `None` for
 /// `/dev/null` — additions and deletions carry the real path on the other
-/// side.
+/// side. A path that escapes the repository (`..` or absolute) is refused:
+/// the scratch trees join these paths onto their roots, and git never emits
+/// such a path for a tracked file — refusing keeps a hand-edited chunk from
+/// writing outside the scratch dir.
 fn side_path(line: &str, prefix: &str) -> Option<String> {
     let side = line.strip_prefix(prefix)?.trim_end();
     if side == "/dev/null" {
         return None;
     }
-    Some(
-        side.strip_prefix("a/")
-            .or_else(|| side.strip_prefix("b/"))
-            .unwrap_or(side)
-            .to_owned(),
-    )
+    let path = side
+        .strip_prefix("a/")
+        .or_else(|| side.strip_prefix("b/"))
+        .unwrap_or(side);
+    if Path::new(path)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+    {
+        tracing::warn!("refusing diff path `{path}` — it escapes the repository");
+        return None;
+    }
+    Some(path.to_owned())
 }
 
 fn push_unique(paths: &mut Vec<String>, path: String) {
@@ -269,28 +274,14 @@ fn push_unique(paths: &mut Vec<String>, path: String) {
 /// doesn't carry, and one bad section would sink the entire reverse apply.
 fn strip_binary_sections(diff: &str) -> String {
     let mut out = String::new();
-    let mut section = String::new();
-    for line in diff.lines() {
-        if line.starts_with("diff --git ") && !section.is_empty() {
-            flush_section(&mut out, &section);
-            section.clear();
+    for section in sections::parse(diff) {
+        if section.is_binary() {
+            tracing::debug!("binary file section dropped from reconstruction");
+            continue;
         }
-        section.push_str(line);
-        section.push('\n');
+        out.push_str(&section.text());
     }
-    flush_section(&mut out, &section);
     out
-}
-
-fn flush_section(out: &mut String, section: &str) {
-    if section
-        .lines()
-        .any(|line| line.starts_with("Binary files "))
-    {
-        tracing::debug!("binary file section dropped from reconstruction");
-    } else {
-        out.push_str(section);
-    }
 }
 
 #[cfg(test)]
@@ -403,6 +394,33 @@ deleted file mode 100644
             ["src/x.rs", "new.txt", "gone.txt"],
             "headers outside hunks count; the `+++ fake` content line does not"
         );
+    }
+
+    #[test]
+    fn paths_escaping_the_repository_are_refused() {
+        // A hand-edited chunk must not write outside the scratch trees:
+        // `..` components and absolute paths are refused, good paths ride.
+        let diff = "\
+diff --git a/../escape.txt b/../escape.txt
+--- a/../escape.txt
++++ b/../escape.txt
+@@ -1 +1 @@
+-a
++b
+diff --git a/x.txt b/x.txt
+--- /etc/passwd
++++ b/x.txt
+@@ -1 +1 @@
+-x
++y
+diff --git a/ok.txt b/ok.txt
+--- a/ok.txt
++++ b/ok.txt
+@@ -1 +1 @@
+-a
++b
+";
+        assert_eq!(touched_paths(diff), ["x.txt", "ok.txt"]);
     }
 
     #[test]

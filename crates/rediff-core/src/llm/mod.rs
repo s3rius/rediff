@@ -99,6 +99,9 @@ impl From<LlmError> for RediffError {
 /// The seam the chunking pass drives (§13): one completion pass over one
 /// prompt, the structured answer out. [`rig::RigClient`] is the real
 /// implementation; tests drive canned responses through this trait.
+// AFIT on purpose: the trait has one implementation family (rig plus the
+// test mocks), and nothing requires `Send` on the futures it produces.
+#[allow(async_fn_in_trait)]
 pub trait LlmClient {
     async fn complete(&mut self, prompt: &str) -> Result<LlmChunking, LlmError>;
 }

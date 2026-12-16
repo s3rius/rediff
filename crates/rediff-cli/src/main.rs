@@ -6,24 +6,6 @@
 //! Exit codes (§12): 0 success, 1 runtime failure, 2 usage, 3 diff too
 //! large.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-#![allow(unexpected_cfgs)]
-#![warn(
-    // Base lints.
-    clippy::all,
-    // Some pedantic lints.
-    clippy::pedantic,
-    // New lints which are cool.
-    clippy::nursery,
-)]
-#![
-    allow(
-        // I don't care about this.
-        clippy::module_name_repetitions,
-        // Yo, the hell you should put
-        // it in docs, if signature is clear as sky.
-        clippy::missing_errors_doc
-    )
-]
 
 mod args;
 mod cache;
@@ -33,6 +15,7 @@ mod filter;
 mod output;
 mod pager;
 mod review;
+mod sections;
 mod xdg;
 
 use std::path::PathBuf;
@@ -40,7 +23,7 @@ use std::process::{Command, ExitCode};
 
 use clap::Parser;
 
-use rediff_core::{DiffSource, fetch_diff, split_diffs};
+use rediff_core::{DiffSource, RigClient, fetch_diff, split_diffs, split_raw};
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::error::CliError;
@@ -79,22 +62,25 @@ fn run(args: &args::Args) -> Result<(), CliError> {
     config.no_lsp = args.no_lsp;
     let repo = repo_root()?;
     // clap requires a ref whenever `--clean` is absent — and that is the
-    // only path returning before this point.
-    let reference = args
-        .reference
-        .clone()
-        .expect("clap guarantees a ref unless --clean, which returned above");
+    // only path returning before this point. Reaching the else means the
+    // CLI metadata changed under this code: fail loudly, not with a panic.
+    let Some(reference) = args.reference.clone() else {
+        return Err(CliError::Git("no git reference given".to_owned()));
+    };
     let source = DiffSource::Ref(reference);
     let runtime = tokio::runtime::Runtime::new()?;
+    // The LLM client rides through the core's seam (§13): rig is the real
+    // implementation, and construction is offline.
+    let mut client = RigClient::new(&config.llm);
 
     let stack = if args.no_cache {
         // --no-cache: no key, no lookup, no store — straight to the split.
         tracing::info!("cache disabled — running the split");
-        runtime.block_on(split_diffs(config, source, &repo))?
+        runtime.block_on(split_diffs(config, source, &repo, &mut client))?
     } else {
         // The key is computed from the raw diff, so the fetch runs even on a
-        // cache hit — milliseconds against the analysis it can skip. (On a miss
-        // it runs twice: once here for the key, once inside `split_diffs`.)
+        // cache hit — milliseconds against the analysis it can skip. The
+        // same fetch feeds the split on a miss: one `git diff` per run.
         let raw = runtime.block_on(fetch_diff(&repo, &source))?;
         let key = cache::key(&raw, &config);
         if let Some(chunks) = cache::load(&key) {
@@ -102,7 +88,7 @@ fn run(args: &args::Args) -> Result<(), CliError> {
             chunks
         } else {
             tracing::info!("cache miss — running the split");
-            let stack = runtime.block_on(split_diffs(config, source, &repo))?;
+            let stack = runtime.block_on(split_raw(config, &raw, &repo, &mut client))?;
             cache::store(&key, &stack);
             stack
         }

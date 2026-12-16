@@ -42,15 +42,25 @@ pub enum FileRoute {
     Mechanical(MechanicalReason),
 }
 
-/// Route every file of `diff`, keeping input order.
-pub fn route_files(config: &RediffConfig, diff: &ParsedDiff, repo: &Path) -> Vec<FileRoute> {
-    diff.files
-        .iter()
-        .map(|file| route_file(config, file, repo))
-        .collect()
+impl FileRoute {
+    /// True when the file's hunks enter the candidate flow — analyzed
+    /// through a language server, or a whole-file deletion (§7 step 4);
+    /// mechanical files never do (§7 step 3).
+    pub const fn enters_candidate_flow(&self) -> bool {
+        matches!(self, Self::Analyzed { .. } | Self::Deletion)
+    }
 }
 
-fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> FileRoute {
+/// Route every file of `diff`, keeping input order.
+pub async fn route_files(config: &RediffConfig, diff: &ParsedDiff, repo: &Path) -> Vec<FileRoute> {
+    let mut routes = Vec::with_capacity(diff.files.len());
+    for file in &diff.files {
+        routes.push(route_file(config, file, repo).await);
+    }
+    routes
+}
+
+async fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> FileRoute {
     if file.binary {
         return FileRoute::Mechanical(MechanicalReason::Binary);
     }
@@ -76,7 +86,7 @@ fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> FileRout
         return FileRoute::Deletion;
     }
 
-    find_root(repo, &file.path, lsp).map_or(
+    find_root(repo, &file.path, lsp).await.map_or(
         FileRoute::Mechanical(MechanicalReason::NoRootMarker),
         |root| FileRoute::Analyzed { entry, root },
     )
@@ -102,16 +112,18 @@ fn extension_of(path: &str) -> Option<&str> {
 /// looking for a directory that holds any of the entry's `root_markers`.
 /// The nearest hit wins — the most specific project root. Missing
 /// directories (deleted files, broken symlinks) are skipped quietly.
-fn find_root(repo: &Path, file_path: &str, entry: &LspConfig) -> Option<PathBuf> {
+async fn find_root(repo: &Path, file_path: &str, entry: &LspConfig) -> Option<PathBuf> {
     let parent = Path::new(file_path).parent()?;
     let mut dir = repo.join(parent);
     loop {
-        if entry
-            .root_markers
-            .iter()
-            .any(|marker| dir.join(marker).exists())
-        {
-            return Some(dir);
+        for marker in &entry.root_markers {
+            // Unreadable directories skip quietly, matching `Path::exists`.
+            if tokio::fs::try_exists(dir.join(marker))
+                .await
+                .unwrap_or(false)
+            {
+                return Some(dir);
+            }
         }
         if dir == repo {
             return None;
@@ -125,35 +137,28 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::config::{ApiType, DiffsConfig, LlmConfig, Reasoning};
-    use crate::parse::{HunkLine, ParsedHunk};
+    use crate::parse::{HunkLine, HunkSpan, ParsedHunk};
+    use crate::testutil::config as base_config;
 
     fn config(markers: &[&str]) -> RediffConfig {
-        RediffConfig {
-            llm: LlmConfig {
-                api_type: ApiType::OpenAi,
-                base_url: "https://example.com".to_string(),
-                reasoning: Reasoning::Medium,
-                api_key: "test".to_string(),
-                model: "test-model".to_string(),
-            },
-            diffs: DiffsConfig { max_tokens: None },
-            lsp: vec![LspConfig {
-                cmd: vec!["rust-analyzer".to_string()],
-                filetypes: vec!["rs".to_string()],
-                root_markers: markers.iter().map(ToString::to_string).collect(),
-            }],
-            no_lsp: false,
-        }
+        let mut config = base_config();
+        config.lsp = vec![LspConfig {
+            cmd: vec!["rust-analyzer".to_string()],
+            filetypes: vec!["rs".to_string()],
+            root_markers: markers.iter().map(ToString::to_string).collect(),
+        }];
+        config
     }
 
     fn hunk(id: usize) -> ParsedHunk {
         ParsedHunk {
             id,
-            old_start: 1,
-            old_lines: 1,
-            new_start: 1,
-            new_lines: 1,
+            span: HunkSpan {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 1,
+            },
             context: None,
             lines: vec![HunkLine::Insert("x\n".to_string())],
             raw: String::new(),
@@ -190,8 +195,8 @@ mod tests {
         assert_eq!(extension_of("noextension"), None);
     }
 
-    #[test]
-    fn routing_buckets() {
+    #[tokio::test]
+    async fn routing_buckets() {
         let dir = TempDir::new().expect("temp dir");
         let repo = dir.path();
         // Root marker + a nested crate with its own marker.
@@ -224,7 +229,7 @@ mod tests {
             ],
         };
 
-        let routes = route_files(&config(&["Cargo.toml"]), &diff, repo);
+        let routes = route_files(&config(&["Cargo.toml"]), &diff, repo).await;
         assert_eq!(
             routes,
             vec![
@@ -246,8 +251,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unresolvable_root_is_mechanical() {
+    #[tokio::test]
+    async fn unresolvable_root_is_mechanical() {
         let dir = TempDir::new().expect("temp dir");
         let repo = dir.path();
         std::fs::create_dir_all(repo.join("src")).expect("dirs");
@@ -256,7 +261,7 @@ mod tests {
             files: vec![file("src/main.rs", FileChange::Modified, vec![hunk(0)])],
         };
         // No Makefile anywhere in the repo.
-        let routes = route_files(&config(&["Makefile"]), &diff, repo);
+        let routes = route_files(&config(&["Makefile"]), &diff, repo).await;
         assert_eq!(
             routes,
             vec![FileRoute::Mechanical(MechanicalReason::NoRootMarker)]
@@ -264,7 +269,7 @@ mod tests {
 
         // …but with Cargo.toml present it resolves.
         std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").expect("marker");
-        let routes = route_files(&config(&["Cargo.toml"]), &diff, repo);
+        let routes = route_files(&config(&["Cargo.toml"]), &diff, repo).await;
         assert_eq!(
             routes,
             vec![FileRoute::Analyzed {
@@ -274,17 +279,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deleted_files_skip_root_resolution() {
-        let dir = TempDir::new().expect("temp dir");
-        let repo = dir.path();
+    #[tokio::test]
+    async fn deleted_files_skip_root_resolution() {
         // No markers at all — yet the deletion of a supported file still
         // reaches the candidate flow (it's never queried, so no root is
         // needed).
+        let dir = TempDir::new().expect("temp dir");
+        let repo = dir.path();
         let diff = ParsedDiff {
             files: vec![file("src/gone.rs", FileChange::Deleted, vec![hunk(0)])],
         };
-        let routes = route_files(&config(&["Cargo.toml"]), &diff, repo);
+        let routes = route_files(&config(&["Cargo.toml"]), &diff, repo).await;
         assert_eq!(routes, vec![FileRoute::Deletion]);
     }
 }

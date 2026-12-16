@@ -11,6 +11,8 @@
 
 use rediff_core::DiffChunk;
 
+use crate::sections;
+
 /// How the review loop treats test hunks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestsMode {
@@ -125,7 +127,7 @@ fn filtered(chunks: &[DiffChunk], want_test: bool) -> Vec<ViewChunk> {
 fn slice_diff(diff: &str, keep: &[bool]) -> String {
     let mut out = String::new();
     let mut keep_iter = keep.iter().copied();
-    for section in parse_sections(diff) {
+    for section in sections::parse(diff) {
         let kept: Vec<&Vec<String>> = section
             .hunks
             .iter()
@@ -147,45 +149,6 @@ fn slice_diff(diff: &str, keep: &[bool]) -> String {
         }
     }
     out
-}
-
-/// One `diff --git` section: the lines before its first hunk (headers, mode
-/// lines, binary markers) and its hunks (each hunk's full lines).
-#[derive(Default)]
-struct Section {
-    header: Vec<String>,
-    hunks: Vec<Vec<String>>,
-}
-
-fn parse_sections(diff: &str) -> Vec<Section> {
-    let mut sections: Vec<Section> = Vec::new();
-    let mut current = Section {
-        header: Vec::new(),
-        hunks: Vec::new(),
-    };
-    let mut in_hunk = false;
-    for line in diff.lines() {
-        if line.starts_with("diff --git ") && (!current.header.is_empty() || in_hunk) {
-            sections.push(std::mem::take(&mut current));
-            in_hunk = false;
-        }
-        if line.starts_with("@@") {
-            in_hunk = true;
-            current.hunks.push(Vec::new());
-        }
-        if in_hunk {
-            // The just-pushed hunk is the only one that can be missing.
-            current
-                .hunks
-                .last_mut()
-                .expect("hunk open")
-                .push(line.to_owned());
-        } else {
-            current.header.push(line.to_owned());
-        }
-    }
-    sections.push(current);
-    sections
 }
 
 #[cfg(test)]
