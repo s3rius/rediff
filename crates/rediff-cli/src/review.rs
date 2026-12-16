@@ -26,7 +26,7 @@ enum Action {
     Quit,
 }
 
-const HINT: &str = " ↑/↓ move · Enter open · q/Esc quit ";
+const HINT: &str = " ↑/↓ or j/k move · Enter open · q/Esc quit ";
 
 /// Run the review loop over `chunks` (§4). An empty stack has nothing to
 /// review — say so and return.
@@ -95,8 +95,8 @@ fn action_for(key: &KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => Some(Action::Quit),
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(Action::Quit),
-        KeyCode::Down => Some(Action::Down),
-        KeyCode::Up => Some(Action::Up),
+        KeyCode::Down | KeyCode::Char('j') => Some(Action::Down),
+        KeyCode::Up | KeyCode::Char('k') => Some(Action::Up),
         KeyCode::Enter => Some(Action::Open),
         _ => None,
     }
@@ -193,6 +193,9 @@ mod tests {
     fn keys_map_to_actions() {
         assert_eq!(action_for(&press(KeyCode::Down)), Some(Action::Down));
         assert_eq!(action_for(&press(KeyCode::Up)), Some(Action::Up));
+        // Vim-style navigation.
+        assert_eq!(action_for(&press(KeyCode::Char('j'))), Some(Action::Down));
+        assert_eq!(action_for(&press(KeyCode::Char('k'))), Some(Action::Up));
         assert_eq!(action_for(&press(KeyCode::Enter)), Some(Action::Open));
         assert_eq!(action_for(&press(KeyCode::Char('q'))), Some(Action::Quit));
         assert_eq!(action_for(&press(KeyCode::Esc)), Some(Action::Quit));
@@ -204,7 +207,7 @@ mod tests {
         assert_eq!(action_for(&ctrl_c), Some(Action::Quit));
 
         assert_eq!(action_for(&press(KeyCode::Char('c'))), None);
-        assert_eq!(action_for(&press(KeyCode::Char('j'))), None);
+        assert_eq!(action_for(&press(KeyCode::Char('x'))), None);
         assert_eq!(action_for(&press(KeyCode::Left)), None);
     }
 
