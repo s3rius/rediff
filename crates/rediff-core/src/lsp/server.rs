@@ -75,6 +75,9 @@ const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// without bound.
 const MAX_HEADER_LINE: usize = 8 * 1024;
 
+/// JSON-RPC "Method not found": the server never implemented the method.
+const METHOD_NOT_FOUND: i64 = -32601;
+
 /// Server→client requests a thin client answers with a permissive null
 /// result: rust-analyzer asks `window/workDoneProgress/create` per progress
 /// token; anything else gets null too — permissive beats stalling the
@@ -315,6 +318,15 @@ impl LspServer {
                 let Some(error) = message.get("error") else {
                     return Ok(message.get("result").cloned().unwrap_or(Value::Null));
                 };
+                // -32601: the server never implemented this method — taplo,
+                // for instance, registers no definition or references
+                // handler. That is a capability gap, not a failed query:
+                // answer as if the server had nothing, so the analysis
+                // degrades for that capability instead of warning per line.
+                if method_not_found(&message) {
+                    tracing::debug!("{method} is not implemented by the server — answering empty");
+                    return Ok(Value::Null);
+                }
                 Err(RediffError::Lsp(format!("{method} failed: {error}")))
             }
         }
@@ -632,6 +644,16 @@ fn announces_work(message: &Value) -> bool {
         .is_some_and(|method| method == "$/progress" || method == "window/workDoneProgress/create")
 }
 
+/// True when the server answered -32601 "Method not found" — it never
+/// implemented the method at all (a capability gap, not a failed query).
+fn method_not_found(message: &Value) -> bool {
+    message
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_i64)
+        == Some(METHOD_NOT_FOUND)
+}
+
 /// Serialize, frame, and write one message to the server's stdin. The lock
 /// is held across the write by design: frames must not interleave, callers
 /// and the dispatcher share the pipe — and no other lock is ever taken
@@ -863,5 +885,24 @@ mod tests {
             Inbound::Other
         ));
         assert!(matches!(classify(&json!({})), Inbound::Other));
+    }
+
+    #[test]
+    fn method_not_found_recognizes_only_the_jsonrpc_code() {
+        // The exact answer a server without the method gives (taplo has no
+        // definition/references handlers): a capability gap, degraded
+        // silently — not a per-line warning.
+        assert!(method_not_found(&json!({
+            "error": { "code": -32601, "message": "Method not found" }
+        })));
+        // Any other error code — including a stringly-typed one — is a
+        // regular failure the callers warn about.
+        assert!(!method_not_found(&json!({
+            "error": { "code": -32602, "message": "Invalid params" }
+        })));
+        assert!(!method_not_found(&json!({
+            "error": { "code": "-32601", "message": "Method not found" }
+        })));
+        assert!(!method_not_found(&json!({ "result": null })));
     }
 }
