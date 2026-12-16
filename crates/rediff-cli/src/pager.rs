@@ -79,11 +79,16 @@ pub fn view_chunk(repo: &Path, chunk: &DiffChunk, pager: Pager) -> Result<(), Cl
 /// difft renders and exits at once — it has no pager of its own — so its
 /// output is piped through one: `$PAGER` (see [`pager_command`]), else
 /// `less -R` for the color passthrough. The chunk stays on screen until the
-/// user quits the pager; that quit is the way back to the list.
+/// user quits the pager; that quit is the way back to the list. Piped
+/// difft runs with `--color always` — through a pipe it cannot see the
+/// terminal and would otherwise drop every color.
 fn view_difft(scratch: &Path) -> Result<(), CliError> {
     if let Some(mut pager) = resolve_pager(env::var("PAGER").ok(), less_available()) {
         let mut difft = Command::new("difft")
-            .args(["before", "after"])
+            // Through the pipe difft sees no terminal and drops its
+            // colors — but the pager exists precisely to show them on
+            // screen, so force them.
+            .args(["--color", "always", "before", "after"])
             .current_dir(scratch)
             .stdout(Stdio::piped())
             .spawn()?;
