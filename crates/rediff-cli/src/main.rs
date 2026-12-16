@@ -43,10 +43,9 @@ use clap::Parser;
 use rediff_core::{DiffSource, fetch_diff, split_diffs};
 
 use crate::error::CliError;
+use crate::pager::Pager;
 
 fn main() -> ExitCode {
-    init_logging();
-
     // clap owns help, usage errors, and their exit codes: 0 for help
     // (stdout), 2 for usage errors (stderr).
     let args = match args::Args::try_parse() {
@@ -56,6 +55,7 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(1));
         }
     };
+    init_logging(args.log_level);
 
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -67,33 +67,58 @@ fn main() -> ExitCode {
 }
 
 /// Config (§6) → repo root → cached split (key: raw diff + config) → one
-/// of the two output modes (§4).
+/// of the two output modes (§4). `--clean` short-circuits everything: it
+/// purges the cache and exits — no repo, no config, no diff needed.
 fn run(args: &args::Args) -> Result<(), CliError> {
-    let config = config::load()?;
+    if args.clean {
+        return cache::clean();
+    }
+
+    let mut config = config::load()?;
+    config.no_lsp = args.no_lsp;
     let repo = repo_root()?;
-    let source = DiffSource::Ref(args.reference.clone());
+    // clap requires a ref whenever `--clean` is absent — and that is the
+    // only path returning before this point.
+    let reference = args
+        .reference
+        .clone()
+        .expect("clap guarantees a ref unless --clean, which returned above");
+    let source = DiffSource::Ref(reference);
     let runtime = tokio::runtime::Runtime::new()?;
 
-    // The key is computed from the raw diff, so the fetch runs even on a
-    // cache hit — milliseconds against the analysis it can skip. (On a miss
-    // it runs twice: once here for the key, once inside `split_diffs`.)
-    let raw = runtime.block_on(fetch_diff(&repo, &source))?;
-    let key = cache::key(&raw, &config);
-
-    let stack = if let Some(chunks) = cache::load(&key) {
-        tracing::info!("cache hit — {} chunks", chunks.len());
-        chunks
+    let stack = if args.no_cache {
+        // --no-cache: no key, no lookup, no store — straight to the split.
+        tracing::info!("cache disabled — running the split");
+        runtime.block_on(split_diffs(config, source, &repo))?
     } else {
-        tracing::info!("cache miss — running the split");
-        let stack = runtime.block_on(split_diffs(config, source, &repo))?;
-        cache::store(&key, &stack);
-        stack
+        // The key is computed from the raw diff, so the fetch runs even on a
+        // cache hit — milliseconds against the analysis it can skip. (On a miss
+        // it runs twice: once here for the key, once inside `split_diffs`.)
+        let raw = runtime.block_on(fetch_diff(&repo, &source))?;
+        let key = cache::key(&raw, &config);
+        if let Some(chunks) = cache::load(&key) {
+            tracing::info!("cache hit — {} chunks", chunks.len());
+            chunks
+        } else {
+            tracing::info!("cache miss — running the split");
+            let stack = runtime.block_on(split_diffs(config, source, &repo))?;
+            cache::store(&key, &stack);
+            stack
+        }
     };
 
     // Interactive review is the default; --output-dir is the scripting
-    // mode (§4).
+    // mode (§4). The pager is decided once for the loop: --git-diff pins
+    // git's viewer even when difftastic is on PATH.
     args.output_dir.as_deref().map_or_else(
-        || review::run(&repo, &stack),
+        || {
+            let pager = if args.git_diff {
+                Pager::Git
+            } else {
+                Pager::detect()
+            };
+            review::run(&repo, &stack, pager)
+        },
         |dir| output::write_chunks(dir, &stack),
     )
 }
@@ -117,16 +142,22 @@ fn repo_root() -> Result<PathBuf, CliError> {
 }
 
 /// Install the log subscriber: logs go to stderr (stdout stays for program
-/// output like usage), `RUST_LOG` selects the level. The default shows
-/// rediff's own progress (`info`) while third-party crates stay quiet
-/// (`warn`) — a normal run reports what it is doing without being told to.
-fn init_logging() {
+/// output like usage). `--log-level` wins when given; otherwise `RUST_LOG`
+/// selects the filter; otherwise rediff's own progress runs at `info`
+/// while third-party crates stay quiet at `warn`.
+fn init_logging(level: Option<args::LogLevel>) {
+    let filter = match level {
+        Some(args::LogLevel::Off) => tracing_subscriber::EnvFilter::new("off"),
+        Some(level) => {
+            let level = level.as_str();
+            tracing_subscriber::EnvFilter::new(format!("warn,rediff={level},rediff_core={level}"))
+        }
+        None => tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new("warn,rediff=info,rediff_core=info")
+        }),
+    };
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("warn,rediff=info,rediff_core=info")
-            }),
-        )
+        .with_env_filter(filter)
         .init();
 }

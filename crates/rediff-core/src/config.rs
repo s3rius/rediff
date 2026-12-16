@@ -14,6 +14,11 @@ pub struct RediffConfig {
     pub llm: LlmConfig,
     pub diffs: DiffsConfig,
     pub lsp: Vec<LspConfig>,
+    /// Skip language servers entirely: every hunk becomes a standalone
+    /// candidate and the LLM groups on file/line structure alone (the CLI
+    /// sets it from `--no-lsp`). Absent in TOML ⇒ false.
+    #[serde(default)]
+    pub no_lsp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -78,7 +83,8 @@ cmd = ['rust-analyzer']
 filetypes = ['rs']
 root_markers = ['Cargo.toml']
 ";
-        let config: RediffConfig = toml::from_str(raw).expect("config matches the locked TOML shape");
+        let config: RediffConfig =
+            toml::from_str(raw).expect("config matches the locked TOML shape");
         assert_eq!(config.llm.api_type, ApiType::OpenAi);
         assert_eq!(config.llm.reasoning, Reasoning::Medium);
         assert_eq!(config.diffs.max_tokens, Some(200_000));
@@ -109,5 +115,36 @@ root_markers = ['Cargo.toml']
         assert_eq!(config.diffs.max_tokens, None);
         assert_eq!(config.llm.api_type, ApiType::Anthropic);
         assert_eq!(config.llm.reasoning, Reasoning::XHigh);
+    }
+
+    #[test]
+    fn no_lsp_defaults_to_off_and_can_be_set() {
+        let base = r"
+[llm]
+api_type = 'openai'
+base_url = 'https://example.com'
+reasoning = 'medium'
+api_key  = 'sk-test'
+model    = 'some-model'
+
+[diffs]
+
+[[lsp]]
+cmd = ['rust-analyzer']
+filetypes = ['rs']
+root_markers = ['Cargo.toml']
+";
+        let config: RediffConfig = toml::from_str(base).expect("valid config");
+        assert!(!config.no_lsp, "absent means off");
+
+        // Top-level keys must precede any table: splice it in ahead of `[llm]`.
+        let raw = base.replace("[llm]", "no_lsp = true\n\n[llm]");
+        let config: RediffConfig = toml::from_str(&raw).expect("no_lsp parses");
+        assert!(config.no_lsp);
+
+        // The cache key hashes the serialized config — the flag must show
+        // up there, or LSP and --no-lsp runs would share entries.
+        let serialized = toml::to_string(&config).expect("serializes");
+        assert!(serialized.contains("no_lsp = true"), "{serialized}");
     }
 }

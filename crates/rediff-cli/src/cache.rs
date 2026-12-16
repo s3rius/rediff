@@ -16,6 +16,7 @@ use rediff_core::{DiffChunk, RediffConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::error::CliError;
 use crate::xdg;
 
 /// Entries older than this are pruned on every write — the cache is a
@@ -40,8 +41,9 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Cache-key version: bump whenever the cached shape or the split
 /// semantics change, so entries written by an older code shape can never
-/// be served for a new one. (v4: coarse chunks get one split re-prompt.)
-const KEY_VERSION: &[u8] = b"rediff-cache-v4\n";
+/// be served for a new one. (v5: the config carries `no_lsp` — LSP runs
+/// and `--no-lsp` runs must never share entries.)
+const KEY_VERSION: &[u8] = b"rediff-cache-v5\n";
 
 /// The cache key: the version, the raw diff, and the whole config — LSP
 /// entries, LLM settings, the token gate; any of it can change the result.
@@ -77,6 +79,27 @@ pub fn load(key: &str) -> Option<Vec<DiffChunk>> {
             })
             .collect(),
     )
+}
+
+/// Purge the whole cache directory (`--clean`). A missing directory is
+/// simply nothing to purge; a failed removal is a real error — the user
+/// asked for the purge.
+pub fn clean() -> Result<(), CliError> {
+    let Some(dir) = cache_dir() else {
+        tracing::info!("no cache directory on this platform — nothing to clean");
+        return Ok(());
+    };
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => {
+            tracing::info!("purged {}", dir.display());
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            tracing::info!("no cache at {} — nothing to clean", dir.display());
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Persist `chunks` under `key` and prune stale entries. Failures are

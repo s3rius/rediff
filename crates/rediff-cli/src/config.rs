@@ -106,6 +106,7 @@ fn defaults() -> RediffConfig {
         },
         diffs: DiffsConfig { max_tokens: None },
         lsp: Vec::new(),
+        no_lsp: false,
     }
 }
 

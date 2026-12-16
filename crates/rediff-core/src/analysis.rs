@@ -138,6 +138,16 @@ pub async fn analyze(
     routes: &[FileRoute],
     repo: &Path,
 ) -> Result<Analysis, RediffError> {
+    // --no-lsp: no servers at all — every hunk becomes a standalone
+    // candidate and the LLM groups on file/line structure alone.
+    if config.no_lsp {
+        tracing::info!("LSP disabled — hunks stand alone, no servers started");
+        let (hunks, _) = build_hunk_table(diff, routes);
+        return Ok(Analysis {
+            candidates: build_candidates(&hunks, &[]),
+        });
+    }
+
     // Canonicalize once: servers report `file://` URIs derived from their
     // canonicalized working directory (the OS `getcwd` resolves `..` and
     // symlinks), so every repo-relative comparison must line up with that.
@@ -771,6 +781,7 @@ mod tests {
     use lsp_types::{Location, Range};
 
     use super::*;
+    use crate::config::{ApiType, DiffsConfig, LlmConfig, Reasoning};
     use crate::parse::{FileChange, ParsedFile};
 
     /// Canned-response mock (§13): scripted results per uri/position, every
@@ -946,6 +957,65 @@ mod tests {
 
     fn candidates_of(hunks: &[HunkInfo], edges: Vec<Edge>) -> Vec<Candidate> {
         build_candidates(hunks, &dedupe_edges(edges))
+    }
+
+    fn config() -> RediffConfig {
+        RediffConfig {
+            llm: LlmConfig {
+                api_type: ApiType::OpenAi,
+                base_url: "https://example.com".to_owned(),
+                reasoning: Reasoning::Medium,
+                api_key: "test".to_owned(),
+                model: "test-model".to_owned(),
+            },
+            diffs: DiffsConfig { max_tokens: None },
+            lsp: vec![],
+            no_lsp: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn no_lsp_makes_every_hunk_a_standalone_candidate() {
+        // --no-lsp: analyze returns without touching a server — each hunk
+        // its own candidate, ready for the LLM to group on file/line alone.
+        let dir = TempDir::new().expect("temp dir");
+        let diff = ParsedDiff {
+            files: vec![
+                file(
+                    "src/a.rs",
+                    FileChange::Modified,
+                    vec![hunk(0, 1, 1, vec![insert("a\n")])],
+                ),
+                file(
+                    "src/b.rs",
+                    FileChange::Modified,
+                    vec![hunk(1, 1, 1, vec![insert("b\n")])],
+                ),
+            ],
+        };
+        let routes = vec![
+            FileRoute::Analyzed {
+                entry: 0,
+                root: dir.path().to_path_buf(),
+            };
+            2
+        ];
+        let mut config = config();
+        config.no_lsp = true;
+
+        let analysis = analyze(&config, &diff, &routes, dir.path())
+            .await
+            .expect("no-lsp analysis");
+
+        assert_eq!(analysis.candidates.len(), 2);
+        assert_eq!(analysis.candidates[0].hunks[0].id, 0);
+        assert_eq!(analysis.candidates[1].hunks[0].id, 1);
+        assert!(
+            analysis
+                .candidates
+                .iter()
+                .all(|candidate| candidate.links.is_empty())
+        );
     }
 
     #[tokio::test]

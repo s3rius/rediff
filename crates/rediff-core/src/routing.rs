@@ -76,9 +76,10 @@ fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> FileRout
         return FileRoute::Deletion;
     }
 
-    find_root(repo, &file.path, lsp).map_or(FileRoute::Mechanical(MechanicalReason::NoRootMarker), |root| {
-        FileRoute::Analyzed { entry, root }
-    })
+    find_root(repo, &file.path, lsp).map_or(
+        FileRoute::Mechanical(MechanicalReason::NoRootMarker),
+        |root| FileRoute::Analyzed { entry, root },
+    )
 }
 
 /// The filetype of a repo-relative path — its extension, verbatim (§6):
@@ -124,7 +125,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::config::{DiffsConfig, LlmConfig, ApiType, Reasoning};
+    use crate::config::{ApiType, DiffsConfig, LlmConfig, Reasoning};
     use crate::parse::{HunkLine, ParsedHunk};
 
     fn config(markers: &[&str]) -> RediffConfig {
@@ -142,6 +143,7 @@ mod tests {
                 filetypes: vec!["rs".to_string()],
                 root_markers: markers.iter().map(ToString::to_string).collect(),
             }],
+            no_lsp: false,
         }
     }
 
@@ -255,7 +257,10 @@ mod tests {
         };
         // No Makefile anywhere in the repo.
         let routes = route_files(&config(&["Makefile"]), &diff, repo);
-        assert_eq!(routes, vec![FileRoute::Mechanical(MechanicalReason::NoRootMarker)]);
+        assert_eq!(
+            routes,
+            vec![FileRoute::Mechanical(MechanicalReason::NoRootMarker)]
+        );
 
         // …but with Cargo.toml present it resolves.
         std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").expect("marker");

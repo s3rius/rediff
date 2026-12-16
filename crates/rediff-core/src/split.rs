@@ -119,6 +119,7 @@ mod tests {
             },
             diffs: DiffsConfig { max_tokens },
             lsp: vec![],
+            no_lsp: false,
         }
     }
 
