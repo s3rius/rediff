@@ -206,6 +206,7 @@ impl LspServer {
                 }),
                 general: None,
                 experimental: None,
+                ..Default::default()
             },
             trace: None,
             workspace_folders: Some(vec![WorkspaceFolder {
