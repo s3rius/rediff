@@ -41,6 +41,7 @@ use std::process::{Command, ExitCode};
 use clap::Parser;
 
 use rediff_core::{DiffSource, fetch_diff, split_diffs};
+use tracing_subscriber::filter::LevelFilter;
 
 use crate::error::CliError;
 use crate::pager::Pager;
@@ -145,11 +146,12 @@ fn repo_root() -> Result<PathBuf, CliError> {
 /// output like usage). `--log-level` wins when given; otherwise `RUST_LOG`
 /// selects the filter; otherwise rediff's own progress runs at `info`
 /// while third-party crates stay quiet at `warn`.
-fn init_logging(level: Option<args::LogLevel>) {
+fn init_logging(level: Option<LevelFilter>) {
     let filter = match level {
-        Some(args::LogLevel::Off) => tracing_subscriber::EnvFilter::new("off"),
+        // `off` silences everything; any other level keeps third-party
+        // crates at warn and runs rediff's own logs at the chosen level.
+        Some(LevelFilter::OFF) => tracing_subscriber::EnvFilter::new("off"),
         Some(level) => {
-            let level = level.as_str();
             tracing_subscriber::EnvFilter::new(format!("warn,rediff={level},rediff_core={level}"))
         }
         None => tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {

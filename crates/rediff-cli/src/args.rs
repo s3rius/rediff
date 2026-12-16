@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use clap::ValueEnum;
 use clap::builder::NonEmptyStringValueParser;
+use tracing_subscriber::filter::LevelFilter;
 
 /// Split the diff between the working tree and `<ref>` into reviewable chunks.
 #[derive(Parser, Debug, PartialEq, Eq)]
@@ -36,10 +36,11 @@ pub struct Args {
     #[arg(long)]
     pub no_cache: bool,
 
-    /// Log level for rediff's own logs; third-party crates stay at warn
-    /// (`RUST_LOG` still overrides everything when this is absent)
+    /// Log level for rediff's own logs — off, error, warn, info, debug, or
+    /// trace (case-insensitive); third-party crates stay at warn. `RUST_LOG`
+    /// still overrides everything when this is absent
     #[arg(long, value_name = "level")]
-    pub log_level: Option<LogLevel>,
+    pub log_level: Option<LevelFilter>,
 
     /// Skip language servers entirely — the LLM groups hunks on their
     /// file/line structure alone
@@ -49,31 +50,6 @@ pub struct Args {
     /// Use git's diff viewer even when difftastic is installed
     #[arg(long)]
     pub git_diff: bool,
-}
-
-/// The standard log levels [`Args::log_level`] accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum LogLevel {
-    Off,
-    Error,
-    Warn,
-    Info,
-    Debug,
-    Trace,
-}
-
-impl LogLevel {
-    /// The level's name as tracing understands it.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Error => "error",
-            Self::Warn => "warn",
-            Self::Info => "info",
-            Self::Debug => "debug",
-            Self::Trace => "trace",
-        }
-    }
 }
 
 #[cfg(test)]
@@ -133,7 +109,7 @@ mod tests {
             no_cache: true,
             no_lsp: true,
             git_diff: true,
-            log_level: Some(LogLevel::Debug),
+            log_level: Some(LevelFilter::DEBUG),
             ..bare("HEAD")
         };
         assert_eq!(args, expected);
@@ -141,20 +117,24 @@ mod tests {
 
     #[test]
     fn log_levels_are_the_standard_set() {
+        // LevelFilter's own FromStr: the standard names, case-insensitive.
         for (value, level) in [
-            ("off", LogLevel::Off),
-            ("error", LogLevel::Error),
-            ("warn", LogLevel::Warn),
-            ("info", LogLevel::Info),
-            ("debug", LogLevel::Debug),
-            ("trace", LogLevel::Trace),
+            ("off", LevelFilter::OFF),
+            ("error", LevelFilter::ERROR),
+            ("warn", LevelFilter::WARN),
+            ("info", LevelFilter::INFO),
+            ("debug", LevelFilter::DEBUG),
+            ("trace", LevelFilter::TRACE),
+            ("DEBUG", LevelFilter::DEBUG),
         ] {
             let args = parse(&["HEAD", "--log-level", value]).expect("valid");
             assert_eq!(args.log_level, Some(level), "--log-level {value}");
         }
 
         let err = parse(&["HEAD", "--log-level", "loud"]).expect_err("unknown level");
-        assert_eq!(err.kind(), ErrorKind::InvalidValue);
+        // A FromStr parser failure classifies as ValueValidation (the
+        // ValueEnum kind, InvalidValue, does not apply here).
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
         assert_eq!(err.exit_code(), 2);
     }
 
