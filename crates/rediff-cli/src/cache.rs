@@ -32,14 +32,23 @@ struct CacheEntry {
 struct CachedChunk {
     title: String,
     diff: String,
+    hunk_ids: Vec<usize>,
+    test_hunks: Vec<usize>,
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// The cache key: the raw diff plus the whole config — LSP entries, LLM
-/// settings, the token gate; any of it can change the result.
+/// Cache-key version: bump whenever the cached shape or the split
+/// semantics change, so entries written by an older code shape can never
+/// be served for a new one. (v3: tests ride with their functionality and
+/// chunks carry `hunk_ids`.)
+const KEY_VERSION: &[u8] = b"rediff-cache-v3\n";
+
+/// The cache key: the version, the raw diff, and the whole config — LSP
+/// entries, LLM settings, the token gate; any of it can change the result.
 pub fn key(raw_diff: &str, config: &RediffConfig) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(KEY_VERSION);
     hasher.update(raw_diff.as_bytes());
     hasher.update([0]);
     // Serialization cannot fail for this shape; hitting it would be a bug.
@@ -64,6 +73,8 @@ pub fn load(key: &str) -> Option<Vec<DiffChunk>> {
             .map(|chunk| DiffChunk {
                 title: chunk.title,
                 diff: chunk.diff,
+                hunk_ids: chunk.hunk_ids,
+                test_hunks: chunk.test_hunks,
             })
             .collect(),
     )
@@ -86,6 +97,8 @@ pub fn store(key: &str, chunks: &[DiffChunk]) {
             .map(|chunk| CachedChunk {
                 title: chunk.title.clone(),
                 diff: chunk.diff.clone(),
+                hunk_ids: chunk.hunk_ids.clone(),
+                test_hunks: chunk.test_hunks.clone(),
             })
             .collect(),
     };
@@ -182,6 +195,8 @@ max_tokens = 200000
             chunks: vec![CachedChunk {
                 title: "A chunk".to_owned(),
                 diff: "diff --git a/f b/f\n".to_owned(),
+                hunk_ids: vec![0, 1],
+                test_hunks: vec![1],
             }],
         }
     }
@@ -210,6 +225,8 @@ max_tokens = 200000
         let loaded = read_entry(&path).expect("entry");
         assert_eq!(loaded.chunks.len(), 1);
         assert_eq!(loaded.chunks[0].title, "A chunk");
+        assert_eq!(loaded.chunks[0].hunk_ids, vec![0, 1]);
+        assert_eq!(loaded.chunks[0].test_hunks, vec![1]);
 
         // Missing reads as a miss, corrupt reads as a miss too.
         assert!(read_entry(&dir.path().join("nosuchkey.json")).is_none());

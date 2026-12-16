@@ -65,15 +65,21 @@ mod tests {
             DiffChunk {
                 title: "Add validation".to_owned(),
                 diff: "first\n".to_owned(),
+                hunk_ids: Vec::new(),
+                test_hunks: Vec::new(),
             },
             // Same slug as the first — the index prefix keeps them apart.
             DiffChunk {
                 title: "add  validation".to_owned(),
                 diff: "second\n".to_owned(),
+                hunk_ids: Vec::new(),
+                test_hunks: Vec::new(),
             },
             DiffChunk {
                 title: "Non-code changes".to_owned(),
                 diff: "third\n".to_owned(),
+                hunk_ids: Vec::new(),
+                test_hunks: Vec::new(),
             },
         ];
 

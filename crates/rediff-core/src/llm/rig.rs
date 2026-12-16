@@ -126,7 +126,7 @@ mod tests {
     fn schema_covers_the_contract() {
         let value = serde_json::to_value(schema()).expect("schema serializes");
         let text = value.to_string();
-        for field in ["chunks", "hunks", "title"] {
+        for field in ["chunks", "hunks", "test_hunks", "title"] {
             assert!(text.contains(field), "schema misses `{field}`: {text}");
         }
     }

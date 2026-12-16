@@ -26,12 +26,16 @@ pub struct LlmChunking {
     pub chunks: Vec<LlmChunk>,
 }
 
-/// One proposed chunk (§9): hunks and a title.
+/// One proposed chunk (§9): hunks, a title, and the test markers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LlmChunk {
     /// The hunk ids assigned to this chunk — the summaries' `#N` ids. Every
     /// hunk id must appear in exactly one chunk.
     pub hunks: Vec<usize>,
+    /// The ids of this chunk's hunks that are test changes — tests,
+    /// fixtures, snapshots — a subset of `hunks`. Later features consume
+    /// the markers; an empty list means no test changes.
+    pub test_hunks: Vec<usize>,
     /// A short title naming the change; the CLI slugifies titles for
     /// filenames (§4).
     pub title: String,
@@ -52,7 +56,14 @@ hunks belong to different changes. Propose an order a reviewer can follow — \
 structural validation has the final say.
 
 Every hunk id must appear in exactly one chunk. Give each chunk a short \
-title naming the change.";
+title naming the change.
+
+Tests belong with the functionality they test: a change's tests go in the \
+same chunk as the code they verify, so a reviewer can see both together.
+
+For each chunk, list in test_hunks the ids of its hunks that are test \
+changes — tests, fixtures, snapshots — and leave test_hunks empty when the \
+chunk changes no tests.";
 
 /// The user-side prompt (§9 input): the per-hunk summary blocks, one per
 /// candidate, separated by blank lines.
@@ -183,9 +194,17 @@ mod tests {
         LlmChunking {
             chunks: vec![LlmChunk {
                 hunks: vec![0, 1],
+                test_hunks: Vec::new(),
                 title: "Do the thing".to_owned(),
             }],
         }
+    }
+
+    #[test]
+    fn the_contract_shape_carries_test_markers() {
+        let raw = r#"{"chunks": [{"hunks": [0, 1], "test_hunks": [1], "title": "Do the thing"}]}"#;
+        let chunking: LlmChunking = serde_json::from_str(raw).expect("contract shape");
+        assert_eq!(chunking.chunks[0].test_hunks, vec![1]);
     }
 
     #[tokio::test]

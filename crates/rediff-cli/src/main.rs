@@ -29,6 +29,7 @@ mod args;
 mod cache;
 mod config;
 mod error;
+mod filter;
 mod output;
 mod pager;
 mod review;

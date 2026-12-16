@@ -13,7 +13,6 @@ use std::env;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use rediff_core::DiffChunk;
 use tempfile::TempDir;
 
 use crate::error::CliError;
@@ -59,9 +58,9 @@ impl Pager {
 
 /// Reconstruct the chunk's before/after trees in a scratch dir and open the
 /// viewer on them (§4). The scratch dir is discarded when this returns.
-pub fn view_chunk(repo: &Path, chunk: &DiffChunk, pager: Pager) -> Result<(), CliError> {
-    let scratch = reconstruct(repo, chunk)?;
-    tracing::debug!(?pager, "viewing chunk {:?}", chunk.title);
+pub fn view_chunk(repo: &Path, title: &str, diff: &str, pager: Pager) -> Result<(), CliError> {
+    let scratch = reconstruct(repo, title, diff)?;
+    tracing::debug!(?pager, "viewing chunk {title:?}");
     // A non-zero exit is normal — viewers signal "differences found" that
     // way — so only a spawn failure is an error here.
     match pager {
@@ -153,14 +152,14 @@ fn less_available() -> bool {
 }
 
 /// Rebuild one chunk's before/after trees (§4) in a fresh scratch dir.
-fn reconstruct(repo: &Path, chunk: &DiffChunk) -> Result<TempDir, CliError> {
+fn reconstruct(repo: &Path, title: &str, diff: &str) -> Result<TempDir, CliError> {
     let scratch = tempfile::tempdir()?;
     let before = scratch.path().join("before");
     let after = scratch.path().join("after");
     std::fs::create_dir_all(&before)?;
     std::fs::create_dir_all(&after)?;
 
-    for path in touched_paths(&chunk.diff) {
+    for path in touched_paths(diff) {
         let source = repo.join(path.as_str());
         if source.is_file() {
             copy_file(&source, &after.join(path.as_str()))?;
@@ -175,7 +174,7 @@ fn reconstruct(repo: &Path, chunk: &DiffChunk) -> Result<TempDir, CliError> {
     // marker files), then the patch meets LF-normalized trees: strip its
     // CRLFs too, so a diff fetched on an `autocrlf` machine still applies
     // byte-for-byte.
-    let patch_text = strip_binary_sections(&chunk.diff).replace("\r\n", "\n");
+    let patch_text = strip_binary_sections(diff).replace("\r\n", "\n");
     std::fs::write(&patch, patch_text)?;
     let output = Command::new("git")
         .arg("-C")
@@ -187,9 +186,8 @@ fn reconstruct(repo: &Path, chunk: &DiffChunk) -> Result<TempDir, CliError> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(CliError::Git(format!(
-            "chunk {:?} no longer applies to the working tree (changed since \
+            "chunk {title:?} no longer applies to the working tree (changed since \
              the split?): {}",
-            chunk.title,
             stderr.trim()
         )));
     }
@@ -356,9 +354,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("tempdir");
         std::fs::write(repo.path().join("f.txt"), "new\r\nkeep\r\n").expect("crlf file");
 
-        let chunk = DiffChunk {
-            title: "CRLF".to_owned(),
-            diff: "\
+        let diff = "\
 diff --git a/f.txt b/f.txt
 --- a/f.txt
 +++ b/f.txt
@@ -366,11 +362,9 @@ diff --git a/f.txt b/f.txt
 -old
 +new
  keep
-"
-            .to_owned(),
-        };
+";
 
-        let scratch = reconstruct(repo.path(), &chunk).expect("CRLF worktree applies");
+        let scratch = reconstruct(repo.path(), "CRLF", diff).expect("CRLF worktree applies");
         assert_eq!(
             std::fs::read_to_string(scratch.path().join("before/f.txt")).expect("before"),
             "old\nkeep\n",
@@ -464,9 +458,7 @@ Binary files a/bin.dat and b/bin.dat differ
         std::fs::write(repo.join("keep.txt"), "new\n").expect("keep");
         std::fs::write(repo.join("added.txt"), "added\n").expect("added");
 
-        let chunk = DiffChunk {
-            title: "Mixed chunk".to_owned(),
-            diff: "\
+        let diff = "\
 diff --git a/keep.txt b/keep.txt
 --- a/keep.txt
 +++ b/keep.txt
@@ -487,11 +479,9 @@ deleted file mode 100644
 -gone
 diff --git a/bin.dat b/bin.dat
 Binary files a/bin.dat and b/bin.dat differ
-"
-            .to_owned(),
-        };
+";
 
-        let scratch = reconstruct(repo, &chunk).expect("reconstruction applies");
+        let scratch = reconstruct(repo, "Mixed chunk", diff).expect("reconstruction applies");
         let before = scratch.path().join("before");
         let after = scratch.path().join("after");
 
@@ -525,20 +515,16 @@ Binary files a/bin.dat and b/bin.dat differ
         // keep.txt on disk no longer matches the patch's new side.
         std::fs::write(repo.path().join("keep.txt"), "drifted\n").expect("keep");
 
-        let chunk = DiffChunk {
-            title: "Stale".to_owned(),
-            diff: "\
+        let diff = "\
 diff --git a/keep.txt b/keep.txt
 --- a/keep.txt
 +++ b/keep.txt
 @@ -1 +1 @@
 -old
 +new
-"
-            .to_owned(),
-        };
+";
 
-        let err = reconstruct(repo.path(), &chunk).expect_err("apply must fail");
+        let err = reconstruct(repo.path(), "Stale", diff).expect_err("apply must fail");
         assert!(err.to_string().contains("no longer applies"), "{err}");
     }
 }

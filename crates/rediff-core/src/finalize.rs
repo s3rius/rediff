@@ -144,6 +144,9 @@ fn repair(chunking: &LlmChunking, universe: &Universe) -> LlmChunking {
         .zip(&kept)
         .map(|(chunk, hunks)| crate::llm::LlmChunk {
             hunks: hunks.clone(),
+            // Markers ride along; ones for moved or dropped hunks are
+            // filtered later, when the chunk takes shape.
+            test_hunks: chunk.test_hunks.clone(),
             title: chunk.title.clone(),
         })
         .collect();
@@ -170,10 +173,12 @@ fn repair(chunking: &LlmChunking, universe: &Universe) -> LlmChunking {
             chunks[index].hunks.push(id);
             owner.insert(id, index);
         } else {
-            // The whole component was dropped: its own chunk.
+            // The whole component was dropped: its own chunk. The LLM never
+            // marked a hunk it dropped, so none ride along.
             let title = universe.path_of(id).unwrap_or_default().to_owned();
             chunks.push(crate::llm::LlmChunk {
                 hunks: vec![id],
+                test_hunks: Vec::new(),
                 title,
             });
             owner.insert(id, chunks.len() - 1);
@@ -270,23 +275,37 @@ pub fn build_stack(
     let ordered = order_chunks(assignments, &links);
     let index = hunk_index(diff);
 
-    let mut stack: Vec<DiffChunk> = ordered
-        .iter()
-        .map(|chunk| DiffChunk {
+    let mut stack: Vec<DiffChunk> = Vec::with_capacity(ordered.len());
+    for chunk in &ordered {
+        // The diff text emits hunks in id order (reconstruct sorts), so the
+        // id list — ascending — aligns positionally with the `@@` sections.
+        let mut hunk_ids = chunk.hunks.clone();
+        hunk_ids.sort_unstable();
+        stack.push(DiffChunk {
             title: chunk.title.clone(),
-            diff: reconstruct(&chunk.hunks, &index, diff),
-        })
-        .collect();
+            diff: reconstruct(&hunk_ids, &index, diff),
+            hunk_ids,
+            test_hunks: chunk.test_hunks.clone(),
+        });
+    }
     if let Some(mechanical) = mechanical_chunk(diff, routes) {
         stack.push(mechanical);
+    }
+    for chunk in &stack {
+        if !chunk.test_hunks.is_empty() {
+            tracing::debug!("chunk {:?}: test hunks {:?}", chunk.title, chunk.test_hunks);
+        }
     }
     stack
 }
 
-/// A chunk for graph and ordering work: its hunks, title, and the position
-/// the LLM proposed (advisory only, §9).
+/// A chunk for graph and ordering work: its hunks, the test markers, title,
+/// and the position the LLM proposed (advisory only, §9).
 struct StackChunk {
     hunks: Vec<usize>,
+    /// The LLM's test markers restricted to `hunks`, sorted (§9): markers
+    /// ride along to the output.
+    test_hunks: Vec<usize>,
     title: String,
     origin: usize,
 }
@@ -302,8 +321,19 @@ fn order_chunks(assignments: &LlmChunking, links: &[Link]) -> Vec<StackChunk> {
             tracing::warn!("LLM chunk {:?} has no hunks — dropped", chunk.title);
             continue;
         }
+        // Markers for hunks the chunk does not hold (dropped ids, foreign
+        // ids) carry no meaning — restrict them to the chunk's hunks.
+        let mut test_hunks: Vec<usize> = chunk
+            .test_hunks
+            .iter()
+            .copied()
+            .filter(|id| chunk.hunks.contains(id))
+            .collect();
+        test_hunks.sort_unstable();
+        test_hunks.dedup();
         chunks.push(StackChunk {
             hunks: chunk.hunks.clone(),
+            test_hunks,
             title: chunk.title.clone(),
             origin,
         });
@@ -373,6 +403,12 @@ fn merge_cycle_groups(
             .flat_map(|&member| chunks[member].hunks.clone())
             .collect();
         hunks.sort_unstable();
+        let mut test_hunks: Vec<usize> = members
+            .iter()
+            .flat_map(|&member| chunks[member].test_hunks.clone())
+            .collect();
+        test_hunks.sort_unstable();
+        test_hunks.dedup();
         let mut titles: Vec<String> = Vec::new();
         for &member in members {
             let title = &chunks[member].title;
@@ -390,6 +426,7 @@ fn merge_cycle_groups(
         }
         merged.push(StackChunk {
             hunks,
+            test_hunks,
             title: titles.join(", "),
             origin,
         });
@@ -506,6 +543,7 @@ fn topological_sort(chunks: &[StackChunk], adjacency: &[BTreeSet<usize>]) -> Vec
         .into_iter()
         .map(|index| StackChunk {
             hunks: chunks[index].hunks.clone(),
+            test_hunks: chunks[index].test_hunks.clone(),
             title: chunks[index].title.clone(),
             origin: chunks[index].origin,
         })
@@ -568,6 +606,10 @@ fn mechanical_chunk(diff: &ParsedDiff, routes: &[FileRoute]) -> Option<DiffChunk
     any.then(|| DiffChunk {
         title: "Non-code changes".to_owned(),
         diff: out,
+        // Mechanical files never reach the LLM pass (§7 step 3): their text
+        // hunks have no ids, and there are no markers.
+        hunk_ids: Vec::new(),
+        test_hunks: Vec::new(),
     })
 }
 
@@ -609,8 +651,13 @@ mod tests {
     }
 
     fn chunk(hunks: Vec<usize>, title: &str) -> LlmChunk {
+        chunk_with_tests(hunks, Vec::new(), title)
+    }
+
+    fn chunk_with_tests(hunks: Vec<usize>, test_hunks: Vec<usize>, title: &str) -> LlmChunk {
         LlmChunk {
             hunks,
+            test_hunks,
             title: title.to_owned(),
         }
     }
@@ -964,8 +1011,102 @@ mod tests {
             ["Define", "Call", "Non-code changes"]
         );
         assert_eq!(stack[0].diff, "header-a\nraw-0\nraw-1\n");
+        assert_eq!(stack[0].hunk_ids, vec![0, 1]);
         assert_eq!(stack[1].diff, "header-b\nraw-2\n");
+        assert_eq!(stack[1].hunk_ids, vec![2]);
         assert_eq!(stack[2].diff, "header-md\n");
+        assert_eq!(
+            stack[2].hunk_ids,
+            Vec::<usize>::new(),
+            "mechanical hunks have no ids"
+        );
+    }
+
+    #[test]
+    fn test_markers_ride_to_the_output() {
+        let diff = ParsedDiff {
+            files: vec![file(
+                "src/a.rs",
+                "header-a\n",
+                vec![(0, "raw-0\n"), (1, "raw-1\n")],
+            )],
+        };
+        let analysis = Analysis {
+            candidates: vec![candidate(&[(0, "src/a.rs"), (1, "src/a.rs")], Vec::new())],
+        };
+        let routes = vec![FileRoute::Analyzed {
+            entry: 0,
+            root: "/repo".into(),
+        }];
+        // Hunk 1 is a test change inside the chunk.
+        let assignments = LlmChunking {
+            chunks: vec![chunk_with_tests(vec![0, 1], vec![1], "Mixed")],
+        };
+
+        let stack = build_stack(&assignments, &analysis, &diff, &routes);
+
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].test_hunks, vec![1]);
+        assert_eq!(stack[0].hunk_ids, vec![0, 1], "ids align with diff order");
+    }
+
+    #[test]
+    fn markers_for_foreign_ids_are_dropped() {
+        let assignments = LlmChunking {
+            chunks: vec![chunk_with_tests(vec![0, 1], vec![1, 7, 99], "Mixed")],
+        };
+
+        let ordered = order_chunks(&assignments, &[]);
+
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(
+            ordered[0].test_hunks,
+            vec![1],
+            "ids outside the chunk's hunks carry no meaning"
+        );
+    }
+
+    #[test]
+    fn cycle_merge_unions_the_markers() {
+        let assignments = LlmChunking {
+            chunks: vec![
+                chunk_with_tests(vec![0], vec![0], "First"),
+                chunk(vec![2], "Second"),
+                chunk_with_tests(vec![1], vec![1], "Third"),
+            ],
+        };
+        // 0 ↔ 2 is a cycle; 1 is standalone.
+        let links = vec![link(0, 2), link(2, 0)];
+
+        let ordered = order_chunks(&assignments, &links);
+
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(
+            ordered[0].test_hunks,
+            vec![0],
+            "the merged chunk keeps the markers"
+        );
+        assert_eq!(ordered[1].hunks, vec![1]);
+        assert_eq!(ordered[1].test_hunks, vec![1]);
+    }
+
+    #[test]
+    fn repair_keeps_the_markers() {
+        let analysis = Analysis {
+            candidates: vec![candidate(&[(0, "a.rs")], Vec::new())],
+        };
+        let universe = Universe::new(&analysis);
+
+        // Chunk X claims 0 and 2 — 2 is not in the diff and drops out; the
+        // marker on 0 rides along.
+        let chunking = LlmChunking {
+            chunks: vec![chunk_with_tests(vec![0, 2], vec![0], "X")],
+        };
+        let repaired = repair(&chunking, &universe);
+
+        assert_eq!(repaired.chunks.len(), 1);
+        assert_eq!(repaired.chunks[0].hunks, vec![0]);
+        assert_eq!(repaired.chunks[0].test_hunks, vec![0]);
     }
 
     fn link(from: usize, to: usize) -> Link {
