@@ -222,7 +222,7 @@ mod tests {
         // spot-check the workhorses.
         let config = defaults();
         for filetype in [
-            "rs", "py", "go", "ts", "cpp", "java", "rb", "sh", "json", "yaml", "toml", "xml",
+            "rs", "py", "go", "ts", "cpp", "java", "rb", "sh", "tf", "json", "yaml", "toml", "xml",
         ] {
             assert!(
                 config

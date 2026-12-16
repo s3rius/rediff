@@ -341,6 +341,15 @@ cmd = ["terraform-ls", "serve"]
 filetypes = ["hcl", "tf", "tfvars", "nomad"]
 root_markers = [".terraform", ".git"]
 
+# OpenTofu — tofu-ls reads the same .tf/.tfvars as Terraform plus
+# OpenTofu's own .tofu. The first matching entry wins, so .tf/.tfvars go
+# to terraform-ls as written; comment that entry out (or move this one
+# above it) to hand OpenTofu's files to tofu-ls instead.
+[[lsp]]
+cmd = ["tofu-ls", "serve"]
+filetypes = ["tf", "tfvars", "tofu"]
+root_markers = [".terraform", ".git"]
+
 # Dockerfiles (*.dockerfile; a bare Dockerfile carries no extension to
 # match).
 [[lsp]]
@@ -432,4 +441,3 @@ root_markers = [".git"]
 cmd = ["vscode-css-language-server", "--stdio"]
 filetypes = ["css"]
 root_markers = [".git"]
-
