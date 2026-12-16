@@ -48,7 +48,10 @@ pub struct ParsedFile {
 }
 
 /// A hunk's line ranges on both diff sides — the span it covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The serde derives exist for the CLI's cache: [`HunkRef`](crate::HunkRef)
+/// embeds the span, and the cached analysis must serialize whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HunkSpan {
     /// First line of the hunk on the old side (1-based; 0 for an empty side).
     pub old_start: usize,

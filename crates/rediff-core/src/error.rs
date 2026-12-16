@@ -13,4 +13,8 @@ pub enum RediffError {
     Parse(String),
     #[error("diff too large: ~{got} tokens exceeds max_tokens ({limit})")]
     TooLarge { got: usize, limit: usize },
+    /// A session was asked for something its state cannot serve — a comment
+    /// before any split or resume.
+    #[error("session state error: {0}")]
+    State(String),
 }

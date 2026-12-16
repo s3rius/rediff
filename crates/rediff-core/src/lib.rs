@@ -18,9 +18,11 @@ mod summary;
 #[cfg(test)]
 mod testutil;
 
+pub use analysis::{Analysis, Candidate, HunkRef, Link, TouchedSymbol};
 pub use config::{ApiType, RediffConfig};
 pub use error::RediffError;
 pub use git::{fetch_diff, repo_root};
 pub use llm::rig::RigClient;
 pub use model::DiffChunk;
-pub use split::split_raw;
+pub use parse::HunkSpan;
+pub use split::{Split, Splitter};

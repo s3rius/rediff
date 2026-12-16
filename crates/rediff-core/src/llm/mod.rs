@@ -1,5 +1,8 @@
-//! The LLM pass: one targeted completion over the per-hunk summaries —
-//! never raw diffs — whose structured answer assigns every hunk to a chunk.
+//! The LLM pass: a conversation over the per-hunk summaries — never raw
+//! diffs — whose structured answers assign every hunk to a chunk. Re-prompts
+//! (coverage violations, oversize splits, reviewer comments) are turns of
+//! the same conversation, so the model reads its own grouping back instead
+//! of starting from scratch.
 //!
 //! The seam is the [`LlmClient`] trait: tests drive canned responses
 //! through it; [`rig`](rig) is the real implementation on `rig-core`. The
@@ -15,6 +18,23 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::RediffError;
+
+/// One turn of the grouping conversation: the reviewer's side (summaries,
+/// comments, violation notices) or the model's side (a grouping answer in
+/// its own JSON format). The system preamble is not a turn — the client
+/// carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    User(String),
+    Assistant(String),
+}
+
+/// The assistant turn carrying a grouping answer: the chunking in its own
+/// JSON format — on the next turn the model reads its own grouping back.
+pub fn assistant_turn(chunking: &LlmChunking) -> Message {
+    // Serialization cannot fail for this shape; hitting it would be a bug.
+    Message::Assistant(serde_json::to_string(chunking).expect("the chunking shape serializes"))
+}
 
 /// The LLM's answer: chunk assignments. Structured output enforces the
 /// shape at the provider, so prose is never parsed.
@@ -69,7 +89,7 @@ changes — tests, fixtures, snapshots — and leave test_hunks empty when the \
 chunk changes no tests.";
 
 /// The user-side prompt: the per-hunk summary blocks, one per candidate,
-/// separated by blank lines.
+/// separated by blank lines. The conversation's opening turn.
 pub fn build_prompt(summaries: &[String]) -> String {
     summaries.join("\n\n")
 }
@@ -95,14 +115,15 @@ impl From<LlmError> for RediffError {
     }
 }
 
-/// The seam the chunking pass drives: one completion pass over one prompt,
-/// the structured answer out. [`rig::RigClient`] is the real implementation;
-/// tests drive canned responses through this trait.
+/// The seam the conversation drives: one completion over the full message
+/// history — its last message the new user turn — the structured answer
+/// out. [`rig::RigClient`] is the real implementation; tests drive canned
+/// responses through this trait.
 // AFIT on purpose: the trait has one implementation family (rig plus the
 // test mocks), and nothing requires `Send` on the futures it produces.
 #[allow(async_fn_in_trait)]
 pub trait LlmClient {
-    async fn complete(&mut self, prompt: &str) -> Result<LlmChunking, LlmError>;
+    async fn complete(&mut self, messages: &[Message]) -> Result<LlmChunking, LlmError>;
 }
 
 /// Attempt cap: the first try plus two retries.
@@ -111,32 +132,34 @@ const MAX_ATTEMPTS: usize = 3;
 /// Backoff base: the wait doubles per failed attempt — 1 s, then 2 s.
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 
-/// The LLM pass: build the prompt from the per-hunk summaries and run one
-/// completion through the retry policy. An empty summary list has nothing
-/// to group and skips the call entirely — mechanical-only diffs never reach
-/// a provider.
-pub async fn assign<C: LlmClient>(
-    summaries: &[String],
+/// One conversation turn: push `user` as the next user message, run the
+/// completion under the retry policy over the whole history, and append the
+/// answer as the assistant turn. The conversation is the state — every
+/// re-prompt (coverage, oversize, reviewer comment) is just the next turn,
+/// so the model always sees its own previous groupings.
+pub async fn ask<C: LlmClient>(
+    conversation: &mut Vec<Message>,
+    user: String,
     client: &mut C,
 ) -> Result<LlmChunking, RediffError> {
-    if summaries.is_empty() {
-        return Ok(LlmChunking { chunks: Vec::new() });
-    }
-    complete_with_retries(&build_prompt(summaries), client).await
+    conversation.push(Message::User(user));
+    let chunking = complete_with_retries(conversation, client).await?;
+    conversation.push(assistant_turn(&chunking));
+    Ok(chunking)
 }
 
 /// One completion under the retry policy: transient failures retry with
 /// exponential backoff up to [`MAX_ATTEMPTS`]; fatal failures return at
-/// once — repeating them cannot help. Shared by [`assign`] and the
-/// finalize re-prompts, so both passes carry the policy.
-pub async fn complete_with_retries<C: LlmClient>(
-    prompt: &str,
+/// once — repeating them cannot help. The history is sent as-is; its last
+/// message is the turn being answered.
+async fn complete_with_retries<C: LlmClient>(
+    conversation: &[Message],
     client: &mut C,
 ) -> Result<LlmChunking, RediffError> {
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match client.complete(prompt).await {
+        match client.complete(conversation).await {
             Ok(chunking) => return Ok(chunking),
             Err(LlmError::Fatal(message)) => return Err(RediffError::Llm(message)),
             Err(LlmError::Transient(message)) => {
@@ -169,10 +192,10 @@ mod tests {
 
     use super::*;
 
-    /// Canned-response mock: scripted answers, every prompt recorded.
+    /// Canned-response mock: scripted answers, every history recorded.
     struct MockLlm {
         answers: VecDeque<Result<LlmChunking, LlmError>>,
-        calls: Vec<String>,
+        calls: Vec<Vec<Message>>,
     }
 
     impl MockLlm {
@@ -182,14 +205,19 @@ mod tests {
                 calls: Vec::new(),
             }
         }
+
+        /// The history of the last call.
+        fn last_call(&self) -> &[Message] {
+            self.calls.last().map_or(&[], Vec::as_slice)
+        }
     }
 
     // The mock body is synchronous by design; the trait shape dictates
     // `async`.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     impl LlmClient for MockLlm {
-        async fn complete(&mut self, prompt: &str) -> Result<LlmChunking, LlmError> {
-            self.calls.push(prompt.to_owned());
+        async fn complete(&mut self, messages: &[Message]) -> Result<LlmChunking, LlmError> {
+            self.calls.push(messages.to_vec());
             self.answers
                 .pop_front()
                 .expect("no canned answer left for the call")
@@ -214,28 +242,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn assign_sends_the_summaries_as_one_prompt() {
+    async fn ask_sends_the_history_with_the_new_turn_last() {
         let mut client = MockLlm::new(vec![Ok(chunking())]);
-        let summaries = vec![
-            "Candidate 0\n  hunks:\n    #0 a.rs:1-1".to_owned(),
-            "Candidate 1".to_owned(),
+        let mut conversation = vec![
+            Message::User("Candidate 0\n  hunks:\n    #0 a.rs:1-1".to_owned()),
+            Message::Assistant(r#"{"chunks":[]}"#.to_owned()),
         ];
 
-        let result = assign(&summaries, &mut client).await.expect("assign");
+        let result = ask(&mut conversation, "regroup please".to_owned(), &mut client)
+            .await
+            .expect("ask");
 
         assert_eq!(result, chunking());
-        assert_eq!(client.calls, vec![summaries.join("\n\n")]);
-    }
-
-    #[tokio::test]
-    async fn empty_summaries_skip_the_call() {
-        // Mechanical-only diffs have nothing to group: no call.
-        let mut client = MockLlm::new(Vec::new());
-
-        let result = assign(&[], &mut client).await.expect("assign");
-
-        assert_eq!(result, LlmChunking { chunks: Vec::new() });
-        assert_eq!(client.calls, Vec::<String>::new());
+        // The call carried the whole history; the new turn went last.
+        assert_eq!(
+            client.last_call(),
+            &[
+                Message::User("Candidate 0\n  hunks:\n    #0 a.rs:1-1".to_owned()),
+                Message::Assistant(r#"{"chunks":[]}"#.to_owned()),
+                Message::User("regroup please".to_owned()),
+            ]
+        );
+        // The conversation grew by the answer: the model reads its own
+        // grouping back on the next turn.
+        assert_eq!(conversation.len(), 4);
+        assert_eq!(conversation[3], assistant_turn(&chunking()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -244,13 +275,17 @@ mod tests {
             Err(LlmError::Transient("429 too many requests".to_owned())),
             Ok(chunking()),
         ]);
+        let mut conversation = Vec::new();
 
-        let result = assign(&["Candidate 0".to_owned()], &mut client)
+        let result = ask(&mut conversation, "group these".to_owned(), &mut client)
             .await
-            .expect("assign");
+            .expect("ask");
 
         assert_eq!(result, chunking());
         assert_eq!(client.calls.len(), 2);
+        // A retry re-sends the same history — the failed turn is not
+        // duplicated.
+        assert_eq!(client.calls[0], client.calls[1]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -260,8 +295,9 @@ mod tests {
             Err(LlmError::Transient("503 unavailable".to_owned())),
             Err(LlmError::Transient("503 unavailable".to_owned())),
         ]);
+        let mut conversation = Vec::new();
 
-        let err = assign(&["Candidate 0".to_owned()], &mut client)
+        let err = ask(&mut conversation, "group these".to_owned(), &mut client)
             .await
             .expect_err("three failures must surface");
         match err {
@@ -269,6 +305,9 @@ mod tests {
             other => panic!("expected Llm, got {other:?}"),
         }
         assert_eq!(client.calls.len(), MAX_ATTEMPTS);
+        // The failed turn stays in the conversation; no assistant turn
+        // landed.
+        assert_eq!(conversation.len(), 1);
     }
 
     #[tokio::test]
@@ -276,8 +315,9 @@ mod tests {
         let mut client = MockLlm::new(vec![Err(LlmError::Fatal(
             "the summaries do not fit the model's context window".to_owned(),
         ))]);
+        let mut conversation = Vec::new();
 
-        let err = assign(&["Candidate 0".to_owned()], &mut client)
+        let err = ask(&mut conversation, "group these".to_owned(), &mut client)
             .await
             .expect_err("fatal must surface");
         match err {
@@ -298,5 +338,15 @@ mod tests {
     fn prompt_blocks_separate_with_blank_lines() {
         let prompt = build_prompt(&["a".to_owned(), "b".to_owned()]);
         assert_eq!(prompt, "a\n\nb");
+    }
+
+    #[test]
+    fn the_assistant_turn_is_the_answer_in_its_own_format() {
+        let turn = assistant_turn(&chunking());
+        let Message::Assistant(text) = turn else {
+            panic!("expected an assistant turn, got {turn:?}");
+        };
+        let back: LlmChunking = serde_json::from_str(&text).expect("the answer round-trips");
+        assert_eq!(back, chunking());
     }
 }

@@ -1,8 +1,9 @@
 //! `rediff` — CLI presentation layer.
 //!
 //! The whole file is frontend wiring: argument parsing, config loading, the
-//! `split_raw` call, and one of the two output modes — the interactive
-//! review loop (ratatui picker + difft/git viewer) or `--output-dir`.
+//! [`Splitter`](rediff_core::Splitter) session, and one of the two output
+//! modes — the interactive review loop (ratatui picker + difft/git viewer)
+//! or `--output-dir`.
 //! Exit codes: 0 success, 1 runtime failure, 2 usage, 3 diff too large.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
@@ -21,7 +22,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use rediff_core::{RigClient, fetch_diff, repo_root, split_raw};
+use rediff_core::{DiffChunk, RigClient, Splitter, fetch_diff, repo_root};
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::error::CliError;
@@ -72,37 +73,55 @@ fn run(args: &args::Args) -> Result<(), CliError> {
         .expect("clap requires a reference outside --clean");
     // The LLM client rides through the core's seam: rig is the real
     // implementation, and construction is offline.
-    let mut client = RigClient::new(&config.llm);
+    let client = RigClient::new(&config.llm);
 
     // The key is computed from the raw diff, so the fetch runs even on a
     // cache hit — milliseconds against the analysis it can skip. The
     // same fetch feeds the split on a miss: one `git diff` per run.
     let raw = runtime.block_on(fetch_diff(&repo, reference))?;
     let key = cache::key(&raw, &config);
-    let stack = if let Some(chunks) = cache::load(&key) {
-        tracing::info!("cache hit — {} chunks", chunks.len());
-        chunks
+
+    // One splitting session for the run: the conversation with the LLM
+    // lives in it, so every comment is the next turn — the model corrects
+    // its own grouping instead of starting from scratch. A cache hit
+    // resumes the session from the cached analysis and stack: no language
+    // server spawns, and the conversation is seeded with the grouping the
+    // reviewer already saw.
+    let mut splitter = Splitter::new(config, repo.clone(), client);
+    let mut stack = if let Some(cached) = cache::load(&key) {
+        tracing::info!("cache hit — {} chunks", cached.chunks.len());
+        runtime.block_on(splitter.resume(&raw, cached.analysis, &cached.chunks))?;
+        cached.chunks
     } else {
         tracing::info!("cache miss — running the split");
-        let stack = runtime.block_on(split_raw(config, &raw, &repo, &mut client))?;
-        cache::store(&key, &stack);
-        stack
+        let split = runtime.block_on(splitter.split(&raw))?;
+        cache::store(&key, &split.stack, &split.analysis);
+        split.stack
+    };
+
+    // The re-prompt seam the review loop drives: the comment in, the fresh
+    // stack out. The re-prompted split replaces the cached entry — the
+    // comment stays out of the key; LLM groupings are non-deterministic
+    // anyway, and the latest split is the one the reviewer last saw.
+    let reprompt = |comment: &str| -> Result<Vec<DiffChunk>, CliError> {
+        let split = runtime.block_on(splitter.comment(comment))?;
+        cache::store(&key, &split.stack, &split.analysis);
+        Ok(split.stack)
     };
 
     // Interactive review is the default; --output-dir is the scripting
     // mode. The pager is decided once for the loop: --git-diff pins
     // git's viewer even when difftastic is on PATH.
-    args.output_dir.as_deref().map_or_else(
-        || {
-            let pager = if args.git_diff {
-                Pager::Git
-            } else {
-                Pager::detect()
-            };
-            review::run(&repo, &stack, pager)
-        },
-        |dir| output::write_chunks(dir, &stack),
-    )
+    if let Some(dir) = args.output_dir.as_deref() {
+        output::write_chunks(dir, &stack)
+    } else {
+        let pager = if args.git_diff {
+            Pager::Git
+        } else {
+            Pager::detect()
+        };
+        review::run(&repo, &mut stack, pager, reprompt)
+    }
 }
 
 /// Install the log subscriber: logs go to stderr (stdout stays for program

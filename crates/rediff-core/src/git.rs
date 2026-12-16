@@ -35,7 +35,7 @@ const MAX_UNTRACKED_BYTES: u64 = 32 * 1024 * 1024;
 ///
 /// The result is raw git-diff text — exported for the frontend's cache
 /// key (the split result is cached under a digest of it); parsing happens
-/// inside [`split_raw`](crate::split_raw).
+/// inside [`Splitter::split`](crate::Splitter::split).
 /// The invocation is hardened against the user's gitconfig: every flag
 /// that shapes the output is passed explicitly (rename detection
 /// included), so no gitconfig setting can alter the result:

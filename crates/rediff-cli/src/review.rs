@@ -1,6 +1,9 @@
 //! The interactive review loop: split once, then loop a ratatui picker
 //! over the chunk titles; opening a chunk suspends the terminal and shells
-//! out to the pager over reconstructed scratch trees.
+//! out to the pager over reconstructed scratch trees. From the list, `r`
+//! opens a re-prompt input — a comment for the LLM, sent with Ctrl+Enter —
+//! and the split is regenerated with the cached analysis (no language
+//! servers) before the picker redraws over the new stack.
 
 use std::io::{self, Stdout};
 use std::path::Path;
@@ -10,8 +13,9 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::{execute, terminal};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use rediff_core::DiffChunk;
 
 use crate::error::CliError;
@@ -26,15 +30,45 @@ enum Action {
     Open,
     /// Cycle the tests view: with → without → only.
     ToggleTests,
+    /// Open the re-prompt input: a comment the LLM folds into a fresh
+    /// grouping of the same changes.
+    Reprompt,
     Quit,
 }
 
-const HINT: &str = " ↑/↓ or j/k move · Enter open · t tests · q/Esc quit ";
+/// What the re-prompt input did with the current key press.
+#[derive(Debug, PartialEq, Eq)]
+enum RepromptKey {
+    /// A printable character joins the comment.
+    Char(char),
+    /// Plain Enter: a line break — comments may span lines.
+    Newline,
+    Backspace,
+    /// Ctrl+Enter: send the comment to the LLM.
+    Submit,
+    /// Esc: abandon the re-prompt, keep the current split.
+    Cancel,
+    /// Anything else — ignored.
+    Ignored,
+}
+
+const HINT: &str = " ↑/↓ or j/k move · Enter open · r re-prompt · t tests · q/Esc quit ";
+
+const REPROMPT_HINT: &str = " re-prompt · Ctrl+Enter send · Esc cancel ";
 
 /// Run the review loop over `chunks` with `pager` as the viewer. An empty
 /// stack has nothing to review — say so and return. The tests mode (`t`) is
-/// a lens over the split — the chunks themselves never change.
-pub fn run(repo: &Path, chunks: &[DiffChunk], pager: Pager) -> Result<(), CliError> {
+/// a lens over the split — the chunks themselves never change; only the
+/// re-prompt (`r`) replaces them, via `reprompt`: it takes the comment and
+/// returns the fresh one — the conversation lives in the splitter, so
+/// earlier comments ride along. A failing re-prompt keeps the current
+/// split — an error is logged, the loop goes on.
+pub fn run(
+    repo: &Path,
+    chunks: &mut Vec<DiffChunk>,
+    pager: Pager,
+    mut reprompt: impl FnMut(&str) -> Result<Vec<DiffChunk>, CliError>,
+) -> Result<(), CliError> {
     if chunks.is_empty() {
         println!("No changes to review.");
         return Ok(());
@@ -50,6 +84,9 @@ pub fn run(repo: &Path, chunks: &[DiffChunk], pager: Pager) -> Result<(), CliErr
     // source of truth for the selection.
     state.select(Some(0));
     let mut mode = TestsMode::With;
+    // The re-prompt input's comment, when the input is open. `None`: the
+    // list owns the keys.
+    let mut comment: Option<String> = None;
 
     let result = loop {
         let views = filter::apply(chunks, mode);
@@ -61,37 +98,99 @@ pub fn run(repo: &Path, chunks: &[DiffChunk], pager: Pager) -> Result<(), CliErr
         state.select(Some(selected));
         if let Err(err) = session
             .terminal
-            .draw(|frame| ui(frame, &views, mode, &mut state))
+            .draw(|frame| ui(frame, &views, mode, &mut state, comment.as_deref()))
         {
             break Err(err.into());
         }
-        match read_action() {
-            Ok(Action::Quit) => break Ok(()),
-            Ok(Action::Down) => {
-                state.select(Some((selected + 1).min(views.len().saturating_sub(1))));
-            }
-            Ok(Action::Up) => state.select(Some(selected.saturating_sub(1))),
-            Ok(Action::ToggleTests) => {
-                mode = mode.next();
-                state.select(Some(0));
-            }
-            // An empty view has nothing to open.
-            Ok(Action::Open) if !views.is_empty() => {
-                // The viewer owns the terminal while it runs; the scratch
-                // reconstruction and its cleanup live behind `view_chunk`.
-                if let Err(err) = session.suspend() {
-                    break Err(err);
+        match event::read() {
+            Err(err) => break Err(err.into()),
+            // Release/repeat events never fire on Unix but do on Windows.
+            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                // The open re-prompt input owns the keys; the list owns
+                // them otherwise. (`comment.is_some()` — a plain bool — so
+                // the arms may mutate `comment` freely.)
+                if comment.is_some() {
+                    match reprompt_key(&key) {
+                        RepromptKey::Cancel => comment = None,
+                        RepromptKey::Char(c) => comment.as_mut().expect("input open").push(c),
+                        RepromptKey::Newline => comment.as_mut().expect("input open").push('\n'),
+                        RepromptKey::Backspace => {
+                            comment.as_mut().expect("input open").pop();
+                        }
+                        RepromptKey::Submit => {
+                            // An empty comment has nothing to steer: the
+                            // input just closes.
+                            let text = comment.take().expect("input open");
+                            let text = text.trim();
+                            if text.is_empty() {
+                                comment = None;
+                            } else {
+                                // The re-split runs with the terminal handed
+                                // back to the shell — its progress logs land
+                                // on stderr.
+                                if let Err(err) = session.suspend() {
+                                    break Err(err);
+                                }
+                                match reprompt(text) {
+                                    Ok(stack) => {
+                                        *chunks = stack;
+                                        // A fresh grouping starts the review
+                                        // over.
+                                        state.select(Some(0));
+                                        tracing::info!(
+                                            chunks = chunks.len(),
+                                            "the re-prompt replaced the split"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::error!(
+                                            "the re-prompt failed — keeping the current split: {err}"
+                                        );
+                                    }
+                                }
+                                if let Err(err) = session.resume() {
+                                    break Err(err);
+                                }
+                            }
+                        }
+                        RepromptKey::Ignored => {}
+                    }
+                } else {
+                    match action_for(&key) {
+                        Some(Action::Quit) => break Ok(()),
+                        Some(Action::Down) => {
+                            state.select(Some((selected + 1).min(views.len().saturating_sub(1))));
+                        }
+                        Some(Action::Up) => state.select(Some(selected.saturating_sub(1))),
+                        Some(Action::ToggleTests) => {
+                            mode = mode.next();
+                            state.select(Some(0));
+                        }
+                        Some(Action::Reprompt) => comment = Some(String::new()),
+                        // An empty view has nothing to open.
+                        Some(Action::Open) if !views.is_empty() => {
+                            // The viewer owns the terminal while it runs;
+                            // the scratch reconstruction and its cleanup
+                            // live behind `view_chunk`.
+                            if let Err(err) = session.suspend() {
+                                break Err(err);
+                            }
+                            let view = &views[selected];
+                            if let Err(err) =
+                                pager::view_chunk(repo, &view.title, &view.diff, pager)
+                            {
+                                tracing::error!("cannot review {:?}: {err}", view.title);
+                            }
+                            if let Err(err) = session.resume() {
+                                break Err(err);
+                            }
+                        }
+                        Some(Action::Open) | None => {}
+                    }
                 }
-                let view = &views[selected];
-                if let Err(err) = pager::view_chunk(repo, &view.title, &view.diff, pager) {
-                    tracing::error!("cannot review {:?}: {err}", view.title);
-                }
-                if let Err(err) = session.resume() {
-                    break Err(err);
-                }
             }
-            Ok(Action::Open) => {}
-            Err(err) => break Err(err),
+            // Non-key events and non-press keys: redraw and keep waiting.
+            _ => {}
         }
     };
 
@@ -99,18 +198,7 @@ pub fn run(repo: &Path, chunks: &[DiffChunk], pager: Pager) -> Result<(), CliErr
     result
 }
 
-/// Block until a key the picker understands arrives.
-fn read_action() -> Result<Action, CliError> {
-    loop {
-        if let Event::Key(key) = event::read()?
-            && let Some(action) = action_for(&key)
-        {
-            return Ok(action);
-        }
-    }
-}
-
-/// The action a key press maps to, if any.
+/// The action a key press maps to in the list, if any.
 fn action_for(key: &KeyEvent) -> Option<Action> {
     // Release/repeat events never fire on Unix but do on Windows.
     if key.kind != KeyEventKind::Press {
@@ -122,15 +210,49 @@ fn action_for(key: &KeyEvent) -> Option<Action> {
         KeyCode::Down | KeyCode::Char('j') => Some(Action::Down),
         KeyCode::Up | KeyCode::Char('k') => Some(Action::Up),
         KeyCode::Char('t') => Some(Action::ToggleTests),
+        KeyCode::Char('r') => Some(Action::Reprompt),
         KeyCode::Enter => Some(Action::Open),
         _ => None,
     }
 }
 
+/// The action a key press maps to in the re-prompt input, if any. Printable
+/// characters join the comment; plain Enter breaks the line; Ctrl+Enter
+/// sends it; Esc abandons the re-prompt. Modified combos other than the send
+/// shortcut are ignored — the terminal's own bindings (Ctrl+D, Ctrl+Z, …)
+/// must not leak in as text.
+fn reprompt_key(key: &KeyEvent) -> RepromptKey {
+    // Release/repeat events never fire on Unix but do on Windows.
+    if key.kind != KeyEventKind::Press {
+        return RepromptKey::Ignored;
+    }
+    match key.code {
+        KeyCode::Esc => RepromptKey::Cancel,
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => RepromptKey::Submit,
+        KeyCode::Enter => RepromptKey::Newline,
+        KeyCode::Backspace => RepromptKey::Backspace,
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+        {
+            RepromptKey::Char(c)
+        }
+        _ => RepromptKey::Ignored,
+    }
+}
+
 /// One picker frame: the numbered chunk list, the current tests mode in the
 /// title, and the key hint. An empty view says so instead of showing a bare
-/// border.
-fn ui(frame: &mut Frame<'_>, views: &[ViewChunk], mode: TestsMode, state: &mut ListState) {
+/// border. With `comment` set, the re-prompt input floats over the list at
+/// the center of the screen.
+fn ui(
+    frame: &mut Frame<'_>,
+    views: &[ViewChunk],
+    mode: TestsMode,
+    state: &mut ListState,
+    comment: Option<&str>,
+) {
     let items: Vec<ListItem> = if views.is_empty() {
         vec![
             ListItem::new("(no chunks in this view — press t to switch)")
@@ -152,6 +274,44 @@ fn ui(frame: &mut Frame<'_>, views: &[ViewChunk], mode: TestsMode, state: &mut L
         )
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
     frame.render_stateful_widget(list, frame.area(), state);
+    if let Some(comment) = comment {
+        render_reprompt_input(frame, comment);
+    }
+}
+
+/// The re-prompt input: a bordered popup at the center of the screen — the
+/// comment typed so far over the hint line. `Clear` wipes the list beneath
+/// it so the popup reads as a layer, not as text bleeding through.
+fn render_reprompt_input(frame: &mut Frame<'_>, comment: &str) {
+    let area = centered_rect(64, 40, frame.area());
+    frame.render_widget(Clear, area);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_style(Style::default().add_modifier(Modifier::REVERSED))
+        .title(REPROMPT_HINT);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(comment.to_owned()).wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+/// A rectangle centered in `r`: `percent` of its width and height.
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vertical = Layout::vertical([
+        Constraint::Percentage((100 - percent_y) / 2),
+        Constraint::Percentage(percent_y),
+        Constraint::Percentage((100 - percent_y) / 2),
+    ])
+    .split(r);
+    let horizontal = Layout::horizontal([
+        Constraint::Percentage((100 - percent_x) / 2),
+        Constraint::Percentage(percent_x),
+        Constraint::Percentage((100 - percent_x) / 2),
+    ])
+    .split(vertical[1]);
+    horizontal[1]
 }
 
 /// The terminal session: raw mode + alternate screen while the picker is
@@ -235,6 +395,11 @@ mod tests {
             action_for(&press(KeyCode::Char('t'))),
             Some(Action::ToggleTests)
         );
+        // The re-prompt input.
+        assert_eq!(
+            action_for(&press(KeyCode::Char('r'))),
+            Some(Action::Reprompt)
+        );
         assert_eq!(action_for(&press(KeyCode::Enter)), Some(Action::Open));
         assert_eq!(action_for(&press(KeyCode::Char('q'))), Some(Action::Quit));
         assert_eq!(action_for(&press(KeyCode::Esc)), Some(Action::Quit));
@@ -255,18 +420,55 @@ mod tests {
         let released =
             KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release);
         assert_eq!(action_for(&released), None);
+        assert_eq!(reprompt_key(&released), RepromptKey::Ignored);
+    }
+
+    #[test]
+    fn the_reprompt_input_maps_its_keys() {
+        // Printing joins the comment — Shift-carrying chars included.
+        assert_eq!(
+            reprompt_key(&press(KeyCode::Char('a'))),
+            RepromptKey::Char('a')
+        );
+        assert_eq!(
+            reprompt_key(&KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)),
+            RepromptKey::Char('A')
+        );
+        // Plain Enter breaks the line; Ctrl+Enter sends.
+        assert_eq!(reprompt_key(&press(KeyCode::Enter)), RepromptKey::Newline);
+        let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+        assert_eq!(reprompt_key(&ctrl_enter), RepromptKey::Submit);
+        // Esc cancels; Backspace deletes.
+        assert_eq!(reprompt_key(&press(KeyCode::Esc)), RepromptKey::Cancel);
+        assert_eq!(
+            reprompt_key(&press(KeyCode::Backspace)),
+            RepromptKey::Backspace
+        );
+        // Modified combos never leak in as text.
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(reprompt_key(&ctrl_d), RepromptKey::Ignored);
+        let alt_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT);
+        assert_eq!(reprompt_key(&alt_x), RepromptKey::Ignored);
+        // Everything else is ignored.
+        assert_eq!(reprompt_key(&press(KeyCode::Left)), RepromptKey::Ignored);
     }
 
     /// Render the picker for a mode through the test backend and return the
     /// frame's lines.
     fn render_mode(chunks: &[DiffChunk], mode: TestsMode) -> Vec<String> {
+        render_frame(chunks, mode, None)
+    }
+
+    /// Render one picker frame — with an optional re-prompt comment — through
+    /// the test backend and return the frame's lines.
+    fn render_frame(chunks: &[DiffChunk], mode: TestsMode, comment: Option<&str>) -> Vec<String> {
         use ratatui::backend::TestBackend;
 
         let views = filter::apply(chunks, mode);
-        let mut terminal = Terminal::new(TestBackend::new(60, 8)).expect("terminal");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
         let mut state = ListState::default();
         let frame = terminal
-            .draw(|frame| ui(frame, &views, mode, &mut state))
+            .draw(|frame| ui(frame, &views, mode, &mut state, comment))
             .expect("draw");
         let width = usize::from(frame.area.width);
         frame
@@ -337,6 +539,48 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("no chunks in this view")),
             "{empty:?}"
+        );
+    }
+
+    #[test]
+    fn the_reprompt_input_floats_over_the_list() {
+        let chunks = sample_chunks();
+
+        // Without the input: no popup chrome at all (the list hint may
+        // still mention `r re-prompt`).
+        let plain = render_mode(&chunks, TestsMode::With);
+        assert!(
+            !plain.iter().any(|line| line.contains("Ctrl+Enter send")),
+            "{plain:?}"
+        );
+
+        // With it: the hint line and the typed comment render over the
+        // list, and the list itself stays visible around the popup.
+        let framed = render_frame(&chunks, TestsMode::With, Some("keep tests together"));
+        assert!(
+            framed.iter().any(|line| line.contains("Ctrl+Enter send")),
+            "{framed:?}"
+        );
+        assert!(
+            framed
+                .iter()
+                .any(|line| line.contains("keep tests together")),
+            "{framed:?}"
+        );
+        assert!(
+            framed.iter().any(|line| line.contains("Prod change")),
+            "the list survives around the popup: {framed:?}"
+        );
+
+        // A multi-line comment renders line by line.
+        let multiline = render_frame(&chunks, TestsMode::With, Some("first\nsecond"));
+        assert!(
+            multiline.iter().any(|line| line.contains("first")),
+            "{multiline:?}"
+        );
+        assert!(
+            multiline.iter().any(|line| line.contains("second")),
+            "{multiline:?}"
         );
     }
 }

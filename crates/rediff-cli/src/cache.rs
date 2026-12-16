@@ -1,8 +1,10 @@
 //! Split-result caching: the expensive part of a run — LSP indexing and the
 //! LLM pass — is a function of the raw diff and the config. Cache the final
-//! stack under a digest of both, and reopening rediff on the same work is
-//! instant. The diff fetch itself stays unconditional (milliseconds) — it
-//! is what the key is computed from.
+//! stack *and* the structural analysis under a digest of both, and reopening
+//! rediff on the same work is instant — and a re-prompt from the review
+//! loop reuses the analysis, so it spends only the LLM pass, never the
+//! language servers. The diff fetch itself stays unconditional
+//! (milliseconds) — it is what the key is computed from.
 //!
 //! Cache problems are never fatal: a miss, a broken file, or an unwritable
 //! directory just means recomputing, with a warning.
@@ -13,7 +15,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rediff_core::{DiffChunk, RediffConfig};
+use rediff_core::{Analysis, DiffChunk, RediffConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -30,13 +32,16 @@ struct CacheEntry {
     /// The chunks verbatim: `DiffChunk` is serde-ready in core, and a
     /// mirror type here would only triple every field change.
     chunks: Vec<DiffChunk>,
+    /// The structural analysis behind the chunks, verbatim: a re-prompt
+    /// reuses it instead of spawning the language servers again.
+    analysis: Analysis,
 }
 
 /// Cache-key version: bump whenever the cached shape or the split
 /// semantics change, so entries written by an older code shape can never
-/// be served for a new one. (v7: a server that fails to start degrades its
-/// group to standalone candidates instead of failing the run.)
-const KEY_VERSION: &[u8] = b"rediff-cache-v7\n";
+/// be served for a new one. (v8: entries carry the analysis beside the
+/// chunks, so re-prompts skip the LSP pass.)
+const KEY_VERSION: &[u8] = b"rediff-cache-v8\n";
 
 /// The cache key: the version, the raw diff, and the whole config — LSP
 /// entries, LLM settings, the token gate; any of it can change the result.
@@ -57,11 +62,21 @@ pub fn key(raw_diff: &str, config: &RediffConfig) -> String {
     hex
 }
 
-/// The cached stack for `key`, when a healthy one exists.
-pub fn load(key: &str) -> Option<Vec<DiffChunk>> {
+/// A cached split result: the stack plus the analysis behind it — the
+/// re-prompt in the review loop lives off the analysis half.
+pub struct CachedSplit {
+    pub chunks: Vec<DiffChunk>,
+    pub analysis: Analysis,
+}
+
+/// The cached split for `key`, when a healthy one exists.
+pub fn load(key: &str) -> Option<CachedSplit> {
     let dir = cache_dir()?;
     let entry = read_entry(&dir.join(format!("{key}.json")))?;
-    Some(entry.chunks)
+    Some(CachedSplit {
+        chunks: entry.chunks,
+        analysis: entry.analysis,
+    })
 }
 
 /// Purge the whole cache directory (`--clean`). A missing directory is
@@ -85,9 +100,12 @@ pub fn clean() -> Result<(), CliError> {
     }
 }
 
-/// Persist `chunks` under `key` and prune stale entries. Failures are
-/// warnings only — a failed write just costs the next run its shortcut.
-pub fn store(key: &str, chunks: &[DiffChunk]) {
+/// Persist `chunks` and the `analysis` behind them under `key`, and prune
+/// stale entries. A re-prompted split overwrites the entry: the comment
+/// stays out of the key — LLM groupings are non-deterministic anyway, and
+/// the latest split is the one the reviewer last saw. Failures are warnings
+/// only — a failed write just costs the next run its shortcut.
+pub fn store(key: &str, chunks: &[DiffChunk], analysis: &Analysis) {
     let Some(dir) = cache_dir() else {
         return;
     };
@@ -98,6 +116,7 @@ pub fn store(key: &str, chunks: &[DiffChunk]) {
     let entry = CacheEntry {
         created_unix: now_unix(),
         chunks: chunks.to_vec(),
+        analysis: analysis.clone(),
     };
     write_entry(&dir.join(format!("{key}.json")), &entry);
     prune(&dir);
@@ -220,6 +239,9 @@ max_tokens = 200000
                 hunk_ids: vec![0, 1],
                 test_hunks: vec![1],
             }],
+            analysis: Analysis {
+                candidates: Vec::new(),
+            },
         }
     }
 
@@ -254,11 +276,56 @@ max_tokens = 200000
         assert_eq!(loaded.chunks[0].title, "A chunk");
         assert_eq!(loaded.chunks[0].hunk_ids, vec![0, 1]);
         assert_eq!(loaded.chunks[0].test_hunks, vec![1]);
+        // The analysis rides along: the re-prompt's LSP shortcut.
+        assert_eq!(
+            loaded.analysis,
+            Analysis {
+                candidates: Vec::new()
+            }
+        );
 
         // Missing reads as a miss, corrupt reads as a miss too.
         assert!(read_entry(&dir.path().join("nosuchkey.json")).is_none());
         fs::write(&path, "{ not json").expect("overwrite");
         assert!(read_entry(&path).is_none());
+    }
+
+    #[test]
+    fn the_analysis_round_trips_with_its_symbols() {
+        // A populated analysis — candidates, links, touched symbols — must
+        // survive the JSON round trip untouched: the re-prompt rebuilds its
+        // summaries from the deserialized copy.
+        use lsp_types::SymbolKind;
+        use rediff_core::{Candidate, HunkRef, HunkSpan, Link, TouchedSymbol};
+
+        let analysis = Analysis {
+            candidates: vec![Candidate {
+                hunks: vec![HunkRef {
+                    id: 3,
+                    path: "src/lib.rs".to_owned(),
+                    span: HunkSpan {
+                        old_start: 4,
+                        old_lines: 2,
+                        new_start: 4,
+                        new_lines: 5,
+                    },
+                    symbols: vec![TouchedSymbol {
+                        name: "run".to_owned(),
+                        kind: SymbolKind::FUNCTION,
+                        added: false,
+                    }],
+                }],
+                links: vec![Link {
+                    from: 3,
+                    to: 3,
+                    symbol: Some("run".to_owned()),
+                    symbol_file: Some("src/lib.rs".to_owned()),
+                }],
+            }],
+        };
+        let raw = serde_json::to_string(&analysis).expect("serialize");
+        let back: Analysis = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(back, analysis);
     }
 
     #[test]

@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lsp_types::{Location, Position, Range, SymbolInformation, SymbolKind, Uri};
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use crate::config::RediffConfig;
@@ -40,7 +41,10 @@ use crate::routing::{self, FileRoute};
 type SpanIndex = HashMap<String, Vec<(usize, usize, usize)>>;
 
 /// The grouped analysis the summaries and finalization consume.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The serde derives exist for the CLI's cache, which stores the analysis
+/// next to the split so a re-prompt skips the language servers entirely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Analysis {
     /// Connected components of the hunk dependency graph, ordered by lowest
     /// hunk id. Every analyzed hunk lands in exactly one candidate —
@@ -49,7 +53,7 @@ pub struct Analysis {
 }
 
 /// One connected component: a candidate set of changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     /// The candidate's hunks, sorted by id.
     pub hunks: Vec<HunkRef>,
@@ -59,7 +63,7 @@ pub struct Candidate {
 
 /// A hunk reference inside a candidate — carries everything the summary
 /// renderer needs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HunkRef {
     pub id: usize,
     /// Repo-relative path of the hunk's file (new side).
@@ -73,7 +77,7 @@ pub struct HunkRef {
 }
 
 /// A symbol a hunk touches, classified for summary rendering.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TouchedSymbol {
     pub name: String,
     pub kind: SymbolKind,
@@ -87,7 +91,7 @@ pub struct TouchedSymbol {
 ///
 /// The order/identity derives serve the dedupe pass: links are collected
 /// unsorted, then reduced to unique ones in a deterministic order.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Link {
     pub from: usize,
     pub to: usize,

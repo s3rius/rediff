@@ -2,10 +2,11 @@
 //! Chat Completions wire — the one endpoint every OpenAI-shaped gateway
 //! serves, not Responses — and Anthropic on the Messages wire. Structured
 //! output rides the request schema derived from the response type, so prose
-//! is never parsed.
+//! is never parsed. The conversation history rides the request as-is: the
+//! last message is the turn being answered, the rest is context.
 
 use rig_core::Model;
-use rig_core::completion::{CompletionRequest, Effort};
+use rig_core::completion::{CompletionRequest, Effort, Message as RigMessage};
 use rig_core::error::ProviderError;
 use rig_core::providers::anthropic::{AnthropicConfig, Messages};
 use rig_core::providers::openai::OpenAIConfig;
@@ -13,7 +14,7 @@ use rig_core::providers::openai::wire::Chat;
 use secrecy::ExposeSecret;
 
 use crate::config::{ApiType, LlmConfig, Reasoning};
-use crate::llm::{LlmChunking, LlmClient, LlmError, SYSTEM_PROMPT};
+use crate::llm::{LlmChunking, LlmClient, LlmError, Message, SYSTEM_PROMPT};
 
 /// The configured provider's model on its wire. Boxed: the two wires
 /// differ greatly in size.
@@ -62,8 +63,19 @@ impl RigClient {
 }
 
 impl LlmClient for RigClient {
-    async fn complete(&mut self, prompt: &str) -> Result<LlmChunking, LlmError> {
-        let request = CompletionRequest::new(prompt)
+    async fn complete(&mut self, messages: &[Message]) -> Result<LlmChunking, LlmError> {
+        // The last message is the turn being answered; everything before it
+        // is context that rides along in order.
+        let Some((prompt, history)) = messages.split_last() else {
+            return Err(LlmError::Fatal(
+                "an empty conversation has no turn to answer".to_owned(),
+            ));
+        };
+        let mut request = CompletionRequest::new(to_rig_message(prompt));
+        for message in history {
+            request = request.message(to_rig_message(message));
+        }
+        let request = request
             .preamble(SYSTEM_PROMPT)
             .output_schema(self.schema.clone())
             .reasoning(self.reasoning);
@@ -79,6 +91,14 @@ impl LlmClient for RigClient {
         // never parsed — that failure is fatal.
         serde_json::from_str(&response.text())
             .map_err(|err| LlmError::Fatal(format!("the model answered outside its schema: {err}")))
+    }
+}
+
+/// One conversation turn onto rig's message type.
+fn to_rig_message(message: &Message) -> RigMessage {
+    match message {
+        Message::User(text) => RigMessage::user(text.clone()),
+        Message::Assistant(text) => RigMessage::assistant(text.clone()),
     }
 }
 

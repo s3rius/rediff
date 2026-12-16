@@ -1,19 +1,19 @@
 //! Chunk finalization: turn the LLM's hunk assignments into the ordered stack.
 //!
 //! The LLM's answer is structurally validated before it becomes a stack:
-//! coverage is enforced — validate, re-prompt once listing the violations,
-//! then fall back deterministically — coarse groupings get one chance to
-//! split ([`ensure_reviewable`]), dependency cycles are merged, and the
-//! final order is a topological sort (the LLM's proposed order is advisory
-//! only). Each chunk's diff is rebuilt from the verbatim header/hunk texts
-//! the parser preserved, and the mechanical `Non-code changes` chunk is
-//! appended last.
+//! coverage is enforced — validate, append the violations as the next
+//! conversation turn, then fall back deterministically — coarse groupings
+//! get one chance to split ([`ensure_reviewable`]), dependency cycles are
+//! merged, and the final order is a topological sort (the LLM's proposed
+//! order is advisory only). Each chunk's diff is rebuilt from the verbatim
+//! header/hunk texts the parser preserved, and the mechanical `Non-code
+//! changes` chunk is appended last.
 
 use std::collections::{BTreeSet, HashMap};
 
 use crate::analysis::{Analysis, Link};
 use crate::error::RediffError;
-use crate::llm::{self, LlmChunking, LlmClient};
+use crate::llm::{self, LlmChunking, LlmClient, Message};
 use crate::model::DiffChunk;
 use crate::parse::ParsedDiff;
 use crate::routing::FileRoute;
@@ -197,13 +197,13 @@ fn repair(chunking: &LlmChunking, universe: &Universe) -> LlmChunking {
     LlmChunking { chunks }
 }
 
-/// Enforce coverage: validate the answer, re-prompt once listing the
-/// violations, and fall back deterministically if the second attempt is
+/// Enforce coverage: validate the answer, append the violations as the
+/// next conversation turn, and fall back deterministically if the retry is
 /// still invalid.
 pub async fn ensure_coverage<C: LlmClient>(
     chunking: LlmChunking,
     universe: &Universe,
-    summaries: &[String],
+    conversation: &mut Vec<Message>,
     client: &mut C,
 ) -> Result<LlmChunking, RediffError> {
     let violations = coverage_violations(&chunking, universe);
@@ -215,8 +215,7 @@ pub async fn ensure_coverage<C: LlmClient>(
         violations.missing,
         violations.duplicated
     );
-    let prompt = reprompt_prompt(summaries, &violations);
-    let retry = llm::complete_with_retries(&prompt, client).await?;
+    let retry = llm::ask(conversation, violation_turn(&violations), client).await?;
     let violations = coverage_violations(&retry, universe);
     if violations.is_empty() {
         return Ok(retry);
@@ -230,10 +229,11 @@ pub async fn ensure_coverage<C: LlmClient>(
     Ok(repair(&retry, universe))
 }
 
-/// The re-prompt: the same summaries plus the violations listed.
-fn reprompt_prompt(summaries: &[String], violations: &Violations) -> String {
+/// The coverage re-prompt as a conversation turn: the violation list — the
+/// conversation already carries the summaries and the bad answer, so the
+/// model corrects its own grouping instead of starting over.
+fn violation_turn(violations: &Violations) -> String {
     let mut sections = vec![
-        llm::build_prompt(summaries),
         "Your previous response broke the coverage rule: every hunk id must \
          appear in exactly one chunk."
             .to_owned(),
@@ -336,16 +336,16 @@ fn oversize_chunks(chunking: &LlmChunking, universe: &Universe) -> Vec<Oversize>
 }
 
 /// Push back on coarse groupings: a chunk over the limits holds several
-/// changes, not one. Re-prompt once listing the oversized chunks; the retry
-/// is coverage-repaired if needed (the documented deterministic fix — no
-/// further call), and kept only when it leaves fewer oversized chunks.
-/// Splitting stays the model's call: an answer that will not split ships
-/// with a warning rather than a mechanical cut (cutting at hunk boundaries
-/// produces arbitrary pieces).
+/// changes, not one. Append the oversized chunks as the next conversation
+/// turn; the retry is coverage-repaired if needed (the documented
+/// deterministic fix — no further call), and kept only when it leaves fewer
+/// oversized chunks. Splitting stays the model's call: an answer that will
+/// not split ships with a warning rather than a mechanical cut (cutting at
+/// hunk boundaries produces arbitrary pieces).
 pub async fn ensure_reviewable<C: LlmClient>(
     chunking: LlmChunking,
     universe: &Universe,
-    summaries: &[String],
+    conversation: &mut Vec<Message>,
     client: &mut C,
 ) -> Result<LlmChunking, RediffError> {
     let oversize = oversize_chunks(&chunking, universe);
@@ -359,7 +359,7 @@ pub async fn ensure_reviewable<C: LlmClient>(
             size_clause(entry)
         );
     }
-    let retry = llm::complete_with_retries(&split_prompt(summaries, &oversize), client).await?;
+    let retry = llm::ask(conversation, oversize_turn(&oversize), client).await?;
     // A coverage-violating retry cannot be compared as-is; repair is the
     // deterministic fix and costs no extra call.
     let violations = coverage_violations(&retry, universe);
@@ -386,16 +386,16 @@ pub async fn ensure_reviewable<C: LlmClient>(
     Ok(best)
 }
 
-/// The split re-prompt: the same summaries plus the oversized chunks
-/// listed, so the model sees exactly what to take apart.
-fn split_prompt(summaries: &[String], oversize: &[Oversize]) -> String {
+/// The split re-prompt as a conversation turn: the oversized chunks listed,
+/// so the model sees exactly what to take apart — its own grouping and the
+/// summaries are already in the conversation.
+fn oversize_turn(oversize: &[Oversize]) -> String {
     let listed = oversize
         .iter()
         .map(|entry| format!("- {:?}: {}", entry.title, size_clause(entry)))
         .collect::<Vec<_>>()
         .join("\n");
     [
-        llm::build_prompt(summaries),
         format!("Your previous grouping kept chunks too big to review:\n{listed}"),
         "Split each oversized chunk into smaller coherent chunks — one change \
          per chunk. Every hunk id must still appear in exactly one chunk, and \
@@ -776,17 +776,30 @@ mod tests {
     use crate::llm::{LlmChunk, LlmError};
     use crate::parse::{HunkSpan, ParsedFile, ParsedHunk};
 
-    /// Canned-response mock: scripted answers, every prompt recorded.
+    /// Canned-response mock: scripted answers, every history recorded.
     struct ScriptedLlm {
         answers: VecDeque<Result<LlmChunking, LlmError>>,
-        prompts: Vec<String>,
+        calls: Vec<Vec<Message>>,
     }
 
     impl ScriptedLlm {
         fn new(answers: Vec<Result<LlmChunking, LlmError>>) -> Self {
             Self {
                 answers: answers.into(),
-                prompts: Vec::new(),
+                calls: Vec::new(),
+            }
+        }
+
+        /// The history of the last call.
+        fn last_call(&self) -> &[Message] {
+            self.calls.last().map_or(&[], Vec::as_slice)
+        }
+
+        /// The new user turn of the last call: its last message.
+        fn last_turn(&self) -> Option<&str> {
+            match self.last_call().last() {
+                Some(Message::User(text)) => Some(text),
+                Some(Message::Assistant(_)) | None => None,
             }
         }
     }
@@ -795,8 +808,8 @@ mod tests {
     // `async`.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     impl LlmClient for ScriptedLlm {
-        async fn complete(&mut self, prompt: &str) -> Result<LlmChunking, LlmError> {
-            self.prompts.push(prompt.to_owned());
+        async fn complete(&mut self, messages: &[Message]) -> Result<LlmChunking, LlmError> {
+            self.calls.push(messages.to_vec());
             self.answers
                 .pop_front()
                 .expect("no canned answer left for the call")
@@ -922,16 +935,22 @@ mod tests {
         };
         let universe = Universe::new(&analysis);
         let mut client = ScriptedLlm::new(Vec::new());
+        let mut conversation = Vec::new();
         let chunking = LlmChunking {
             chunks: vec![chunk(vec![0], "A"), chunk(vec![1], "B")],
         };
 
-        let result = ensure_coverage(chunking.clone(), &universe, &[], &mut client)
+        let result = ensure_coverage(chunking.clone(), &universe, &mut conversation, &mut client)
             .await
             .expect("pass");
 
         assert_eq!(result, chunking);
-        assert_eq!(client.prompts.len(), 0, "a valid answer needs no re-prompt");
+        assert_eq!(client.calls.len(), 0, "a valid answer needs no re-prompt");
+        assert_eq!(
+            conversation,
+            Vec::<Message>::new(),
+            "no turn appended for a valid answer"
+        );
     }
 
     #[tokio::test]
@@ -940,13 +959,18 @@ mod tests {
             candidates: vec![candidate(&[(0, "a.rs"), (1, "b.rs")], Vec::new())],
         };
         let universe = Universe::new(&analysis);
-        let summaries = vec!["Candidate 0\n  hunks:\n    #0 a.rs:1-1\n    #1 b.rs:1-1".to_owned()];
         let mut client = ScriptedLlm::new(vec![
             // The re-prompt covers both hunks.
             Ok(LlmChunking {
                 chunks: vec![chunk(vec![0], "A"), chunk(vec![1], "B")],
             }),
         ]);
+        // The conversation as it stands: the summaries turn and the bad
+        // answer — the violation turn corrects it in context.
+        let mut conversation = vec![
+            Message::User("Candidate 0\n  hunks:\n    #0 a.rs:1-1".to_owned()),
+            Message::Assistant(r#"{"chunks":[{"hunks":[0],"title":"A"}]}"#.to_owned()),
+        ];
 
         // The first answer drops hunk 1.
         let result = ensure_coverage(
@@ -954,17 +978,20 @@ mod tests {
                 chunks: vec![chunk(vec![0], "A")],
             },
             &universe,
-            &summaries,
+            &mut conversation,
             &mut client,
         )
         .await
         .expect("re-prompt");
 
         assert_eq!(result.chunks.len(), 2);
-        assert_eq!(client.prompts.len(), 1);
-        let prompt = &client.prompts[0];
-        assert!(prompt.contains("Candidate 0"), "{prompt}");
-        assert!(prompt.contains("Missing hunk ids: #1"), "{prompt}");
+        assert_eq!(client.calls.len(), 1);
+        // The whole history went out; the new turn lists the violations.
+        let turn = client.last_turn().expect("the re-prompt turn");
+        assert!(turn.contains("Missing hunk ids: #1"), "{turn}");
+        assert!(!turn.contains("Candidate 0"), "no rebuild: {turn}");
+        // The conversation grew: violation turn + the retry's answer.
+        assert_eq!(conversation.len(), 4);
     }
 
     #[tokio::test]
@@ -979,13 +1006,14 @@ mod tests {
                 chunks: vec![chunk(vec![0, 0], "A")],
             }),
         ]);
+        let mut conversation = Vec::new();
 
         let result = ensure_coverage(
             LlmChunking {
                 chunks: vec![chunk(vec![0], "A")],
             },
             &universe,
-            &[],
+            &mut conversation,
             &mut client,
         )
         .await
@@ -993,7 +1021,7 @@ mod tests {
 
         // First-wins dedup, then 1 joins the chunk holding its component-mate.
         assert_eq!(result.chunks, vec![chunk(vec![0, 1], "A")]);
-        assert_eq!(client.prompts.len(), 1, "exactly one re-prompt");
+        assert_eq!(client.calls.len(), 1, "exactly one re-prompt");
     }
 
     /// A candidate whose hunks carry explicit changed-line counts — the
@@ -1074,17 +1102,18 @@ mod tests {
         };
         let universe = Universe::new(&analysis);
         let mut client = ScriptedLlm::new(Vec::new());
+        let mut conversation = Vec::new();
         let chunking = LlmChunking {
             chunks: vec![chunk(vec![0], "A"), chunk(vec![1], "B")],
         };
 
-        let result = ensure_reviewable(chunking.clone(), &universe, &[], &mut client)
+        let result = ensure_reviewable(chunking.clone(), &universe, &mut conversation, &mut client)
             .await
             .expect("pass");
 
         assert_eq!(result, chunking);
         assert!(
-            client.prompts.is_empty(),
+            client.calls.is_empty(),
             "a reviewable answer needs no re-prompt"
         );
     }
@@ -1096,30 +1125,30 @@ mod tests {
             candidates: vec![sized_candidate(&hunks)],
         };
         let universe = Universe::new(&analysis);
-        let summaries = vec!["Candidate 0".to_owned()];
         let mut client = ScriptedLlm::new(vec![Ok(LlmChunking {
             chunks: vec![
                 chunk((0..6).collect(), "First half"),
                 chunk((6..12).collect(), "Second half"),
             ],
         })]);
+        let mut conversation = Vec::new();
 
         let result = ensure_reviewable(
             LlmChunking {
                 chunks: vec![chunk((0..12).collect(), "The whole area")],
             },
             &universe,
-            &summaries,
+            &mut conversation,
             &mut client,
         )
         .await
         .expect("split");
 
         assert_eq!(result.chunks.len(), 2);
-        assert_eq!(client.prompts.len(), 1);
-        let prompt = &client.prompts[0];
-        assert!(prompt.contains("\"The whole area\""), "{prompt}");
-        assert!(prompt.contains("12 hunks"), "{prompt}");
+        assert_eq!(client.calls.len(), 1);
+        let turn = client.last_turn().expect("the split turn");
+        assert!(turn.contains("\"The whole area\""), "{turn}");
+        assert!(turn.contains("12 hunks"), "{turn}");
     }
 
     #[tokio::test]
@@ -1133,11 +1162,12 @@ mod tests {
             // Same single area-sized chunk, differently titled.
             chunks: vec![chunk((0..12).collect(), "Area, split in spirit")],
         })]);
+        let mut conversation = Vec::new();
 
         let first = LlmChunking {
             chunks: vec![chunk((0..12).collect(), "The whole area")],
         };
-        let result = ensure_reviewable(first.clone(), &universe, &[], &mut client)
+        let result = ensure_reviewable(first.clone(), &universe, &mut conversation, &mut client)
             .await
             .expect("keep");
 
@@ -1158,13 +1188,14 @@ mod tests {
                 chunk((5..11).collect(), "Second"),
             ],
         })]);
+        let mut conversation = Vec::new();
 
         let result = ensure_reviewable(
             LlmChunking {
                 chunks: vec![chunk((0..12).collect(), "The whole area")],
             },
             &universe,
-            &[],
+            &mut conversation,
             &mut client,
         )
         .await
