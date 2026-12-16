@@ -77,10 +77,9 @@ pub fn view_chunk(repo: &Path, chunk: &DiffChunk, pager: Pager) -> Result<(), Cl
 }
 
 /// difft renders and exits at once — it has no pager of its own — so its
-/// output is piped through one: `$PAGER` (run through `sh -c`, the way git
-/// itself runs it, since it may carry arguments), else `less -R` for the
-/// color passthrough. The chunk stays on screen until the user quits the
-/// pager; that quit is the way back to the list.
+/// output is piped through one: `$PAGER` (see [`pager_command`]), else
+/// `less -R` for the color passthrough. The chunk stays on screen until the
+/// user quits the pager; that quit is the way back to the list.
 fn view_difft(scratch: &Path) -> Result<(), CliError> {
     if let Some(mut pager) = resolve_pager(env::var("PAGER").ok(), less_available()) {
         let mut difft = Command::new("difft")
@@ -105,19 +104,43 @@ fn view_difft(scratch: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `$PAGER` wins when set and non-empty; otherwise `less -R` when it is
-/// installed; `None` means difft runs unpaged.
+/// `$PAGER` wins when set (and not only whitespace); otherwise `less -R`
+/// when it is installed; `None` means difft runs unpaged.
 fn resolve_pager(pager_env: Option<String>, less_available: bool) -> Option<Command> {
-    if let Some(pager) = pager_env.filter(|value| !value.is_empty()) {
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(pager);
-        return Some(command);
+    if let Some(pager) = pager_env.filter(|value| !value.trim().is_empty()) {
+        // Unix always has its shell; Windows can come up empty.
+        #[cfg(unix)]
+        return Some(pager_command(pager));
+        #[cfg(windows)]
+        return pager_command(pager);
     }
     less_available.then(|| {
         let mut command = Command::new("less");
         command.arg("-R");
         command
     })
+}
+
+/// Build the command running `$PAGER`. Unix leans on `sh -c` — the way git
+/// runs a configured pager — preserving the pager's full syntax (arguments,
+/// quoting).
+#[cfg(unix)]
+fn pager_command(pager: String) -> Command {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(pager);
+    command
+}
+
+/// Windows has no shell to lean on: first token is the program, the rest
+/// are arguments — nothing to run when the pager is only whitespace (which
+/// [`resolve_pager`] already filters, belt and braces).
+#[cfg(windows)]
+fn pager_command(pager: String) -> Option<Command> {
+    let mut parts = pager.split_whitespace();
+    let program = parts.next()?;
+    let mut command = Command::new(program);
+    command.args(parts);
+    Some(command)
 }
 
 fn less_available() -> bool {
@@ -143,7 +166,12 @@ fn reconstruct(repo: &Path, chunk: &DiffChunk) -> Result<TempDir, CliError> {
     }
 
     let patch = scratch.path().join("chunk.diff");
-    std::fs::write(&patch, strip_binary_sections(&chunk.diff))?;
+    // Binary sections go first (git aborts the whole patch over their
+    // marker files), then the patch meets LF-normalized trees: strip its
+    // CRLFs too, so a diff fetched on an `autocrlf` machine still applies
+    // byte-for-byte.
+    let patch_text = strip_binary_sections(&chunk.diff).replace("\r\n", "\n");
+    std::fs::write(&patch, patch_text)?;
     let output = Command::new("git")
         .arg("-C")
         .arg(&before)
@@ -167,8 +195,25 @@ fn copy_file(source: &Path, target: &Path) -> Result<(), CliError> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::copy(source, target)?;
+    // Normalize CRLF to LF on the way in: with `core.autocrlf=true` the
+    // working tree carries CRLF while git's diffs carry LF, and `git apply`
+    // refuses a patch whose context doesn't match byte-for-byte. Normalizing
+    // both trees and the patch makes every combination apply — and the
+    // viewer never needs the carriage returns anyway.
+    let bytes = std::fs::read(source)?;
+    std::fs::write(target, strip_carriage_returns(&bytes))?;
     Ok(())
+}
+
+/// Drop the `\r` of every CRLF pair; lone `\r`s (old-Mac line endings,
+/// control characters inside a line) stay untouched.
+fn strip_carriage_returns(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|(index, byte)| !(**byte == b'\r' && bytes.get(*index + 1) == Some(&b'\n')))
+        .map(|(_, byte)| *byte)
+        .collect()
 }
 
 /// The repo-relative paths a chunk's diff touches, in order (§4: the
@@ -253,18 +298,34 @@ mod tests {
 
     #[test]
     fn pager_prefers_the_env_and_falls_back_to_less() {
-        // $PAGER wins, run through `sh -c` (it may carry arguments).
+        // $PAGER wins…
         let command = resolve_pager(Some("bat --paging=never".to_owned()), true).expect("pager");
-        assert_eq!(command.get_program(), OsStr::new("sh"));
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            [OsStr::new("-c"), OsStr::new("bat --paging=never")]
-        );
+        // …run through a shell on Unix (full syntax preserved), first-token
+        // split on Windows (no shell to lean on).
+        #[cfg(unix)]
+        {
+            assert_eq!(command.get_program(), OsStr::new("sh"));
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [OsStr::new("-c"), OsStr::new("bat --paging=never")]
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(command.get_program(), OsStr::new("bat"));
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [OsStr::new("--paging=never")]
+            );
+        }
 
-        // An empty $PAGER counts as unset: the fallback decides.
+        // An empty or whitespace-only $PAGER counts as unset: the fallback
+        // decides.
         let command = resolve_pager(Some(String::new()), true).expect("falls back to less");
         assert_eq!(command.get_program(), OsStr::new("less"));
         assert!(resolve_pager(Some(String::new()), false).is_none());
+        let command = resolve_pager(Some("   ".to_owned()), true).expect("whitespace-only");
+        assert_eq!(command.get_program(), OsStr::new("less"));
 
         // No $PAGER ⇒ less -R when available…
         let command = resolve_pager(None, true).expect("less");
@@ -273,6 +334,47 @@ mod tests {
 
         // …and difft runs unpaged when it is not.
         assert!(resolve_pager(None, false).is_none());
+    }
+
+    #[test]
+    fn carriage_returns_go_but_lone_ones_stay() {
+        assert_eq!(strip_carriage_returns(b"a\r\nb\n\rc\r"), b"a\nb\n\rc\r");
+        assert_eq!(strip_carriage_returns(b""), b"");
+        assert_eq!(strip_carriage_returns(b"\r\n"), b"\n");
+    }
+
+    #[test]
+    fn reconstruct_normalizes_a_crlf_worktree() {
+        // The `autocrlf=true` shape: the working-tree file carries CRLF
+        // while the patch (as git emits it) carries LF — git apply alone
+        // would refuse it.
+        let repo = tempfile::tempdir().expect("tempdir");
+        std::fs::write(repo.path().join("f.txt"), "new\r\nkeep\r\n").expect("crlf file");
+
+        let chunk = DiffChunk {
+            title: "CRLF".to_owned(),
+            diff: "\
+diff --git a/f.txt b/f.txt
+--- a/f.txt
++++ b/f.txt
+@@ -1,2 +1,2 @@
+-old
++new
+ keep
+"
+            .to_owned(),
+        };
+
+        let scratch = reconstruct(repo.path(), &chunk).expect("CRLF worktree applies");
+        assert_eq!(
+            std::fs::read_to_string(scratch.path().join("before/f.txt")).expect("before"),
+            "old\nkeep\n",
+            "the reverse apply reverted the normalized copy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scratch.path().join("after/f.txt")).expect("after"),
+            "new\nkeep\n"
+        );
     }
 
     #[test]
