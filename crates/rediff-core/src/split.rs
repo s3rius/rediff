@@ -32,6 +32,26 @@ pub async fn split_diffs(
     // §7 step 3: route files into the analysis flow and the mechanical
     // `Non-code changes` bucket.
     let routes = routing::route_files(&config, &parsed, repo);
+    let analyzed = routes
+        .iter()
+        .filter(|route| {
+            matches!(
+                route,
+                routing::FileRoute::Analyzed { .. } | routing::FileRoute::Deletion
+            )
+        })
+        .count();
+    tracing::info!(
+        files = parsed.files.len(),
+        hunks = parsed
+            .files
+            .iter()
+            .map(|file| file.hunks.len())
+            .sum::<usize>(),
+        analyzed,
+        mechanical = routes.len() - analyzed,
+        "parsed and routed the diff"
+    );
     tracing::debug!(
         stage = "fetch/gate/parse/routing",
         ms = started.elapsed().as_millis()
@@ -49,8 +69,13 @@ pub async fn split_diffs(
     // under the §11 retry policy.
     let stage = Instant::now();
     let summaries = summary::summarize(&analysis_result);
+    tracing::info!(
+        candidates = summaries.len(),
+        "asking the LLM to group the changes"
+    );
     let mut client = llm::rig::RigClient::new(&config.llm);
     let assignments = llm::assign(&summaries, &mut client).await?;
+    tracing::info!(chunks = assignments.chunks.len(), "the LLM answered");
     tracing::debug!(stage = "llm", ms = stage.elapsed().as_millis());
 
     // §7 step 7: validate & finalize — coverage enforcement (re-prompt
@@ -66,7 +91,11 @@ pub async fn split_diffs(
     let stack = finalize::build_stack(&assignments, &analysis_result, &parsed, &routes);
     tracing::debug!(stage = "finalize", ms = stage.elapsed().as_millis());
 
-    tracing::info!(ms = started.elapsed().as_millis(), "split done");
+    tracing::info!(
+        chunks = stack.len(),
+        ms = started.elapsed().as_millis(),
+        "split done"
+    );
     Ok(stack)
 }
 

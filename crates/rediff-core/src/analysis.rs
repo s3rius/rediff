@@ -150,23 +150,34 @@ pub async fn analyze(
 
     for ((entry, root), file_indices) in group_analyzed_files(routes) {
         let cmd = &config.lsp[entry].cmd;
+        tracing::info!(
+            server = %cmd.join(" "),
+            root = %root.display(),
+            files = file_indices.len(),
+            "starting language server"
+        );
         let started = Instant::now();
         let mut server = LspServer::spawn(cmd, &root).await?;
         // Server-level failure is a hard fail (§8): readiness past the
         // fallback would make the whole stack fiction.
         server.wait_ready().await?;
-        tracing::debug!(
+        tracing::info!(
             server = %cmd.join(" "),
-            files = file_indices.len(),
             ready_ms = started.elapsed().as_millis(),
             "language server ready"
         );
 
-        for file_index in file_indices {
+        for (position, file_index) in file_indices.iter().enumerate() {
+            tracing::info!(
+                file = %diff.files[*file_index].path,
+                index = position + 1,
+                total = file_indices.len(),
+                "indexing file"
+            );
             let started = Instant::now();
             if let Err(err) = resolve_file(
                 &mut server,
-                &diff.files[file_index],
+                &diff.files[*file_index],
                 &mut hunks,
                 &spans,
                 &repo,
@@ -178,7 +189,7 @@ pub async fn analyze(
                 return Err(err);
             }
             tracing::debug!(
-                file = %diff.files[file_index].path,
+                file = %diff.files[*file_index].path,
                 ms = started.elapsed().as_millis(),
                 "hunks resolved"
             );

@@ -366,7 +366,7 @@ pub async fn ensure_reviewable<C: LlmClient + ?Sized>(
         (chunking, oversize)
     };
     if remaining.is_empty() {
-        tracing::debug!("the split re-prompt made every chunk reviewable");
+        tracing::info!("the split re-prompt made every chunk reviewable");
     } else {
         tracing::warn!(
             "{} chunk(s) still too big to review after the split re-prompt — \

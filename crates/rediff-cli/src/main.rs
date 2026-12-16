@@ -84,6 +84,7 @@ fn run(args: &args::Args) -> Result<(), CliError> {
         tracing::info!("cache hit — {} chunks", chunks.len());
         chunks
     } else {
+        tracing::info!("cache miss — running the split");
         let stack = runtime.block_on(split_diffs(config, source, &repo))?;
         cache::store(&key, &stack);
         stack
@@ -116,13 +117,16 @@ fn repo_root() -> Result<PathBuf, CliError> {
 }
 
 /// Install the log subscriber: logs go to stderr (stdout stays for program
-/// output like usage), `RUST_LOG` selects the level, `warn` is the default.
+/// output like usage), `RUST_LOG` selects the level. The default shows
+/// rediff's own progress (`info`) while third-party crates stay quiet
+/// (`warn`) — a normal run reports what it is doing without being told to.
 fn init_logging() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("warn,rediff=info,rediff_core=info")
+            }),
         )
         .init();
 }
