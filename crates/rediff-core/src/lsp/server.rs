@@ -106,7 +106,8 @@ pub struct LspServer {
     readiness_rx: Mutex<Option<mpsc::UnboundedReceiver<WorkEvent>>>,
     /// Set when the inbound stream ends (stdout EOF, broken framing) or a
     /// stdin write fails: the server is gone, and every later "result"
-    /// would be fiction — server-level failure, callers hard-fail.
+    /// would be fiction — queries fail as server-level failures; startup
+    /// reads the same failures as a failed start and degrades.
     stream_dead: Arc<AtomicBool>,
 }
 
@@ -246,7 +247,7 @@ impl LspServer {
     async fn send(&self, message: &Value) -> Result<(), RediffError> {
         if let Err(err) = write_frame(&self.stdin, message).await {
             // A write failure means the server is gone: mark the stream so
-            // callers hard-fail instead of degrading.
+            // queries fail as server-level failures instead of degrading.
             self.stream_dead.store(true, Ordering::Relaxed);
             return Err(err);
         }

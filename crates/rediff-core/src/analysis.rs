@@ -13,9 +13,13 @@
 //! post-change content exists to resolve against — they enter as standalone
 //! candidates. Mechanical files are excluded entirely.
 //!
-//! Failure policy: transient single-query failures cost the edge plus a
-//! warning and the run continues; a dead server stream propagates — callers
-//! hard-fail, because a stack assembled from fiction is worse than none.
+//! Failure policy: a server that fails to start — missing binary, crash
+//! during the handshake, readiness past the fallback — costs that group's
+//! structural analysis and keeps the run going: its hunks stand alone as
+//! candidates, because most users won't have every configured server
+//! installed. Transient single-query failures cost the edge plus a warning;
+//! a dead stream mid-run still propagates — callers hard-fail, because a
+//! stack assembled from fiction is worse than none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -155,10 +159,10 @@ pub async fn analyze(
         join_set.spawn(resolve_group(plan));
     }
 
-    // Drain as groups finish. A group's server-level failure fails the
-    // run — the remaining tasks are cancelled and their servers die with
-    // them (`kill_on_drop`); a stack assembled from fiction is worse than
-    // none.
+    // Drain as groups finish. Startup failures already degraded inside
+    // `resolve_group`; a failure reaching here is mid-run — the remaining
+    // tasks are cancelled and their servers die with them (`kill_on_drop`);
+    // a stack assembled from fiction is worse than none.
     let mut edges: Vec<Edge> = Vec::new();
     let mut failure: Option<RediffError> = None;
     while let Some(joined) = join_set.join_next().await {
@@ -238,7 +242,10 @@ struct FilePlan {
     hunks: Vec<(usize, HunkInfo)>,
 }
 
-/// What one group's run contributes to the merged analysis.
+/// What one group's run contributes to the merged analysis. The default
+/// is the degraded shape: no edges, no symbols — the group's hunks stand
+/// alone as candidates.
+#[derive(Default)]
 struct GroupOutput {
     /// The dependency edges its files produced.
     edges: Vec<Edge>,
@@ -286,11 +293,13 @@ fn queryable_hunks(hunks: &[HunkInfo], path: &str) -> Vec<(usize, HunkInfo)> {
 }
 
 /// One group's full run: spawn its server, wait for readiness, resolve
-/// its files against it, shut the server down. Spawned per group — the
-/// servers are separate processes, so groups index concurrently; the
-/// files of one group resolve in parallel too — the client pipelines
-/// requests, so a file's queries interleave with its siblings' instead of
-/// queueing behind them.
+/// its files against it, shut the server down. A startup failure — missing
+/// binary, crash, readiness timeout — degrades the group to standalone
+/// candidates with a warning instead of failing the run; a stream that
+/// dies mid-analysis still propagates. Spawned per group — the servers are
+/// separate processes, so groups index concurrently; the files of one group
+/// resolve in parallel too — the client pipelines requests, so a file's
+/// queries interleave with its siblings' instead of queueing behind them.
 async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
     tracing::info!(
         server = %plan.cmd.join(" "),
@@ -299,10 +308,28 @@ async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
         "starting language server"
     );
     let started = Instant::now();
-    let server = Arc::new(LspServer::spawn(&plan.cmd, &plan.root).await?);
-    // Server-level failure is a hard fail: readiness past the fallback
-    // would make the whole stack fiction.
-    server.wait_ready().await?;
+    // Startup is best-effort by design: a server nobody installed must not
+    // kill the run — the group's hunks stand alone and the rest proceeds.
+    let server = match LspServer::spawn(&plan.cmd, &plan.root).await {
+        Ok(server) => Arc::new(server),
+        Err(err) => {
+            tracing::warn!(
+                server = %plan.cmd.join(" "),
+                root = %plan.root.display(),
+                "language server failed to start — its files stand alone: {err}"
+            );
+            return Ok(GroupOutput::default());
+        }
+    };
+    if let Err(err) = server.wait_ready().await {
+        tracing::warn!(
+            server = %plan.cmd.join(" "),
+            root = %plan.root.display(),
+            "language server never became ready — its files stand alone: {err}"
+        );
+        server.shutdown().await;
+        return Ok(GroupOutput::default());
+    }
     tracing::info!(
         server = %plan.cmd.join(" "),
         ready_ms = started.elapsed().as_millis(),
@@ -2051,5 +2078,67 @@ mod tests {
         assert_eq!(candidates[1].hunks[0].id, 5);
         assert_eq!(candidates[0].links.len(), 2);
         assert_eq!(candidates[1].links.len(), 0);
+    }
+
+    /// A one-group plan running `cmd`, rooted at `dir`.
+    fn plan_running(cmd: Vec<String>, dir: &Path) -> GroupPlan {
+        GroupPlan {
+            cmd,
+            root: dir.to_path_buf(),
+            repo: dir.to_path_buf(),
+            spans: Arc::new(HashMap::new()),
+            files: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_server_degrades_the_group() {
+        // Most users won't have every configured server installed: a
+        // missing binary must not fail the run — the group contributes
+        // nothing, and its hunks stand alone as candidates.
+        let dir = TempDir::new().expect("temp dir");
+        let plan = plan_running(
+            vec!["rediff-no-such-language-server".to_owned()],
+            dir.path(),
+        );
+
+        let output = resolve_group(plan).await.expect("degrades, not fails");
+
+        assert_eq!(
+            output.edges,
+            Vec::new(),
+            "a degraded group contributes no edges"
+        );
+        assert_eq!(
+            output.touched,
+            Vec::new(),
+            "a degraded group contributes no symbols"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_dies_at_startup_degrades_the_group() {
+        // The process exits before the handshake completes: the stream
+        // dies — spawn or readiness fails — and the group degrades the
+        // same way.
+        let dir = TempDir::new().expect("temp dir");
+        let plan = plan_running(
+            vec!["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()],
+            dir.path(),
+        );
+
+        let output = resolve_group(plan).await.expect("degrades, not fails");
+
+        assert_eq!(
+            output.edges,
+            Vec::new(),
+            "a degraded group contributes no edges"
+        );
+        assert_eq!(
+            output.touched,
+            Vec::new(),
+            "a degraded group contributes no symbols"
+        );
     }
 }

@@ -32,9 +32,10 @@ pub trait LspClient {
     /// progress token exists across rust-analyzer versions, so the server
     /// must simply go quiet for a while after the `initialize` reply.
     ///
-    /// Server-level failure (crash, deadline past fallback) ⇒ `Err` —
-    /// callers hard-fail: a stack assembled without structural analysis
-    /// would be fiction.
+    /// Server-level failure (crash, deadline past fallback) ⇒ `Err` — at
+    /// startup that is a failed start: the caller degrades the group to
+    /// standalone candidates. Only a stream that dies mid-analysis
+    /// hard-fails the run.
     async fn wait_ready(&self) -> Result<(), RediffError>;
 
     /// `textDocument/documentSymbol`: the file's symbol list, flat.
