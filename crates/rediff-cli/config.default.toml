@@ -49,15 +49,7 @@ root_markers = ["Cargo.toml", ".git"]
 [[lsp]]
 cmd = ["pyright-langserver", "--stdio"]
 filetypes = ["py", "py3", "pyi"]
-root_markers = [
-  "pyrightconfig.json",
-  "pyproject.toml",
-  "setup.py",
-  "setup.cfg",
-  "requirements.txt",
-  "Pipfile",
-  ".git",
-]
+root_markers = ["pyrightconfig.json", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", ".git"]
 
 # Go.
 [[lsp]]
@@ -74,77 +66,26 @@ root_markers = ["package.json", "jsconfig.json", "tsconfig.json", ".git"]
 # C, C++, CUDA, Arduino, Objective-C.
 [[lsp]]
 cmd = ["clangd"]
-filetypes = [
-  "c",
-  "h",
-  "cc",
-  "cpp",
-  "cxx",
-  "c++",
-  "hpp",
-  "hh",
-  "hxx",
-  "inl",
-  "ipp",
-  "ixx",
-  "tcc",
-  "cu",
-  "ino",
-  "m",
-  "mm",
-]
-root_markers = [
-  ".clangd",
-  ".clang-tidy",
-  ".clang-format",
-  "compile_commands.json",
-  "compile_flags.txt",
-  "configure.ac",
-  ".git",
-]
+filetypes = ["c", "h", "cc", "cpp", "cxx", "c++", "hpp", "hh", "hxx", "inl", "ipp", "ixx", "tcc", "cu", "ino", "m", "mm"]
+root_markers = [".clangd", ".clang-tidy", ".clang-format", "compile_commands.json", "compile_flags.txt", "configure.ac", ".git"]
 
 # Java.
 [[lsp]]
 cmd = ["jdtls"]
 filetypes = ["java"]
-root_markers = [
-  "mvnw",
-  "gradlew",
-  "settings.gradle",
-  "settings.gradle.kts",
-  "pom.xml",
-  "build.gradle",
-  "build.gradle.kts",
-  "build.xml",
-  ".git",
-]
+root_markers = ["mvnw", "gradlew", "settings.gradle", "settings.gradle.kts", "pom.xml", "build.gradle", "build.gradle.kts", "build.xml", ".git"]
 
 # Kotlin.
 [[lsp]]
 cmd = ["intellij-server", "--stdio"]
 filetypes = ["kt", "kts", "ktm"]
-root_markers = [
-  "settings.gradle",
-  "settings.gradle.kts",
-  "pom.xml",
-  "build.gradle",
-  "build.gradle.kts",
-  "workspace.json",
-  ".git",
-]
+root_markers = ["settings.gradle", "settings.gradle.kts", "pom.xml", "build.gradle", "build.gradle.kts", "workspace.json", ".git"]
 
 # Scala.
 [[lsp]]
 cmd = ["metals"]
 filetypes = ["scala", "sbt", "sc"]
-root_markers = [
-  "build.sbt",
-  "build.sc",
-  "build.gradle",
-  "build.gradle.kts",
-  "pom.xml",
-  ".git",
-]
+root_markers = ["build.sbt", "build.sc", "build.gradle", "build.gradle.kts", "pom.xml", ".git"]
 
 # Ruby.
 [[lsp]]
@@ -174,13 +115,7 @@ root_markers = [".git"]
 [[lsp]]
 cmd = ["sourcekit-lsp"]
 filetypes = ["swift"]
-root_markers = [
-  "buildServer.json",
-  ".bsp",
-  "compile_commands.json",
-  "Package.swift",
-  ".git",
-]
+root_markers = ["buildServer.json", ".bsp", "compile_commands.json", "Package.swift", ".git"]
 
 # Zig.
 [[lsp]]
@@ -210,14 +145,7 @@ root_markers = ["pubspec.yaml", ".git"]
 [[lsp]]
 cmd = ["clojure-lsp"]
 filetypes = ["clj", "cljs", "cljc", "edn", "bb"]
-root_markers = [
-  "project.clj",
-  "deps.edn",
-  "build.boot",
-  "shadow-cljs.edn",
-  "bb.edn",
-  ".git",
-]
+root_markers = ["project.clj", "deps.edn", "build.boot", "shadow-cljs.edn", "bb.edn", ".git"]
 
 # Haskell.
 [[lsp]]
@@ -235,17 +163,7 @@ root_markers = ["dune-project", "dune-workspace", "opam", "esy.json", ".git"]
 [[lsp]]
 cmd = ["lua-language-server"]
 filetypes = ["lua"]
-root_markers = [
-  ".emmyrc.json",
-  ".luarc.json",
-  ".luarc.jsonc",
-  ".luacheckrc",
-  ".stylua.toml",
-  "stylua.toml",
-  "selene.toml",
-  "selene.yml",
-  ".git",
-]
+root_markers = [".emmyrc.json", ".luarc.json", ".luarc.jsonc", ".luacheckrc", ".stylua.toml", "stylua.toml", "selene.toml", "selene.yml", ".git"]
 
 # Nix.
 [[lsp]]
@@ -255,25 +173,13 @@ root_markers = ["flake.nix", ".git"]
 
 # Julia.
 [[lsp]]
-cmd = [
-  "julia",
-  "--startup-file=no",
-  "--history-file=no",
-  "-e",
-  "using LanguageServer; LanguageServer.runserver()",
-]
+cmd = ["julia", "--startup-file=no", "--history-file=no", "-e", "using LanguageServer; LanguageServer.runserver()"]
 filetypes = ["jl"]
 root_markers = ["Project.toml", ".git"]
 
 # Fortran.
 [[lsp]]
-cmd = [
-  "fortls",
-  "--notify_init",
-  "--hover_signature",
-  "--hover_language=fortran",
-  "--use_signature_help",
-]
+cmd = ["fortls", "--notify_init", "--hover_signature", "--hover_language=fortran", "--use_signature_help"]
 filetypes = ["f", "for", "f90", "F", "FOR", "F90"]
 root_markers = [".fortls", ".fortlsrc", ".fortls.json", ".git"]
 
@@ -311,17 +217,7 @@ root_markers = [".git"]
 [[lsp]]
 cmd = ["vscode-solidity-server", "--stdio"]
 filetypes = ["sol"]
-root_markers = [
-  "hardhat.config.js",
-  "hardhat.config.ts",
-  "foundry.toml",
-  "remappings.txt",
-  "truffle.js",
-  "truffle-config.js",
-  "ape-config.yaml",
-  "package.json",
-  ".git",
-]
+root_markers = ["hardhat.config.js", "hardhat.config.ts", "foundry.toml", "remappings.txt", "truffle.js", "truffle-config.js", "ape-config.yaml", "package.json", ".git"]
 
 # SQL.
 [[lsp]]
@@ -369,14 +265,7 @@ root_markers = ["Dockerfile", "Containerfile", ".git"]
 [[lsp]]
 cmd = ["texlab"]
 filetypes = ["tex", "cls", "sty"]
-root_markers = [
-  ".latexmkrc",
-  "latexmkrc",
-  ".texlabroot",
-  "texlabroot",
-  "Tectonic.toml",
-  ".git",
-]
+root_markers = [".latexmkrc", "latexmkrc", ".texlabroot", "texlabroot", "Tectonic.toml", ".git"]
 
 # Protocol Buffers.
 [[lsp]]

@@ -46,11 +46,18 @@ pub fn run(repo: &Path, chunks: &[DiffChunk], pager: Pager) -> Result<(), CliErr
     // turns it into the `--output-dir` hint.
     let mut session = Session::enter().map_err(|err| CliError::Review { source: err })?;
     let mut state = ListState::default();
-    let mut selected = 0usize;
+    // The picker starts on the first chunk; `ListState` is the single
+    // source of truth for the selection.
+    state.select(Some(0));
     let mut mode = TestsMode::With;
 
     let result = loop {
         let views = filter::apply(chunks, mode);
+        // A mode switch can shrink the view: clamp the selection into it.
+        let selected = state
+            .selected()
+            .unwrap_or(0)
+            .min(views.len().saturating_sub(1));
         state.select(Some(selected));
         if let Err(err) = session
             .terminal
@@ -60,11 +67,13 @@ pub fn run(repo: &Path, chunks: &[DiffChunk], pager: Pager) -> Result<(), CliErr
         }
         match read_action() {
             Ok(Action::Quit) => break Ok(()),
-            Ok(Action::Down) => selected = (selected + 1).min(views.len().saturating_sub(1)),
-            Ok(Action::Up) => selected = selected.saturating_sub(1),
+            Ok(Action::Down) => {
+                state.select(Some((selected + 1).min(views.len().saturating_sub(1))));
+            }
+            Ok(Action::Up) => state.select(Some(selected.saturating_sub(1))),
             Ok(Action::ToggleTests) => {
                 mode = mode.next();
-                selected = 0;
+                state.select(Some(0));
             }
             // An empty view has nothing to open.
             Ok(Action::Open) if !views.is_empty() => {

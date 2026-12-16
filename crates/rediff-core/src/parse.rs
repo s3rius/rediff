@@ -11,6 +11,8 @@
 //! the two views are zipped per section — each `diff --git` boundary yields
 //! exactly one [`ParsedFile`].
 
+use std::path::{Component, Path};
+
 use diffy::Line;
 use diffy::patch_set::{FileOperation, FilePatch, ParseOptions, PatchKind, PatchSet};
 
@@ -22,29 +24,17 @@ pub struct ParsedDiff {
     pub files: Vec<ParsedFile>,
 }
 
-/// What git did to one file between `<ref>` and the working tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileChange {
-    /// New file (`--- /dev/null`).
-    Created,
-    /// Removed file (`+++ /dev/null`).
-    Deleted,
-    /// Existing file, modified in place.
-    Modified,
-    /// Renamed file — the source path is in [`ParsedFile::old_path`].
-    Renamed,
-}
-
 /// One file's entry in the diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFile {
-    /// What git did to the file.
-    pub change: FileChange,
-    /// Repo-relative destination path (`a/`/`b/` prefix stripped). For
-    /// renames, the path after the rename.
+    /// True when git removed the whole file (`+++ /dev/null`) — the only
+    /// change kind routing cares about: deletions skip language servers
+    /// (there is no post-change content to resolve against), everything
+    /// else resolves against the working tree.
+    pub deleted: bool,
+    /// Repo-relative path (`a/`/`b/` prefix stripped); for renames, the
+    /// destination — the working tree only ever holds that one.
     pub path: String,
-    /// Repo-relative source path, for renames.
-    pub old_path: Option<String>,
     /// True when git reported only a binary marker — no text hunks exist.
     pub binary: bool,
     /// Verbatim header lines of the file section: everything from the
@@ -78,9 +68,6 @@ pub struct ParsedHunk {
     pub id: usize,
     /// The hunk's line ranges on both diff sides.
     pub span: HunkSpan,
-    /// Function/context text from the `@@` header, if git emitted any
-    /// (trailing newline stripped).
-    pub context: Option<String>,
     /// The hunk's lines with their change kind; content keeps the trailing
     /// newline (diffy's model).
     pub lines: Vec<HunkLine>,
@@ -116,35 +103,21 @@ pub fn parse_diff(raw: &str) -> Result<ParsedDiff, RediffError> {
         let (header, hunk_raws) = split_section(&section);
         let file_patch = parse_section(&section, index)?;
 
-        let (change, path, old_path) = match file_patch.operation() {
-            FileOperation::Create(new) => {
-                (FileChange::Created, strip_prefix(new).to_string(), None)
-            }
-            FileOperation::Delete(old) => {
-                (FileChange::Deleted, strip_prefix(old).to_string(), None)
-            }
-            FileOperation::Modify { original, modified } => {
-                let new_path = strip_prefix(modified);
-                let old_path = strip_prefix(original);
-                if old_path == new_path {
-                    (FileChange::Modified, new_path.to_string(), None)
-                } else {
-                    // Paths differ without rename headers: treat as rename.
-                    (
-                        FileChange::Renamed,
-                        new_path.to_string(),
-                        Some(old_path.to_string()),
-                    )
-                }
-            }
-            FileOperation::Rename { from, to } | FileOperation::Copy { from, to } => {
-                // Rename/copy paths come from the `rename from`/`copy from`
-                // extended headers and carry no `a/`/`b/` prefix. Git only
-                // emits copy headers with `--find-copies`, which we never
-                // pass; treating them as renames is defensive.
-                (FileChange::Renamed, to.to_string(), Some(from.to_string()))
+        // The file's fate and path. Only the deletion flag matters
+        // downstream; renames resolve to their destination — the working
+        // tree only ever holds the new path, and the analysis resolves
+        // against it. Rename/copy extended headers carry no `a/`/`b/`
+        // prefix; git only emits copy headers with `--find-copies`, which
+        // rediff never passes, so `Copy` is handled defensively.
+        let (deleted, path) = match file_patch.operation() {
+            FileOperation::Create(new) => (false, strip_prefix(new).to_owned()),
+            FileOperation::Delete(old) => (true, strip_prefix(old).to_owned()),
+            FileOperation::Modify { modified, .. } => (false, strip_prefix(modified).to_owned()),
+            FileOperation::Rename { to, .. } | FileOperation::Copy { to, .. } => {
+                (false, to.to_string())
             }
         };
+        validate_path(index, &path)?;
 
         let hunks = match file_patch.patch() {
             PatchKind::Text(text_patch) => {
@@ -185,9 +158,6 @@ pub fn parse_diff(raw: &str) -> Result<ParsedDiff, RediffError> {
                         Ok(ParsedHunk {
                             id,
                             span,
-                            context: hunk
-                                .function_context()
-                                .map(|context| context.trim_end_matches('\n').to_string()),
                             lines: hunk
                                 .lines()
                                 .iter()
@@ -208,9 +178,8 @@ pub fn parse_diff(raw: &str) -> Result<ParsedDiff, RediffError> {
         };
 
         files.push(ParsedFile {
-            change,
+            deleted,
             path,
-            old_path,
             binary: file_patch.patch().is_binary(),
             header,
             hunks,
@@ -308,6 +277,26 @@ fn strip_prefix(path: &str) -> &str {
     }
 }
 
+/// Refuse a path that could escape the repo root: git never emits one in a
+/// diff it produced, so an escaping path means malformed or hostile input.
+/// Rejecting it here — the single choke point every parsed path passes —
+/// keeps each consumer (`repo.join` in the analysis, the routing walk, the
+/// CLI's scratch trees) safe by construction.
+fn validate_path(index: usize, path: &str) -> Result<(), RediffError> {
+    let escapes = Path::new(path).components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    });
+    if escapes {
+        return Err(RediffError::Parse(format!(
+            "section {index}: path `{path}` escapes the repository"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -371,9 +360,8 @@ mod tests {
         let parsed = parse_fixture("modify.diff");
         assert_eq!(parsed.files.len(), 1);
         let file = &parsed.files[0];
-        assert_eq!(file.change, FileChange::Modified);
+        assert!(!file.deleted);
         assert_eq!(file.path, "f.txt");
-        assert_eq!(file.old_path, None);
         assert!(!file.binary);
         assert!(file.header.starts_with("diff --git a/f.txt b/f.txt\n"));
 
@@ -389,7 +377,6 @@ mod tests {
                 new_lines: 10,
             }
         );
-        assert_eq!(hunk.context, None);
         assert!(hunk.raw.starts_with("@@ "));
 
         let contexts = hunk
@@ -417,7 +404,7 @@ mod tests {
     fn creation_and_empty_files() {
         let parsed = parse_fixture("new-file.diff");
         let file = &parsed.files[0];
-        assert_eq!(file.change, FileChange::Created);
+        assert!(!file.deleted);
         assert_eq!(file.path, "new.txt");
         assert!(file.header.contains("new file mode 100644"));
         assert!(file.header.contains("--- /dev/null\n"));
@@ -438,7 +425,7 @@ mod tests {
         // Empty new file: header lines only, no hunks (that's git's shape).
         let parsed = parse_fixture("empty-new-file.diff");
         let file = &parsed.files[0];
-        assert_eq!(file.change, FileChange::Created);
+        assert!(!file.deleted);
         assert_eq!(file.path, "empty.txt");
         assert_eq!(file.hunks.len(), 0);
     }
@@ -447,7 +434,7 @@ mod tests {
     fn deletions() {
         let parsed = parse_fixture("delete.diff");
         let file = &parsed.files[0];
-        assert_eq!(file.change, FileChange::Deleted);
+        assert!(file.deleted);
         assert_eq!(file.path, "gone.txt");
         assert_eq!(file.hunks.len(), 1);
         let hunk = &file.hunks[0];
@@ -464,15 +451,15 @@ mod tests {
     }
 
     #[test]
-    fn renames_carry_both_paths_and_function_context() {
+    fn renames_resolve_to_the_destination_path() {
         let parsed = parse_fixture("rename.diff");
         let file = &parsed.files[0];
-        assert_eq!(file.change, FileChange::Renamed);
+        // The working tree only ever holds the destination: the source
+        // path carries no information the analysis needs.
+        assert!(!file.deleted);
         assert_eq!(file.path, "new.txt");
-        assert_eq!(file.old_path.as_deref(), Some("old.txt"));
         assert_eq!(file.hunks.len(), 1);
         let hunk = &file.hunks[0];
-        assert_eq!(hunk.context.as_deref(), Some("d"));
         assert_eq!(
             hunk.span,
             HunkSpan {
@@ -503,7 +490,7 @@ mod tests {
     fn mode_only_changes_have_no_hunks() {
         let parsed = parse_fixture("mode-change.diff");
         let file = &parsed.files[0];
-        assert_eq!(file.change, FileChange::Modified);
+        assert!(!file.deleted);
         assert_eq!(file.path, "script.sh");
         assert!(!file.binary);
         assert_eq!(file.hunks.len(), 0);
@@ -517,7 +504,7 @@ mod tests {
         // spaces; diffy trims it, so parsed paths stay exact.
         let parsed = parse_fixture("space-path.diff");
         let file = &parsed.files[0];
-        assert_eq!(file.change, FileChange::Modified);
+        assert!(!file.deleted);
         assert_eq!(file.path, "my file.txt");
         assert!(!file.path.contains('\t'));
     }
@@ -551,16 +538,16 @@ mod tests {
         let changes: Vec<_> = parsed
             .files
             .iter()
-            .map(|file| (file.change, file.path.clone(), file.binary))
+            .map(|file| (file.deleted, file.path.clone(), file.binary))
             .collect();
         assert_eq!(
             changes,
             [
-                (FileChange::Modified, "f.txt".to_string(), false),
-                (FileChange::Deleted, "gone.txt".to_string(), false),
-                (FileChange::Created, "synth-new.txt".to_string(), false),
-                (FileChange::Created, "synth-bin.dat".to_string(), true),
-                (FileChange::Created, "synth-empty.txt".to_string(), false),
+                (false, "f.txt".to_string(), false),
+                (true, "gone.txt".to_string(), false),
+                (false, "synth-new.txt".to_string(), false),
+                (false, "synth-bin.dat".to_string(), true),
+                (false, "synth-empty.txt".to_string(), false),
             ]
         );
 
@@ -570,6 +557,20 @@ mod tests {
             .flat_map(|f| f.hunks.iter().map(|h| h.id))
             .collect();
         assert_eq!(ids, [0, 1, 2]);
+    }
+
+    #[test]
+    fn escaping_paths_are_rejected() {
+        // Git never emits these in a diff it produced; a path that could
+        // leave the repo means malformed or hostile input — the parse
+        // boundary refuses it before any consumer joins it onto a root.
+        assert!(validate_path(0, "../escape.txt").is_err());
+        assert!(validate_path(0, "/etc/passwd").is_err());
+        assert!(validate_path(0, "a/../../out.txt").is_err());
+        assert!(validate_path(0, "src/main.rs").is_ok());
+        // `..` inside a name is an ordinary path, not a traversal.
+        assert!(validate_path(0, "a..b.txt").is_ok());
+        assert!(validate_path(0, "src/..hidden/x.rs").is_ok());
     }
 
     #[test]

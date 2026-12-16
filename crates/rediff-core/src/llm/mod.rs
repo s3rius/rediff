@@ -115,7 +115,7 @@ const BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// completion through the retry policy. An empty summary list has nothing
 /// to group and skips the call entirely — mechanical-only diffs never reach
 /// a provider.
-pub async fn assign<C: LlmClient + ?Sized>(
+pub async fn assign<C: LlmClient>(
     summaries: &[String],
     client: &mut C,
 ) -> Result<LlmChunking, RediffError> {
@@ -129,7 +129,7 @@ pub async fn assign<C: LlmClient + ?Sized>(
 /// exponential backoff up to [`MAX_ATTEMPTS`]; fatal failures return at
 /// once — repeating them cannot help. Shared by [`assign`] and the
 /// finalize re-prompts, so both passes carry the policy.
-pub async fn complete_with_retries<C: LlmClient + ?Sized>(
+pub async fn complete_with_retries<C: LlmClient>(
     prompt: &str,
     client: &mut C,
 ) -> Result<LlmChunking, RediffError> {

@@ -18,10 +18,9 @@ mod summary;
 #[cfg(test)]
 mod testutil;
 
-pub use config::{ApiType, DiffsConfig, LlmConfig, LspConfig, Reasoning, RediffConfig};
+pub use config::{ApiType, RediffConfig};
 pub use error::RediffError;
-pub use git::fetch_diff;
+pub use git::{fetch_diff, repo_root};
 pub use llm::rig::RigClient;
-pub use llm::{LlmChunking, LlmClient, LlmError};
-pub use model::{DiffChunk, DiffSource};
-pub use split::{split_diffs, split_raw};
+pub use model::DiffChunk;
+pub use split::split_raw;

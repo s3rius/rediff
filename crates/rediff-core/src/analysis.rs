@@ -84,7 +84,10 @@ pub struct TouchedSymbol {
 
 /// `from` depends on `to` through `symbol` — the rendering input for link
 /// lines (`#8, #9 -> #7 (validate_user defined in validation.rs)`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The order/identity derives serve the dedupe pass: links are collected
+/// unsorted, then reduced to unique ones in a deterministic order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Link {
     pub from: usize,
     pub to: usize,
@@ -92,15 +95,6 @@ pub struct Link {
     pub symbol: Option<String>,
     /// Repo-relative path of the `to` file — where `symbol` is defined.
     pub symbol_file: Option<String>,
-}
-
-/// Internal dependency edge, before deduplication.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Edge {
-    from: usize,
-    to: usize,
-    symbol: Option<String>,
-    symbol_file: Option<String>,
 }
 
 /// Per-hunk facts the analysis needs.
@@ -162,19 +156,36 @@ pub async fn analyze(
     // Drain as groups finish. Startup failures already degraded inside
     // `resolve_group`; a failure reaching here is mid-run — the remaining
     // tasks are cancelled and their servers die with them (`kill_on_drop`);
-    // a stack assembled from fiction is worse than none.
-    let mut edges: Vec<Edge> = Vec::new();
+    // a stack assembled from fiction is worse than none. Groups contribute
+    // disjoint hunk indices and independent link lists, so the merge can't
+    // clash.
+    let mut links: Vec<Link> = Vec::new();
+    join_all(&mut join_set, "language-server task", |output| {
+        links.extend(output.edges);
+        for (index, symbols) in output.touched {
+            hunks[index].symbols = symbols;
+        }
+    })
+    .await?;
+
+    Ok(Analysis {
+        candidates: build_candidates(&hunks, &dedupe_links(links)),
+    })
+}
+
+/// Drain a task set to completion: fold every task's result through
+/// `merge`. The first failure decides the run — the remaining tasks are
+/// cancelled with it — and a panicking task surfaces as an error labelled
+/// `what`.
+async fn join_all<T: 'static>(
+    join_set: &mut JoinSet<Result<T, RediffError>>,
+    what: &str,
+    mut merge: impl FnMut(T),
+) -> Result<(), RediffError> {
     let mut failure: Option<RediffError> = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            // Groups contribute disjoint hunk indices and independent
-            // edge lists, so the merge can't clash.
-            Ok(Ok(output)) => {
-                edges.extend(output.edges);
-                for (index, symbols) in output.touched {
-                    hunks[index].symbols = symbols;
-                }
-            }
+            Ok(Ok(value)) => merge(value),
             Ok(Err(err)) => {
                 if failure.is_none() {
                     failure = Some(err);
@@ -184,21 +195,13 @@ pub async fn analyze(
             Err(err) => {
                 // A panicking task — the first failure decides the run.
                 if failure.is_none() {
-                    failure = Some(RediffError::Lsp(format!(
-                        "language-server task failed: {err}"
-                    )));
+                    failure = Some(RediffError::Lsp(format!("{what} failed: {err}")));
                     join_set.abort_all();
                 }
             }
         }
     }
-    if let Some(err) = failure {
-        return Err(err);
-    }
-
-    Ok(Analysis {
-        candidates: build_candidates(&hunks, &dedupe_edges(edges)),
-    })
+    failure.map_or(Ok(()), Err)
 }
 
 /// Group analyzed file indices by `(entry, root)` — one server per group.
@@ -246,13 +249,13 @@ struct FilePlan {
     hunks: Vec<(usize, HunkInfo)>,
 }
 
-/// What one group's run contributes to the merged analysis. The default
-/// is the degraded shape: no edges, no symbols — the group's hunks stand
-/// alone as candidates.
+/// What one group's — or one file's — run contributes to the merged
+/// analysis. The default is the degraded shape: no links, no symbols — the
+/// hunks stand alone as candidates.
 #[derive(Default)]
 struct GroupOutput {
-    /// The dependency edges its files produced.
-    edges: Vec<Edge>,
+    /// The dependency links its files produced.
+    edges: Vec<Link>,
     /// Its hunks' touched symbols, keyed by hunk-table index.
     touched: Vec<(usize, Vec<TouchedSymbol>)>,
 }
@@ -367,52 +370,31 @@ async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
                 "indexing file"
             );
             let started = Instant::now();
-            let (edges, touched) = resolve_file(&*server, &file, &spans, &repo).await?;
+            let output = resolve_file(&*server, &file, &spans, &repo).await?;
             tracing::debug!(
                 file = %file.path,
                 ms = started.elapsed().as_millis(),
                 "hunks resolved"
             );
-            Ok::<_, RediffError>((edges, touched))
+            Ok::<_, RediffError>(output)
         });
     }
 
-    let mut output = GroupOutput {
-        edges: Vec::new(),
-        touched: Vec::new(),
-    };
     // A file's failure is a server-level failure (the shared stream died):
     // the first one decides the run — siblings are cancelled, and their
-    // in-flight queries die with the server at shutdown.
-    let mut failure: Option<RediffError> = None;
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok((edges, touched))) => {
-                output.edges.extend(edges);
-                output.touched.extend(touched);
-            }
-            Ok(Err(err)) => {
-                if failure.is_none() {
-                    failure = Some(err);
-                    join_set.abort_all();
-                }
-            }
-            Err(err) => {
-                if failure.is_none() {
-                    failure = Some(RediffError::Lsp(format!(
-                        "file resolution task failed: {err}"
-                    )));
-                    join_set.abort_all();
-                }
-            }
-        }
-    }
+    // in-flight queries die with the server at shutdown. The shutdown runs
+    // whatever the drain produced: a dead stream takes the server with it
+    // either way.
+    let mut merged = GroupOutput::default();
+    let drained = join_all(&mut join_set, "file resolution task", |output| {
+        merged.edges.extend(output.edges);
+        merged.touched.extend(output.touched);
+    })
+    .await;
 
     server.shutdown().await;
-    if let Some(err) = failure {
-        return Err(err);
-    }
-    Ok(output)
+    drained?;
+    Ok(merged)
 }
 
 /// Build the hunk table and the span index (path → hunk new-side spans) for
@@ -491,14 +473,15 @@ struct FileResolution<'a> {
     /// References answers shared across the file's hunks: one query per
     /// distinct symbol, however many hunks touch it.
     ref_cache: HashMap<(String, u32, u32), Vec<Location>>,
-    edges: &'a mut Vec<Edge>,
+    edges: &'a mut Vec<Link>,
 }
 
-/// Resolve one analyzed file's hunks into edges, returning the edges plus
-/// each hunk's touched symbols keyed by its hunk-table index — groups and
-/// files run concurrently, so neither the table nor a shared edge list is
-/// touched here; the caller merges what comes back. Transient single-query
-/// failures cost the edge plus a warning; a dead stream propagates.
+/// Resolve one analyzed file's hunks into its [`GroupOutput`]: the links
+/// plus each hunk's touched symbols keyed by its hunk-table index — groups
+/// and files run concurrently, so neither the table nor a shared link list
+/// is touched here; the caller merges what comes back. Transient
+/// single-query failures cost the link plus a warning; a dead stream
+/// propagates.
 ///
 /// `Sync` lets the spawned file tasks share the client by reference: the
 /// client pipelines, so many files query it at once.
@@ -507,7 +490,7 @@ async fn resolve_file<L: LspClient + Sync>(
     file: &FilePlan,
     spans: &SpanIndex,
     repo: &Path,
-) -> Result<(Vec<Edge>, Vec<(usize, Vec<TouchedSymbol>)>), RediffError> {
+) -> Result<GroupOutput, RediffError> {
     let uri = path_to_uri(&repo.join(&file.path))?;
 
     // The working-tree text serves two masters: position resolution needs
@@ -593,7 +576,7 @@ async fn resolve_file<L: LspClient + Sync>(
         client.did_close(&uri).await;
     }
 
-    Ok((edges, touched))
+    Ok(GroupOutput { edges, touched })
 }
 
 /// Resolve one queryable hunk: touched symbols via `documentSymbol` ranges,
@@ -745,7 +728,7 @@ async fn record_reference_edges<L: LspClient + Sync>(
             if target == hunk.id {
                 continue; // The declaration itself.
             }
-            resolution.edges.push(Edge {
+            resolution.edges.push(Link {
                 from: target,
                 to: hunk.id,
                 symbol: Some(symbol.name.clone()),
@@ -776,13 +759,13 @@ fn definition_edge(
     from: usize,
     spans: &SpanIndex,
     repo: &Path,
-) -> Option<Edge> {
+) -> Option<Link> {
     let path = relative_path(target_uri, repo)?;
     let to = hunk_at(spans, &path, target_line as usize + 1)?;
     if to == from {
         return None;
     }
-    Some(Edge {
+    Some(Link {
         from,
         to,
         symbol: None,
@@ -931,14 +914,14 @@ fn innermost_symbol(symbols: &[SymbolInformation], line: usize) -> Option<&Symbo
 /// Connected components over the hunk graph: undirected adjacency, BFS from
 /// ascending seeds — deterministic order, every hunk in exactly one
 /// candidate (standalones included).
-fn build_candidates(hunks: &[HunkInfo], edges: &[Edge]) -> Vec<Candidate> {
+fn build_candidates(hunks: &[HunkInfo], links: &[Link]) -> Vec<Candidate> {
     let mut adjacency: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     for hunk in hunks {
         adjacency.entry(hunk.id).or_default();
     }
-    for edge in edges {
-        adjacency.entry(edge.from).or_default().insert(edge.to);
-        adjacency.entry(edge.to).or_default().insert(edge.from);
+    for link in links {
+        adjacency.entry(link.from).or_default().insert(link.to);
+        adjacency.entry(link.to).or_default().insert(link.from);
     }
 
     let hunk_by_id: HashMap<usize, &HunkInfo> = hunks.iter().map(|h| (h.id, h)).collect();
@@ -968,15 +951,10 @@ fn build_candidates(hunks: &[HunkInfo], edges: &[Edge]) -> Vec<Candidate> {
         component.sort_unstable();
 
         let in_component: HashSet<usize> = component.iter().copied().collect();
-        let links = edges
+        let component_links: Vec<Link> = links
             .iter()
-            .filter(|edge| in_component.contains(&edge.from) && in_component.contains(&edge.to))
-            .map(|edge| Link {
-                from: edge.from,
-                to: edge.to,
-                symbol: edge.symbol.clone(),
-                symbol_file: edge.symbol_file.clone(),
-            })
+            .filter(|link| in_component.contains(&link.from) && in_component.contains(&link.to))
+            .cloned()
             .collect();
 
         candidates.push(Candidate {
@@ -992,24 +970,20 @@ fn build_candidates(hunks: &[HunkInfo], edges: &[Edge]) -> Vec<Candidate> {
                     }
                 })
                 .collect(),
-            links,
+            links: component_links,
         });
     }
 
     candidates
 }
 
-/// First-occurrence dedup, then a deterministic `(from, to, …)` order.
-fn dedupe_edges(edges: Vec<Edge>) -> Vec<Edge> {
-    let mut seen: HashSet<Edge> = HashSet::with_capacity(edges.len());
-    let mut unique: Vec<Edge> = Vec::with_capacity(edges.len());
-    for edge in edges {
-        if seen.insert(edge.clone()) {
-            unique.push(edge);
-        }
-    }
-    unique.sort();
-    unique
+/// Unique links in a deterministic `(from, to, …)` order.
+fn dedupe_links(links: Vec<Link>) -> Vec<Link> {
+    links
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1022,7 +996,7 @@ mod tests {
 
     use super::*;
     use crate::config::LspConfig;
-    use crate::parse::{FileChange, ParsedFile};
+    use crate::parse::ParsedFile;
     use crate::testutil::config;
 
     /// Canned-response mock: scripted results per uri/position, every call
@@ -1060,11 +1034,6 @@ mod tests {
     // `async`.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     impl LspClient for MockLsp {
-        async fn wait_ready(&self) -> Result<(), RediffError> {
-            self.calls.lock().unwrap().push("wait_ready".to_string());
-            Ok(())
-        }
-
         async fn document_symbol(&self, uri: &Uri) -> Result<Vec<SymbolInformation>, RediffError> {
             self.calls
                 .lock()
@@ -1142,10 +1111,6 @@ mod tests {
         fn stream_healthy(&self) -> bool {
             self.healthy
         }
-
-        async fn shutdown(&self) {
-            self.calls.lock().unwrap().push("shutdown".to_string());
-        }
     }
 
     fn position(line: u32, character: u32) -> Position {
@@ -1195,17 +1160,15 @@ mod tests {
                 new_start,
                 new_lines,
             },
-            context: None,
             lines,
             raw: String::new(),
         }
     }
 
-    fn file(path: &str, change: FileChange, hunks: Vec<ParsedHunk>) -> ParsedFile {
+    fn file(path: &str, deleted: bool, hunks: Vec<ParsedHunk>) -> ParsedFile {
         ParsedFile {
-            change,
+            deleted,
             path: path.to_string(),
-            old_path: None,
             binary: false,
             header: String::new(),
             hunks,
@@ -1213,16 +1176,16 @@ mod tests {
     }
 
     /// Resolve every file against the mock, exactly as `analyze` would for
-    /// one server group: plan per file, resolve, merge the edges and touched
-    /// symbols back. Returns the edges plus the filled hunk table.
+    /// one server group: plan per file, resolve, merge the links and touched
+    /// symbols back. Returns the links plus the filled hunk table.
     async fn resolve_all(
         mock: &MockLsp,
         diff: &ParsedDiff,
         routes: &[FileRoute],
         repo: &Path,
-    ) -> Result<(Vec<Edge>, Vec<HunkInfo>), RediffError> {
+    ) -> Result<(Vec<Link>, Vec<HunkInfo>), RediffError> {
         let (mut hunks, spans) = build_hunk_table(diff, routes);
-        let mut edges = Vec::new();
+        let mut links = Vec::new();
         for (index, file) in diff.files.iter().enumerate() {
             if matches!(routes.get(index), Some(FileRoute::Analyzed { .. })) {
                 let plan = FilePlan {
@@ -1230,18 +1193,18 @@ mod tests {
                     language_id: None,
                     hunks: queryable_hunks(&hunks, &file.path),
                 };
-                let (file_edges, touched) = resolve_file(mock, &plan, &spans, repo).await?;
-                edges.extend(file_edges);
-                for (hunk_index, symbols) in touched {
+                let output = resolve_file(mock, &plan, &spans, repo).await?;
+                links.extend(output.edges);
+                for (hunk_index, symbols) in output.touched {
                     hunks[hunk_index].symbols = symbols;
                 }
             }
         }
-        Ok((edges, hunks))
+        Ok((links, hunks))
     }
 
-    fn candidates_of(hunks: &[HunkInfo], edges: Vec<Edge>) -> Vec<Candidate> {
-        build_candidates(hunks, &dedupe_edges(edges))
+    fn candidates_of(hunks: &[HunkInfo], links: Vec<Link>) -> Vec<Candidate> {
+        build_candidates(hunks, &dedupe_links(links))
     }
 
     #[tokio::test]
@@ -1251,16 +1214,8 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let diff = ParsedDiff {
             files: vec![
-                file(
-                    "src/a.rs",
-                    FileChange::Modified,
-                    vec![hunk(0, 1, 1, vec![insert("a\n")])],
-                ),
-                file(
-                    "src/b.rs",
-                    FileChange::Modified,
-                    vec![hunk(1, 1, 1, vec![insert("b\n")])],
-                ),
+                file("src/a.rs", false, vec![hunk(0, 1, 1, vec![insert("a\n")])]),
+                file("src/b.rs", false, vec![hunk(1, 1, 1, vec![insert("b\n")])]),
             ],
         };
         let routes = vec![
@@ -1302,7 +1257,7 @@ mod tests {
             files: vec![
                 file(
                     "src/a.rs",
-                    FileChange::Modified,
+                    false,
                     vec![hunk(
                         0,
                         10,
@@ -1312,7 +1267,7 @@ mod tests {
                 ),
                 file(
                     "src/b.rs",
-                    FileChange::Modified,
+                    false,
                     vec![hunk(1, 20, 2, vec![insert("foo();\n"), context("tail\n")])],
                 ),
             ],
@@ -1405,7 +1360,7 @@ mod tests {
             files: vec![
                 file(
                     "src/a.rs",
-                    FileChange::Modified,
+                    false,
                     vec![
                         hunk(0, 10, 3, vec![insert("x0\n")]),
                         hunk(1, 30, 2, vec![insert("x1\n")]),
@@ -1413,7 +1368,7 @@ mod tests {
                 ),
                 file(
                     "src/b.rs",
-                    FileChange::Modified,
+                    false,
                     vec![hunk(2, 20, 2, vec![insert("foo()\n"), context("tail\n")])],
                 ),
             ],
@@ -1465,16 +1420,8 @@ mod tests {
 
         let diff = ParsedDiff {
             files: vec![
-                file(
-                    "src/a.rs",
-                    FileChange::Modified,
-                    vec![hunk(0, 1, 1, vec![insert("a\n")])],
-                ),
-                file(
-                    "src/b.rs",
-                    FileChange::Modified,
-                    vec![hunk(1, 1, 1, vec![insert("b\n")])],
-                ),
+                file("src/a.rs", false, vec![hunk(0, 1, 1, vec![insert("a\n")])]),
+                file("src/b.rs", false, vec![hunk(1, 1, 1, vec![insert("b\n")])]),
             ],
         };
         let routes = vec![
@@ -1509,7 +1456,7 @@ mod tests {
             files: vec![
                 file(
                     "src/a.rs",
-                    FileChange::Modified,
+                    false,
                     vec![hunk(
                         0,
                         5,
@@ -1519,7 +1466,7 @@ mod tests {
                 ),
                 file(
                     "src/b.rs",
-                    FileChange::Modified,
+                    false,
                     vec![hunk(1, 10, 2, vec![context("y\n"), insert("z\n")])],
                 ),
             ],
@@ -1564,14 +1511,10 @@ mod tests {
 
         let diff = ParsedDiff {
             files: vec![
-                file(
-                    "src/a.rs",
-                    FileChange::Modified,
-                    vec![hunk(0, 1, 1, vec![insert("a\n")])],
-                ),
+                file("src/a.rs", false, vec![hunk(0, 1, 1, vec![insert("a\n")])]),
                 file(
                     "src/gone.rs",
-                    FileChange::Deleted,
+                    true,
                     vec![hunk(1, 0, 0, vec![delete("old\n"), delete("older\n")])],
                 ),
             ],
@@ -1609,7 +1552,7 @@ mod tests {
         let diff = ParsedDiff {
             files: vec![file(
                 "src/a.rs",
-                FileChange::Modified,
+                false,
                 vec![hunk(0, 5, 0, vec![delete("old\n"), delete("older\n")])],
             )],
         };
@@ -1641,7 +1584,7 @@ mod tests {
             files: vec![
                 file(
                     "src/a.rs",
-                    FileChange::Modified,
+                    false,
                     vec![hunk(
                         0,
                         10,
@@ -1651,7 +1594,7 @@ mod tests {
                 ),
                 file(
                     "src/b.rs",
-                    FileChange::Modified,
+                    false,
                     vec![hunk(1, 20, 2, vec![insert("foo();\n"), context("tail\n")])],
                 ),
             ],
@@ -1691,7 +1634,7 @@ mod tests {
         let diff = ParsedDiff {
             files: vec![file(
                 "src/a.rs",
-                FileChange::Modified,
+                false,
                 vec![hunk(
                     0,
                     10,
@@ -1730,7 +1673,7 @@ mod tests {
         let diff = ParsedDiff {
             files: vec![file(
                 "src/a.rs",
-                FileChange::Modified,
+                false,
                 vec![hunk(0, 1, 1, vec![insert("a\n")])],
             )],
         };
@@ -1760,7 +1703,7 @@ mod tests {
         let diff = ParsedDiff {
             files: vec![file(
                 "src/a.rs",
-                FileChange::Modified,
+                false,
                 vec![
                     hunk(
                         0,
@@ -1892,7 +1835,7 @@ mod tests {
         let diff = ParsedDiff {
             files: vec![file(
                 "src/a.rs",
-                FileChange::Modified,
+                false,
                 vec![
                     hunk(
                         0,
@@ -1936,7 +1879,7 @@ mod tests {
 
         assert_eq!(
             edges,
-            vec![Edge {
+            vec![Link {
                 from: 1,
                 to: 0,
                 symbol: Some("foo".to_string()),
@@ -2011,7 +1954,7 @@ mod tests {
                 root: "/b".into(),
             },
             FileRoute::Deletion,
-            FileRoute::Mechanical(crate::routing::MechanicalReason::Binary),
+            FileRoute::Mechanical,
         ];
         let groups = group_analyzed_files(&routes);
         assert_eq!(groups.len(), 2);
@@ -2023,19 +1966,11 @@ mod tests {
     fn plans_carry_each_groups_files_and_queryable_hunks() {
         let diff = ParsedDiff {
             files: vec![
-                file(
-                    "src/a.rs",
-                    FileChange::Modified,
-                    vec![hunk(0, 1, 1, vec![insert("x\n")])],
-                ),
-                file(
-                    "src/b.py",
-                    FileChange::Modified,
-                    vec![hunk(1, 1, 1, vec![insert("y\n")])],
-                ),
+                file("src/a.rs", false, vec![hunk(0, 1, 1, vec![insert("x\n")])]),
+                file("src/b.py", false, vec![hunk(1, 1, 1, vec![insert("y\n")])]),
                 file(
                     "src/gone.rs",
-                    FileChange::Deleted,
+                    true,
                     vec![hunk(2, 0, 0, vec![delete("z\n")])],
                 ),
             ],
@@ -2205,20 +2140,20 @@ mod tests {
             info(5, "e.rs"),
         ];
         let edges = vec![
-            Edge {
+            Link {
                 from: 0,
                 to: 1,
                 symbol: None,
                 symbol_file: None,
             },
-            Edge {
+            Link {
                 from: 1,
                 to: 2,
                 symbol: None,
                 symbol_file: None,
             },
             // Duplicate — deduped.
-            Edge {
+            Link {
                 from: 0,
                 to: 1,
                 symbol: None,

@@ -12,22 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{LspConfig, RediffConfig};
-use crate::parse::{FileChange, ParsedDiff, ParsedFile};
-
-/// Why a file landed in the mechanical bucket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MechanicalReason {
-    /// git reported only a binary marker.
-    Binary,
-    /// No hunks exist (mode-only change, empty new file): the LLM contract
-    /// assigns *hunks*, so a hunkless file can't participate.
-    NoHunks,
-    /// The file's extension matches no `[[lsp]]` entry's `filetypes`.
-    NoFiletype,
-    /// Filetype matched, but no `root_markers` anchor resolves within the
-    /// repo.
-    NoRootMarker,
-}
+use crate::parse::{ParsedDiff, ParsedFile};
 
 /// Where a file goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +23,10 @@ pub enum FileRoute {
     /// Whole-file deletion: candidate flow, never queried.
     Deletion,
     /// Mechanical `Non-code changes` bucket — always last in the stack,
-    /// excluded from analysis and the LLM call entirely.
-    Mechanical(MechanicalReason),
+    /// excluded from analysis and the LLM call entirely. A file lands
+    /// here when it is binary, hunkless, matches no `filetypes`, or its
+    /// filetype's `root_markers` do not resolve.
+    Mechanical,
 }
 
 impl FileRoute {
@@ -62,14 +49,14 @@ pub async fn route_files(config: &RediffConfig, diff: &ParsedDiff, repo: &Path) 
 
 async fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> FileRoute {
     if file.binary {
-        return FileRoute::Mechanical(MechanicalReason::Binary);
+        return FileRoute::Mechanical;
     }
     if file.hunks.is_empty() {
-        return FileRoute::Mechanical(MechanicalReason::NoHunks);
+        return FileRoute::Mechanical;
     }
 
     let Some(extension) = extension_of(&file.path) else {
-        return FileRoute::Mechanical(MechanicalReason::NoFiletype);
+        return FileRoute::Mechanical;
     };
     let Some((entry, lsp)) = config
         .lsp
@@ -77,19 +64,21 @@ async fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> Fi
         .enumerate()
         .find(|(_, entry)| entry.filetypes.iter().any(|ft| ft == extension))
     else {
-        return FileRoute::Mechanical(MechanicalReason::NoFiletype);
+        return FileRoute::Mechanical;
     };
 
     // Deletions are never queried, so root resolution would be pointless —
     // and the file's directories may not even exist anymore.
-    if file.change == FileChange::Deleted {
+    if file.deleted {
         return FileRoute::Deletion;
     }
 
-    find_root(repo, &file.path, lsp).await.map_or(
-        FileRoute::Mechanical(MechanicalReason::NoRootMarker),
-        |root| FileRoute::Analyzed { entry, root },
-    )
+    find_root(repo, &file.path, lsp)
+        .await
+        .map_or(FileRoute::Mechanical, |root| FileRoute::Analyzed {
+            entry,
+            root,
+        })
 }
 
 /// The filetype of a repo-relative path — its extension, verbatim: config
@@ -164,22 +153,16 @@ mod tests {
                 new_start: 1,
                 new_lines: 1,
             },
-            context: None,
             lines: vec![HunkLine::Insert("x\n".to_string())],
             raw: String::new(),
         }
     }
 
-    fn file(path: &str, change: FileChange, hunks: Vec<ParsedHunk>) -> ParsedFile {
-        let (old_path, binary) = match change {
-            FileChange::Renamed => (Some("old/path".to_string()), false),
-            _ => (None, false),
-        };
+    fn file(path: &str, deleted: bool, hunks: Vec<ParsedHunk>) -> ParsedFile {
         ParsedFile {
-            change,
+            deleted,
             path: path.to_string(),
-            old_path,
-            binary,
+            binary: false,
             header: String::new(),
             hunks,
         }
@@ -212,25 +195,25 @@ mod tests {
         let diff = ParsedDiff {
             files: vec![
                 // src/main.rs → nearest marker is the repo root.
-                file("src/main.rs", FileChange::Modified, vec![hunk(0)]),
+                file("src/main.rs", false, vec![hunk(0)]),
                 // nested/src/lib.rs → the nested marker wins (most specific).
-                file("nested/src/lib.rs", FileChange::Modified, vec![hunk(1)]),
+                file("nested/src/lib.rs", false, vec![hunk(1)]),
                 // Whole-file deletion of a supported type: candidate flow, never queried.
-                file("src/gone.rs", FileChange::Deleted, vec![hunk(2)]),
+                file("src/gone.rs", true, vec![hunk(2)]),
                 // No filetype match.
-                file("docs/guide.md", FileChange::Modified, vec![hunk(3)]),
+                file("docs/guide.md", false, vec![hunk(3)]),
                 // Dotfile: no extension, no filetype.
-                file(".gitignore", FileChange::Modified, vec![hunk(4)]),
+                file(".gitignore", false, vec![hunk(4)]),
                 // Hunkless (empty new file).
-                file("src/empty.rs", FileChange::Created, vec![]),
+                file("src/empty.rs", false, vec![]),
                 // Binary.
                 {
-                    let mut bin = file("data/blob.rs", FileChange::Modified, vec![hunk(5)]);
+                    let mut bin = file("data/blob.rs", false, vec![hunk(5)]);
                     bin.binary = true;
                     bin
                 },
                 // Deleted unsupported type: mechanical, not a deletion candidate.
-                file("docs/gone.md", FileChange::Deleted, vec![hunk(6)]),
+                file("docs/gone.md", true, vec![hunk(6)]),
             ],
         };
 
@@ -247,11 +230,11 @@ mod tests {
                     root: repo.join("nested"),
                 },
                 FileRoute::Deletion,
-                FileRoute::Mechanical(MechanicalReason::NoFiletype),
-                FileRoute::Mechanical(MechanicalReason::NoFiletype),
-                FileRoute::Mechanical(MechanicalReason::NoHunks),
-                FileRoute::Mechanical(MechanicalReason::Binary),
-                FileRoute::Mechanical(MechanicalReason::NoFiletype),
+                FileRoute::Mechanical,
+                FileRoute::Mechanical,
+                FileRoute::Mechanical,
+                FileRoute::Mechanical,
+                FileRoute::Mechanical,
             ]
         );
     }
@@ -263,14 +246,11 @@ mod tests {
         std::fs::create_dir_all(repo.join("src")).expect("dirs");
 
         let diff = ParsedDiff {
-            files: vec![file("src/main.rs", FileChange::Modified, vec![hunk(0)])],
+            files: vec![file("src/main.rs", false, vec![hunk(0)])],
         };
         // No Makefile anywhere in the repo.
         let routes = route_files(&config(&["Makefile"]), &diff, repo).await;
-        assert_eq!(
-            routes,
-            vec![FileRoute::Mechanical(MechanicalReason::NoRootMarker)]
-        );
+        assert_eq!(routes, vec![FileRoute::Mechanical]);
 
         // …but with Cargo.toml present it resolves.
         std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").expect("marker");
@@ -292,7 +272,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let repo = dir.path();
         let diff = ParsedDiff {
-            files: vec![file("src/gone.rs", FileChange::Deleted, vec![hunk(0)])],
+            files: vec![file("src/gone.rs", true, vec![hunk(0)])],
         };
         let routes = route_files(&config(&["Cargo.toml"]), &diff, repo).await;
         assert_eq!(routes, vec![FileRoute::Deletion]);

@@ -1,4 +1,4 @@
-//! The core entry points.
+//! The core entry point.
 
 use std::path::Path;
 use std::time::Instant;
@@ -6,47 +6,23 @@ use std::time::Instant;
 use crate::config::RediffConfig;
 use crate::error::RediffError;
 use crate::llm::LlmClient;
-use crate::model::{DiffChunk, DiffSource};
-use crate::{analysis, finalize, gate, git, llm, parse, routing, summary};
-
-/// Splits the diff described by `source` into an ordered stack of reviewable
-/// chunks.
-///
-/// Fetches the raw text with the git module's `fetch_diff`, then runs
-/// [`split_raw`]. Callers that already hold the raw diff (the CLI keys its
-/// cache under the diff's digest) call [`split_raw`] directly, so the fetch
-/// runs only once.
-///
-/// The returned `Vec` is the stack order: chunk N builds on the prior chunks.
-pub async fn split_diffs<C>(
-    config: RediffConfig,
-    source: DiffSource,
-    repo: &Path,
-    client: &mut C,
-) -> Result<Vec<DiffChunk>, RediffError>
-where
-    C: LlmClient + ?Sized,
-{
-    let raw_diff = git::fetch_diff(repo, &source).await?;
-    split_raw(config, &raw_diff, repo, client).await
-}
+use crate::model::DiffChunk;
+use crate::{analysis, finalize, gate, llm, parse, routing, summary};
 
 /// Splits an already-fetched raw diff into an ordered stack of reviewable
 /// chunks: token gate → parse → routing → LSP components → per-hunk
 /// summaries → one LLM pass → validate & finalize.
 ///
-/// `client` drives the LLM pass through the [`LlmClient`] seam. The
-/// returned `Vec` is the stack order: chunk N builds on the prior chunks.
-/// Stage costs land in the log (debug per stage, info for the total).
-pub async fn split_raw<C>(
+/// The CLI fetches the raw diff first (its cache key is computed from it),
+/// then calls this. `client` drives the LLM pass through the [`LlmClient`]
+/// seam. The returned `Vec` is the stack order: chunk N builds on the prior
+/// chunks. Stage costs land in the log (debug per stage, info for the total).
+pub async fn split_raw<C: LlmClient>(
     config: RediffConfig,
     raw_diff: &str,
     repo: &Path,
     client: &mut C,
-) -> Result<Vec<DiffChunk>, RediffError>
-where
-    C: LlmClient + ?Sized,
-{
+) -> Result<Vec<DiffChunk>, RediffError> {
     let started = Instant::now();
     gate::check_token_gate(config.diffs.max_tokens, raw_diff)?;
     let parsed = parse::parse_diff(raw_diff)?;
@@ -110,7 +86,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::config::{LspConfig, RediffConfig};
+    use crate::config::LspConfig;
     use crate::llm::{LlmChunking, LlmError};
     use crate::testutil::{config as base_config, git};
 
@@ -146,22 +122,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn split_diffs_propagates_fetch_errors() {
-        let dir = TempDir::new().expect("temp dir");
-        // Not even a git repo — the fetch stage must surface that as a Git
-        // error (before the gate and parse stages are reached).
-        let err = split_diffs(
-            config(None),
-            DiffSource::Ref("HEAD".to_owned()),
-            dir.path(),
-            &mut UnusedLlm,
-        )
-        .await
-        .expect_err("fetch fails outside a repo");
-        assert!(matches!(err, RediffError::Git(_)), "{err:?}");
-    }
-
-    #[tokio::test]
     async fn split_raw_of_an_empty_diff_returns_an_empty_stack() {
         let dir = TempDir::new().expect("temp dir");
         // Nothing to parse, nothing to route, no candidates: the pipeline
@@ -173,20 +133,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn split_diffs_enforces_the_token_gate() {
-        let dir = repo_with_commit();
-        std::fs::write(dir.path().join("f.txt"), "after and longer now\n").expect("rewrite");
-
-        // Limit of 1 token; any real diff exceeds it. Proves the gate runs
-        // after fetch (repo must be valid) and before the chunking seam.
-        let err = split_diffs(
-            config(Some(1)),
-            DiffSource::Ref("HEAD".to_owned()),
-            dir.path(),
-            &mut UnusedLlm,
-        )
-        .await
-        .expect_err("gate must fire");
+    async fn the_token_gate_fires_before_anything_else() {
+        let dir = TempDir::new().expect("temp dir");
+        // Limit of 1 token; any real diff text exceeds it. The gate must
+        // fire before parse or routing do any work.
+        let raw = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+b\n";
+        let err = split_raw(config(Some(1)), raw, dir.path(), &mut UnusedLlm)
+            .await
+            .expect_err("gate must fire");
         match err {
             RediffError::TooLarge { got, limit } => {
                 assert_eq!(limit, 1);
@@ -197,22 +151,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn split_diffs_returns_the_stack_for_a_mechanical_diff() {
+    async fn a_mechanical_diff_returns_the_stack() {
         let dir = repo_with_commit();
         std::fs::write(dir.path().join("f.txt"), "after\n").expect("rewrite");
 
-        // The whole pipeline runs: fetch, gate, parse, routing (mechanical
-        // only), the server-free analysis, empty summaries — so the LLM
-        // pass skips the call — and finalization emits the single mechanical
-        // chunk.
-        let stack = split_diffs(
-            config(None),
-            DiffSource::Ref("HEAD".to_owned()),
-            dir.path(),
-            &mut UnusedLlm,
-        )
-        .await
-        .expect("pipeline completes");
+        // The whole pipeline runs: gate, parse, routing (mechanical only),
+        // the server-free analysis, empty summaries — so the LLM pass skips
+        // the call — and finalization emits the single mechanical chunk.
+        let raw = crate::git::fetch_diff(dir.path(), "HEAD")
+            .await
+            .expect("fetch");
+        let stack = split_raw(config(None), &raw, dir.path(), &mut UnusedLlm)
+            .await
+            .expect("pipeline completes");
         assert_eq!(stack.len(), 1);
         assert_eq!(stack[0].title, "Non-code changes");
         assert!(stack[0].diff.contains("f.txt"), "{}", stack[0].diff);
@@ -234,14 +185,12 @@ mod tests {
             language_ids: BTreeMap::new(),
         }];
 
-        let stack = split_diffs(
-            lsp_config,
-            DiffSource::Ref("HEAD".to_owned()),
-            dir.path(),
-            &mut UnusedLlm,
-        )
-        .await
-        .expect("pipeline completes without a server");
+        let raw = crate::git::fetch_diff(dir.path(), "HEAD")
+            .await
+            .expect("fetch");
+        let stack = split_raw(lsp_config, &raw, dir.path(), &mut UnusedLlm)
+            .await
+            .expect("pipeline completes without a server");
         assert_eq!(stack.len(), 1);
         assert_eq!(stack[0].title, "Non-code changes");
     }

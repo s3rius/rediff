@@ -32,10 +32,6 @@ pub struct Args {
     #[arg(long)]
     pub clean: bool,
 
-    /// Ignore the split-result cache: never read it, never write to it
-    #[arg(long)]
-    pub no_cache: bool,
-
     /// Log level for rediff's own logs — off, error, warn, info, debug, or
     /// trace (case-insensitive); third-party crates stay at warn. `RUST_LOG`
     /// still overrides everything when this is absent
@@ -71,7 +67,6 @@ mod tests {
             reference: Some(reference.to_owned()),
             output_dir: None,
             clean: false,
-            no_cache: false,
             log_level: None,
             no_lsp: false,
             git_diff: false,
@@ -96,17 +91,9 @@ mod tests {
 
     #[test]
     fn the_knobs_parse() {
-        let args = parse(&[
-            "HEAD",
-            "--no-cache",
-            "--no-lsp",
-            "--git-diff",
-            "--log-level",
-            "debug",
-        ])
-        .expect("valid");
+        let args =
+            parse(&["HEAD", "--no-lsp", "--git-diff", "--log-level", "debug"]).expect("valid");
         let expected = Args {
-            no_cache: true,
             no_lsp: true,
             git_diff: true,
             log_level: Some(LevelFilter::DEBUG),

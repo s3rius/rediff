@@ -1,7 +1,7 @@
 //! `rediff` — CLI presentation layer.
 //!
 //! The whole file is frontend wiring: argument parsing, config loading, the
-//! `split_diffs` call, and one of the two output modes — the interactive
+//! `split_raw` call, and one of the two output modes — the interactive
 //! review loop (ratatui picker + difft/git viewer) or `--output-dir`.
 //! Exit codes: 0 success, 1 runtime failure, 2 usage, 3 diff too large.
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
@@ -17,12 +17,11 @@ mod review;
 mod sections;
 mod xdg;
 
-use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use clap::Parser;
 
-use rediff_core::{DiffSource, RigClient, fetch_diff, split_diffs, split_raw};
+use rediff_core::{RigClient, fetch_diff, repo_root, split_raw};
 use tracing_subscriber::filter::LevelFilter;
 
 use crate::error::CliError;
@@ -59,38 +58,35 @@ fn run(args: &args::Args) -> Result<(), CliError> {
 
     let mut config = config::load()?;
     config.no_lsp = args.no_lsp;
-    let repo = repo_root()?;
-    // clap requires a ref whenever `--clean` is absent — and that is the
-    // only path returning before this point. Reaching the else means the
-    // CLI metadata changed under this code: fail loudly, not with a panic.
-    let Some(reference) = args.reference.clone() else {
-        return Err(CliError::Git("no git reference given".to_owned()));
-    };
-    let source = DiffSource::Ref(reference);
     let runtime = tokio::runtime::Runtime::new()?;
+    // Diff paths are repo-root-relative and routing walks root markers up
+    // to the root: an invocation from a subdirectory resolves to the top
+    // level first.
+    let cwd = std::env::current_dir()?;
+    let repo = runtime.block_on(repo_root(&cwd))?;
+    // clap requires a ref whenever `--clean` is absent — and that is the
+    // only path returning before this point.
+    let reference = args
+        .reference
+        .as_deref()
+        .expect("clap requires a reference outside --clean");
     // The LLM client rides through the core's seam: rig is the real
     // implementation, and construction is offline.
     let mut client = RigClient::new(&config.llm);
 
-    let stack = if args.no_cache {
-        // --no-cache: no key, no lookup, no store — straight to the split.
-        tracing::info!("cache disabled — running the split");
-        runtime.block_on(split_diffs(config, source, &repo, &mut client))?
+    // The key is computed from the raw diff, so the fetch runs even on a
+    // cache hit — milliseconds against the analysis it can skip. The
+    // same fetch feeds the split on a miss: one `git diff` per run.
+    let raw = runtime.block_on(fetch_diff(&repo, reference))?;
+    let key = cache::key(&raw, &config);
+    let stack = if let Some(chunks) = cache::load(&key) {
+        tracing::info!("cache hit — {} chunks", chunks.len());
+        chunks
     } else {
-        // The key is computed from the raw diff, so the fetch runs even on a
-        // cache hit — milliseconds against the analysis it can skip. The
-        // same fetch feeds the split on a miss: one `git diff` per run.
-        let raw = runtime.block_on(fetch_diff(&repo, &source))?;
-        let key = cache::key(&raw, &config);
-        if let Some(chunks) = cache::load(&key) {
-            tracing::info!("cache hit — {} chunks", chunks.len());
-            chunks
-        } else {
-            tracing::info!("cache miss — running the split");
-            let stack = runtime.block_on(split_raw(config, &raw, &repo, &mut client))?;
-            cache::store(&key, &stack);
-            stack
-        }
+        tracing::info!("cache miss — running the split");
+        let stack = runtime.block_on(split_raw(config, &raw, &repo, &mut client))?;
+        cache::store(&key, &stack);
+        stack
     };
 
     // Interactive review is the default; --output-dir is the scripting
@@ -107,24 +103,6 @@ fn run(args: &args::Args) -> Result<(), CliError> {
         },
         |dir| output::write_chunks(dir, &stack),
     )
-}
-
-/// The repository root: diff paths are repo-root-relative and routing walks
-/// root markers up to the root, so an invocation from a subdirectory
-/// resolves to the top level first.
-fn repo_root() -> Result<PathBuf, CliError> {
-    let cwd = std::env::current_dir()?;
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&cwd)
-        .arg("rev-parse")
-        .arg("--show-toplevel")
-        .output()?;
-    if !output.status.success() {
-        return Err(CliError::Git("not inside a git repository".to_owned()));
-    }
-    let root = String::from_utf8_lossy(&output.stdout);
-    Ok(PathBuf::from(root.trim()))
 }
 
 /// Install the log subscriber: logs go to stderr (stdout stays for program

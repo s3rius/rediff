@@ -65,6 +65,16 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// dispatcher holds — so an unbounded reap would hang the run forever.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
+/// Hard cap on one inbound frame body. A server claiming a huge
+/// `Content-Length` must not be able to make rediff allocate it blindly —
+/// legitimate LSP bodies (symbol tables of real files) stay far below.
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Hard cap on one header line: framing metadata is short, and a server
+/// streaming an endless one must not be able to grow rediff's memory
+/// without bound.
+const MAX_HEADER_LINE: usize = 8 * 1024;
+
 /// Server→client requests a thin client answers with a permissive null
 /// result: rust-analyzer asks `window/workDoneProgress/create` per progress
 /// token; anything else gets null too — permissive beats stalling the
@@ -107,9 +117,9 @@ pub struct LspServer {
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     /// Numbers requests from 1; see [`LspServer::dispatch_request`].
     next_id: AtomicU64,
-    /// The `initialize` reply receiver, stashed for [`LspClient::wait_ready`].
+    /// The `initialize` reply receiver, stashed for [`LspServer::wait_ready`].
     initialize_rx: Mutex<Option<oneshot::Receiver<Value>>>,
-    /// The dispatcher's message tap, stashed for [`LspClient::wait_ready`].
+    /// The dispatcher's message tap, stashed for [`LspServer::wait_ready`].
     readiness_rx: Mutex<Option<mpsc::UnboundedReceiver<WorkEvent>>>,
     /// Set when the inbound stream ends (stdout EOF, broken framing) or a
     /// stdin write fails: the server is gone, and every later "result"
@@ -121,7 +131,7 @@ pub struct LspServer {
 impl LspServer {
     /// Spawn `cmd` (program + args) with `root` as working directory and
     /// root URI, then send the `initialize` request. Call
-    /// [`LspClient::wait_ready`] before querying.
+    /// [`LspServer::wait_ready`] before querying.
     pub async fn spawn(cmd: &[String], root: &Path) -> Result<Self, RediffError> {
         let (program, args) = cmd
             .split_first()
@@ -168,7 +178,7 @@ impl LspServer {
     }
 
     /// Send `initialize` (declaring `window.workDoneProgress` support). The
-    /// reply is stashed for [`LspClient::wait_ready`], which then sends
+    /// reply is stashed for [`LspServer::wait_ready`], which then sends
     /// `initialized` — the reply only means "accepting requests".
     // `root_path`/`root_uri` are deprecated in favor of `workspace_folders`,
     // but servers still consume the root URI; both are sent.
@@ -219,7 +229,7 @@ impl LspServer {
     /// the dispatcher can route the reply — and write it to the server's
     /// stdin. Returns the request id and the reply receiver. Callers own
     /// the receiver: [`LspServer::call`] drops its registration on timeout;
-    /// the `initialize` receiver is stashed for [`LspClient::wait_ready`].
+    /// the `initialize` receiver is stashed for [`LspServer::wait_ready`].
     async fn dispatch_request(
         &self,
         method: &str,
@@ -309,10 +319,18 @@ impl LspServer {
             }
         }
     }
-}
 
-impl LspClient for LspServer {
-    async fn wait_ready(&self) -> Result<(), RediffError> {
+    /// Block until the server considers the workspace indexed.
+    ///
+    /// Readiness is quiescence-based: no stable "indexing finished"
+    /// progress token exists across rust-analyzer versions, so the server
+    /// must simply go quiet for a while after the `initialize` reply.
+    ///
+    /// Server-level failure (crash, deadline past fallback) ⇒ `Err` — at
+    /// startup that is a failed start: the caller degrades the group to
+    /// standalone candidates. Only a stream that dies mid-analysis
+    /// hard-fails the run.
+    pub async fn wait_ready(&self) -> Result<(), RediffError> {
         let deadline = Instant::now() + READY_DEADLINE;
 
         // One `wait_ready` per server: the stashed receivers are taken
@@ -429,6 +447,36 @@ impl LspClient for LspServer {
         }
     }
 
+    /// Best-effort graceful shutdown (`shutdown` request, `exit`
+    /// notification).
+    pub async fn shutdown(&self) {
+        // Best effort: ask, say goodbye, reap. `kill_on_drop` covers the
+        // rest — as long as the reap below returns.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.call(Shutdown::METHOD, Value::Null),
+        )
+        .await;
+        let _ = self
+            .send(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null }))
+            .await;
+        // `exit` is a promise some servers don't keep: the terraform-ls
+        // family stops its session but lives on until stdin EOF — which
+        // the dispatcher's handle prevents. Give them [`EXIT_GRACE`] to
+        // leave, then kill: an orphaned server would outlive the run.
+        let mut child = self.child.lock().await;
+        if tokio::time::timeout(EXIT_GRACE, child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(child);
+        }
+    }
+}
+
+impl LspClient for LspServer {
     async fn document_symbol(&self, uri: &Uri) -> Result<Vec<SymbolInformation>, RediffError> {
         let params = to_value(&DocumentSymbolParams {
             text_document: TextDocumentIdentifier::new(uri.clone()),
@@ -540,32 +588,6 @@ impl LspClient for LspServer {
     fn stream_healthy(&self) -> bool {
         !self.stream_dead.load(Ordering::Relaxed)
     }
-
-    async fn shutdown(&self) {
-        // Best effort: ask, say goodbye, reap. `kill_on_drop` covers the
-        // rest — as long as the reap below returns.
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.call(Shutdown::METHOD, Value::Null),
-        )
-        .await;
-        let _ = self
-            .send(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null }))
-            .await;
-        // `exit` is a promise some servers don't keep: the terraform-ls
-        // family stops its session but lives on until stdin EOF — which
-        // the dispatcher's handle prevents. Give them [`EXIT_GRACE`] to
-        // leave, then kill: an orphaned server would outlive the run.
-        let mut child = self.child.lock().await;
-        if tokio::time::timeout(EXIT_GRACE, child.wait())
-            .await
-            .is_err()
-        {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            drop(child);
-        }
-    }
 }
 
 /// What kind of inbound JSON-RPC message this is. Our request ids are
@@ -667,8 +689,9 @@ async fn dispatch_messages(
 /// and dispatch them: replies route to the waiting call by id, server→client
 /// requests get a permissive null answer, and everything else feeds the
 /// readiness watcher. Any framing or parse failure ends the stream — a
-/// server whose bytes can't be trusted is a server-level failure, detected
-/// by the caller's cleanup.
+/// claimed frame past [`MAX_FRAME_BYTES`], an endless header line, a
+/// malformed body — a server whose bytes can't be trusted is a
+/// server-level failure, detected by the caller's cleanup.
 async fn read_and_dispatch(
     stdout: ChildStdout,
     stdin: Arc<Mutex<ChildStdin>>,
@@ -681,7 +704,14 @@ async fn read_and_dispatch(
         let mut content_length = None;
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line).await.is_err() {
+            // Bounded read: an endless header line must not be able to
+            // grow the buffer without limit — past the cap the stream is
+            // broken or hostile, and ends here.
+            let read = (&mut reader)
+                .take(MAX_HEADER_LINE as u64 + 1)
+                .read_line(&mut line)
+                .await;
+            if read.is_err() || line.len() > MAX_HEADER_LINE {
                 return;
             }
             if line.is_empty() {
@@ -695,9 +725,10 @@ async fn read_and_dispatch(
                 continue;
             };
             if name.eq_ignore_ascii_case("content-length") {
+                // A claimed length past the cap is never allocated.
                 match value.trim().parse::<usize>() {
-                    Ok(length) => content_length = Some(length),
-                    Err(_) => return,
+                    Ok(length) if length <= MAX_FRAME_BYTES => content_length = Some(length),
+                    _ => return,
                 }
             }
         }

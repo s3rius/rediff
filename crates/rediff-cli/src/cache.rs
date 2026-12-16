@@ -7,6 +7,7 @@
 //! Cache problems are never fatal: a miss, a broken file, or an unwritable
 //! directory just means recomputing, with a warning.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -26,43 +27,10 @@ const PRUNE_AFTER_SECS: u64 = 30 * 24 * 3600;
 #[derive(Serialize, Deserialize)]
 struct CacheEntry {
     created_unix: u64,
-    chunks: Vec<CachedChunk>,
+    /// The chunks verbatim: `DiffChunk` is serde-ready in core, and a
+    /// mirror type here would only triple every field change.
+    chunks: Vec<DiffChunk>,
 }
-
-/// The on-disk mirror of a [`DiffChunk`]. Kept as its own type so the
-/// cached shape stays decoupled from the core's — the conversions below
-/// are the only place the two meet.
-#[derive(Serialize, Deserialize)]
-struct CachedChunk {
-    title: String,
-    diff: String,
-    hunk_ids: Vec<usize>,
-    test_hunks: Vec<usize>,
-}
-
-impl From<&DiffChunk> for CachedChunk {
-    fn from(chunk: &DiffChunk) -> Self {
-        Self {
-            title: chunk.title.clone(),
-            diff: chunk.diff.clone(),
-            hunk_ids: chunk.hunk_ids.clone(),
-            test_hunks: chunk.test_hunks.clone(),
-        }
-    }
-}
-
-impl From<CachedChunk> for DiffChunk {
-    fn from(chunk: CachedChunk) -> Self {
-        Self {
-            title: chunk.title,
-            diff: chunk.diff,
-            hunk_ids: chunk.hunk_ids,
-            test_hunks: chunk.test_hunks,
-        }
-    }
-}
-
-const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Cache-key version: bump whenever the cached shape or the split
 /// semantics change, so entries written by an older code shape can never
@@ -80,10 +48,11 @@ pub fn key(raw_diff: &str, config: &RediffConfig) -> String {
     // Serialization cannot fail for this shape; hitting it would be a bug.
     let config = toml::to_string(config).expect("config serializes to TOML");
     hasher.update(config.as_bytes());
-    let mut hex = String::new();
+    // A sha256 digest: 64 lowercase hex digits.
+    let mut hex = String::with_capacity(64);
     for byte in hasher.finalize() {
-        hex.push(HEX[(byte >> 4) as usize] as char);
-        hex.push(HEX[(byte & 0x0f) as usize] as char);
+        // Writing to a `String` never fails.
+        let _ = write!(hex, "{byte:02x}");
     }
     hex
 }
@@ -92,7 +61,7 @@ pub fn key(raw_diff: &str, config: &RediffConfig) -> String {
 pub fn load(key: &str) -> Option<Vec<DiffChunk>> {
     let dir = cache_dir()?;
     let entry = read_entry(&dir.join(format!("{key}.json")))?;
-    Some(entry.chunks.into_iter().map(DiffChunk::from).collect())
+    Some(entry.chunks)
 }
 
 /// Purge the whole cache directory (`--clean`). A missing directory is
@@ -128,7 +97,7 @@ pub fn store(key: &str, chunks: &[DiffChunk]) {
     }
     let entry = CacheEntry {
         created_unix: now_unix(),
-        chunks: chunks.iter().map(CachedChunk::from).collect(),
+        chunks: chunks.to_vec(),
     };
     write_entry(&dir.join(format!("{key}.json")), &entry);
     prune(&dir);
@@ -245,7 +214,7 @@ max_tokens = 200000
     fn entry(age_secs: u64) -> CacheEntry {
         CacheEntry {
             created_unix: now_unix().saturating_sub(age_secs),
-            chunks: vec![CachedChunk {
+            chunks: vec![DiffChunk {
                 title: "A chunk".to_owned(),
                 diff: "diff --git a/f b/f\n".to_owned(),
                 hunk_ids: vec![0, 1],

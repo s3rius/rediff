@@ -17,7 +17,8 @@ use lsp_types::{Location, Position, Range, SymbolInformation, Uri};
 
 use crate::error::RediffError;
 
-/// The pluggable language-server seam.
+/// The pluggable language-server seam: the queries the analysis flow
+/// drives.
 ///
 /// Every method takes `&self`: the client pipelines — any number of
 /// requests in flight, replies routed to their callers by JSON-RPC id —
@@ -25,19 +26,11 @@ use crate::error::RediffError;
 /// the inbound stream: it routes replies, answers server→client requests
 /// with a permissive null without waiting for anything, and feeds the
 /// readiness watcher.
+///
+/// Lifecycle — [`LspServer::wait_ready`] and [`LspServer::shutdown`] —
+/// lives on the concrete server, not here: only the analysis flow, which
+/// spawns the servers, drives it. Mocks implement queries alone.
 pub trait LspClient {
-    /// Block until the server considers the workspace indexed.
-    ///
-    /// Readiness is quiescence-based: no stable "indexing finished"
-    /// progress token exists across rust-analyzer versions, so the server
-    /// must simply go quiet for a while after the `initialize` reply.
-    ///
-    /// Server-level failure (crash, deadline past fallback) ⇒ `Err` — at
-    /// startup that is a failed start: the caller degrades the group to
-    /// standalone candidates. Only a stream that dies mid-analysis
-    /// hard-fails the run.
-    async fn wait_ready(&self) -> Result<(), RediffError>;
-
     /// `textDocument/documentSymbol`: the file's symbol list, flat.
     async fn document_symbol(&self, uri: &Uri) -> Result<Vec<SymbolInformation>, RediffError>;
 
@@ -64,7 +57,7 @@ pub trait LspClient {
 
     /// `textDocument/didClose`: release a document opened with
     /// [`LspClient::did_open`]. Cleanup only — best effort, like
-    /// [`LspClient::shutdown`]; a failure changes nothing that already
+    /// [`LspServer::shutdown`]; a failure changes nothing that already
     /// resolved.
     async fn did_close(&self, uri: &Uri);
 
@@ -73,10 +66,6 @@ pub trait LspClient {
     /// Transient single-query failures continue with a missing edge plus a
     /// warning; a dead stream is server-level failure — callers hard-fail.
     fn stream_healthy(&self) -> bool;
-
-    /// Best-effort graceful shutdown (`shutdown` request, `exit`
-    /// notification).
-    async fn shutdown(&self);
 }
 
 /// Build the `file://` URI for a path. Percent-encodes everything outside

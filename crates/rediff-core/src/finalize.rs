@@ -200,7 +200,7 @@ fn repair(chunking: &LlmChunking, universe: &Universe) -> LlmChunking {
 /// Enforce coverage: validate the answer, re-prompt once listing the
 /// violations, and fall back deterministically if the second attempt is
 /// still invalid.
-pub async fn ensure_coverage<C: LlmClient + ?Sized>(
+pub async fn ensure_coverage<C: LlmClient>(
     chunking: LlmChunking,
     universe: &Universe,
     summaries: &[String],
@@ -342,7 +342,7 @@ fn oversize_chunks(chunking: &LlmChunking, universe: &Universe) -> Vec<Oversize>
 /// Splitting stays the model's call: an answer that will not split ships
 /// with a warning rather than a mechanical cut (cutting at hunk boundaries
 /// produces arbitrary pieces).
-pub async fn ensure_reviewable<C: LlmClient + ?Sized>(
+pub async fn ensure_reviewable<C: LlmClient>(
     chunking: LlmChunking,
     universe: &Universe,
     summaries: &[String],
@@ -451,6 +451,7 @@ pub fn build_stack(
 
 /// A chunk for graph and ordering work: its hunks, the test markers, title,
 /// and the position the LLM proposed (advisory only).
+#[derive(Default)]
 struct StackChunk {
     hunks: Vec<usize>,
     /// The LLM's test markers restricted to `hunks`, sorted: they ride
@@ -512,42 +513,24 @@ fn order_chunks(assignments: &LlmChunking, links: &[Link]) -> Vec<StackChunk> {
     }
 
     let (chunks, adjacency) = merge_cycle_groups(&chunks, &adjacency);
-    topological_sort(&chunks, &adjacency)
+    topological_sort(chunks, &adjacency)
 }
 
-/// Merge every group of chunks caught in a dependency cycle: mutual
-/// reachability groups them; a chunk that merely depends on another is
-/// never merged. The combined chunk takes the union of hunks (sorted), the
-/// combined title (duplicates dropped), and the earliest proposed position.
+/// Merge every group of chunks caught in a dependency cycle: Tarjan's
+/// strongly-connected components group them; a chunk that merely depends
+/// on another is never merged. The combined chunk takes the union of hunks
+/// (sorted), the combined title (duplicates dropped), and the earliest
+/// proposed position.
 fn merge_cycle_groups(
     chunks: &[StackChunk],
     adjacency: &[BTreeSet<usize>],
 ) -> (Vec<StackChunk>, Vec<BTreeSet<usize>>) {
-    let reach = reachability(adjacency);
-    let mut union = UnionFind::new(chunks.len());
-    for i in 0..chunks.len() {
-        for j in (i + 1)..chunks.len() {
-            if reach[i][j] && reach[j][i] {
-                union.union(i, j);
-            }
-        }
-    }
-
-    // Groups in order of their lowest member — deterministic.
-    let mut roots: Vec<usize> = Vec::new();
-    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
-    for index in 0..chunks.len() {
-        let root = union.find(index);
-        if !groups.contains_key(&root) {
-            roots.push(root);
-        }
-        groups.entry(root).or_default().push(index);
-    }
+    // Groups arrive sorted by their lowest member — deterministic.
+    let groups = scc_groups(adjacency);
 
     let mut merged: Vec<StackChunk> = Vec::new();
     let mut new_index: HashMap<usize, usize> = HashMap::new();
-    for root in roots {
-        let members = &groups[&root];
+    for members in groups {
         let mut hunks: Vec<usize> = members
             .iter()
             .flat_map(|&member| chunks[member].hunks.clone())
@@ -560,8 +543,8 @@ fn merge_cycle_groups(
         test_hunks.sort_unstable();
         test_hunks.dedup();
         let mut titles: Vec<String> = Vec::new();
-        for &member in members {
-            let title = &chunks[member].title;
+        for member in &members {
+            let title = &chunks[*member].title;
             if !titles.iter().any(|existing| existing == title) {
                 titles.push(title.clone());
             }
@@ -571,8 +554,8 @@ fn merge_cycle_groups(
             .map(|&member| chunks[member].origin)
             .min()
             .expect("group has members");
-        for &member in members {
-            new_index.insert(member, merged.len());
+        for member in &members {
+            new_index.insert(*member, merged.len());
         }
         merged.push(StackChunk {
             hunks,
@@ -597,52 +580,77 @@ fn merge_cycle_groups(
     (merged, merged_adjacency)
 }
 
-/// BFS reachability: `reach[i][j]` when chunk `i` reaches chunk `j` through
-/// dependency edges (reflexive).
-fn reachability(adjacency: &[BTreeSet<usize>]) -> Vec<Vec<bool>> {
-    let mut reach = vec![vec![false; adjacency.len()]; adjacency.len()];
-    for (start, row) in reach.iter_mut().enumerate() {
-        row[start] = true;
-        let mut queue = vec![start];
-        let mut cursor = 0;
-        while cursor < queue.len() {
-            let current = queue[cursor];
-            cursor += 1;
-            for &next in &adjacency[current] {
-                if !row[next] {
-                    row[next] = true;
-                    queue.push(next);
-                }
+/// Tarjan's strongly-connected-components pass over the chunk graph: the
+/// SCCs are exactly the groups caught in a dependency cycle (mutual
+/// reachability); singletons pass through untouched. Each group comes back
+/// with its members sorted, and the groups are ordered by their lowest
+/// member — deterministic.
+fn scc_groups(adjacency: &[BTreeSet<usize>]) -> Vec<Vec<usize>> {
+    let mut scc = Scc {
+        adjacency,
+        index: vec![usize::MAX; adjacency.len()],
+        low: vec![0; adjacency.len()],
+        on_stack: vec![false; adjacency.len()],
+        stack: Vec::new(),
+        next: 0,
+        groups: Vec::new(),
+    };
+    for node in 0..adjacency.len() {
+        if scc.index[node] == usize::MAX {
+            scc.visit(node);
+        }
+    }
+    let mut groups = scc.groups;
+    for group in &mut groups {
+        group.sort_unstable();
+    }
+    // Tarjan emits SCCs in reverse completion order; the merge consumes
+    // them ordered by lowest member — deterministic.
+    groups.sort_unstable_by_key(|group| group.first().copied());
+    groups
+}
+
+/// Mutable state of one [`scc_groups`] pass.
+struct Scc<'a> {
+    adjacency: &'a [BTreeSet<usize>],
+    /// Discovery index per node; `usize::MAX` = unvisited.
+    index: Vec<usize>,
+    low: Vec<usize>,
+    on_stack: Vec<bool>,
+    stack: Vec<usize>,
+    next: usize,
+    groups: Vec<Vec<usize>>,
+}
+
+impl Scc<'_> {
+    fn visit(&mut self, node: usize) {
+        self.index[node] = self.next;
+        self.low[node] = self.next;
+        self.next += 1;
+        self.on_stack[node] = true;
+        self.stack.push(node);
+        // Copy the neighbours first: the recursion below needs `&mut self`.
+        let neighbours: Vec<usize> = self.adjacency[node].iter().copied().collect();
+        for next in neighbours {
+            if self.index[next] == usize::MAX {
+                self.visit(next);
+                self.low[node] = self.low[node].min(self.low[next]);
+            } else if self.on_stack[next] {
+                // Back edge: still on the stack, so same SCC.
+                self.low[node] = self.low[node].min(self.index[next]);
             }
         }
-    }
-    reach
-}
-
-/// Tiny union-find over chunk indices, with path halving.
-struct UnionFind {
-    parent: Vec<usize>,
-}
-
-impl UnionFind {
-    fn new(len: usize) -> Self {
-        Self {
-            parent: (0..len).collect(),
-        }
-    }
-
-    fn find(&mut self, mut index: usize) -> usize {
-        while self.parent[index] != index {
-            self.parent[index] = self.parent[self.parent[index]];
-            index = self.parent[index];
-        }
-        index
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let (root_a, root_b) = (self.find(a), self.find(b));
-        if root_a != root_b {
-            self.parent[root_b] = root_a;
+        if self.low[node] == self.index[node] {
+            // Root of an SCC: pop it off the stack.
+            let mut group = Vec::new();
+            while let Some(top) = self.stack.pop() {
+                self.on_stack[top] = false;
+                group.push(top);
+                if top == node {
+                    break;
+                }
+            }
+            self.groups.push(group);
         }
     }
 }
@@ -650,8 +658,9 @@ impl UnionFind {
 /// Kahn's algorithm over the merged (acyclic) graph: a chunk's edge
 /// `i → j` means i depends on j, so j must precede i in the stack. Among
 /// the chunks whose dependencies are all placed, the lowest proposed
-/// position goes first (the LLM's order is advisory).
-fn topological_sort(chunks: &[StackChunk], adjacency: &[BTreeSet<usize>]) -> Vec<StackChunk> {
+/// position goes first (the LLM's order is advisory). The chunks are
+/// consumed — the result moves them into stack order, no clones.
+fn topological_sort(mut chunks: Vec<StackChunk>, adjacency: &[BTreeSet<usize>]) -> Vec<StackChunk> {
     // Unplaced dependencies per chunk (its out-edges), and who depends on
     // whom (the reverse edges).
     let mut remaining: Vec<usize> = adjacency.iter().map(BTreeSet::len).collect();
@@ -691,12 +700,7 @@ fn topological_sort(chunks: &[StackChunk], adjacency: &[BTreeSet<usize>]) -> Vec
 
     order
         .into_iter()
-        .map(|index| StackChunk {
-            hunks: chunks[index].hunks.clone(),
-            test_hunks: chunks[index].test_hunks.clone(),
-            title: chunks[index].title.clone(),
-            origin: chunks[index].origin,
-        })
+        .map(|index| std::mem::take(&mut chunks[index]))
         .collect()
 }
 
@@ -745,7 +749,7 @@ fn mechanical_chunk(diff: &ParsedDiff, routes: &[FileRoute]) -> Option<DiffChunk
     let mut out = String::new();
     let mut any = false;
     for (index, file) in diff.files.iter().enumerate() {
-        if matches!(routes.get(index), Some(FileRoute::Mechanical(_))) {
+        if matches!(routes.get(index), Some(FileRoute::Mechanical)) {
             any = true;
             out.push_str(&file.header);
             for hunk in &file.hunks {
@@ -770,8 +774,7 @@ mod tests {
     use super::*;
     use crate::analysis::{Candidate, HunkRef};
     use crate::llm::{LlmChunk, LlmError};
-    use crate::parse::{FileChange, HunkSpan, ParsedFile, ParsedHunk};
-    use crate::routing::MechanicalReason;
+    use crate::parse::{HunkSpan, ParsedFile, ParsedHunk};
 
     /// Canned-response mock: scripted answers, every prompt recorded.
     struct ScriptedLlm {
@@ -834,9 +837,8 @@ mod tests {
 
     fn file(path: &str, header: &str, hunks: Vec<(usize, &str)>) -> ParsedFile {
         ParsedFile {
-            change: FileChange::Modified,
+            deleted: false,
             path: path.to_owned(),
-            old_path: None,
             binary: false,
             header: header.to_owned(),
             hunks: hunks
@@ -849,7 +851,6 @@ mod tests {
                         new_start: 1,
                         new_lines: 1,
                     },
-                    context: None,
                     lines: Vec::new(),
                     raw: raw.to_owned(),
                 })
@@ -1282,7 +1283,7 @@ mod tests {
                 entry: 0,
                 root: "/repo".into(),
             },
-            FileRoute::Mechanical(MechanicalReason::NoFiletype),
+            FileRoute::Mechanical,
         ];
 
         let mechanical = mechanical_chunk(&diff, &routes).expect("mechanical exists");
@@ -1328,7 +1329,7 @@ mod tests {
                 entry: 0,
                 root: "/repo".into(),
             },
-            FileRoute::Mechanical(MechanicalReason::NoFiletype),
+            FileRoute::Mechanical,
         ];
         // The LLM proposed "Call" first — the dependency puts "Define"
         // ahead of it.

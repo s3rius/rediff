@@ -1,4 +1,5 @@
-//! Read-only git access: diff fetching and untracked-file synthesis.
+//! Read-only git access: repo root resolution, diff fetching, and
+//! untracked-file synthesis.
 //!
 //! Everything here reads only — the tool never modifies repository state.
 
@@ -7,14 +8,34 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 use crate::error::RediffError;
-use crate::model::DiffSource;
 
-/// Fetch the raw diff for `source` against the working tree: `git diff <ref>`
-/// plus synthesized whole-file additions for untracked files.
+/// The repository root of `dir`: `git rev-parse --show-toplevel`.
+///
+/// Diff paths are repo-root-relative and the routing walks root markers up
+/// to the root, so an invocation from a subdirectory resolves to the top
+/// level first.
+pub async fn repo_root(dir: &Path) -> Result<PathBuf, RediffError> {
+    let stdout = run_git(dir, &["rev-parse", "--show-toplevel"]).await?;
+    Ok(PathBuf::from(String::from_utf8_lossy(&stdout).trim()))
+}
+
+/// Per-file read cap for untracked synthesis: one file larger than this is
+/// skipped with a warning instead of read whole into memory. The token gate
+/// bounds the *diff*, but it runs after this stage — without a cap here, a
+/// single huge untracked file could OOM the run before the gate is ever
+/// consulted. Generous on purpose: real source files stay far below it.
+const MAX_UNTRACKED_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Fetch the raw diff for `reference` against the working tree: `git diff
+/// <ref>` plus synthesized whole-file additions for untracked files.
+///
+/// The working tree vs `<ref>` bundles committed + staged + unstaged
+/// changes — the range mode was deliberately dropped; LSP resolution needs
+/// the post-change state on disk, i.e. the working tree.
 ///
 /// The result is raw git-diff text — exported for the frontend's cache
 /// key (the split result is cached under a digest of it); parsing happens
-/// inside [`split_diffs`](crate::split_diffs).
+/// inside [`split_raw`](crate::split_raw).
 /// The invocation is hardened against the user's gitconfig: every flag
 /// that shapes the output is passed explicitly (rename detection
 /// included), so no gitconfig setting can alter the result:
@@ -26,8 +47,15 @@ use crate::model::DiffSource;
 /// * `--src-prefix=a/ --dst-prefix=b/` — `diff.mnemonicprefix` /
 ///   `diff.noprefix` would rewrite the `a/`/`b/` prefixes that the
 ///   synthesized additions and the future parser rely on.
-pub async fn fetch_diff(repo: &Path, source: &DiffSource) -> Result<String, RediffError> {
-    let DiffSource::Ref(reference) = source;
+pub async fn fetch_diff(repo: &Path, reference: &str) -> Result<String, RediffError> {
+    // Git itself refuses ref names starting with `-`; passed through, one
+    // would be re-interpreted as a git flag rather than a revision. Fail
+    // with a clear message instead of letting git guess.
+    if reference.starts_with('-') {
+        return Err(RediffError::Git(
+            "the git reference must not start with `-`".to_owned(),
+        ));
+    }
 
     let stdout = run_git(
         repo,
@@ -39,7 +67,7 @@ pub async fn fetch_diff(repo: &Path, source: &DiffSource) -> Result<String, Redi
             "--dst-prefix=b/",
             "-M",
             "--find-renames",
-            reference.as_str(),
+            reference,
         ],
     )
     .await?;
@@ -51,6 +79,11 @@ pub async fn fetch_diff(repo: &Path, source: &DiffSource) -> Result<String, Redi
 
     for path in untracked_files(repo).await? {
         let addition = synthesize_addition(repo, &path).await?;
+        // An empty synthesis is the skip path: an oversized file, warned
+        // about inside — it must not contribute a stray separator either.
+        if addition.is_empty() {
+            continue;
+        }
         if !diff.is_empty() && !diff.ends_with('\n') {
             diff.push('\n');
         }
@@ -106,17 +139,68 @@ async fn untracked_files(repo: &Path) -> Result<Vec<PathBuf>, RediffError> {
 /// canonical output (verified against git 2.56) — except for the
 /// `index <old>..<new>` line, which is informational; computing blob IDs
 /// would mean hashing every untracked file for zero functional value.
+///
+/// Two guards keep the synthesis from becoming a liability. A symlink is
+/// recorded the way git records it — mode `120000`, the link *target* as
+/// content — and never read through: following one could pull a foreign
+/// file's contents (credentials, say) into the diff, the cache, and the
+/// output. And a file over [`MAX_UNTRACKED_BYTES`] is skipped with a
+/// warning instead of read whole into memory. An empty result is the skip
+/// signal.
 async fn synthesize_addition(repo: &Path, path: &Path) -> Result<String, RediffError> {
     let full_path = repo.join(path);
+    // One stat, never following links: both the symlink case and the mode
+    // read from this metadata.
+    let meta = tokio::fs::symlink_metadata(&full_path)
+        .await
+        .map_err(|err| {
+            RediffError::Git(format!(
+                "cannot stat untracked file `{}`: {err}",
+                path.display()
+            ))
+        })?;
+    let path_display = path.display();
+
+    if meta.file_type().is_symlink() {
+        // Git's shape for a new symlink: mode 120000, one content line —
+        // the link target. A target that is not valid UTF-8 gets the
+        // binary marker form, like any other non-text content.
+        let target = tokio::fs::read_link(&full_path).await.map_err(|err| {
+            RediffError::Git(format!(
+                "cannot read untracked symlink `{}`: {err}",
+                path.display()
+            ))
+        })?;
+        let header =
+            format!("diff --git a/{path_display} b/{path_display}\nnew file mode 120000\n");
+        let Ok(target) = target.into_string() else {
+            return Ok(format!(
+                "{header}Binary files /dev/null and b/{path_display} differ\n"
+            ));
+        };
+        return Ok(format!(
+            "{header}--- /dev/null\n+++ b/{path_display}\n@@ -0,0 +1 @@\n+{target}\n"
+        ));
+    }
+
+    if meta.len() > MAX_UNTRACKED_BYTES {
+        tracing::warn!(
+            "skipping untracked `{}` — {} bytes exceed the {}-byte cap",
+            path.display(),
+            meta.len(),
+            MAX_UNTRACKED_BYTES
+        );
+        return Ok(String::new());
+    }
+
+    let mode = file_mode(&meta);
+    let header = format!("diff --git a/{path_display} b/{path_display}\nnew file mode {mode}\n");
     let content = tokio::fs::read(&full_path).await.map_err(|err| {
         RediffError::Git(format!(
             "cannot read untracked file `{}`: {err}",
             path.display()
         ))
     })?;
-    let mode = file_mode(&full_path).await?;
-    let path_display = path.display();
-    let header = format!("diff --git a/{path_display} b/{path_display}\nnew file mode {mode}\n");
 
     let Ok(text) = std::str::from_utf8(&content) else {
         // Invalid UTF-8 cannot flow through the `String`-bound pipeline;
@@ -171,28 +255,21 @@ fn line_count(text: &str) -> usize {
 
 /// The `new file mode` value: git reports executables as `100755`, everything
 /// else as `100644`.
-async fn file_mode(path: &Path) -> Result<&'static str, RediffError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+fn file_mode(meta: &std::fs::Metadata) -> &'static str {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o111 != 0 {
+        "100755"
+    } else {
+        "100644"
+    }
+}
 
-        let metadata = tokio::fs::metadata(path).await.map_err(|err| {
-            RediffError::Git(format!(
-                "cannot stat untracked file `{}`: {err}",
-                path.display()
-            ))
-        })?;
-        Ok(if metadata.permissions().mode() & 0o111 != 0 {
-            "100755"
-        } else {
-            "100644"
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        // No Unix permission bits to inspect; git would report 100644 too.
-        Ok("100644")
-    }
+/// The `new file mode` value: no Unix permission bits to inspect; git
+/// would report 100644 too.
+#[cfg(not(unix))]
+fn file_mode(_meta: &std::fs::Metadata) -> &'static str {
+    "100644"
 }
 
 #[cfg(test)]
@@ -234,9 +311,7 @@ mod tests {
         write(repo, "ignored.txt", "hidden\n");
         write(repo, ".gitignore", "ig*\n");
 
-        let diff = fetch_diff(repo, &DiffSource::Ref("HEAD".to_owned()))
-            .await
-            .expect("fetch succeeds");
+        let diff = fetch_diff(repo, "HEAD").await.expect("fetch succeeds");
 
         // Tracked modification + deletion.
         assert!(
@@ -362,7 +437,7 @@ mod tests {
         git(repo, &["add", "-A"]);
         git(repo, &["commit", "-qm", "base"]);
 
-        let err = fetch_diff(repo, &DiffSource::Ref("no-such-ref".to_owned()))
+        let err = fetch_diff(repo, "no-such-ref")
             .await
             .expect_err("bogus ref must fail");
         match err {
@@ -374,9 +449,83 @@ mod tests {
     #[tokio::test]
     async fn fetch_diff_fails_outside_a_repo() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let err = fetch_diff(dir.path(), &DiffSource::Ref("HEAD".to_owned()))
+        let err = fetch_diff(dir.path(), "HEAD")
             .await
             .expect_err("not a git repo must fail");
         assert!(matches!(err, RediffError::Git(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn repo_root_resolves_from_a_subdirectory() {
+        let dir = init_repo();
+        std::fs::create_dir_all(dir.path().join("nested")).expect("dirs");
+        // An invocation from a subdirectory resolves to the top level.
+        let root = repo_root(&dir.path().join("nested")).await.expect("root");
+        // Canonicalize both sides: temp dirs can carry symlinked paths
+        // (macOS `/tmp`), and git resolves them itself.
+        assert_eq!(
+            root.canonicalize().expect("canon"),
+            dir.path().canonicalize().expect("canon")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ref_starting_with_a_dash_is_refused() {
+        // Git would re-interpret a dash-leading ref as one of its own
+        // flags; rediff refuses it with a clear message instead.
+        let dir = init_repo();
+        let err = fetch_diff(dir.path(), "--cached")
+            .await
+            .expect_err("dash refs are refused");
+        assert!(matches!(err, RediffError::Git(_)), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn untracked_symlinks_are_recorded_never_read_through() {
+        let dir = init_repo();
+        let repo = dir.path();
+        write(repo, "f.txt", "x\n");
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "base"]);
+
+        // A secret file outside the repo and an untracked symlink pointing
+        // at it: synthesis must record the link the way git does (mode
+        // 120000, the target as content) and never follow it into the
+        // secret's contents.
+        let outside = tempfile::tempdir().expect("outside dir");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "hunter2\n").expect("write secret");
+        std::os::unix::fs::symlink(&secret, repo.join("leak.txt")).expect("symlink");
+
+        let diff = fetch_diff(repo, "HEAD").await.expect("fetch");
+
+        assert!(diff.contains("new file mode 120000"), "{diff}");
+        assert!(
+            diff.contains(&format!("+{}", secret.display())),
+            "the link target rides as content: {diff}"
+        );
+        assert!(
+            !diff.contains("hunter2"),
+            "the target's contents must never leak: {diff}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_untracked_files_are_skipped() {
+        let dir = init_repo();
+        let repo = dir.path();
+        write(repo, "f.txt", "x\n");
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "base"]);
+
+        // `set_len` extends the file instantly (sparse on Unix): the cap
+        // must fire on the stat — before any read — so the run never
+        // allocates the file's size.
+        let huge = std::fs::File::create(repo.join("huge.txt")).expect("create");
+        huge.set_len(MAX_UNTRACKED_BYTES + 1).expect("extend");
+
+        let diff = fetch_diff(repo, "HEAD").await.expect("fetch");
+        assert!(!diff.contains("huge.txt"), "{diff}");
     }
 }

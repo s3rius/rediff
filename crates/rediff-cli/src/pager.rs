@@ -35,30 +35,12 @@ impl Pager {
             Self::Git
         }
     }
-
-    /// The viewer command for a scratch dir laid out as `before/` + `after/`.
-    /// The caller runs it with the scratch dir as CWD, so path labels stay
-    /// short (`before/f.rs` vs `after/f.rs`).
-    fn command(self) -> Command {
-        match self {
-            Self::Difft => {
-                let mut command = Command::new("difft");
-                command.arg("before").arg("after");
-                command
-            }
-            Self::Git => {
-                // --no-ext-diff: the fallback must be git's own rendering,
-                // whatever `diff.external` says.
-                let mut command = Command::new("git");
-                command.args(["diff", "--no-index", "--no-ext-diff", "before", "after"]);
-                command
-            }
-        }
-    }
 }
 
-/// Reconstruct the chunk's before/after trees in a scratch dir and open the
-/// viewer on them. The scratch dir is discarded when this returns.
+/// Reconstruct the chunk's before/after trees in a scratch dir laid out as
+/// `before/` + `after/` and open the viewer on them — the scratch dir as
+/// CWD keeps the path labels short (`before/f.rs` vs `after/f.rs`). The
+/// scratch dir is discarded when this returns.
 pub fn view_chunk(repo: &Path, title: &str, diff: &str, pager: Pager) -> Result<(), CliError> {
     let scratch = reconstruct(repo, title, diff)?;
     tracing::debug!(?pager, "viewing chunk {title:?}");
@@ -66,9 +48,12 @@ pub fn view_chunk(repo: &Path, title: &str, diff: &str, pager: Pager) -> Result<
     // way — so only a spawn failure is an error here.
     match pager {
         // git pages on its own (core.pager / less): that *is* the default
-        // git diff viewer, way back included.
+        // git diff viewer, way back included. --no-ext-diff: the fallback
+        // must be git's own rendering, whatever `diff.external` says.
         Pager::Git => {
-            let status = pager.command().current_dir(scratch.path()).status()?;
+            let mut command = Command::new("git");
+            command.args(["diff", "--no-index", "--no-ext-diff", "before", "after"]);
+            let status = command.current_dir(scratch.path()).status()?;
             tracing::debug!(%status, "viewer exited");
         }
         Pager::Difft => view_difft(scratch.path())?,
@@ -113,11 +98,7 @@ fn view_difft(scratch: &Path) -> Result<(), CliError> {
 /// when it is installed; `None` means difft runs unpaged.
 fn resolve_pager(pager_env: Option<String>, less_available: bool) -> Option<Command> {
     if let Some(pager) = pager_env.filter(|value| !value.trim().is_empty()) {
-        // Unix always has its shell; Windows can come up empty.
-        #[cfg(unix)]
         return Some(pager_command(pager));
-        #[cfg(windows)]
-        return pager_command(pager);
     }
     less_available.then(|| {
         let mut command = Command::new("less");
@@ -128,24 +109,27 @@ fn resolve_pager(pager_env: Option<String>, less_available: bool) -> Option<Comm
 
 /// Build the command running `$PAGER`. Unix leans on `sh -c` — the way git
 /// runs a configured pager — preserving the pager's full syntax (arguments,
-/// quoting).
-#[cfg(unix)]
+/// quoting). Windows has no shell to lean on: first token is the program,
+/// the rest are arguments.
 fn pager_command(pager: String) -> Command {
-    let mut command = Command::new("sh");
-    command.arg("-c").arg(pager);
-    command
-}
-
-/// Windows has no shell to lean on: first token is the program, the rest
-/// are arguments — nothing to run when the pager is only whitespace (which
-/// [`resolve_pager`] already filters, belt and braces).
-#[cfg(windows)]
-fn pager_command(pager: String) -> Option<Command> {
-    let mut parts = pager.split_whitespace();
-    let program = parts.next()?;
-    let mut command = Command::new(program);
-    command.args(parts);
-    Some(command)
+    #[cfg(unix)]
+    {
+        // `resolve_pager` already filtered whitespace-only pagers, so the
+        // shell string is never empty.
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(pager);
+        command
+    }
+    #[cfg(not(unix))]
+    {
+        // A whitespace-only pager was already filtered by `resolve_pager`;
+        // an empty program name would fail the spawn cleanly rather than
+        // panic.
+        let mut parts = pager.split_whitespace();
+        let mut command = Command::new(parts.next().unwrap_or_default());
+        command.args(parts);
+        command
+    }
 }
 
 fn less_available() -> bool {
