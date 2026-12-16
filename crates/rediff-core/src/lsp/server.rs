@@ -257,7 +257,7 @@ impl LspServer {
     /// Permissive null reply to a server→client request (§8: thin client).
     async fn respond_to_server_request(&mut self, id: &Value, method: &str) {
         if !KNOWN_SERVER_REQUESTS.contains(&method) {
-            eprintln!("rediff: warning: unexpected LSP server request `{method}` — answering null");
+            tracing::warn!(method, "unexpected LSP server request — answering null");
         }
         let _ = self
             .send(&json!({ "jsonrpc": "2.0", "id": id, "result": null }))

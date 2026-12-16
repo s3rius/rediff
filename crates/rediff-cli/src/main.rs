@@ -40,6 +40,8 @@ Arguments:
 ";
 
 fn main() -> ExitCode {
+    init_logging();
+
     let mut args = std::env::args().skip(1);
 
     match (args.next(), args.next()) {
@@ -49,7 +51,7 @@ fn main() -> ExitCode {
         }
         (Some(arg), None) if !arg.starts_with('-') => {
             // `rediff <ref>`: the pipeline lands in a later roadmap step (§16).
-            eprintln!("rediff: not implemented yet (requested ref: {arg:?})");
+            tracing::error!("not implemented yet (requested ref: {arg:?})");
             ExitCode::FAILURE
         }
         _ => {
@@ -57,4 +59,16 @@ fn main() -> ExitCode {
             ExitCode::from(USAGE_EXIT)
         }
     }
+}
+
+/// Install the log subscriber: logs go to stderr (stdout stays for program
+/// output like usage), `RUST_LOG` selects the level, `warn` is the default.
+fn init_logging() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
 }

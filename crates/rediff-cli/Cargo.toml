@@ -9,3 +9,5 @@ path = "src/main.rs"
 
 # rediff-core is wired in as soon as the CLI calls `split_diffs` (roadmap step 2+).
 [dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -26,7 +26,7 @@ use lsp_types::{Position, SymbolInformation, Uri};
 
 use crate::config::RediffConfig;
 use crate::error::RediffError;
-use crate::lsp::{path_to_uri, uri_to_path, LspClient, LspServer};
+use crate::lsp::{LspClient, LspServer, path_to_uri, uri_to_path};
 use crate::parse::{HunkLine, ParsedDiff, ParsedFile, ParsedHunk};
 use crate::routing::FileRoute;
 
@@ -149,7 +149,10 @@ fn group_analyzed_files(routes: &[FileRoute]) -> BTreeMap<(usize, std::path::Pat
     let mut groups: BTreeMap<(usize, std::path::PathBuf), Vec<usize>> = BTreeMap::new();
     for (index, route) in routes.iter().enumerate() {
         if let FileRoute::Analyzed { entry, root } = route {
-            groups.entry((*entry, root.clone())).or_default().push(index);
+            groups
+                .entry((*entry, root.clone()))
+                .or_default()
+                .push(index);
         }
     }
     groups
@@ -158,17 +161,15 @@ fn group_analyzed_files(routes: &[FileRoute]) -> BTreeMap<(usize, std::path::Pat
 /// Build the hunk table and the span index (path → hunk new-side spans) for
 /// every file that reaches the analysis flow. Mechanical files are excluded
 /// entirely (§7 step 3).
-fn build_hunk_table(
-    diff: &ParsedDiff,
-    routes: &[FileRoute],
-) -> (Vec<HunkInfo>, SpanIndex) {
+fn build_hunk_table(diff: &ParsedDiff, routes: &[FileRoute]) -> (Vec<HunkInfo>, SpanIndex) {
     let mut hunks = Vec::new();
     let mut spans: SpanIndex = HashMap::new();
 
     for (index, file) in diff.files.iter().enumerate() {
-        let Some(route) = routes.get(index) else { continue };
-        let in_analysis_flow =
-            matches!(route, FileRoute::Analyzed { .. } | FileRoute::Deletion);
+        let Some(route) = routes.get(index) else {
+            continue;
+        };
+        let in_analysis_flow = matches!(route, FileRoute::Analyzed { .. } | FileRoute::Deletion);
         if !in_analysis_flow {
             continue;
         }
@@ -177,10 +178,11 @@ fn build_hunk_table(
             let inserts = hunk_inserts(hunk);
             let queryable = matches!(route, FileRoute::Analyzed { .. }) && !inserts.is_empty();
             if hunk.new_lines > 0 {
-                spans
-                    .entry(file.path.clone())
-                    .or_default()
-                    .push((hunk.id, hunk.new_start, hunk.new_start + hunk.new_lines));
+                spans.entry(file.path.clone()).or_default().push((
+                    hunk.id,
+                    hunk.new_start,
+                    hunk.new_start + hunk.new_lines,
+                ));
             }
             hunks.push(HunkInfo {
                 id: hunk.id,
@@ -234,10 +236,10 @@ async fn resolve_file<L: LspClient>(
             if !client.stream_healthy() {
                 return Err(err);
             }
-            warn(format!(
+            tracing::warn!(
                 "documentSymbol failed for `{}` — its hunks will link by definition only: {err}",
                 file.path
-            ));
+            );
             Vec::new()
         }
     };
@@ -252,18 +254,17 @@ async fn resolve_file<L: LspClient>(
         match std::fs::read_to_string(repo.join(&file.path)) {
             Ok(text) => Some(text),
             Err(err) => {
-                warn(format!(
+                tracing::warn!(
                     "cannot read `{}` for position resolution — links may be missing: {err}",
                     file.path
-                ));
+                );
                 None
             }
         }
     } else {
         None
     };
-    let lines: Option<Vec<&str>> =
-        contents.as_deref().map(|text| text.lines().collect());
+    let lines: Option<Vec<&str>> = contents.as_deref().map(|text| text.lines().collect());
 
     for hunk in hunks.iter().filter(|h| h.path == file.path) {
         if !hunk.queryable {
@@ -347,10 +348,10 @@ async fn resolve_hunk<L: LspClient>(
                             if !client.stream_healthy() {
                                 return Err(err);
                             }
-                            warn(format!(
+                            tracing::warn!(
                                 "definition failed at `{}:{line}` — a link may be missing: {err}",
                                 hunk.path
-                            ));
+                            );
                             break;
                         }
                     }
@@ -365,8 +366,7 @@ async fn resolve_hunk<L: LspClient>(
         // Query at the symbol's name, not the range start: server ranges
         // begin at preceding doc comments and attributes, where positions
         // never resolve (§8).
-        let position =
-            declaration_position(lines, symbol).unwrap_or(symbol.location.range.start);
+        let position = declaration_position(lines, symbol).unwrap_or(symbol.location.range.start);
         match client.references(uri, position).await {
             Ok(locations) => {
                 for location in locations {
@@ -392,10 +392,11 @@ async fn resolve_hunk<L: LspClient>(
                 if !client.stream_healthy() {
                     return Err(err);
                 }
-                warn(format!(
+                tracing::warn!(
                     "references failed for `{}` symbol `{}` — a link is missing: {err}",
-                    hunk.path, symbol.name
-                ));
+                    hunk.path,
+                    symbol.name
+                );
             }
         }
     }
@@ -440,9 +441,10 @@ fn relative_path(uri: &Uri, repo: &Path) -> Option<String> {
 
 /// The hunk whose new-side span (1-based, exclusive end) covers `line`.
 fn hunk_at(spans: &SpanIndex, path: &str, line: usize) -> Option<usize> {
-    spans.get(path)?.iter().find_map(|(id, start, end)| {
-        (*start <= line && line < *end).then_some(*id)
-    })
+    spans
+        .get(path)?
+        .iter()
+        .find_map(|(id, start, end)| (*start <= line && line < *end).then_some(*id))
 }
 
 /// Rust keywords: positions on them never resolve to a symbol, so the
@@ -548,10 +550,7 @@ fn declaration_position(lines: Option<&[&str]>, symbol: &SymbolInformation) -> O
 }
 
 /// The innermost (narrowest) symbol whose range covers the 1-based `line`.
-fn innermost_symbol(
-    symbols: &[SymbolInformation],
-    line: usize,
-) -> Option<&SymbolInformation> {
+fn innermost_symbol(symbols: &[SymbolInformation], line: usize) -> Option<&SymbolInformation> {
     // 1-based → 0-based (§8); diff lines always fit `u32` in practice —
     // the token gate bounds diff size (§7 step 2).
     let line = u32::try_from(line.checked_sub(1)?).ok()?;
@@ -644,11 +643,6 @@ fn dedupe_edges(edges: Vec<Edge>) -> Vec<Edge> {
     unique
 }
 
-/// Transient-failure warnings (§8): the run continues, the edge is missing.
-fn warn(message: impl std::fmt::Display) {
-    eprintln!("rediff: warning: {message}");
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -711,7 +705,10 @@ mod tests {
                 position.line,
                 position.character
             ));
-            match self.references.get(&(uri.as_str().to_string(), position.line)) {
+            match self
+                .references
+                .get(&(uri.as_str().to_string(), position.line))
+            {
                 Some(Ok(locations)) => Ok(locations.clone()),
                 Some(Err(message)) => Err(RediffError::Lsp(message.clone())),
                 None => Ok(Vec::new()),
@@ -869,8 +866,10 @@ mod tests {
         let mut mock = MockLsp::new();
         // `foo` spans 0-based lines 9..=12 → 1-based 10..=13, covering the
         // insert at line 11.
-        mock.symbols
-            .insert(uri_a.as_str().to_string(), vec![symbol(&uri_a, "foo", 9, 12)]);
+        mock.symbols.insert(
+            uri_a.as_str().to_string(),
+            vec![symbol(&uri_a, "foo", 9, 12)],
+        );
         mock.references.insert(
             (uri_a.as_str().to_string(), 9),
             Ok(vec![Location {
@@ -879,7 +878,9 @@ mod tests {
             }]),
         );
 
-        let edges = resolve_all(&mut mock, &diff, &routes, repo).await.expect("resolve");
+        let edges = resolve_all(&mut mock, &diff, &routes, repo)
+            .await
+            .expect("resolve");
         let (hunks, _) = build_hunk_table(&diff, &routes);
         let candidates = candidates_of(&hunks, edges);
 
@@ -936,7 +937,9 @@ mod tests {
         ];
 
         let mut mock = MockLsp::new();
-        let edges = resolve_all(&mut mock, &diff, &routes, repo).await.expect("resolve");
+        let edges = resolve_all(&mut mock, &diff, &routes, repo)
+            .await
+            .expect("resolve");
         let (hunks, _) = build_hunk_table(&diff, &routes);
         let candidates = candidates_of(&hunks, edges);
 
@@ -959,7 +962,12 @@ mod tests {
                 file(
                     "src/a.rs",
                     FileChange::Modified,
-                    vec![hunk(0, 5, 2, vec![insert("use crate::thing::Thing;\n"), context("x\n")])],
+                    vec![hunk(
+                        0,
+                        5,
+                        2,
+                        vec![insert("use crate::thing::Thing;\n"), context("x\n")],
+                    )],
                 ),
                 file(
                     "src/b.rs",
@@ -984,7 +992,9 @@ mod tests {
             Some((uri_b.clone(), range(9, 2, 9, 7))),
         );
 
-        let edges = resolve_all(&mut mock, &diff, &routes, repo).await.expect("resolve");
+        let edges = resolve_all(&mut mock, &diff, &routes, repo)
+            .await
+            .expect("resolve");
         let (hunks, _) = build_hunk_table(&diff, &routes);
         let candidates = candidates_of(&hunks, edges);
 
@@ -1028,7 +1038,9 @@ mod tests {
         ];
 
         let mut mock = MockLsp::new();
-        resolve_all(&mut mock, &diff, &routes, repo).await.expect("resolve");
+        resolve_all(&mut mock, &diff, &routes, repo)
+            .await
+            .expect("resolve");
 
         // The deleted file is never touched by the client…
         assert!(
@@ -1064,7 +1076,9 @@ mod tests {
         }];
 
         let mut mock = MockLsp::new();
-        resolve_all(&mut mock, &diff, &routes, repo).await.expect("resolve");
+        resolve_all(&mut mock, &diff, &routes, repo)
+            .await
+            .expect("resolve");
 
         // File-level documentSymbol happens; no per-hunk queries follow.
         assert_eq!(mock.calls.len(), 1, "{:?}", mock.calls);
@@ -1105,8 +1119,10 @@ mod tests {
         ];
 
         let mut mock = MockLsp::new();
-        mock.symbols
-            .insert(uri_a.as_str().to_string(), vec![symbol(&uri_a, "foo", 9, 12)]);
+        mock.symbols.insert(
+            uri_a.as_str().to_string(),
+            vec![symbol(&uri_a, "foo", 9, 12)],
+        );
         // The references call fails — transiently (§8): warning, missing
         // edge, run continues.
         mock.references.insert(
@@ -1114,7 +1130,9 @@ mod tests {
             Err("mock: transient failure".to_string()),
         );
 
-        let edges = resolve_all(&mut mock, &diff, &routes, repo).await.expect("resolve");
+        let edges = resolve_all(&mut mock, &diff, &routes, repo)
+            .await
+            .expect("resolve");
         assert_eq!(edges.len(), 0);
     }
 
@@ -1142,8 +1160,10 @@ mod tests {
         }];
 
         let mut mock = MockLsp::new();
-        mock.symbols
-            .insert(uri_a.as_str().to_string(), vec![symbol(&uri_a, "foo", 9, 12)]);
+        mock.symbols.insert(
+            uri_a.as_str().to_string(),
+            vec![symbol(&uri_a, "foo", 9, 12)],
+        );
         mock.references.insert(
             (uri_a.as_str().to_string(), 9),
             Err("mock: the stream died".to_string()),
@@ -1289,7 +1309,9 @@ mod tests {
             }]),
         );
 
-        let edges = resolve_all(&mut mock, &diff, &routes, repo).await.expect("resolve");
+        let edges = resolve_all(&mut mock, &diff, &routes, repo)
+            .await
+            .expect("resolve");
 
         assert_eq!(
             edges,
@@ -1304,7 +1326,8 @@ mod tests {
         // not on the doc-comment range start (line 0), where servers answer
         // `null` (§8 probe).
         assert!(
-            mock.calls.contains(&format!("references:{}:1:7", uri_a.as_str())),
+            mock.calls
+                .contains(&format!("references:{}:1:7", uri_a.as_str())),
             "{:?}",
             mock.calls
         );
@@ -1348,10 +1371,7 @@ mod tests {
         );
         assert_eq!(
             hunk_inserts(&hunk),
-            vec![
-                (11, "new1\n".to_string()),
-                (13, "new2\n".to_string()),
-            ]
+            vec![(11, "new1\n".to_string()), (13, "new2\n".to_string()),]
         );
     }
 
@@ -1387,7 +1407,12 @@ mod tests {
             inserts: vec![(1, "x\n".to_string())],
             queryable: true,
         };
-        let hunks = vec![info(0, "a.rs"), info(1, "b.rs"), info(2, "c.rs"), info(5, "e.rs")];
+        let hunks = vec![
+            info(0, "a.rs"),
+            info(1, "b.rs"),
+            info(2, "c.rs"),
+            info(5, "e.rs"),
+        ];
         let edges = vec![
             Edge {
                 from: 0,
@@ -1413,11 +1438,7 @@ mod tests {
         let candidates = candidates_of(&hunks, edges);
         assert_eq!(candidates.len(), 2);
         assert_eq!(
-            candidates[0]
-                .hunks
-                .iter()
-                .map(|h| h.id)
-                .collect::<Vec<_>>(),
+            candidates[0].hunks.iter().map(|h| h.id).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
         assert_eq!(candidates[1].hunks[0].id, 5);
@@ -1425,3 +1446,4 @@ mod tests {
         assert_eq!(candidates[1].links.len(), 0);
     }
 }
+
