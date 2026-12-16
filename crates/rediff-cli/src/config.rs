@@ -4,17 +4,18 @@
 //! The file lives at the XDG config location (`~/.config/rediff/config.toml`),
 //! `REDIFF_CONFIG` overrides the path, and the `REDIFF_LLM_*` env vars
 //! override individual values (env > file). A first run with no file at the
-//! default location writes a documented template there. The run then demands
-//! a configured LLM: an empty credential or model would only surface as a
-//! provider error deep inside the split, so it fails here, at the boundary.
-//! Parse errors are frontend-only.
+//! default location writes the embedded `config.default.toml` there — it
+//! defines the built-in language servers for difft's languages. The run then
+//! demands a configured LLM: an empty credential or model would only surface
+//! as a provider error deep inside the split, so it fails here, at the
+//! boundary. Parse errors are frontend-only.
 
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rediff_core::{ApiType, DiffsConfig, LlmConfig, Reasoning, RediffConfig};
+use rediff_core::RediffConfig;
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 
@@ -59,8 +60,8 @@ pub fn load() -> Result<RediffConfig, ConfigError> {
     };
 
     // An explicit REDIFF_CONFIG must exist; the default location may be
-    // absent on a first run — then the documented template is written there
-    // and the in-memory defaults stand in for this run.
+    // absent on a first run — then the embedded template is written there
+    // and parsed back for this run.
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => Some(raw),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -151,68 +152,29 @@ fn ensure_llm_configured(config: &RediffConfig, path: &Path) -> Result<(), Confi
     })
 }
 
-/// The template written on a first run: the same values [`defaults`] holds,
-/// with comments explaining each knob. A test pins the two together.
-const DEFAULT_CONFIG_TEMPLATE: &str = "\
-# rediff configuration.
-#
-# The [llm] section points rediff at the model that groups your diff's hunks
-# into reviewable chunks — fill in `api_key` and `model`, or rediff refuses
-# to run. REDIFF_LLM_API_KEY, REDIFF_LLM_BASE_URL and REDIFF_LLM_MODEL
-# override these values for a single run.
+/// The default config written on a first run — embedded from
+/// `config.default.toml` at the crate root, which defines the built-in
+/// language servers for difft's languages. The written copy is what users
+/// edit; this constant is only the template.
+const DEFAULT_CONFIG_TEMPLATE: &[u8] = include_bytes!("../config.default.toml");
 
-# Language servers feed the structural summaries the LLM groups. Each server
-# is one [[lsp]] table (see the example at the bottom); the empty list means
-# hunk-level summaries only. TOML puts plain keys before any [table] header.
-lsp = []
-
-[llm]
-# 'openai' (any OpenAI-shaped gateway) or 'anthropic'.
-api_type = 'openai'
-base_url = 'https://api.openai.com/v1'
-# Reasoning effort: 'low', 'medium', 'high' or 'xhigh'.
-reasoning = 'medium'
-# Provider credential, e.g. 'sk-...'.
-api_key = ''
-# Model name, e.g. 'gpt-5.1' or 'claude-sonnet-4-5'.
-model = ''
-
-[diffs]
-# Diffs above this many tokens are rejected; absent means unlimited.
-# max_tokens = 200000
-
-# One [[lsp]] table looks like this — replace the `lsp = []` line above:
-#
-# [[lsp]]
-# cmd = ['rust-analyzer']
-# filetypes = ['rs']
-# root_markers = ['Cargo.toml']
-";
-
-/// The stand-in for a first run whose template was just written: nothing
-/// routes to an LSP server, and the LLM holds the template's placeholders —
-/// [`ensure_llm_configured`] rejects them until a credential and a model are
-/// filled in, in the file or through the `REDIFF_LLM_*` env vars.
+/// The stand-in for a first run whose template was just written: the
+/// embedded template parsed — one source of truth, so the file on disk and
+/// the config of this run can never drift. The LLM keeps the template's
+/// placeholders — [`ensure_llm_configured`] rejects them until a credential
+/// and a model are filled in, in the file or through the `REDIFF_LLM_*` env
+/// vars.
 fn defaults() -> RediffConfig {
-    RediffConfig {
-        llm: LlmConfig {
-            api_type: ApiType::OpenAi,
-            base_url: "https://api.openai.com/v1".to_owned(),
-            reasoning: Reasoning::Medium,
-            api_key: SecretString::default(),
-            model: String::new(),
-        },
-        diffs: DiffsConfig { max_tokens: None },
-        lsp: Vec::new(),
-        no_lsp: false,
-    }
+    let raw =
+        std::str::from_utf8(DEFAULT_CONFIG_TEMPLATE).expect("the embedded default config is UTF-8");
+    toml::from_str(raw).expect("the embedded default config matches the config shape")
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use rediff_core::LspConfig;
+    use rediff_core::ApiType;
     use secrecy::ExposeSecret;
 
     use super::*;
@@ -250,18 +212,26 @@ mod tests {
     #[test]
     fn defaults_are_usable_without_a_config_file() {
         let config = defaults();
-        assert_eq!(config.lsp, Vec::<LspConfig>::new());
         assert_eq!(config.diffs.max_tokens, None);
         assert_eq!(config.llm.api_type, ApiType::OpenAi);
     }
 
     #[test]
-    fn the_template_parses_into_the_defaults() {
-        // The first run writes the template and stands in `defaults()` for
-        // it — the two must not drift.
-        let from_template: RediffConfig =
-            toml::from_str(DEFAULT_CONFIG_TEMPLATE).expect("the template is valid TOML");
-        assert_eq!(from_template, defaults());
+    fn defaults_carry_the_built_in_language_servers() {
+        // The embedded template defines servers for difft's languages —
+        // spot-check the workhorses.
+        let config = defaults();
+        for filetype in [
+            "rs", "py", "go", "ts", "cpp", "java", "rb", "sh", "json", "yaml", "toml", "xml",
+        ] {
+            assert!(
+                config
+                    .lsp
+                    .iter()
+                    .any(|entry| entry.filetypes.iter().any(|ft| ft == filetype)),
+                "no built-in server for `{filetype}`"
+            );
+        }
     }
 
     #[test]
@@ -272,10 +242,7 @@ mod tests {
 
         generate_default(&path);
 
-        assert_eq!(
-            fs::read_to_string(&path).expect("written"),
-            DEFAULT_CONFIG_TEMPLATE
-        );
+        assert_eq!(fs::read(&path).expect("read"), DEFAULT_CONFIG_TEMPLATE);
     }
 
     #[test]

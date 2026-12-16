@@ -1,0 +1,435 @@
+# rediff configuration.
+#
+# The [llm] section points rediff at the model that groups your diff's hunks
+# into reviewable chunks — fill in `api_key` and `model`, or rediff refuses
+# to run. REDIFF_LLM_API_KEY, REDIFF_LLM_BASE_URL and REDIFF_LLM_MODEL
+# override these values for a single run.
+
+[llm]
+# 'openai' (any OpenAI-shaped gateway) or 'anthropic'.
+api_type = "openai"
+base_url = "https://api.openai.com/v1"
+# Reasoning effort: 'low', 'medium', 'high' or 'xhigh'.
+reasoning = "medium"
+# Provider credential, e.g. 'sk-...'.
+api_key = ""
+# Model name, e.g. 'gpt-5.1' or 'claude-sonnet-4-5'.
+model = ""
+
+[diffs]
+# Diffs above this many tokens are rejected; absent means unlimited.
+# max_tokens = 200000
+
+# Language servers feed the structural summaries the LLM groups. Each
+# [[lsp]] table is one server: `cmd` is what rediff spawns, `filetypes` the
+# extensions it handles, `root_markers` the files anchoring its root — the
+# nearest directory up the tree holding any marker. A server that isn't
+# installed is skipped with a warning, so the full list costs nothing until
+# a matching file shows up in a diff. Edit or comment out an entry to
+# change what rediff does for its filetypes.
+#
+# No built-in server — files there stay mechanical: Apex (its server needs
+# a JAR path), Common Lisp, Emacs Lisp, Make, Newick. Extension-less names
+# (Makefile, a bare Dockerfile) can't match either — routing goes by
+# extension.
+
+# Rust.
+[[lsp]]
+cmd = ["rust-analyzer"]
+filetypes = ["rs"]
+root_markers = ["Cargo.toml", ".git"]
+
+# Python.
+[[lsp]]
+cmd = ["pyright-langserver", "--stdio"]
+filetypes = ["py", "py3", "pyi"]
+root_markers = [
+  "pyrightconfig.json",
+  "pyproject.toml",
+  "setup.py",
+  "setup.cfg",
+  "requirements.txt",
+  "Pipfile",
+  ".git",
+]
+
+# Go.
+[[lsp]]
+cmd = ["gopls"]
+filetypes = ["go"]
+root_markers = ["go.mod", "go.work", ".git"]
+
+# JavaScript, JSX, TypeScript, TSX.
+[[lsp]]
+cmd = ["typescript-language-server", "--stdio"]
+filetypes = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"]
+root_markers = ["package.json", "jsconfig.json", "tsconfig.json", ".git"]
+
+# C, C++, CUDA, Arduino, Objective-C.
+[[lsp]]
+cmd = ["clangd"]
+filetypes = [
+  "c",
+  "h",
+  "cc",
+  "cpp",
+  "cxx",
+  "c++",
+  "hpp",
+  "hh",
+  "hxx",
+  "inl",
+  "ipp",
+  "ixx",
+  "tcc",
+  "cu",
+  "ino",
+  "m",
+  "mm",
+]
+root_markers = [
+  ".clangd",
+  ".clang-tidy",
+  ".clang-format",
+  "compile_commands.json",
+  "compile_flags.txt",
+  "configure.ac",
+  ".git",
+]
+
+# Java.
+[[lsp]]
+cmd = ["jdtls"]
+filetypes = ["java"]
+root_markers = [
+  "mvnw",
+  "gradlew",
+  "settings.gradle",
+  "settings.gradle.kts",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "build.xml",
+  ".git",
+]
+
+# Kotlin.
+[[lsp]]
+cmd = ["intellij-server", "--stdio"]
+filetypes = ["kt", "kts", "ktm"]
+root_markers = [
+  "settings.gradle",
+  "settings.gradle.kts",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "workspace.json",
+  ".git",
+]
+
+# Scala.
+[[lsp]]
+cmd = ["metals"]
+filetypes = ["scala", "sbt", "sc"]
+root_markers = [
+  "build.sbt",
+  "build.sc",
+  "build.gradle",
+  "build.gradle.kts",
+  "pom.xml",
+  ".git",
+]
+
+# Ruby.
+[[lsp]]
+cmd = ["ruby-lsp"]
+filetypes = ["rb", "builder", "spec", "rake"]
+root_markers = ["Gemfile", "Rakefile", ".git"]
+
+# PHP.
+[[lsp]]
+cmd = ["intelephense", "--stdio"]
+filetypes = ["php", "phtml", "php3", "php4", "php5", "php7", "phps"]
+root_markers = ["composer.json", ".git"]
+
+# Perl.
+[[lsp]]
+cmd = ["perlnavigator"]
+filetypes = ["pl", "pm"]
+root_markers = [".git"]
+
+# R.
+[[lsp]]
+cmd = ["R", "--no-echo", "-e", "languageserver::run()"]
+filetypes = ["r", "R", "rd"]
+root_markers = [".git"]
+
+# Swift.
+[[lsp]]
+cmd = ["sourcekit-lsp"]
+filetypes = ["swift"]
+root_markers = [
+  "buildServer.json",
+  ".bsp",
+  "compile_commands.json",
+  "Package.swift",
+  ".git",
+]
+
+# Zig.
+[[lsp]]
+cmd = ["zls"]
+filetypes = ["zig"]
+root_markers = ["zls.json", "build.zig", ".git"]
+
+# Elixir.
+[[lsp]]
+cmd = ["elixir-ls"]
+filetypes = ["ex", "exs"]
+root_markers = ["mix.exs", ".git"]
+
+# Erlang (Erlang Language Platform).
+[[lsp]]
+cmd = ["elp", "server"]
+filetypes = ["erl", "hrl", "es", "escript", "xrl", "yrl"]
+root_markers = ["rebar.config", "erlang.mk", ".git"]
+
+# Dart.
+[[lsp]]
+cmd = ["dart", "language-server", "--protocol=lsp"]
+filetypes = ["dart"]
+root_markers = ["pubspec.yaml", ".git"]
+
+# Clojure, Babashka.
+[[lsp]]
+cmd = ["clojure-lsp"]
+filetypes = ["clj", "cljs", "cljc", "edn", "bb"]
+root_markers = [
+  "project.clj",
+  "deps.edn",
+  "build.boot",
+  "shadow-cljs.edn",
+  "bb.edn",
+  ".git",
+]
+
+# Haskell.
+[[lsp]]
+cmd = ["haskell-language-server-wrapper", "--lsp"]
+filetypes = ["hs"]
+root_markers = ["hie.yaml", "stack.yaml", "cabal.project", "package.yaml", ".git"]
+
+# OCaml.
+[[lsp]]
+cmd = ["ocamllsp"]
+filetypes = ["ml", "mli"]
+root_markers = ["dune-project", "dune-workspace", "opam", "esy.json", ".git"]
+
+# Lua.
+[[lsp]]
+cmd = ["lua-language-server"]
+filetypes = ["lua"]
+root_markers = [
+  ".emmyrc.json",
+  ".luarc.json",
+  ".luarc.jsonc",
+  ".luacheckrc",
+  ".stylua.toml",
+  "stylua.toml",
+  "selene.toml",
+  "selene.yml",
+  ".git",
+]
+
+# Nix.
+[[lsp]]
+cmd = ["nil"]
+filetypes = ["nix"]
+root_markers = ["flake.nix", ".git"]
+
+# Julia.
+[[lsp]]
+cmd = [
+  "julia",
+  "--startup-file=no",
+  "--history-file=no",
+  "-e",
+  "using LanguageServer; LanguageServer.runserver()",
+]
+filetypes = ["jl"]
+root_markers = ["Project.toml", ".git"]
+
+# Fortran.
+[[lsp]]
+cmd = [
+  "fortls",
+  "--notify_init",
+  "--hover_signature",
+  "--hover_language=fortran",
+  "--use_signature_help",
+]
+filetypes = ["f", "for", "f90", "F", "FOR", "F90"]
+root_markers = [".fortls", ".fortlsrc", ".fortls.json", ".git"]
+
+# Pascal.
+[[lsp]]
+cmd = ["pasls"]
+filetypes = ["pas", "dfm", "dpr", "lpr", "pascal"]
+root_markers = [".git"]
+
+# Ada.
+[[lsp]]
+cmd = ["ada_language_server"]
+filetypes = ["ada", "adb", "ads"]
+root_markers = ["alire.toml", "Makefile", ".git"]
+
+# Assembly.
+[[lsp]]
+cmd = ["asm-lsp"]
+filetypes = ["asm", "s", "S"]
+root_markers = [".asm-lsp.toml", ".git"]
+
+# Scheme.
+[[lsp]]
+cmd = ["scheme-langserver", "~/.scheme-langserver.log", "enable", "disable"]
+filetypes = ["scm", "sch", "ss"]
+root_markers = ["Akku.manifest", ".git"]
+
+# Racket.
+[[lsp]]
+cmd = ["racket", "--lib", "racket-langserver"]
+filetypes = ["rkt"]
+root_markers = [".git"]
+
+# Solidity.
+[[lsp]]
+cmd = ["vscode-solidity-server", "--stdio"]
+filetypes = ["sol"]
+root_markers = [
+  "hardhat.config.js",
+  "hardhat.config.ts",
+  "foundry.toml",
+  "remappings.txt",
+  "truffle.js",
+  "truffle-config.js",
+  "ape-config.yaml",
+  "package.json",
+  ".git",
+]
+
+# SQL.
+[[lsp]]
+cmd = ["sql-language-server", "up", "--method", "stdio"]
+filetypes = ["sql", "pgsql"]
+root_markers = [".sqllsrc.json", ".git"]
+
+# QML.
+[[lsp]]
+cmd = ["qmlls"]
+filetypes = ["qml"]
+root_markers = [".git"]
+
+# Device Tree.
+[[lsp]]
+cmd = ["dts-lsp"]
+filetypes = ["dts", "dtsi", "dtso"]
+root_markers = [".git"]
+
+# HCL, Terraform, Nomad.
+[[lsp]]
+cmd = ["terraform-ls", "serve"]
+filetypes = ["hcl", "tf", "tfvars", "nomad"]
+root_markers = [".terraform", ".git"]
+
+# Dockerfiles (*.dockerfile; a bare Dockerfile carries no extension to
+# match).
+[[lsp]]
+cmd = ["docker-language-server", "start", "--stdio"]
+filetypes = ["dockerfile", "containerfile"]
+root_markers = ["Dockerfile", "Containerfile", ".git"]
+
+# LaTeX.
+[[lsp]]
+cmd = ["texlab"]
+filetypes = ["tex", "cls", "sty"]
+root_markers = [
+  ".latexmkrc",
+  "latexmkrc",
+  ".texlabroot",
+  "texlabroot",
+  "Tectonic.toml",
+  ".git",
+]
+
+# Protocol Buffers.
+[[lsp]]
+cmd = ["protols"]
+filetypes = ["proto"]
+root_markers = [".git"]
+
+# CMake.
+[[lsp]]
+cmd = ["cmake-language-server"]
+filetypes = ["cmake"]
+root_markers = ["CMakeLists.txt", "CMakePresets.json", ".git"]
+
+# Bash and friends.
+[[lsp]]
+cmd = ["bash-language-server", "start"]
+filetypes = ["sh", "bash", "zsh", "ksh", "bats"]
+root_markers = [".git"]
+
+# Fish.
+[[lsp]]
+cmd = ["fish-lsp", "start"]
+filetypes = ["fish"]
+root_markers = ["config.fish", ".git"]
+
+# Gleam.
+[[lsp]]
+cmd = ["gleam", "lsp"]
+filetypes = ["gleam"]
+root_markers = ["gleam.toml", ".git"]
+
+# Elm.
+[[lsp]]
+cmd = ["elm-language-server"]
+filetypes = ["elm"]
+root_markers = ["elm.json", ".git"]
+
+# JSON.
+[[lsp]]
+cmd = ["vscode-json-language-server", "--stdio"]
+filetypes = ["json", "jsonl"]
+root_markers = [".git"]
+
+# YAML.
+[[lsp]]
+cmd = ["yaml-language-server", "--stdio"]
+filetypes = ["yaml", "yml"]
+root_markers = [".git"]
+
+# TOML.
+[[lsp]]
+cmd = ["taplo", "lsp", "stdio"]
+filetypes = ["toml"]
+root_markers = [".taplo.toml", "taplo.toml", ".git"]
+
+# XML and its cousins.
+[[lsp]]
+cmd = ["lemminx"]
+filetypes = ["xml", "xsd", "xsl", "xslt", "svg", "xaml", "plist"]
+root_markers = [".git"]
+
+# HTML.
+[[lsp]]
+cmd = ["vscode-html-language-server", "--stdio"]
+filetypes = ["html", "htm", "xhtml"]
+root_markers = [".git"]
+
+# CSS.
+[[lsp]]
+cmd = ["vscode-css-language-server", "--stdio"]
+filetypes = ["css"]
+root_markers = [".git"]
+
