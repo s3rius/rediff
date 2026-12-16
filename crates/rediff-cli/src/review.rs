@@ -156,6 +156,14 @@ impl Session {
         if !self.active {
             terminal::enable_raw_mode()?;
             execute!(io::stdout(), terminal::EnterAlternateScreen)?;
+            // The alternate screen arrives blank, but the current Terminal
+            // still remembers the last frame as "already on screen" — its
+            // diff-based rendering would paint nothing. A fresh Terminal
+            // starts with an empty back buffer, so the next draw repaints
+            // everything. (`Terminal::clear()` forces a repaint too, but
+            // it round-trips a cursor-position query that a terminal fresh
+            // out of another program may not answer.)
+            self.terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
             self.active = true;
         }
         Ok(())

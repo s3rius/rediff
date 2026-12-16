@@ -9,8 +9,9 @@
 //! binary files are skipped (git refuses the whole patch over a marker they
 //! carry, and there is no structural content to show for them anyway).
 
+use std::env;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use rediff_core::DiffChunk;
 use tempfile::TempDir;
@@ -63,9 +64,64 @@ pub fn view_chunk(repo: &Path, chunk: &DiffChunk, pager: Pager) -> Result<(), Cl
     tracing::debug!(?pager, "viewing chunk {:?}", chunk.title);
     // A non-zero exit is normal — viewers signal "differences found" that
     // way — so only a spawn failure is an error here.
-    let status = pager.command().current_dir(scratch.path()).status()?;
-    tracing::debug!(%status, "viewer exited");
+    match pager {
+        // git pages on its own (core.pager / less): that *is* the default
+        // git diff viewer, way back included.
+        Pager::Git => {
+            let status = pager.command().current_dir(scratch.path()).status()?;
+            tracing::debug!(%status, "viewer exited");
+        }
+        Pager::Difft => view_difft(scratch.path())?,
+    }
     Ok(())
+}
+
+/// difft renders and exits at once — it has no pager of its own — so its
+/// output is piped through one: `$PAGER` (run through `sh -c`, the way git
+/// itself runs it, since it may carry arguments), else `less -R` for the
+/// color passthrough. The chunk stays on screen until the user quits the
+/// pager; that quit is the way back to the list.
+fn view_difft(scratch: &Path) -> Result<(), CliError> {
+    if let Some(mut pager) = resolve_pager(env::var("PAGER").ok(), less_available()) {
+        let mut difft = Command::new("difft")
+            .args(["before", "after"])
+            .current_dir(scratch)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        pager.stdin(difft.stdout.take().expect("stdout was piped"));
+        // Spawn the pager before waiting on difft: both run
+        // concurrently, so neither can block on a full pipe.
+        let mut pager_child = pager.spawn()?;
+        let difft_status = difft.wait()?;
+        let pager_status = pager_child.wait()?;
+        tracing::debug!(%difft_status, %pager_status, "difft and pager exited");
+    } else {
+        let status = Command::new("difft")
+            .args(["before", "after"])
+            .current_dir(scratch)
+            .status()?;
+        tracing::debug!(%status, "difft exited (no pager available)");
+    }
+    Ok(())
+}
+
+/// `$PAGER` wins when set and non-empty; otherwise `less -R` when it is
+/// installed; `None` means difft runs unpaged.
+fn resolve_pager(pager_env: Option<String>, less_available: bool) -> Option<Command> {
+    if let Some(pager) = pager_env.filter(|value| !value.is_empty()) {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(pager);
+        return Some(command);
+    }
+    less_available.then(|| {
+        let mut command = Command::new("less");
+        command.arg("-R");
+        command
+    })
+}
+
+fn less_available() -> bool {
+    Command::new("less").arg("--version").output().is_ok()
 }
 
 /// Rebuild one chunk's before/after trees (§4) in a fresh scratch dir.
@@ -191,7 +247,33 @@ fn flush_section(out: &mut String, section: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
+
+    #[test]
+    fn pager_prefers_the_env_and_falls_back_to_less() {
+        // $PAGER wins, run through `sh -c` (it may carry arguments).
+        let command = resolve_pager(Some("bat --paging=never".to_owned()), true).expect("pager");
+        assert_eq!(command.get_program(), OsStr::new("sh"));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [OsStr::new("-c"), OsStr::new("bat --paging=never")]
+        );
+
+        // An empty $PAGER counts as unset: the fallback decides.
+        let command = resolve_pager(Some(String::new()), true).expect("falls back to less");
+        assert_eq!(command.get_program(), OsStr::new("less"));
+        assert!(resolve_pager(Some(String::new()), false).is_none());
+
+        // No $PAGER ⇒ less -R when available…
+        let command = resolve_pager(None, true).expect("less");
+        assert_eq!(command.get_program(), OsStr::new("less"));
+        assert_eq!(command.get_args().collect::<Vec<_>>(), [OsStr::new("-R")]);
+
+        // …and difft runs unpaged when it is not.
+        assert!(resolve_pager(None, false).is_none());
+    }
 
     #[test]
     fn touched_paths_reads_headers_and_ignores_hunk_content() {

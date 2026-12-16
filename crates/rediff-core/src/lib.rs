@@ -40,5 +40,6 @@ mod summary;
 
 pub use config::{ApiType, DiffsConfig, LlmConfig, LspConfig, Reasoning, RediffConfig};
 pub use error::RediffError;
+pub use git::fetch_diff;
 pub use model::{DiffChunk, DiffSource};
 pub use split::split_diffs;

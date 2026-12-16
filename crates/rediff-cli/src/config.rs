@@ -10,9 +10,10 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use directories::ProjectDirs;
 use rediff_core::{ApiType, DiffsConfig, LlmConfig, Reasoning, RediffConfig};
 use thiserror::Error;
+
+use crate::xdg;
 
 /// Where config loading can fail.
 #[derive(Debug, Error)]
@@ -42,7 +43,7 @@ pub fn load() -> Result<RediffConfig, ConfigError> {
         .filter(|value| !value.is_empty());
     let path = match &from_env {
         Some(path) => PathBuf::from(path),
-        None => ProjectDirs::from("", "", "rediff")
+        None => xdg::project_dirs()
             .map(|dirs| dirs.config_dir().join("config.toml"))
             .ok_or(ConfigError::NoConfigDir)?,
     };

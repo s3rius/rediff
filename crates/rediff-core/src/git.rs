@@ -13,7 +13,9 @@ use crate::model::DiffSource;
 /// Fetch the raw diff for `source` against the working tree: `git diff <ref>`
 /// (§4) plus synthesized whole-file additions for untracked files.
 ///
-/// The result is raw git-diff text, ready for parsing (a later roadmap step).
+/// The result is raw git-diff text — exported for the frontend's cache
+/// key (the split result is cached under a digest of it); parsing happens
+/// inside [`split_diffs`](crate::split_diffs).
 /// The invocation is hardened against the user's gitconfig — same spirit as
 /// the plan's explicit `-M --find-renames` (rename detection must not depend
 /// on gitconfig):

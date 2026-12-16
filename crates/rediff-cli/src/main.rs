@@ -26,16 +26,18 @@
 ]
 
 mod args;
+mod cache;
 mod config;
 mod error;
 mod output;
 mod pager;
 mod review;
+mod xdg;
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-use rediff_core::{DiffSource, split_diffs};
+use rediff_core::{DiffSource, fetch_diff, split_diffs};
 
 use crate::error::CliError;
 
@@ -80,15 +82,28 @@ fn main() -> ExitCode {
     }
 }
 
-/// Config (§6) → repo root → pipeline → one of the two output modes (§4).
+/// Config (§6) → repo root → cached split (key: raw diff + config) → one
+/// of the two output modes (§4).
 fn run(args: &args::Args) -> Result<(), CliError> {
     let config = config::load()?;
     let repo = repo_root()?;
-    let stack = tokio::runtime::Runtime::new()?.block_on(split_diffs(
-        config,
-        DiffSource::Ref(args.reference.clone()),
-        &repo,
-    ))?;
+    let source = DiffSource::Ref(args.reference.clone());
+    let runtime = tokio::runtime::Runtime::new()?;
+
+    // The key is computed from the raw diff, so the fetch runs even on a
+    // cache hit — milliseconds against the analysis it can skip. (On a miss
+    // it runs twice: once here for the key, once inside `split_diffs`.)
+    let raw = runtime.block_on(fetch_diff(&repo, &source))?;
+    let key = cache::key(&raw, &config);
+
+    let stack = if let Some(chunks) = cache::load(&key) {
+        tracing::info!("cache hit — {} chunks", chunks.len());
+        chunks
+    } else {
+        let stack = runtime.block_on(split_diffs(config, source, &repo))?;
+        cache::store(&key, &stack);
+        stack
+    };
 
     // Interactive review is the default; --output-dir is the scripting
     // mode (§4).

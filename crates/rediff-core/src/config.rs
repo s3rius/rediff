@@ -1,20 +1,22 @@
 //! Configuration types (PLAN.md §6).
 //!
 //! The core never reads config from disk — the frontend (CLI) populates
-//! [`RediffConfig`] and passes it in. These derives only lock the TOML
-//! shape (`snake_case` keys, `openai`/`anthropic`, `low`…`xhigh`).
+//! [`RediffConfig`] and passes it in. The derives only lock the TOML
+//! shape (`snake_case` keys, `openai`/`anthropic`, `low`…`xhigh`);
+//! `Serialize` mirrors `Deserialize` so the frontend can fold the whole
+//! config into its cache keys.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Everything the core needs to split a diff.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RediffConfig {
     pub llm: LlmConfig,
     pub diffs: DiffsConfig,
     pub lsp: Vec<LspConfig>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LlmConfig {
     pub api_type: ApiType,
     pub base_url: String,
@@ -23,14 +25,14 @@ pub struct LlmConfig {
     pub model: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApiType {
     OpenAi,
     Anthropic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reasoning {
     Low,
@@ -39,14 +41,14 @@ pub enum Reasoning {
     XHigh,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DiffsConfig {
     /// Absent ⇒ unlimited (§6 decision 1; TOML has no `null`).
     pub max_tokens: Option<usize>,
 }
 
 /// One language server entry; Neovim-style `[[lsp]]` array of tables.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LspConfig {
     /// Program + args (a list, not a string — §6 decision 3).
     pub cmd: Vec<String>,
