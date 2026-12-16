@@ -22,7 +22,7 @@ pub enum MechanicalReason {
     /// No hunks exist (mode-only change, empty new file): the LLM contract
     /// assigns *hunks* (§9), so a hunkless file can't participate.
     NoHunks,
-    /// No `[[lsp]]` entry matches the file's filetype.
+    /// The file's extension matches no `[[lsp]]` entry's `filetypes`.
     NoFiletype,
     /// Filetype matched, but no `root_markers` anchor resolves within the
     /// repo.
@@ -42,10 +42,6 @@ pub enum FileRoute {
     Mechanical(MechanicalReason),
 }
 
-/// Extension → Neovim-style filetype (§6 `filetypes`). The table grows as
-/// servers are added (§8: rust-analyzer first).
-const FILETYPES: &[(&str, &str)] = &[("rs", "rust")];
-
 /// Route every file of `diff`, keeping input order.
 pub fn route_files(config: &RediffConfig, diff: &ParsedDiff, repo: &Path) -> Vec<FileRoute> {
     diff.files
@@ -62,14 +58,14 @@ fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> FileRout
         return FileRoute::Mechanical(MechanicalReason::NoHunks);
     }
 
-    let Some(filetype) = filetype_of(&file.path) else {
+    let Some(extension) = extension_of(&file.path) else {
         return FileRoute::Mechanical(MechanicalReason::NoFiletype);
     };
     let Some((entry, lsp)) = config
         .lsp
         .iter()
         .enumerate()
-        .find(|(_, entry)| entry.filetypes.iter().any(|ft| ft == filetype))
+        .find(|(_, entry)| entry.filetypes.iter().any(|ft| ft == extension))
     else {
         return FileRoute::Mechanical(MechanicalReason::NoFiletype);
     };
@@ -85,9 +81,10 @@ fn route_file(config: &RediffConfig, file: &ParsedFile, repo: &Path) -> FileRout
     })
 }
 
-/// The filetype of a repo-relative path, from its extension. Dotfiles
-/// (`.gitignore`) carry no extension.
-fn filetype_of(path: &str) -> Option<&'static str> {
+/// The filetype of a repo-relative path — its extension, verbatim (§6):
+/// config `filetypes` *are* extensions (`rs`, `py`), matched directly, no
+/// language-name bridging. Dotfiles (`.gitignore`) carry no extension.
+fn extension_of(path: &str) -> Option<&str> {
     let name = match path.rsplit_once('/') {
         Some((_, last)) => last,
         None => path,
@@ -97,10 +94,7 @@ fn filetype_of(path: &str) -> Option<&'static str> {
         // Dotfile: everything after the leading dot is the name.
         return None;
     }
-    FILETYPES
-        .iter()
-        .find(|(ext, _)| *ext == extension)
-        .map(|(_, filetype)| *filetype)
+    Some(extension)
 }
 
 /// Walk from the file's directory up to (and including) the repo root,
@@ -145,7 +139,7 @@ mod tests {
             diffs: DiffsConfig { max_tokens: None },
             lsp: vec![LspConfig {
                 cmd: vec!["rust-analyzer".to_string()],
-                filetypes: vec!["rust".to_string()],
+                filetypes: vec!["rs".to_string()],
                 root_markers: markers.iter().map(ToString::to_string).collect(),
             }],
         }
@@ -180,13 +174,18 @@ mod tests {
     }
 
     #[test]
-    fn filetype_comes_from_the_extension() {
-        assert_eq!(filetype_of("src/main.rs"), Some("rust"));
-        assert_eq!(filetype_of("main.rs"), Some("rust"));
-        assert_eq!(filetype_of("docs/guide.md"), None);
-        assert_eq!(filetype_of(".gitignore"), None);
-        assert_eq!(filetype_of("archive.tar.gz"), None);
-        assert_eq!(filetype_of("noextension"), None);
+    fn the_filetype_is_the_extension_itself() {
+        assert_eq!(extension_of("src/main.rs"), Some("rs"));
+        assert_eq!(extension_of("main.rs"), Some("rs"));
+        assert_eq!(extension_of("app/views.py"), Some("py"));
+        assert_eq!(extension_of("src/index.ts"), Some("ts"));
+        assert_eq!(extension_of("docs/guide.md"), Some("md"));
+        // Double extensions: the last one is *the* extension — whether it
+        // matches is the config's call, not a table's.
+        assert_eq!(extension_of("archive.tar.gz"), Some("gz"));
+        // Dotfiles carry no extension.
+        assert_eq!(extension_of(".gitignore"), None);
+        assert_eq!(extension_of("noextension"), None);
     }
 
     #[test]

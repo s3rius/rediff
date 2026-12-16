@@ -73,7 +73,7 @@ max_tokens = 200000
 
 [[lsp]]
 cmd = ['rust-analyzer']
-filetypes = ['rust']
+filetypes = ['rs']
 root_markers = ['Cargo.toml']
 ";
         let config: RediffConfig = toml::from_str(raw).expect("config matches the locked TOML shape");
@@ -82,7 +82,7 @@ root_markers = ['Cargo.toml']
         assert_eq!(config.diffs.max_tokens, Some(200_000));
         assert_eq!(config.lsp.len(), 1);
         assert_eq!(config.lsp[0].cmd, ["rust-analyzer"]);
-        assert_eq!(config.lsp[0].filetypes, ["rust"]);
+        assert_eq!(config.lsp[0].filetypes, ["rs"]);
         assert_eq!(config.lsp[0].root_markers, ["Cargo.toml"]);
     }
 
@@ -100,7 +100,7 @@ model    = 'some-model'
 
 [[lsp]]
 cmd = ['rust-analyzer']
-filetypes = ['rust']
+filetypes = ['rs']
 root_markers = ['Cargo.toml']
 ";
         let config: RediffConfig = toml::from_str(raw).expect("valid config");

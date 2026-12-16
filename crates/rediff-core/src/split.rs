@@ -162,7 +162,7 @@ mod tests {
         let mut lsp_config = config(None);
         lsp_config.lsp = vec![LspConfig {
             cmd: vec!["rust-analyzer".to_string()],
-            filetypes: vec!["rust".to_string()],
+            filetypes: vec!["rs".to_string()],
             root_markers: vec!["Cargo.toml".to_string()],
         }];
 
