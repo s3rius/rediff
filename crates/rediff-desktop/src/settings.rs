@@ -1,6 +1,8 @@
 //! UI settings (§5.5): `settings.json` under
 //! `dirs::cache_dir()/rediff-desktop/` — theme, diff view mode, syntax
-//! highlighting. Defaults: system/default theme, Unified, highlighting on.
+//! highlighting, the Options menu's Tests filter, and line wrapping.
+//! Defaults: system/default theme, Unified, highlighting on, every chunk
+//! shown, no wrapping.
 
 use std::fs;
 use std::path::PathBuf;
@@ -18,6 +20,21 @@ pub enum DiffModePref {
     Split,
 }
 
+/// Which chunks the review stack shows, by test content (the Options
+/// menu's Tests submenu). A chunk carries tests when its `test_hunks`
+/// list is non-empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TestsFilter {
+    /// Show every chunk — test chunks included (the default).
+    #[default]
+    With,
+    /// Hide the chunks that carry tests.
+    Without,
+    /// Show only the chunks that carry tests.
+    Only,
+}
+
 /// The persisted UI preferences.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +44,11 @@ pub struct UiSettings {
     pub theme: Option<String>,
     pub diff_mode: DiffModePref,
     pub syntax_highlight: bool,
+    /// The Options menu's Tests filter over the review stack.
+    pub tests_filter: TestsFilter,
+    /// Wrap long diff lines at the pane width instead of scrolling
+    /// them horizontally.
+    pub wrap: bool,
 }
 
 impl Default for UiSettings {
@@ -35,6 +57,8 @@ impl Default for UiSettings {
             theme: None,
             diff_mode: DiffModePref::Unified,
             syntax_highlight: true,
+            tests_filter: TestsFilter::With,
+            wrap: false,
         }
     }
 }
@@ -82,6 +106,8 @@ mod tests {
         assert_eq!(settings.diff_mode, DiffModePref::Unified);
         assert!(settings.syntax_highlight);
         assert_eq!(settings.theme, None);
+        assert_eq!(settings.tests_filter, TestsFilter::With);
+        assert!(!settings.wrap);
     }
 
     #[test]
@@ -91,6 +117,21 @@ mod tests {
         assert!(!parsed.syntax_highlight);
         // The untouched fields keep their defaults.
         assert_eq!(parsed.diff_mode, DiffModePref::Unified);
+        assert_eq!(parsed.tests_filter, TestsFilter::With);
+        assert!(!parsed.wrap);
         assert_eq!(parsed.theme, None);
+    }
+
+    #[test]
+    fn the_options_menu_settings_round_trip() {
+        let raw = r#"{"tests_filter": "only", "wrap": true}"#;
+        let parsed: UiSettings = serde_json::from_str(raw).expect("parses");
+        assert_eq!(parsed.tests_filter, TestsFilter::Only);
+        assert!(parsed.wrap);
+        // The same values survive a save/load round trip.
+        let back: UiSettings = serde_json::from_str(&serde_json::to_string(&parsed).expect("serializes"))
+            .expect("parses again");
+        assert_eq!(back.tests_filter, TestsFilter::Only);
+        assert!(back.wrap);
     }
 }

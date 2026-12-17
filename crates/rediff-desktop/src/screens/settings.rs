@@ -13,7 +13,7 @@ use gpui_kit::{
 use crate::{
     app::RediffApp,
     config, entity,
-    settings::{DiffModePref, UiSettings},
+    settings::{DiffModePref, TestsFilter, UiSettings},
     views::settings_view::{OptionDelegate, SettingsForm},
 };
 
@@ -192,7 +192,8 @@ impl SettingsScreen {
     }
 
     /// Diff view mode (§6.6): persist here; open review pages pick the
-    /// setting up when they render.
+    /// setting up when they render. Also written from the review page's
+    /// Options menu — the value is global, every diff view reads it.
     pub fn set_diff_mode(&mut self, mode: DiffModePref, cx: &mut Context<Self>) {
         self.ui.diff_mode = mode;
         self.ui.save();
@@ -203,6 +204,22 @@ impl SettingsScreen {
     /// setting when it renders.
     pub fn set_syntax_highlight(&mut self, on: bool, cx: &mut Context<Self>) {
         self.ui.syntax_highlight = on;
+        self.ui.save();
+        cx.notify();
+    }
+
+    /// The Options menu's Tests filter: persist here; live review pages
+    /// apply it on the menu click, future ones read it when they render.
+    pub fn set_tests_filter(&mut self, filter: TestsFilter, cx: &mut Context<Self>) {
+        self.ui.tests_filter = filter;
+        self.ui.save();
+        cx.notify();
+    }
+
+    /// Line wrapping (the Options menu's `wrap` flag): persist here; the
+    /// review view reads it when it renders.
+    pub fn set_wrap(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.ui.wrap = on;
         self.ui.save();
         cx.notify();
     }
