@@ -26,6 +26,9 @@ pub struct ReviewState {
     pub loading: bool,
     pub iteration: Option<Iteration>,
     pub selected_chunk: usize,
+    /// The chunk whose content is actually on screen — equals
+    /// `selected_chunk` unless a switch failed to parse and was reverted.
+    pub last_installed_chunk: usize,
     pub diff_state: Entity<DiffState>,
     pub chunks_list: Option<Entity<ListState<ChunkListDelegate>>>,
     pub files_list: Option<Entity<ListState<FileListDelegate>>>,
@@ -152,6 +155,13 @@ pub struct FileListDelegate {
 impl FileListDelegate {
     pub const fn new(weak: Option<WeakEntity<RediffApp>>, files: Vec<FileRow>) -> Self {
         Self { weak, files }
+    }
+
+    /// Swap the file set in place. The list entity is retained across
+    /// chunk switches (replacing it never reliably re-bound the pane's
+    /// List element), so the rows change through mutation + notify.
+    pub fn set_files(&mut self, files: Vec<FileRow>) {
+        self.files = files;
     }
 
     /// The file path at row `row`.
