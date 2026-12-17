@@ -833,10 +833,49 @@ impl RediffApp {
     pub fn set_theme(&mut self, name: Option<String>, cx: &mut Context<Self>) {
         self.ui.theme = name;
         self.ui.save();
-        if let Some(name) = self.ui.theme.as_deref() {
-            apply_theme(name, cx);
+        match self.ui.theme.as_deref() {
+            Some(name) => apply_theme(name, cx),
+            // Back to "Default": follow the system appearance again.
+            None => {
+                let _ = self.window_handle.update(cx, |_view, window, cx| {
+                    gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+                });
+            }
         }
         cx.notify();
+    }
+
+    /// Theme policy (§3): an explicit Settings choice wins; with none, the
+    /// app follows the system appearance. The Linux wayland backend reads
+    /// the color scheme via xdg-desktop-portal and fires the window's
+    /// appearance observers whenever it flips — the observer below keeps
+    /// the two in step for as long as the app runs.
+    pub fn watch_system_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::{Theme, theme::ThemeRegistry};
+        // A saved theme that no longer exists in the registry is stale:
+        // fall back to the system rather than render an unknown theme.
+        let pinned = self
+            .ui
+            .theme
+            .as_deref()
+            .filter(|name| ThemeRegistry::global(cx).themes().contains_key(*name));
+        if let Some(name) = pinned {
+            apply_theme(name, cx);
+        } else {
+            self.ui.theme = None;
+            Theme::sync_system_appearance(Some(window), cx);
+        }
+        let weak = self.weak.clone();
+        let subscription = window.observe_window_appearance(move |window, cx| {
+            if let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
+                app.update(cx, |app, cx| {
+                    if app.ui.theme.is_none() {
+                        Theme::sync_system_appearance(Some(window), cx);
+                    }
+                });
+            }
+        });
+        self.subscriptions.push(subscription);
     }
 
     const fn diff_mode(&self) -> gpui_kit::component::diff::DiffMode {
@@ -915,6 +954,10 @@ impl Render for RediffApp {
 
         div()
             .size_full()
+            // The theme's background paints the whole window — without it
+            // the platform default (white) shows through every unpainted
+            // surface (§3: system colors, light or dark).
+            .bg(cx.theme().background)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &Quit, _window, cx| {
                 cx.quit();

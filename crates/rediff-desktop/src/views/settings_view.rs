@@ -81,11 +81,16 @@ impl SettingsForm {
         });
 
         let theme_items = theme_items(cx);
-        let theme_pos = app
-            .ui
-            .theme
-            .as_deref()
-            .and_then(|name| position_of(&theme_items, name));
+        // Row 0 is "System" — the follow-the-OS entry, shown whenever no
+        // explicit theme is pinned.
+        let system_row = gpui_kit::component::IndexPath::new(0);
+        let theme_pos = Some(
+            app.ui
+                .theme
+                .as_deref()
+                .and_then(|name| position_of(&theme_items, name))
+                .unwrap_or(system_row),
+        );
 
         let diff_mode_items = vec![
             OptionItem::new("Unified", "unified"),
@@ -145,9 +150,10 @@ impl SettingsForm {
     }
 }
 
-/// The registry's themes, plus a "Default" entry that forces nothing.
+/// The registry's themes, headed by "System" — follow the OS appearance
+/// (the default); the named themes pin light or dark explicitly.
 fn theme_items(cx: &gpui_kit::App) -> Vec<OptionItem> {
-    let mut items = vec![OptionItem::new("Default", "")];
+    let mut items = vec![OptionItem::new("System", "")];
     items.extend(
         ThemeRegistry::global(cx)
             .sorted_themes()
