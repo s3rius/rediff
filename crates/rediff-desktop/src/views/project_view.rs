@@ -5,9 +5,11 @@
 use gpui_kit::{
     Context, Entity, FontWeight, Subscription, Task, WeakEntity, Window, div, prelude::*,
     component::{
-        ActiveTheme as _, Icon, IconName, IndexPath, h_flex,
+        Icon, IconName, IndexPath, Sizable as _, h_flex,
         input::{Input, InputState},
         list::{List, ListDelegate, ListState, ListItem},
+        tag::Tag,
+        theme::ColorName,
         v_flex,
     },
 };
@@ -42,13 +44,19 @@ pub struct BranchListDelegate {
 
 impl BranchListDelegate {
     pub fn new(weak: Option<WeakEntity<RediffApp>>, branches: &[String], current: Option<&str>) -> Self {
-        let branches: Vec<BranchRow> = branches
+        let mut branches: Vec<BranchRow> = branches
             .iter()
             .map(|name| BranchRow {
                 name: name.clone(),
                 current: Some(name.as_str()) == current,
             })
             .collect();
+        // The checked-out branch leads the list (§6.3): the reviewer starts
+        // from where they are, not from alphabetical order.
+        if let Some(pos) = branches.iter().position(|row| row.current) {
+            let row = branches.remove(pos);
+            branches.insert(0, row);
+        }
         let filtered: Vec<usize> = (0..branches.len()).collect();
         Self {
             weak,
@@ -95,7 +103,7 @@ impl ListDelegate for BranchListDelegate {
         &mut self,
         ix: IndexPath,
         _window: &mut Window,
-        cx: &mut Context<ListState<Self>>,
+        _cx: &mut Context<ListState<Self>>,
     ) -> Option<ListItem> {
         let row = *self.filtered.get(ix.row)?;
         let branch = &self.branches[row];
@@ -103,7 +111,6 @@ impl ListDelegate for BranchListDelegate {
         let current = branch.current;
         let selected = self.selected == Some(row);
         let weak = self.weak.clone();
-        let muted = cx.theme().muted_foreground;
 
         Some(
             ListItem::new(("branch", row))
@@ -115,15 +122,13 @@ impl ListDelegate for BranchListDelegate {
                         .gap_2()
                         .items_center()
                         .overflow_hidden()
+                        // The current branch leads the list; a small green
+                        // Tag says it outright (§6.3). The palette color is
+                        // explicit, so the chip stays readable in both
+                        // themes regardless of semantic-color setup.
                         .child(div().text_ellipsis().child(name.clone()))
                         .when(current, |this| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child("current"),
-                            )
+                            this.child(Tag::color(ColorName::Green).small().child("current"))
                         }),
                 )
                 .on_click(move |_, _, cx| {
