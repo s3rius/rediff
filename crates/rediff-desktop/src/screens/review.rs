@@ -26,7 +26,7 @@ use crate::{
     screens::project::ProjectScreen,
     settings::TestsFilter,
     views::review_view::{ChunkListDelegate, FileListDelegate, FileRow},
-    worker::{self, Outcome, WorkerHandle},
+    worker::{self, ChunkDisplay, Outcome, WorkerHandle},
 };
 
 /// The viewer's context setting while a chunk's diff shows (§6.4):
@@ -59,13 +59,14 @@ pub struct ReviewScreen {
     /// The chunk whose content is actually on screen — equals
     /// `selected_chunk` unless a switch failed to parse and was reverted.
     pub last_installed_chunk: usize,
-    /// Each chunk's display files (§6.4), parallel to the stack: its
-    /// files carrying their whole file, with only that chunk's hunks
-    /// marked — synthesized by the worker. Installing a chunk uses its
-    /// entry, so the fold disclosures can reveal the entire file while
-    /// two chunks of one file still render their own hunks. An empty
-    /// entry falls back to the chunk's own parsed diff.
-    chunk_display: Vec<Vec<DiffFile>>,
+    /// Each chunk's display files (§6.4), parallel to the stack: one set
+    /// per Tests filter state — its files carrying their whole file with
+    /// only that state's hunks marked, synthesized by the worker.
+    /// Installing a chunk uses its entry, so the fold disclosures can
+    /// reveal the entire file whatever the filter shows while two chunks
+    /// of one file still render their own hunks. An empty set (a failed
+    /// synthesis) falls back to the chunk's own parsed diff.
+    chunk_display: Vec<ChunkDisplay>,
     /// The file whose whole contents currently replace the chunk diff
     /// (§6.4), unfolded; `None` while the folded diff shows.
     pub revealed_file: Option<String>,
@@ -203,7 +204,8 @@ impl ReviewScreen {
         match outcome {
             Some(Outcome::Review(Ok(result))) => {
                 // The display files ride back with the iteration (§6.4):
-                // per-chunk whole-file versions, ready for the viewer.
+                // per-chunk whole-file versions, one set per Tests
+                // filter state, ready for the viewer.
                 self.chunk_display = result.chunk_display;
                 self.iteration = Some(result.iteration);
                 // The selection lands on the first chunk the Tests filter
@@ -259,20 +261,16 @@ impl ReviewScreen {
             }
         };
         // The chunk's display files (§6.4): whole-file versions marking
-        // only this chunk's hunks, synthesized by the worker — the
-        // viewer's fold disclosures step through the file, and two
-        // chunks of one file still render their own hunks. An empty
-        // entry (a failed synthesis) falls back to the chunk's own
-        // parse.
-        let files = match filter {
-            TestsFilter::With => self
-                .chunk_display
-                .get(self.selected_chunk)
-                .filter(|files| !files.is_empty())
-                .cloned()
-                .unwrap_or(chunk_files),
-            _ => chunk_files,
-        };
+        // only the hunks this filter keeps, synthesized by the worker —
+        // the viewer's fold disclosures step through the file whatever
+        // the filter shows, and two chunks of one file still render their
+        // own hunks. An empty set (a failed synthesis) falls back to the
+        // chunk's own parse.
+        let files = self
+            .selected_display(filter)
+            .filter(|files| !files.is_empty())
+            .cloned()
+            .unwrap_or(chunk_files);
         // Installing a chunk always lands on the diff view: a revealed
         // file belongs to the chunk that was on screen when it opened.
         self.revealed_file = None;
@@ -467,6 +465,16 @@ impl ReviewScreen {
             root.settings.read(cx).ui.tests_filter
         })
         .unwrap_or_default()
+    }
+
+    /// The display-files set the Tests filter shows for the selected
+    /// chunk, if any (§6.4).
+    fn selected_display(&self, filter: TestsFilter) -> Option<&Vec<DiffFile>> {
+        self.chunk_display.get(self.selected_chunk).map(|display| match filter {
+            TestsFilter::With => &display.with,
+            TestsFilter::Without => &display.without,
+            TestsFilter::Only => &display.only,
+        })
     }
 
     /// (total chunks, chunks the Tests filter shows) — the center pane
