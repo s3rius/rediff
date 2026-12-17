@@ -109,6 +109,8 @@ impl RediffApp {
         }
         let stack = cx.new(|_cx| NavStackState::new());
         let recent = cx.new(|_cx| RecentScreen::new());
+        let recent_weak_self = recent.downgrade();
+        recent.update(cx, |recent, _| recent.set_weak_self(recent_weak_self));
         let settings = cx.new(|cx| SettingsScreen::new(&config, None, stack.clone(), window, cx));
         let settings_weak_self = settings.downgrade();
         settings.update(cx, |settings, _| settings.set_weak_self(settings_weak_self));
