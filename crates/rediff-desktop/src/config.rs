@@ -15,7 +15,7 @@ use secrecy::{ExposeSecret, SecretString};
 /// The default template, embedded from the CLI's crate root — one source
 /// of truth, so the file a first run writes and the languages the CLI
 /// defines can never drift.
-const DEFAULT_CONFIG_TEMPLATE: &[u8] = include_bytes!("../../rediff-cli/config.default.toml");
+const DEFAULT_CONFIG_TEMPLATE: &[u8] = include_bytes!("../../../config.default.toml");
 
 /// Everything config loading can fail with. The UI surfaces these as
 /// notifications; the app never refuses to start because of one.

@@ -156,7 +156,7 @@ fn ensure_llm_configured(config: &RediffConfig, path: &Path) -> Result<(), Confi
 /// `config.default.toml` at the crate root, which defines the built-in
 /// language servers for difft's languages. The written copy is what users
 /// edit; this constant is only the template.
-const DEFAULT_CONFIG_TEMPLATE: &[u8] = include_bytes!("../config.default.toml");
+const DEFAULT_CONFIG_TEMPLATE: &[u8] = include_bytes!("../../../config.default.toml");
 
 /// The stand-in for a first run whose template was just written: the
 /// embedded template parsed — one source of truth, so the file on disk and
