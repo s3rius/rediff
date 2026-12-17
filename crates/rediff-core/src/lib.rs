@@ -3,6 +3,7 @@
 //! Core library for rediff — git diff → LSP structural analysis → LLM-driven chunk splitting.
 
 mod analysis;
+mod cache;
 mod config;
 mod error;
 mod finalize;
@@ -19,6 +20,7 @@ mod summary;
 mod testutil;
 
 pub use analysis::{Analysis, Candidate, HunkRef, Link, TouchedSymbol};
+pub use cache::DiskCache;
 pub use config::{ApiType, RediffConfig};
 pub use error::RediffError;
 pub use git::{fetch_diff, repo_root};
