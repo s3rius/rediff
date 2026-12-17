@@ -1,28 +1,57 @@
-//! The Settings screen's entity (§6.6): it owns everything the two tabs
-//! touch — the tab itself, the form entities, the persisted UI settings —
-//! and performs the saves. Only genuinely cross-screen effects travel to
-//! the root: the global theme swap, the config reload + gate re-check,
-//! and the toasts.
+//! The Settings screen's entity (§6.6): it owns everything the settings
+//! page touches — the LLM form's pending values, the persisted UI
+//! settings — and performs the saves. Only genuinely cross-screen effects
+//! travel to the root: the global theme swap, the config reload + gate
+//! re-check, and the toasts.
 
 use gpui_kit::{
-    Context, Entity, Subscription, WeakEntity, Window,
+    AppContext as _, Context, Entity, WeakEntity, Window,
     base::{NavMotion, NavStackState},
-    component::select::SelectEvent,
+    component::input::InputState,
 };
+use secrecy::ExposeSecret as _;
 
 use crate::{
-    app::RediffApp,
-    config, entity,
+    app::RediffApp, config, entity,
     settings::{DiffModePref, TestsFilter, UiSettings},
-    views::settings_view::{OptionDelegate, SettingsForm},
 };
 
-/// Which settings tab is showing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsTab {
-    #[default]
-    Llm,
-    Ui,
+/// The LLM form's pending values (§6.6): what the fields hold until
+/// Save writes them to the config file. The screen outlives its place on
+/// the stack, so unsaved edits survive navigation.
+pub struct LlmForm {
+    /// The provider as the config wants it (`openai`/`anthropic`).
+    pub api_type: String,
+    /// The reasoning level (`low`…`xhigh`).
+    pub reasoning: String,
+    pub base_url: String,
+    pub model: String,
+}
+
+impl LlmForm {
+    fn from_config(config: &rediff_core::RediffConfig) -> Self {
+        Self {
+            api_type: match config.llm.api_type {
+                rediff_core::ApiType::OpenAi => "openai",
+                rediff_core::ApiType::Anthropic => "anthropic",
+            }
+            .to_owned(),
+            reasoning: reasoning_str(config).to_owned(),
+            base_url: config.llm.base_url.clone(),
+            model: config.llm.model.clone(),
+        }
+    }
+}
+
+/// The reasoning level as its TOML spelling (`low`…`xhigh`) — the enum's
+/// serde rename is exactly what the file uses.
+const fn reasoning_str(config: &rediff_core::RediffConfig) -> &'static str {
+    match config.llm.reasoning {
+        rediff_core::Reasoning::Low => "low",
+        rediff_core::Reasoning::Medium => "medium",
+        rediff_core::Reasoning::High => "high",
+        rediff_core::Reasoning::XHigh => "xhigh",
+    }
 }
 
 pub struct SettingsScreen {
@@ -30,20 +59,19 @@ pub struct SettingsScreen {
     /// back button travel through it.
     pub(crate) weak: Option<WeakEntity<RediffApp>>,
     /// The screen's own handle, set right after construction — the view's
-    /// click handlers reach the screen's methods through it.
+    /// field closures reach the screen's state through it.
     pub(crate) weak_self: Option<WeakEntity<Self>>,
     /// The navigation stack, shared with the root — the back button pops
     /// it directly.
     stack: Entity<NavStackState>,
-    pub tab: SettingsTab,
-    pub form: SettingsForm,
+    /// The LLM form's pending values: Save persists them (§6.6).
+    pub(crate) llm_form: LlmForm,
+    /// The API-key input — its own entity because the settings component's
+    /// built-in input field cannot mask; Save reads it (§6.6).
+    pub(crate) api_key: Entity<InputState>,
     /// The persisted UI settings (§6.6): theme, diff mode, highlighting.
     /// Owned here because Settings is the only surface that edits them.
     pub(crate) ui: UiSettings,
-    /// Kept alive for the screen's lifetime — dropping a subscription
-    /// detaches the event wiring. Never touched again, hence the
-    /// underscore: it exists purely to be dropped with `Self`.
-    _subs: Vec<Subscription>,
 }
 
 impl SettingsScreen {
@@ -55,56 +83,19 @@ impl SettingsScreen {
         cx: &mut Context<Self>,
     ) -> Self {
         let ui = UiSettings::load();
-        let form = SettingsForm::build(config, &ui, window, cx);
-        let subs = vec![
-            // Provider & reasoning: remembered on the form, read on save.
-            cx.subscribe(
-                &form.api_type_select,
-                |screen, _e, ev: &SelectEvent<OptionDelegate>, _cx| {
-                    if let SelectEvent::Confirm(Some(value)) = ev {
-                        screen.form.api_type.clone_from(value);
-                    }
-                },
-            ),
-            cx.subscribe(
-                &form.reasoning_select,
-                |screen, _e, ev: &SelectEvent<OptionDelegate>, _cx| {
-                    if let SelectEvent::Confirm(Some(value)) = ev {
-                        screen.form.reasoning.clone_from(value);
-                    }
-                },
-            ),
-            // Theme & diff mode: applied and persisted immediately.
-            cx.subscribe(
-                &form.theme_select,
-                |screen, _e, ev: &SelectEvent<OptionDelegate>, cx| {
-                    if let SelectEvent::Confirm(Some(value)) = ev {
-                        let name = (!value.is_empty()).then_some(value.as_str());
-                        screen.set_theme(name, cx);
-                    }
-                },
-            ),
-            cx.subscribe(
-                &form.diff_mode_select,
-                |screen, _e, ev: &SelectEvent<OptionDelegate>, cx| {
-                    if let SelectEvent::Confirm(Some(value)) = ev {
-                        let mode = match value.as_str() {
-                            "split" => DiffModePref::Split,
-                            _ => DiffModePref::Unified,
-                        };
-                        screen.set_diff_mode(mode, cx);
-                    }
-                },
-            ),
-        ];
+        let llm_form = LlmForm::from_config(config);
+        let api_key = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).masked(true);
+            input.set_value(config.llm.api_key.expose_secret().to_owned(), window, cx);
+            input
+        });
         Self {
             weak,
             weak_self: None,
             stack,
-            tab: SettingsTab::Llm,
-            form,
+            llm_form,
+            api_key,
             ui,
-            _subs: subs,
         }
     }
 
@@ -129,18 +120,13 @@ impl SettingsScreen {
         self.weak_self = Some(weak);
     }
 
-    pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        self.tab = tab;
-        cx.notify();
-    }
-
     /// Save the LLM form (§6.6): validate (mirroring the gate, §5.6),
     /// write the `[llm]` section, then let the root reload the config and
     /// re-check the gate.
     pub fn save_llm(&self, cx: &mut Context<Self>) {
-        let base_url = self.form.base_url.read(cx).value().to_string();
-        let model = self.form.model.read(cx).value().to_string();
-        let api_key = self.form.api_key.read(cx).value().to_string();
+        let base_url = self.llm_form.base_url.clone();
+        let model = self.llm_form.model.clone();
+        let api_key = self.api_key.read(cx).value().to_string();
 
         let mut missing = Vec::new();
         if base_url.is_empty() {
@@ -168,9 +154,9 @@ impl SettingsScreen {
         entity::with_weak(self.weak.as_ref(), cx, |root, cx| {
             if let Err(err) = config::save_llm(
                 &root.config_path,
-                &self.form.api_type,
+                &self.llm_form.api_type,
                 &base_url,
-                &self.form.reasoning,
+                &self.llm_form.reasoning,
                 &api_key,
                 &model,
             ) {
@@ -223,7 +209,6 @@ impl SettingsScreen {
         self.ui.save();
         cx.notify();
     }
-
 }
 
 impl gpui_kit::Render for SettingsScreen {
