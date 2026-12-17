@@ -1,0 +1,214 @@
+//! The review worker (§5.4): one dedicated OS thread owning the git +
+//! split pipeline, with its own tokio runtime.
+//!
+//! The [`Splitter`](rediff_core::Splitter) futures are deliberately `!Send`,
+//! so the session can never live on the GPUI executor's move-across-threads
+//! path — it lives here, on one thread, sequentially. The UI sends jobs
+//! over a channel; a new job supersedes queued ones (latest wins), and the
+//! UI stamps every result with a generation counter, so a slow result for
+//! an abandoned branch is simply ignored.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use futures::channel::oneshot;
+use rediff_core::{DiskCache, Iteration, RigClient, Splitter, fetch_diff, repo_root};
+
+use crate::git;
+
+/// What the UI learns about a project once its git state is known.
+pub struct ProjectInfo {
+    pub repo_root: PathBuf,
+    /// Local branches, sorted alphabetically.
+    pub branches: Vec<String>,
+    /// The checked-out branch, `None` on a detached HEAD.
+    pub current: Option<String>,
+}
+
+/// A unit of work for the worker thread. Every job carries the UI's
+/// generation counter — results for superseded generations are ignored.
+pub enum Job {
+    /// Resolve `folder` to its repository root and list its branches.
+    OpenProject {
+        folder: PathBuf,
+        generation: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Re-read the branch list and the current marker (after a checkout).
+    RefreshBranches {
+        repo: PathBuf,
+        generation: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// The full review flow (§5.3): checkout → default branch → merge-base
+    /// → raw diff → split.
+    Review {
+        repo: PathBuf,
+        branch: String,
+        config: rediff_core::RediffConfig,
+        generation: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
+}
+
+impl Job {
+    const fn generation(&self) -> u64 {
+        match self {
+            Self::OpenProject { generation, .. }
+            | Self::RefreshBranches { generation, .. }
+            | Self::Review { generation, .. } => *generation,
+        }
+    }
+}
+
+/// What comes back. Every failure path is a string — the UI surfaces it
+/// verbatim as a copyable notification (§3 #6).
+pub enum Outcome {
+    Project(Result<ProjectInfo, String>),
+    Review(Result<Iteration, String>),
+}
+
+/// The UI-side handle: clone-free sends into the worker's inbox.
+pub struct WorkerHandle {
+    tx: Sender<Job>,
+}
+
+impl WorkerHandle {
+    /// Queue `job`. Returns false when the worker is gone — the app should
+    /// treat that as fatal-ish and notify, though in practice it never is.
+    pub fn send(&self, job: Job) -> bool {
+        self.tx.send(job).is_ok()
+    }
+}
+
+/// Start the worker thread. The thread outlives every view: it exits when
+/// its inbox sender is dropped (app shutdown).
+pub fn spawn() -> WorkerHandle {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("rediff-review".to_owned())
+        .spawn(move || run(&rx))
+        .expect("the review worker thread spawns");
+    WorkerHandle { tx }
+}
+
+/// The worker loop: receive a job, drain the inbox down to the latest one
+/// (latest wins), run it, reply. A single sequential thread means two
+/// rapid branch clicks can never interleave their `git checkout` calls.
+fn run(rx: &Receiver<Job>) {
+    // A current-thread runtime with every driver: the core's pipeline uses
+    // tokio::process and tasks, all of which run fine on one thread — and
+    // the `!Send` split futures never leave it.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            tracing::error!("the review worker cannot start its runtime: {err}");
+            return;
+        }
+    };
+
+    while let Ok(job) = rx.recv() {
+        // Latest-job-wins: anything queued behind the received job
+        // supersedes it. Their oneshot replies drop with the jobs, and the
+        // awaiting UI tasks resolve to "no outcome" — ignored by the
+        // generation guard.
+        let mut job = job;
+        while let Ok(next) = rx.try_recv() {
+            job = next;
+        }
+        tracing::debug!("running job generation {}", job.generation());
+        // The job is consumed: every branch takes its reply sender out and
+        // answers it. A dropped sender resolves the UI side to "no
+        // outcome", which the generation guard ignores.
+        match job {
+            Job::OpenProject {
+                folder, reply, ..
+            } => {
+                let _ = reply.send(execute_open(&runtime, &folder));
+            }
+            Job::RefreshBranches { repo, reply, .. } => {
+                let _ = reply.send(Outcome::Project(project_info(&repo)));
+            }
+            Job::Review {
+                repo,
+                branch,
+                config,
+                reply,
+                ..
+            } => {
+                let _ = reply.send(Outcome::Review(review(
+                    &runtime, &repo, &branch, &config,
+                )));
+            }
+        }
+    }
+}
+
+/// Resolve `folder` to its repository root and list its branches.
+fn execute_open(runtime: &tokio::runtime::Runtime, folder: &std::path::Path) -> Outcome {
+    // repo_root doubles as the "is this a git repository?" check: its
+    // failure is exactly the not-a-repo notification (§6.2).
+    let repo = runtime
+        .block_on(repo_root(folder))
+        .map_err(|err| format!("`{}` is not a git repository ({err})", folder.display()));
+    match repo {
+        Ok(repo) => match project_info(&repo) {
+            Ok(info) => Outcome::Project(Ok(info)),
+            Err(err) => Outcome::Project(Err(err)),
+        },
+        Err(err) => Outcome::Project(Err(err)),
+    }
+}
+
+/// Branch list + current marker for an already-resolved repo root. An
+/// empty list is a failure (§6.7 "no branches"): the app stays put and
+/// notifies rather than rendering an empty Project view.
+fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
+    let branches = git::list_branches(repo).map_err(|err| err.to_string())?;
+    if branches.is_empty() {
+        return Err(format!(
+            "`{}` has no local branches — commit something first",
+            repo.display()
+        ));
+    }
+    Ok(ProjectInfo {
+        repo_root: repo.to_path_buf(),
+        current: git::current_branch(repo),
+        branches,
+    })
+}
+
+/// The review flow (§5.3), sequentially: checkout the clicked branch,
+/// resolve the default branch `D`, take the merge-base as the diff ref,
+/// fetch the raw diff (working tree vs that ref), and split. Any failure
+/// comes back as a message; the repo is left wherever git left it — no
+/// stash, no auto-restore (§3 #22).
+fn review(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    branch: &str,
+    config: &rediff_core::RediffConfig,
+) -> Result<Iteration, String> {
+    git::checkout(repo, branch).map_err(|err| err.to_string())?;
+
+    let default_ref = git::default_branch_ref(repo)
+        .map_err(|err| format!("cannot resolve the default branch: {err}"))?;
+    let base = git::merge_base(repo, branch, &default_ref).map_err(|err| {
+        format!("cannot find the branching point between `{branch}` and `{default_ref}`: {err}")
+    })?;
+
+    // The key is computed from the raw diff inside the splitter, so the
+    // fetch runs even on a cache hit — the same trade the CLI makes.
+    let raw = runtime
+        .block_on(fetch_diff(repo, &base))
+        .map_err(|err| err.to_string())?;
+
+    let client = RigClient::new(&config.llm);
+    let mut splitter = Splitter::new(config.clone(), repo.to_path_buf(), client, DiskCache);
+    runtime
+        .block_on(splitter.split(&raw))
+        .map_err(|err| err.to_string())
+}

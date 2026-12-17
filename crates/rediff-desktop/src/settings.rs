@@ -1,0 +1,96 @@
+//! UI settings (§5.5): `settings.json` under
+//! `dirs::cache_dir()/rediff-desktop/` — theme, diff view mode, syntax
+//! highlighting. Defaults: system/default theme, Unified, highlighting on.
+
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::recent::store_dir;
+
+/// How the diff viewer lays out a chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffModePref {
+    #[default]
+    Unified,
+    Split,
+}
+
+/// The persisted UI preferences.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    /// A gpui-component theme name from the registry; `None` is the
+    /// built-in default theme for the current mode.
+    pub theme: Option<String>,
+    pub diff_mode: DiffModePref,
+    pub syntax_highlight: bool,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            theme: None,
+            diff_mode: DiffModePref::Unified,
+            syntax_highlight: true,
+        }
+    }
+}
+
+impl UiSettings {
+    /// Load from `cache_dir()/rediff-desktop/settings.json`; missing,
+    /// unreadable, or corrupt falls back to the defaults.
+    pub fn load() -> Self {
+        let Some(path) = settings_path() else {
+            return Self::default();
+        };
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(path) = settings_path() else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        if let Ok(raw) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, raw);
+        }
+    }
+}
+
+fn settings_path() -> Option<PathBuf> {
+    store_dir().map(|dir| dir.join("settings.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_unified_and_highlighted() {
+        let settings = UiSettings::default();
+        assert_eq!(settings.diff_mode, DiffModePref::Unified);
+        assert!(settings.syntax_highlight);
+        assert_eq!(settings.theme, None);
+    }
+
+    #[test]
+    fn a_partial_file_falls_back_per_field() {
+        let parsed: UiSettings =
+            serde_json::from_str(r#"{"syntax_highlight": false}"#).expect("parses");
+        assert!(!parsed.syntax_highlight);
+        // The untouched fields keep their defaults.
+        assert_eq!(parsed.diff_mode, DiffModePref::Unified);
+        assert_eq!(parsed.theme, None);
+    }
+}

@@ -206,6 +206,9 @@ impl LspServer {
                 }),
                 general: None,
                 experimental: None,
+                // Kept: redundant under `-p rediff-core` alone, but required
+                // when the workspace unifies `lsp-types/proposed` on (the
+                // `offset_encoding` field then appears).
                 ..Default::default()
             },
             trace: None,
