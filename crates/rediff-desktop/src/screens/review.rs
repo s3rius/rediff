@@ -12,6 +12,7 @@ use gpui_kit::{
     base::{NavMotion, NavStackState},
     component::{
         diff::{DiffFile, DiffState},
+        input::InputState,
         list::{ListEvent, ListState},
         IndexPath,
     },
@@ -85,6 +86,11 @@ pub struct ReviewScreen {
     /// The file whose whole contents currently replace the chunk diff
     /// (§6.4), unfolded; `None` while the folded diff shows.
     pub revealed_file: Option<String>,
+    /// What a re-generation re-dispatches with (§6.4): the repo root and
+    /// config `start` ran the review with — kept because the re-generate
+    /// control re-runs the same flow, possibly steered by a comment.
+    repo: Option<PathBuf>,
+    config: Option<RediffConfig>,
     pub diff_state: Entity<DiffState>,
     pub chunks_list: Option<Entity<ListState<ChunkListDelegate>>>,
     pub files_list: Option<Entity<ListState<FileListDelegate>>>,
@@ -129,6 +135,8 @@ impl ReviewScreen {
             last_installed_chunk: 0,
             display: Vec::new(),
             revealed_file: None,
+            repo: None,
+            config: None,
             diff_state,
             chunks_list: None,
             files_list: None,
@@ -169,6 +177,10 @@ impl ReviewScreen {
     pub fn start(&mut self, repo: PathBuf, config: RediffConfig, cx: &Context<Self>) -> bool {
         self.generation += 1;
         let generation = self.generation;
+        // The re-generate control re-dispatches the same flow (§6.4) —
+        // keep what the job took.
+        self.repo = Some(repo.clone());
+        self.config = Some(config.clone());
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self
             .worker
@@ -536,6 +548,61 @@ impl ReviewScreen {
     pub fn toggle_chunks_collapsed(&mut self, cx: &mut Context<Self>) {
         self.chunks_collapsed = !self.chunks_collapsed;
         cx.notify();
+    }
+
+    /// Submit the re-generate dialog (§6.4): the trimmed comment — when
+    /// there is one — steers the regrouping; empty means a plain re-run.
+    /// The input entity belongs to the opening that captured it. The job
+    /// carries the running generation: a branch switch supersedes it, and
+    /// its outcome installs like any review's (§5.4).
+    pub fn submit_reprompt(
+        &mut self,
+        input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        let comment = input.read(cx).value().trim().to_owned();
+        let comment = if comment.is_empty() {
+            None
+        } else {
+            Some(comment)
+        };
+        let Some(repo) = self.repo.clone() else {
+            crate::app::toast(self.weak.as_ref(), "the repository is unknown", cx);
+            return;
+        };
+        let Some(config) = self.config.clone() else {
+            crate::app::toast(self.weak.as_ref(), "the review configuration is unknown", cx);
+            return;
+        };
+        // The re-run replaces the diff view with the spinner (§5.4).
+        self.loading = true;
+        cx.notify();
+        let generation = self.generation;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self
+            .worker
+            .send(worker::Job::Regenerate {
+                repo,
+                branch: self.branch.clone(),
+                config,
+                comment,
+                generation,
+                reply: tx,
+            })
+        {
+            self.loading = false;
+            crate::app::toast(self.weak.as_ref(), "the review was lost — try again", cx);
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| {
+                    screen.on_review_outcome(generation, outcome, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     /// Apply a diff mode to the retained state (§6.6) — called when the
