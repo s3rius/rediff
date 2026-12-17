@@ -13,6 +13,7 @@ use gpui_kit::{
     component::{
         diff::{DiffFile, DiffState},
         list::{ListEvent, ListState},
+        IndexPath,
     },
 };
 use rediff_core::{Iteration, RediffConfig};
@@ -221,6 +222,7 @@ impl ReviewScreen {
                     .map(|chunk| chunk.title.clone())
                     .collect()
             });
+        let chunk_count = titles.len();
         let delegate =
             ChunkListDelegate::new(self.weak_self.clone(), titles, self.selected_chunk);
         let created = self.window_handle.update(cx, |_view, window, cx| {
@@ -240,7 +242,27 @@ impl ReviewScreen {
                 }
             }));
             self.chunks_list = Some(list);
+            // Highlight the chunk under review from the start (§6.4).
+            if self.selected_chunk < chunk_count {
+                self.set_chunks_selection(self.selected_chunk, cx);
+            }
         }
+    }
+
+    /// Move the chunks sidebar's highlight to `index` (§6.4). The List
+    /// paints selection from its `selected_index` — it overrides each row's
+    /// own `.selected` — so that is what must move; setting it needs a
+    /// window, which the handle provides.
+    fn set_chunks_selection(&self, index: usize, cx: &mut Context<Self>) {
+        let Some(list) = self.chunks_list.clone() else {
+            return;
+        };
+        let _ = self.window_handle.update(cx, move |_view, window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_selected_index(Some(IndexPath::new(index)), window, cx);
+                cx.notify();
+            });
+        });
     }
 
     /// (Re)build the files sidebar: the current chunk's parsed files
@@ -306,24 +328,14 @@ impl ReviewScreen {
         self.selected_chunk = index;
         // Highlight in place — see `rebuild_chunks_list` for why the list
         // entity itself is not replaced here.
-        if let Some(list) = self.chunks_list.clone() {
-            list.update(cx, |list, cx| {
-                list.delegate_mut().selected = index;
-                cx.notify();
-            });
-        }
+        self.set_chunks_selection(index, cx);
         if !self.install_chunk(cx) {
             // The chunk's diff failed to parse: the notification already
             // fired, and §6.7 says stay put — so the highlight goes back
             // to the chunk whose content is on screen instead of pointing
             // at a chunk we could not install.
             self.selected_chunk = previous_installed;
-            if let Some(list) = self.chunks_list.clone() {
-                list.update(cx, |list, cx| {
-                    list.delegate_mut().selected = previous_installed;
-                    cx.notify();
-                });
-            }
+            self.set_chunks_selection(previous_installed, cx);
         }
         cx.notify();
     }
