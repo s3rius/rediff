@@ -1,7 +1,7 @@
 //! Recent project directories (§5.5): `recent.json` under
 //! `dirs::cache_dir()/rediff-desktop/`, most-recent-first, capped at five.
-//! Entries whose directory vanished are silently dropped when the list is
-//! rendered — and rewritten out of the file.
+//! Entries whose directory vanished are silently dropped at load; a
+//! vanished entry is rewritten out of the file on the next open.
 
 use std::fs;
 use std::path::PathBuf;
@@ -25,6 +25,7 @@ pub struct RecentStore {
 impl RecentStore {
     /// Load from `cache_dir()/rediff-desktop/recent.json`. A missing or
     /// unreadable file is simply an empty list — recents are a convenience.
+    /// Vanished directories are dropped here, never during a render.
     pub fn load() -> Self {
         let Some(dir) = store_dir() else {
             // No cache directory on this platform: recents are off, but
@@ -34,25 +35,27 @@ impl RecentStore {
                 entries: Vec::new(),
             };
         };
-        let path = dir.join("recent.json");
-        let entries = fs::read_to_string(&path)
+        Self::load_at(&dir.join("recent.json"))
+    }
+
+    fn load_at(path: &std::path::Path) -> Self {
+        let entries = fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str::<RecentFile>(&raw).ok())
             .map_or_else(Vec::new, |file| file.entries)
             .into_iter()
+            .filter(|entry| entry.is_dir())
             .take(MAX_RECENT)
             .collect();
-        Self { path, entries }
+        Self {
+            path: path.to_path_buf(),
+            entries,
+        }
     }
 
-    /// The entries that still exist on disk, most recent first. Dropped
-    /// entries are rewritten out of the file when any vanish.
-    pub fn visible(&mut self) -> &[PathBuf] {
-        let before = self.entries.len();
-        self.entries.retain(|path| path.is_dir());
-        if self.entries.len() != before {
-            self.save();
-        }
+    /// The entries, most recent first. Pure read — rendering never
+    /// touches the disk.
+    pub fn entries(&self) -> &[PathBuf] {
         &self.entries
     }
 
@@ -114,6 +117,24 @@ mod tests {
             1,
             "no duplicates"
         );
+    }
+
+    #[test]
+    fn load_drops_vanished_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("dir");
+        let path = dir.path().join("recent.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&RecentFile {
+                entries: vec![real.clone(), PathBuf::from("/gone/nope")],
+            })
+            .expect("serializes"),
+        )
+        .expect("writes");
+        let store = RecentStore::load_at(&path);
+        assert_eq!(store.entries().to_vec(), vec![real]);
     }
 
     #[test]

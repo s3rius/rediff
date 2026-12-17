@@ -3,7 +3,7 @@
 //! search updates.
 
 use gpui_kit::{
-    Context, Entity, FontWeight, Task, WeakEntity, Window, div, prelude::*,
+    Context, FontWeight, Task, WeakEntity, Window, div, prelude::*,
     component::{
         Icon, IconName, IndexPath, Sizable as _, h_flex, input::Input,
         list::{List, ListDelegate, ListState, ListItem},
@@ -13,7 +13,7 @@ use gpui_kit::{
     },
 };
 
-use crate::{app::RediffApp, screens::project::ProjectScreen};
+use crate::{entity, screens::project::ProjectScreen};
 
 /// One branch row's data.
 struct BranchRow {
@@ -22,9 +22,9 @@ struct BranchRow {
 }
 
 /// The branch list's delegate: filtering lives here (`perform_search`),
-/// rows carry their own click handler back into the app.
+/// rows carry their own click handler back into the screen.
 pub struct BranchListDelegate {
-    weak: Option<WeakEntity<RediffApp>>,
+    weak: Option<WeakEntity<ProjectScreen>>,
     branches: Vec<BranchRow>,
     /// Indices into `branches` surviving the current query.
     filtered: Vec<usize>,
@@ -32,7 +32,11 @@ pub struct BranchListDelegate {
 }
 
 impl BranchListDelegate {
-    pub fn new(weak: Option<WeakEntity<RediffApp>>, branches: &[String], current: Option<&str>) -> Self {
+    pub fn new(
+        weak: Option<WeakEntity<ProjectScreen>>,
+        branches: &[String],
+        current: Option<&str>,
+    ) -> Self {
         let mut branches: Vec<BranchRow> = branches
             .iter()
             .map(|name| BranchRow {
@@ -58,6 +62,12 @@ impl BranchListDelegate {
     /// The branch name at filtered row `row`.
     pub fn branch_at(&self, row: usize) -> Option<String> {
         self.filtered.get(row).map(|&ix| self.branches[ix].name.clone())
+    }
+
+    /// The screen's handle, set by the screen right after construction —
+    /// the list entity exists before the screen entity does.
+    pub fn set_weak(&mut self, weak: WeakEntity<ProjectScreen>) {
+        self.weak = Some(weak);
     }
 }
 
@@ -121,9 +131,9 @@ impl ListDelegate for BranchListDelegate {
                         }),
                 )
                 .on_click(move |_, _, cx| {
-                    if let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
-                        app.update(cx, |app, cx| app.review_branch(&name, cx));
-                    }
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        screen.open_review(&name, cx);
+                    });
                 }),
         )
     }
@@ -138,22 +148,8 @@ impl ListDelegate for BranchListDelegate {
     }
 }
 
-pub fn render(
-    project: Option<&Entity<ProjectScreen>>,
-    cx: &mut Context<RediffApp>,
-) -> impl IntoElement {
-    let Some(project) = project else {
-        // Should not happen: the Project screen is only reached with a
-        // project loaded. Show nothing rather than panic.
-        return div();
-    };
-    let (folder_name, search, list) = project.update(cx, |project, _| {
-        let folder_name = project
-            .folder
-            .file_name()
-            .map_or_else(|| project.folder.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
-        (folder_name, project.search.clone(), project.list.clone())
-    });
+pub fn render(screen: &ProjectScreen) -> impl IntoElement {
+    let folder_name = entity::display_name(&screen.folder);
 
     v_flex()
         .size_full()
@@ -167,6 +163,6 @@ pub fn render(
                 .child(Icon::new(IconName::Folder).size_5())
                 .child(div().text_lg().font_weight(FontWeight::MEDIUM).text_ellipsis().child(folder_name)),
         )
-        .child(div().flex_none().child(Input::new(&search).cleanable(true)))
-        .child(div().flex_1().min_h_0().overflow_hidden().child(List::new(&list)))
+        .child(div().flex_none().child(Input::new(&screen.search).cleanable(true)))
+        .child(div().flex_1().min_h_0().overflow_hidden().child(List::new(&screen.list)))
 }

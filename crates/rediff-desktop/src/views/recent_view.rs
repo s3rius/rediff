@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    Context, Entity, FontWeight, WeakEntity, div, prelude::*,
+    Context, FontWeight, WeakEntity, div, prelude::*,
     component::{
         ActiveTheme as _, Icon, IconName, button::Button,
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
@@ -12,17 +12,14 @@ use gpui_kit::{
     },
 };
 
-use crate::{app::RediffApp, screens::recent::RecentScreen};
+use crate::{app::RediffApp, entity, screens::recent::RecentScreen};
 
 pub fn render(
-    recent: &Entity<RecentScreen>,
-    weak: Option<WeakEntity<RediffApp>>,
-    cx: &mut Context<RediffApp>,
-) -> impl IntoElement {
-    let weak_rows = recent.downgrade();
-    // `visible` drops vanished directories (and rewrites the file) — copy
-    // the survivors out so the rows borrow nothing.
-    let entries = recent.update(cx, |recent, _| recent.visible_entries());
+    screen: &RecentScreen,
+    cx: &Context<RecentScreen>,
+) -> impl gpui_kit::IntoElement {
+    let weak = screen.weak.clone();
+    let entries = screen.entries().to_vec();
 
     v_flex()
         .size_full()
@@ -58,7 +55,7 @@ pub fn render(
             // the row handles into each row.
             let mut list = v_flex().gap_1();
             for path in entries {
-                list = list.child(recent_row(weak_rows.clone(), path, cx));
+                list = list.child(recent_row(weak.clone(), path, cx));
             }
             this.child(div().flex_none().child(list))
         })
@@ -76,13 +73,11 @@ pub fn render(
 /// One recent project: folder name over its path; clicking opens it.
 /// The handle is owned (not borrowed) — the click handler must be `'static`.
 fn recent_row(
-    weak: WeakEntity<RecentScreen>,
+    weak: Option<WeakEntity<RediffApp>>,
     path: PathBuf,
-    cx: &Context<RediffApp>,
-) -> impl IntoElement {
-    let name = path
-        .file_name()
-        .map_or_else(|| path.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
+    cx: &Context<RecentScreen>,
+) -> impl gpui_kit::IntoElement {
+    let name = entity::display_name(&path);
     let display = path.to_string_lossy().to_string();
     let hover = cx.theme().list_hover;
     let muted = cx.theme().muted_foreground;
@@ -96,11 +91,9 @@ fn recent_row(
         .py_2()
         .hover(move |this| this.bg(hover))
         .on_click(move |_, _, cx| {
-            if let Some(screen) = weak.upgrade() {
-                screen.update(cx, |screen, cx| {
-                    screen.dispatch_open_project(path.clone(), cx);
-                });
-            }
+            entity::with_weak(weak.as_ref(), cx, |app, cx| {
+                app.dispatch_open_project(path.clone(), cx);
+            });
         })
         .child(
             v_flex()

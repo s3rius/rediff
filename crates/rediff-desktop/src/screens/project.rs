@@ -1,13 +1,15 @@
 //! The Project screen's entity (§6.3): the opened folder, its branch list
-//! and search input, and the refresh flow after a checkout. A row click or
-//! Enter dispatches the review through the root — starting a review is a
-//! cross-screen transition, so it belongs to the root, not here.
+//! and search input, the refresh flow after a checkout, and starting a
+//! review — a row click or Enter pushes the review page over this one.
 
 use std::path::PathBuf;
 
 use gpui_kit::{
+    Focusable as _,
     AnyWindowHandle, AppContext as _, Context, Entity, Subscription, WeakEntity, Window,
+    base::{NavMotion, NavStackState},
     component::{
+        diff::DiffMode,
         input::{InputEvent, InputState},
         list::{ListEvent, ListState},
     },
@@ -15,14 +17,23 @@ use gpui_kit::{
 
 use crate::{
     app::RediffApp,
+    entity,
+    screens::review::ReviewScreen,
+    settings::DiffModePref,
     views::project_view::BranchListDelegate,
     worker::{self, Outcome, WorkerHandle},
 };
 
 pub struct ProjectScreen {
     /// Set at construction (by the time a project opens, the root's weak
-    /// handle is long set): row clicks and Enter dispatch through it.
+    /// handle is long set): toasts travel through it.
     weak: Option<WeakEntity<RediffApp>>,
+    /// The screen's own handle, attached right after construction — the
+    /// list's rows reach `open_review` through it.
+    weak_self: Option<WeakEntity<Self>>,
+    /// The navigation stack, shared with the root — opening a review is a
+    /// push on it.
+    stack: Entity<NavStackState>,
     pub(crate) folder: PathBuf,
     pub(crate) repo_root: PathBuf,
     pub(crate) search: Entity<InputState>,
@@ -40,6 +51,7 @@ impl ProjectScreen {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         weak: Option<WeakEntity<RediffApp>>,
+        stack: Entity<NavStackState>,
         folder: PathBuf,
         repo_root: PathBuf,
         branches: &[String],
@@ -49,7 +61,9 @@ impl ProjectScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let delegate = BranchListDelegate::new(weak.clone(), branches, current);
+        // The delegate's handle to the screen is attached by `set_weak_self`
+        // right after construction — the list exists before the screen.
+        let delegate = BranchListDelegate::new(None, branches, current);
         // The search input and the list need the window at hand — the same
         // construction `apply_info` repeats after a refresh.
         let search = cx.new(|cx| {
@@ -61,6 +75,8 @@ impl ProjectScreen {
         let subs = Self::wire(cx, &search, &list);
         Self {
             weak,
+            weak_self: None,
+            stack,
             folder,
             repo_root,
             search,
@@ -69,6 +85,75 @@ impl ProjectScreen {
             window_handle,
             worker,
             generation: 0,
+        }
+    }
+
+    /// The screen's own handle, attached by the root right after
+    /// construction — the rows' click handlers reach `open_review`
+    /// through it.
+    pub fn set_weak_self(&mut self, weak: WeakEntity<Self>, cx: &mut Context<Self>) {
+        self.weak_self = Some(weak.clone());
+        self.list.update(cx, |list, _| list.delegate_mut().set_weak(weak));
+    }
+
+    /// A branch row was clicked (or Enter pressed): push a fresh review
+    /// page over the branch list and start the session (§5.2, §5.4). The
+    /// page pops itself on its back button.
+    pub fn open_review(&self, branch: &str, cx: &mut Context<Self>) {
+        let stack = self.stack.clone();
+        // One physical click reaches us twice (row on_click + the list's
+        // Confirm); the second would stack a redundant page.
+        let already = stack
+            .read(cx)
+            .current()
+            .cloned()
+            .and_then(|view| view.downcast::<ReviewScreen>().ok())
+            .is_some_and(|review| review.update(cx, |r, _| r.loading && r.branch == branch));
+        if already {
+            return;
+        }
+        let Some((config, mode)) = entity::read_weak(self.weak.as_ref(), cx, |root| {
+            (
+                root.config.clone(),
+                root.settings.read(cx).ui.diff_mode,
+            )
+        }) else {
+            return;
+        };
+        let mode = match mode {
+            DiffModePref::Unified => DiffMode::Unified,
+            DiffModePref::Split => DiffMode::Split,
+        };
+        let review = cx.new(|cx| {
+            ReviewScreen::new(
+                self.weak.clone(),
+                stack.clone(),
+                self.window_handle,
+                self.worker.clone(),
+                branch.to_owned(),
+                mode,
+                cx,
+            )
+        });
+        let weak_self = review.downgrade();
+        review.update(cx, |screen, _| screen.set_weak_self(weak_self));
+        stack.update(cx, |stack, cx| {
+            stack.push(review.clone(), NavMotion::Immediate, cx);
+        });
+        cx.notify();
+
+        if !review.update(cx, |screen, cx| {
+            screen.start(self.repo_root.clone(), config, cx)
+        }) {
+            // The worker is gone: take the page back off the stack.
+            stack.update(cx, |stack, cx| {
+                stack.pop(NavMotion::Immediate, cx);
+            });
+            crate::app::toast(
+                self.weak.as_ref(),
+                "the review worker is gone — restart the app",
+                cx,
+            );
         }
     }
 
@@ -88,9 +173,8 @@ impl ProjectScreen {
         let list_sub = cx.subscribe(list, |screen, _list, ev: &ListEvent, cx| {
             if let ListEvent::Confirm(ix) = ev
                 && let Some(branch) = screen.branch_at(ix.row, cx)
-                && let Some(root) = screen.weak.as_ref().and_then(WeakEntity::upgrade)
             {
-                root.update(cx, |app, cx| app.review_branch(&branch, cx));
+                screen.open_review(&branch, cx);
             }
         });
         vec![search_sub, list_sub]
@@ -98,6 +182,14 @@ impl ProjectScreen {
 
     /// Re-read the branch list + current marker — after a checkout, or
     /// whenever the Project view is re-entered (§6.3).
+    /// The `/` keybinding (§6.8): put the cursor in the branch search.
+    pub fn focus_search(&mut self, cx: &mut Context<Self>) {
+        let search = self.search.clone();
+        let _ = self.window_handle.update(cx, |_view, window, cx| {
+            search.read(cx).focus_handle(cx).focus(window, cx);
+        });
+    }
+
     pub fn refresh_branches(&mut self, cx: &mut Context<Self>) {
         let repo = self.repo_root.clone();
         self.generation += 1;
@@ -123,7 +215,9 @@ impl ProjectScreen {
                     }
                     match outcome {
                         Some(Outcome::Project(Ok(info))) => screen.apply_info(&info, cx),
-                        Some(Outcome::Project(Err(err))) => screen.notify_root(err, cx),
+                        Some(Outcome::Project(Err(err))) => {
+                            crate::app::toast(screen.weak.as_ref(), err, cx);
+                        }
                         _ => {}
                     }
                 });
@@ -136,7 +230,7 @@ impl ProjectScreen {
     /// rebuilt too — a refresh follows a checkout, and the query belonged
     /// to the pre-checkout list.
     fn apply_info(&mut self, info: &worker::ProjectInfo, cx: &mut Context<Self>) {
-        let weak = self.weak.clone();
+        let weak = self.weak_self.clone();
         let branches = info.branches.clone();
         let current = info.current.clone();
         let created = self.window_handle.update(cx, move |_view, window, cx| {
@@ -150,7 +244,7 @@ impl ProjectScreen {
             (search, list)
         });
         let Ok((search, list)) = created else {
-            self.notify_root("the window closed underneath us", cx);
+            crate::app::toast(self.weak.as_ref(), "the window closed underneath us", cx);
             return;
         };
         self.subs = Self::wire(cx, &search, &list);
@@ -174,11 +268,14 @@ impl ProjectScreen {
         self.list.read(cx).delegate().branch_at(row)
     }
 
-    /// Toasts live in one place — the root's notification hub (§6.7).
-    fn notify_root(&self, message: impl Into<String>, cx: &mut Context<Self>) {
-        if let Some(root) = self.weak.as_ref().and_then(WeakEntity::upgrade) {
-            let message = message.into();
-            root.update(cx, |app, _cx| app.notify(message));
-        }
+}
+
+impl gpui_kit::Render for ProjectScreen {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        crate::views::project_view::render(self)
     }
 }
