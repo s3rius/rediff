@@ -18,7 +18,12 @@ use gpui_kit::{
     },
 };
 
-use crate::{entity, screens::review::ReviewScreen};
+use crate::{
+    entity,
+    screens::review::ReviewScreen,
+    settings::{DiffModePref, TestsFilter},
+    ui::menu::options_menu,
+};
 
 /// One file row of the current chunk.
 pub struct FileRow {
@@ -70,6 +75,14 @@ impl ChunkListDelegate {
             titles,
             selected,
         }
+    }
+
+    /// Swap the row set in place — the list entity is retained across
+    /// Tests filter changes (replacing it never reliably re-binds the
+    /// pane's List element, the same lesson the files sidebar is built
+    /// on), so the rows change through mutation + notify.
+    pub fn set_titles(&mut self, titles: Vec<String>) {
+        self.titles = titles;
     }
 }
 
@@ -222,11 +235,23 @@ pub fn render(
     screen: &ReviewScreen,
     cx: &Context<ReviewScreen>,
 ) -> gpui_kit::AnyElement {
-    // The highlight switch lives in the Settings screen's UI settings.
-    let highlight = entity::read_weak(screen.weak.as_ref(), cx, |root| {
-        root.settings.read(cx).ui.syntax_highlight
-    })
-    .unwrap_or(true);
+    // The diff-view settings live in the global UI settings — written by
+    // the Settings screen and by this page's Options menu alike. The
+    // snapshot feeds the Diff element and the Options menu's checkmarks.
+    let (highlight, tests_filter, view_mode, wrap) = entity::read_weak(
+        screen.weak.as_ref(),
+        cx,
+        |root| {
+            let ui = &root.settings.read(cx).ui;
+            (
+                ui.syntax_highlight,
+                ui.tests_filter,
+                ui.diff_mode,
+                ui.wrap,
+            )
+        },
+    )
+    .unwrap_or((true, TestsFilter::With, DiffModePref::Unified, false));
     let weak_review = screen.weak_self.clone();
 
     // Snapshot everything the panes need: the panes take owned data so no
@@ -238,49 +263,20 @@ pub fn render(
     let files_list = screen.files_list.clone();
     let chunks_list = screen.chunks_list.clone();
     let diff_state = screen.diff_state.clone();
-    let chunk_count = screen
-        .iteration
-        .as_ref()
-        .map_or(0, |iteration| iteration.stack.len());
+    let (chunk_count, visible_count) = screen.chunk_counts(cx);
     let muted = cx.theme().muted_foreground;
 
     v_flex()
         .size_full()
-        // Header: back to the branch list + what is being reviewed.
-        .child(
-            h_flex()
-                .flex_none()
-                .gap_2()
-                .items_center()
-                .px_2()
-                .py_1()
-                .child(
-                    Button::new("back-to-branches")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ArrowLeft)
-                        .tooltip("Back to branches")
-                        .on_click({
-                            let weak_review = weak_review.clone();
-                            move |_, _, cx| {
-                                entity::with_weak(weak_review.as_ref(), cx, ReviewScreen::go_back);
-                            }
-                        }),
-                )
-                .child(
-                    div()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(format!("Reviewing {branch}")),
-                )
-                .when(loading, |this| {
-                    this.child(Spinner::new().small()).child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child("Splitting…"),
-                    )
-                }),
-        )
+        .child(header(
+            &branch,
+            loading,
+            cx,
+            weak_review.as_ref(),
+            tests_filter,
+            view_mode,
+            wrap,
+        ))
         .child(
             // `h_flex` centers its children across the cross axis (gpui-base),
             // so every pane carries an explicit `h_full` to fill the row —
@@ -304,8 +300,10 @@ pub fn render(
                     loading,
                     &branch,
                     chunk_count,
+                    visible_count,
                     &diff_state,
                     highlight,
+                    wrap,
                     muted,
                 ))
                 .child(side_pane(
@@ -321,6 +319,62 @@ pub fn render(
                     pane_toggle(weak_review, ReviewScreen::toggle_chunks_collapsed),
                 )),
         )
+        .into_any_element()
+}
+
+/// The header row: back to the branch list + what is being reviewed, with
+/// the Options menu right-aligned — directly above the review stack
+/// sidebar.
+fn header(
+    branch: &str,
+    loading: bool,
+    cx: &Context<ReviewScreen>,
+    weak_review: Option<&WeakEntity<ReviewScreen>>,
+    tests_filter: TestsFilter,
+    view_mode: DiffModePref,
+    wrap: bool,
+) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    h_flex()
+        .flex_none()
+        .gap_2()
+        .items_center()
+        .px_2()
+        .py_1()
+        .child(
+            Button::new("back-to-branches")
+                .ghost()
+                .small()
+                .icon(IconName::ArrowLeft)
+                .tooltip("Back to branches")
+                .on_click({
+                    // The handler outlives the render — own the handle.
+                    let weak_review = weak_review.cloned();
+                    move |_, _, cx| {
+                        entity::with_weak(weak_review.as_ref(), cx, ReviewScreen::go_back);
+                    }
+                }),
+        )
+        .child(
+            div()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .child(format!("Reviewing {branch}")),
+        )
+        .when(loading, |this| {
+            this.child(Spinner::new().small()).child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Splitting…"),
+            )
+        })
+        .when_some(weak_review, |this, weak| {
+            this.child(
+                div()
+                    .ml_auto()
+                    .child(options_menu(weak, tests_filter, view_mode, wrap)),
+            )
+        })
         .into_any_element()
 }
 
@@ -378,14 +432,17 @@ fn side_pane<D: ListDelegate>(
     pane.into_any_element()
 }
 
-/// Center: loading spinner, empty state, or the diff itself.
+/// Center: loading spinner, empty states, or the diff itself. The diff
+/// wraps long lines when the Options menu's `wrap` flag is on.
 #[allow(clippy::too_many_arguments)]
 fn center_pane(
     loading: bool,
     branch: &str,
     chunk_count: usize,
+    visible_count: usize,
     diff_state: &Entity<DiffState>,
     highlight: bool,
+    wrap: bool,
     muted: gpui_kit::Hsla,
 ) -> gpui_kit::AnyElement {
     let pane = div().flex_1().min_w_0().h_full();
@@ -428,12 +485,35 @@ fn center_pane(
             .into_any_element();
     }
 
+    // The Tests filter hides every chunk — nothing of the diff to show.
+    if visible_count == 0 {
+        return pane
+            .child(
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Empty::new().header(
+                            EmptyHeader::new()
+                                .title(EmptyTitle::new().child("No chunks to review"))
+                                .description(
+                                    EmptyDescription::new()
+                                        .child("Every chunk is hidden by the current Tests filter."),
+                                ),
+                        ),
+                    ),
+            )
+            .into_any_element();
+    }
+
     pane.child(
         Diff::new(diff_state)
             .w_full()
             .h_full()
             .line_number(true)
             .syntax_highlight(highlight)
+            .soft_wrap(wrap)
             .change_indicator(DiffChangeIndicator::Signs),
     )
     .into_any_element()

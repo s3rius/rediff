@@ -22,6 +22,7 @@ use crate::{
     app::RediffApp,
     entity,
     screens::project::ProjectScreen,
+    settings::TestsFilter,
     views::review_view::{ChunkListDelegate, FileListDelegate, FileRow},
     worker::{self, Outcome, WorkerHandle},
 };
@@ -164,7 +165,10 @@ impl ReviewScreen {
         match outcome {
             Some(Outcome::Review(Ok(iteration))) => {
                 self.iteration = Some(iteration);
-                self.selected_chunk = 0;
+                // The selection lands on the first chunk the Tests filter
+                // shows — chunk 0 may be filtered out.
+                let visible = self.visible_chunk_indices(cx);
+                self.selected_chunk = visible.first().copied().unwrap_or(0);
                 self.install_chunk(cx);
                 self.rebuild_chunks_list(cx);
             }
@@ -206,25 +210,44 @@ impl ReviewScreen {
         true
     }
 
-    /// (Re)build the chunk list: stack order, position number + title
-    /// (§5.2). Only rebuilt when a fresh iteration arrives — selecting
-    /// another chunk updates the delegate's highlight in place, because we
-    /// may be inside this very list's confirm event and replacing it
-    /// mid-emit would drop it under our feet.
+    /// (Re)build the chunk list: the chunks the Tests filter shows, in
+    /// stack order — position number + title (§5.2). The list entity is
+    /// created once and its rows swapped in place afterwards: replacing
+    /// the `ListState` never reliably re-binds the pane's List element
+    /// (the lesson the files sidebar is built on), and in-place mutation
+    /// is safe even from inside this very list's confirm events.
     fn rebuild_chunks_list(&mut self, cx: &mut Context<Self>) {
-        let titles: Vec<String> = self
-            .iteration
-            .as_ref()
-            .map_or_default(|iteration| {
-                iteration
-                    .stack
-                    .iter()
-                    .map(|chunk| chunk.title.clone())
-                    .collect()
+        let visible = self.visible_chunk_indices(cx);
+        let titles: Vec<String> = visible
+            .iter()
+            .filter_map(|&ix| {
+                self.iteration
+                    .as_ref()
+                    .and_then(|iteration| iteration.stack.get(ix))
+            })
+            .map(|chunk| chunk.title.clone())
+            .collect();
+        // The highlight is a row of the filtered list, not a stack index —
+        // `None` when the Tests filter hides the selected chunk.
+        let selected_row = visible
+            .iter()
+            .position(|&stack| stack == self.selected_chunk);
+
+        if let Some(list) = self.chunks_list.clone() {
+            // Rows swap in place; the ListState repaints from the delegate.
+            list.update(cx, |list, cx| {
+                list.delegate_mut().set_titles(titles);
+                cx.notify();
             });
-        let chunk_count = titles.len();
-        let delegate =
-            ChunkListDelegate::new(self.weak_self.clone(), titles, self.selected_chunk);
+            self.set_chunks_selection(selected_row, cx);
+            return;
+        }
+
+        let delegate = ChunkListDelegate::new(
+            self.weak_self.clone(),
+            titles,
+            selected_row.unwrap_or(usize::MAX),
+        );
         let created = self.window_handle.update(cx, |_view, window, cx| {
             cx.new(|cx| ListState::new(delegate, window, cx))
         });
@@ -243,23 +266,23 @@ impl ReviewScreen {
             }));
             self.chunks_list = Some(list);
             // Highlight the chunk under review from the start (§6.4).
-            if self.selected_chunk < chunk_count {
-                self.set_chunks_selection(self.selected_chunk, cx);
-            }
+            self.set_chunks_selection(selected_row, cx);
         }
     }
 
-    /// Move the chunks sidebar's highlight to `index` (§6.4). The List
-    /// paints selection from its `selected_index` — it overrides each row's
-    /// own `.selected` — so that is what must move; setting it needs a
-    /// window, which the handle provides.
-    fn set_chunks_selection(&self, index: usize, cx: &mut Context<Self>) {
+    /// Move the chunks sidebar's highlight to `stack`'s row (§6.4);
+    /// `None` drops the highlight — the Tests filter hides the selected
+    /// chunk, so it has no row to light up. The List paints selection
+    /// from its `selected_index` — it overrides each row's own `.selected`
+    /// — so that is what must move; setting it needs a window, which the
+    /// handle provides.
+    fn set_chunks_selection(&self, row: Option<usize>, cx: &mut Context<Self>) {
         let Some(list) = self.chunks_list.clone() else {
             return;
         };
         let _ = self.window_handle.update(cx, move |_view, window, cx| {
             list.update(cx, |list, cx| {
-                list.set_selected_index(Some(IndexPath::new(index)), window, cx);
+                list.set_selected_index(row.map(IndexPath::new), window, cx);
                 cx.notify();
             });
         });
@@ -312,31 +335,79 @@ impl ReviewScreen {
             .map(str::to_owned)
     }
 
-    /// Select a chunk row: re-install its diff (§6.4).
-    pub fn select_chunk(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(chunk_count) = self
-            .iteration
-            .as_ref()
-            .map(|iteration| iteration.stack.len())
-        else {
+    /// Select a chunks-sidebar row: map the row through the Tests filter
+    /// to its stack index, then re-install that chunk's diff (§6.4).
+    pub fn select_chunk(&mut self, row: usize, cx: &mut Context<Self>) {
+        let visible = self.visible_chunk_indices(cx);
+        let Some(&stack_index) = visible.get(row) else {
             return;
         };
-        if index >= chunk_count || index == self.selected_chunk {
+        if stack_index == self.selected_chunk {
             return;
         }
         let previous_installed = self.last_installed_chunk;
-        self.selected_chunk = index;
+        self.selected_chunk = stack_index;
         // Highlight in place — see `rebuild_chunks_list` for why the list
         // entity itself is not replaced here.
-        self.set_chunks_selection(index, cx);
+        self.set_chunks_selection(Some(row), cx);
         if !self.install_chunk(cx) {
             // The chunk's diff failed to parse: the notification already
             // fired, and §6.7 says stay put — so the highlight goes back
             // to the chunk whose content is on screen instead of pointing
             // at a chunk we could not install.
             self.selected_chunk = previous_installed;
-            self.set_chunks_selection(previous_installed, cx);
+            self.set_chunks_selection(
+                visible
+                    .iter()
+                    .position(|&stack| stack == previous_installed),
+                cx,
+            );
         }
+        cx.notify();
+    }
+
+    /// The stack indices of the chunks the Tests filter shows, in stack
+    /// order — the rows of the chunks sidebar. `With` keeps every chunk,
+    /// `Without` drops the ones carrying test hunks, `Only` keeps just
+    /// those (the Options menu).
+    fn visible_chunk_indices(&self, cx: &gpui_kit::App) -> Vec<usize> {
+        let filter = entity::read_weak(self.weak.as_ref(), cx, |root| {
+            root.settings.read(cx).ui.tests_filter
+        })
+        .unwrap_or_default();
+        self.iteration
+            .as_ref()
+            .map_or_default(|iteration| {
+                (0..iteration.stack.len())
+                    .filter(|&ix| match filter {
+                        TestsFilter::With => true,
+                        TestsFilter::Without => iteration.stack[ix].test_hunks.is_empty(),
+                        TestsFilter::Only => !iteration.stack[ix].test_hunks.is_empty(),
+                    })
+                    .collect()
+            })
+    }
+
+    /// (total chunks, chunks the Tests filter shows) — the center pane
+    /// tells "nothing to review" apart from "everything is filtered out".
+    pub fn chunk_counts(&self, cx: &gpui_kit::App) -> (usize, usize) {
+        let total = self
+            .iteration
+            .as_ref()
+            .map_or(0, |iteration| iteration.stack.len());
+        (total, self.visible_chunk_indices(cx).len())
+    }
+
+    /// The Options menu changed the Tests filter: recompute the visible
+    /// chunks, move the selection onto a visible one when the current
+    /// chunk is filtered out, and rebuild the sidebar around the new set.
+    pub fn apply_tests_filter(&mut self, cx: &mut Context<Self>) {
+        let visible = self.visible_chunk_indices(cx);
+        if !visible.is_empty() && !visible.contains(&self.selected_chunk) {
+            self.selected_chunk = visible[0];
+            self.install_chunk(cx);
+        }
+        self.rebuild_chunks_list(cx);
         cx.notify();
     }
 
