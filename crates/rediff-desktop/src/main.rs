@@ -7,6 +7,7 @@
 //! Settings until it validates (§3 #10).
 
 mod app;
+mod chunk_display;
 mod config;
 mod entity;
 mod git;

@@ -34,25 +34,6 @@ use crate::{
 /// context. The reveal clears folding; installing a chunk restores this.
 const DIFF_CONTEXT_LINES: usize = 3;
 
-/// The files a chunk installs (§6.4): each of its files swapped for the
-/// display patch's version — the file's whole diff, fetched with
-/// whole-file context — when the display patch carries it, so the
-/// viewer's fold disclosures can reveal the entire file instead of
-/// stopping at the chunk's context. Without the display patch (or for a
-/// file it does not carry), the chunk's own parsed file is installed.
-fn installed_files(chunk_files: Vec<DiffFile>, display: &[DiffFile]) -> Vec<DiffFile> {
-    chunk_files
-        .into_iter()
-        .map(|file| {
-            display
-                .iter()
-                .find(|shown| shown.path().as_str() == file.path().as_str())
-                .cloned()
-                .unwrap_or(file)
-        })
-        .collect()
-}
-
 pub struct ReviewScreen {
     /// Toasts reach the root through it.
     pub(crate) weak: Option<WeakEntity<RediffApp>>,
@@ -77,12 +58,13 @@ pub struct ReviewScreen {
     /// The chunk whose content is actually on screen — equals
     /// `selected_chunk` unless a switch failed to parse and was reverted.
     pub last_installed_chunk: usize,
-    /// The display patch (§6.4): every file of the review diff carrying
-    /// its whole file, fetched with whole-file context by the worker.
-    /// Installing a chunk swaps each of its files for this set's version,
-    /// so the fold disclosures can reveal an entire file. Empty when the
-    /// display fetch failed — the chunks' own diffs are installed then.
-    display: Vec<DiffFile>,
+    /// Each chunk's display files (§6.4), parallel to the stack: its
+    /// files carrying their whole file, with only that chunk's hunks
+    /// marked — synthesized by the worker. Installing a chunk uses its
+    /// entry, so the fold disclosures can reveal the entire file while
+    /// two chunks of one file still render their own hunks. An empty
+    /// entry falls back to the chunk's own parsed diff.
+    chunk_display: Vec<Vec<DiffFile>>,
     /// The file whose whole contents currently replace the chunk diff
     /// (§6.4), unfolded; `None` while the folded diff shows.
     pub revealed_file: Option<String>,
@@ -133,7 +115,7 @@ impl ReviewScreen {
             iteration: None,
             selected_chunk: 0,
             last_installed_chunk: 0,
-            display: Vec::new(),
+            chunk_display: Vec::new(),
             revealed_file: None,
             repo: None,
             config: None,
@@ -219,9 +201,9 @@ impl ReviewScreen {
         self.loading = false;
         match outcome {
             Some(Outcome::Review(Ok(result))) => {
-                // The display patch rides back with the iteration (§6.4):
-                // whole-file versions of every file, ready for the viewer.
-                self.display = result.display;
+                // The display files ride back with the iteration (§6.4):
+                // per-chunk whole-file versions, ready for the viewer.
+                self.chunk_display = result.chunk_display;
                 self.iteration = Some(result.iteration);
                 // The selection lands on the first chunk the Tests filter
                 // shows — chunk 0 may be filtered out.
@@ -258,12 +240,18 @@ impl ReviewScreen {
                 return false;
             }
         };
-        // Each file's display version carries its whole file (§6.4), so
-        // the viewer's fold disclosures — which step twenty lines at a
-        // time — can reveal the entire file instead of stopping at the
-        // chunk's context. Without the display patch, the chunk's own
-        // files are installed.
-        let files = installed_files(chunk_files, &self.display);
+        // The chunk's display files (§6.4): whole-file versions marking
+        // only this chunk's hunks, synthesized by the worker — the
+        // viewer's fold disclosures step through the file, and two
+        // chunks of one file still render their own hunks. An empty
+        // entry (a failed synthesis) falls back to the chunk's own
+        // parse.
+        let files = self
+            .chunk_display
+            .get(self.selected_chunk)
+            .filter(|files| !files.is_empty())
+            .cloned()
+            .unwrap_or(chunk_files);
         // Installing a chunk always lands on the diff view: a revealed
         // file belongs to the chunk that was on screen when it opened.
         self.revealed_file = None;
@@ -640,91 +628,5 @@ impl gpui_kit::Render for ReviewScreen {
             self.apply_diff_mode(mode, cx);
         }
         crate::views::review_view::render(self, cx)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A forty-line file, its twentieth line changed: the chunk diff, as
-    /// the review fetch carries it — three lines of context around the
-    /// change and nothing more.
-    fn chunk_patch() -> String {
-        use std::fmt::Write as _;
-        let mut patch = String::from(
-            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -17,7 +17,7 @@\n",
-        );
-        for n in 17..=23 {
-            if n == 20 {
-                patch.push_str("-line 20\n+CHANGED\n");
-            } else {
-                writeln!(patch, " line {n}").expect("writing into a String");
-            }
-        }
-        patch
-    }
-
-    /// The same file's whole diff — what the worker's display fetch
-    /// carries: every unchanged line rides along (§6.4).
-    fn display_patch() -> String {
-        use std::fmt::Write as _;
-        let mut patch =
-            String::from("diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,40 +1,40 @@\n");
-        for n in 1..=40 {
-            if n == 20 {
-                patch.push_str("-line 20\n+CHANGED\n");
-            } else {
-                writeln!(patch, " line {n}").expect("writing into a String");
-            }
-        }
-        patch
-    }
-
-    fn parse(patch: &str) -> Vec<DiffFile> {
-        DiffFile::parse(patch).expect("the patch parses")
-    }
-
-    fn texts(file: &DiffFile) -> Vec<String> {
-        file.source_lines()
-            .map(|(_, text)| text.to_string())
-            .collect()
-    }
-
-    #[test]
-    fn a_chunk_file_installs_its_whole_file_version() {
-        let chunk = parse(&chunk_patch());
-        let display = parse(&display_patch());
-        // The chunk's own version stops at its context …
-        let chunk_texts = texts(&chunk[0]);
-        assert!(!chunk_texts.contains(&"line 1".to_owned()));
-        assert!(!chunk_texts.contains(&"line 40".to_owned()));
-
-        // … the installed one is the display version: the whole file, so
-        // the disclosures can reveal all of it. The change stays marked.
-        let installed = installed_files(chunk, &display);
-        assert_eq!(installed.len(), 1);
-        let installed_texts = texts(&installed[0]);
-        assert_eq!(installed_texts.first().map(String::as_str), Some("line 1"));
-        assert_eq!(
-            installed_texts.last().map(String::as_str),
-            Some("line 40")
-        );
-        assert!(installed_texts.contains(&"CHANGED".to_owned()));
-        // Both sides of the change ride along: the deleted line on the
-        // original side, its replacement on the modified one.
-        assert!(installed_texts.contains(&"line 20".to_owned()));
-    }
-
-    #[test]
-    fn without_the_display_patch_the_chunk_files_install_unchanged() {
-        let chunk = parse(&chunk_patch());
-        let installed = installed_files(chunk, &[]);
-        assert_eq!(installed.len(), 1);
-        assert_eq!(installed[0].path(), parse(&chunk_patch())[0].path());
-        // The narrow context is all the chunk carries.
-        let texts = texts(&installed[0]);
-        assert!(texts.contains(&"line 17".to_owned()));
-        assert!(!texts.contains(&"line 1".to_owned()));
     }
 }
