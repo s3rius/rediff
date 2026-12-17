@@ -91,16 +91,17 @@ impl Job {
     }
 }
 
-/// A finished review (§5.3): the split iteration plus the display patch
-/// (§6.4) — the same review diff with whole-file context, parsed once on
-/// the worker thread. The viewer installs each chunk file's display
-/// version, so its fold disclosures can reveal the entire file.
+/// A finished review (§5.3): the split iteration plus each chunk's
+/// display files (§6.4), synthesized on the worker thread. A chunk's
+/// display files are its files carrying their whole file — with only
+/// that chunk's hunks marked — so the viewer's fold disclosures reveal
+/// the entire file without two chunks of one file rendering alike.
 pub struct ReviewResult {
     pub iteration: Iteration,
-    /// Every file of the review diff, each carrying its whole file.
-    /// Empty when the display fetch failed — the UI falls back to the
-    /// chunks' own diffs.
-    pub display: Vec<DiffFile>,
+    /// Parallel to `iteration.stack`: the display files per chunk. An
+    /// empty entry (a failed synthesis) falls back to the chunk's own
+    /// parsed diff in the UI.
+    pub chunk_display: Vec<Vec<DiffFile>>,
 }
 
 /// What comes back. Every failure path is a string — the UI surfaces it
@@ -309,31 +310,44 @@ fn review_with_session(
 
     // The display patch (§6.4): the same review diff — same ref, same
     // hardened fetch, untracked synthesis included — with whole-file
-    // context. A failure here is not fatal: the review still splits and
-    // the UI falls back to the chunks' own diffs, only with the narrower
-    // context they carry.
-    let display = match runtime.block_on(fetch_diff_with_context(
-        repo,
-        &base,
-        REVIEW_DISPLAY_CONTEXT,
-    )) {
-        Ok(patch) => match DiffFile::parse(&patch) {
-            Ok(files) => files,
+    // context. It stays raw text until the split: each chunk's view of
+    // it is synthesized per file afterwards. A failure here is not
+    // fatal: the chunks' own diffs stand in, with the narrower context
+    // they carry.
+    let display_patch =
+        match runtime.block_on(fetch_diff_with_context(repo, &base, REVIEW_DISPLAY_CONTEXT)) {
+            Ok(patch) => patch,
             Err(err) => {
-                tracing::warn!("the display diff does not parse: {err}");
-                Vec::new()
+                tracing::warn!("the display diff could not be fetched: {err}");
+                String::new()
             }
-        },
-        Err(err) => {
-            tracing::warn!("the display diff could not be fetched: {err}");
-            Vec::new()
-        }
-    };
+        };
 
     let client = RigClient::new(&config.llm);
     let mut splitter = Splitter::new(config.clone(), repo.to_path_buf(), client, DiskCache);
     let iteration = runtime
         .block_on(splitter.split(&raw))
         .map_err(|err| err.to_string())?;
-    Ok((ReviewResult { iteration, display }, splitter))
+
+    // Each chunk's display files (§6.4): its files carrying their whole
+    // file, with only that chunk's hunks marked — the viewer installs
+    // them, so the fold disclosures step through the entire file while
+    // two chunks of one file still render their own hunks. A chunk
+    // whose synthesis fails to parse falls back to its own diff in the
+    // UI.
+    let chunk_display: Vec<Vec<DiffFile>> = iteration
+        .stack
+        .iter()
+        .map(|chunk| {
+            let patch = crate::chunk_display::synthesize(&display_patch, &chunk.diff);
+            match DiffFile::parse(&patch) {
+                Ok(files) => files,
+                Err(err) => {
+                    tracing::warn!("the display patch does not parse: {err}");
+                    Vec::new()
+                }
+            }
+        })
+        .collect();
+    Ok((ReviewResult { iteration, chunk_display }, splitter))
 }
