@@ -65,6 +65,19 @@ pub enum Job {
         generation: u64,
         reply: oneshot::Sender<Outcome>,
     },
+    /// Re-run the review flow for `branch` and re-group the hunks, steered
+    /// by an optional reviewer comment (§6.4): the comment bases on the
+    /// newest iteration and joins the conversation the model corrects
+    /// itself with. Replies exactly like a Review.
+    Regenerate {
+        repo: PathBuf,
+        branch: String,
+        config: rediff_core::RediffConfig,
+        /// The reviewer's comment; `None` re-runs the split as-is.
+        comment: Option<String>,
+        generation: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
 }
 
 impl Job {
@@ -72,7 +85,8 @@ impl Job {
         match self {
             Self::OpenProject { generation, .. }
             | Self::RefreshBranches { generation, .. }
-            | Self::Review { generation, .. } => *generation,
+            | Self::Review { generation, .. }
+            | Self::Regenerate { generation, .. } => *generation,
         }
     }
 }
@@ -173,6 +187,18 @@ fn run(rx: &Receiver<Job>) {
                     &runtime, &repo, &branch, &config,
                 )));
             }
+            Job::Regenerate {
+                repo,
+                branch,
+                config,
+                comment,
+                reply,
+                ..
+            } => {
+                let _ = reply.send(Outcome::Review(regenerate(
+                    &runtime, &repo, &branch, &config, comment,
+                )));
+            }
         }
     }
 }
@@ -223,6 +249,48 @@ fn review(
     branch: &str,
     config: &rediff_core::RediffConfig,
 ) -> Result<ReviewResult, String> {
+    let (result, _session) = review_with_session(runtime, repo, branch, config)?;
+    Ok(result)
+}
+
+/// Re-run the review flow and re-group the hunks (§6.4): with a comment,
+/// the comment bases on the newest iteration — the one the screen shows
+/// — joins the conversation, and the LLM corrects its own grouping; the
+/// fresh iteration replaces the one on screen. Without a comment the
+/// split re-runs as-is; the store makes an unchanged diff cheap and
+/// stable. The re-run is the full flow: a working tree that moved since
+/// the last review splits fresh.
+fn regenerate(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    branch: &str,
+    config: &rediff_core::RediffConfig,
+    comment: Option<String>,
+) -> Result<ReviewResult, String> {
+    let (mut result, mut session) = review_with_session(runtime, repo, branch, config)?;
+    if let Some(comment) = comment {
+        // The comment bases on the iteration on screen — the newest one
+        // the session holds.
+        let base = session.iterations().len().saturating_sub(1);
+        result.iteration = runtime
+            .block_on(session.comment(&comment, base))
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(result)
+}
+
+/// The split session the review flow runs: the config, the repo, the LLM
+/// client, the results store, and the iteration history it accumulates.
+type SplitSession = Splitter<RigClient, DiskCache>;
+
+/// The review flow itself, keeping the split session alive: [`review`]
+/// drops it; [`regenerate`] comments on it.
+fn review_with_session(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    branch: &str,
+    config: &rediff_core::RediffConfig,
+) -> Result<(ReviewResult, SplitSession), String> {
     git::checkout(repo, branch).map_err(|err| err.to_string())?;
 
     let default_ref = git::default_branch_ref(repo)
@@ -267,5 +335,5 @@ fn review(
     let iteration = runtime
         .block_on(splitter.split(&raw))
         .map_err(|err| err.to_string())?;
-    Ok(ReviewResult { iteration, display })
+    Ok((ReviewResult { iteration, display }, splitter))
 }

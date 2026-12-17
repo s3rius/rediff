@@ -4,18 +4,23 @@
 //! and behavior live on [`ReviewScreen`](crate::screens::review::ReviewScreen);
 //! this file draws it.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use gpui_kit::{
-    Context, Entity, WeakEntity, Window, div, prelude::*, rems,
+    Context, Entity, Focusable as _, WeakEntity, Window, div, prelude::*, rems,
     component::{
-        ActiveTheme as _, IconName, IndexPath, Sizable as _, button::Button,
+        ActiveTheme as _, IconName, IndexPath, Sizable as _, WindowExt as _,
+        button::Button,
         button::ButtonVariants as _,
+        dialog::DialogButtonProps,
+        dialog::DialogFooter,
+        dialog::DialogId,
         diff::{
             Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffState,
         },
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
+        input::{Input, InputState},
         list::{List, ListDelegate, ListState, ListItem},
         spinner::Spinner,
         v_flex,
@@ -306,31 +311,13 @@ pub fn render(
     // While a file's contents are revealed they replace the chunk diff in
     // the retained state, and the header's actions switch to the way back.
     let revealed = screen.revealed_file.clone();
+    // The chunks pane's footer: the re-generate control at the end of
+    // the chunk list.
+    let chunks_footer = regenerate_footer(weak_review.as_ref(), cx);
 
-    // The detail cards (§6.4): one per expanded file, rendered below the
-    // file's header. The Diff callbacks see `App` — never this screen's
-    // context — and must not read the diff state during render, so every
-    // card's facts are snapshotted here and the closures capture the
-    // snapshot; the toggle state itself lives on the screen.
-    let details = Rc::new(
-        screen
-            .expanded_files
-            .iter()
-            .filter_map(|path| {
-                screen
-                    .diff_state
-                    .read(cx)
-                    .files()
-                    .iter()
-                    .find(|file| file.path().as_str() == path.as_str())
-                    .map(|file| (path.clone(), FileDetails::from_diff_file(file)))
-            })
-            .collect::<HashMap<_, _>>(),
-    );
-    let annotations: Vec<DiffAnnotation> = details
-        .keys()
-        .map(|path| DiffAnnotation::file(path.clone(), path.clone()))
-        .collect();
+    // The detail cards and their annotations (§6.4): snapshotted once,
+    // owned by the render below.
+    let (details, annotations) = detail_cards(screen, cx);
 
     v_flex()
         .size_full()
@@ -359,6 +346,7 @@ pub fn render(
                     "Files in this chunk",
                     (IconName::PanelLeftOpen, IconName::PanelLeftClose),
                     files_list,
+                    None,
                     cx,
                     pane_toggle(weak_review.clone(), ReviewScreen::toggle_files_collapsed),
                 ))
@@ -385,11 +373,43 @@ pub fn render(
                     "Review stack",
                     (IconName::PanelRightOpen, IconName::PanelRightClose),
                     chunks_list,
+                    Some(chunks_footer),
                     cx,
                     pane_toggle(weak_review, ReviewScreen::toggle_chunks_collapsed),
                 )),
         )
         .into_any_element()
+}
+
+/// The detail cards (§6.4): one per expanded file, rendered below the
+/// file's header. The Diff callbacks see `App` — never this screen's
+/// context — and must not read the diff state during render, so every
+/// card's facts are snapshotted here and the closures capture the
+/// snapshot; the toggle state itself lives on the screen.
+fn detail_cards(
+    screen: &ReviewScreen,
+    cx: &Context<ReviewScreen>,
+) -> (Rc<HashMap<String, FileDetails>>, Vec<DiffAnnotation>) {
+    let details = Rc::new(
+        screen
+            .expanded_files
+            .iter()
+            .filter_map(|path| {
+                screen
+                    .diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .find(|file| file.path().as_str() == path.as_str())
+                    .map(|file| (path.clone(), FileDetails::from_diff_file(file)))
+            })
+            .collect::<HashMap<_, _>>(),
+    );
+    let annotations = details
+        .keys()
+        .map(|path| DiffAnnotation::file(path.clone(), path.clone()))
+        .collect();
+    (details, annotations)
 }
 
 /// The header row: back to the branch list + what is being reviewed, with
@@ -449,8 +469,9 @@ fn header(
 }
 
 /// One collapsible sidebar pane (§5.2): a toggle strip on top, the list
-/// below when expanded. Both sidebars are this, mirrored; collapsed the
-/// pane shrinks to its toggle strip so it never occupies blank space.
+/// below when expanded, and — when the pane carries one — a footer strip
+/// at the end of the list. Both sidebars are this, mirrored; collapsed
+/// the pane shrinks to its toggle strip so it never occupies blank space.
 #[allow(clippy::too_many_arguments)]
 fn side_pane<D: ListDelegate>(
     collapsed: bool,
@@ -461,6 +482,7 @@ fn side_pane<D: ListDelegate>(
     header: &'static str,
     icons: (IconName, IconName),
     list: Option<Entity<ListState<D>>>,
+    footer: Option<gpui_kit::AnyElement>,
     cx: &gpui_kit::App,
     on_toggle: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::AnyElement {
@@ -499,7 +521,115 @@ fn side_pane<D: ListDelegate>(
         pane = pane
             .child(div().flex_1().min_h_0().overflow_hidden().child(List::new(&list)));
     }
+    if !collapsed && let Some(footer) = footer {
+        pane = pane.child(footer);
+    }
     pane.into_any_element()
+}
+
+/// The chunks pane's footer (§6.4): the re-generate control at the end
+/// of the chunk list — the split runs again over the branch's changes,
+/// steered by an optional comment the dialog collects.
+fn regenerate_footer(
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let weak = weak.cloned();
+    let button = Button::new("regenerate-split")
+        .ghost()
+        .small()
+        .w_full()
+        .icon(IconName::RefreshCw)
+        .label("Regenerate split")
+        .tooltip("Run the split again; an optional comment steers the regrouping")
+        .on_click(move |_, window, cx| {
+            open_regen_dialog(weak.as_ref(), window, cx);
+        });
+    div()
+        .flex_none()
+        .px_1()
+        .py_1()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .child(button)
+        .into_any_element()
+}
+
+/// Open the re-generate dialog (§6.4). The comment input belongs to this
+/// opening — created before the builder runs, since the dialog layer may
+/// rebuild it — and the layer owns the overlay, Esc, and the one-time
+/// initial focus. A plain `Dialog` renders no buttons of its own: the
+/// footer composes them — Cancel closes through the dialog's own id,
+/// Regenerate submits through the screen's weak handle and then closes.
+/// The `on_ok` prop keeps the keyboard path: Enter dispatches Confirm,
+/// which runs the same submit.
+fn open_regen_dialog(
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    let input = cx.new(|cx| {
+        InputState::new(window, cx).placeholder("e.g. keep tests with their prod change")
+    });
+    let weak = weak.cloned();
+    // The dialog's id arrives with `open_dialog`'s return; the buttons
+    // close through it once the user can click them.
+    let dialog_id = Rc::new(Cell::new(None::<DialogId>));
+    let id_ref = dialog_id.clone();
+    let initial_focus = Cell::new(true);
+    let id = window.open_dialog(cx, move |dialog, window, cx| {
+        if initial_focus.replace(false) {
+            input.focus_handle(cx).focus(window, cx);
+        }
+        let id_cancel = id_ref.clone();
+        let cancel = Button::new("reprompt-cancel")
+            .ghost()
+            .small()
+            .label("Cancel")
+            .on_click(move |_, window, cx| {
+                if let Some(id) = id_cancel.get() {
+                    window.close_dialog_by_id(id, cx);
+                }
+            });
+        let weak_submit = weak.clone();
+        let input_submit = input.clone();
+        let id_submit = id_ref.clone();
+        let submit = Button::new("reprompt-submit")
+            .small()
+            .label("Regenerate")
+            .on_click(move |_, window, cx| {
+                entity::with_weak(weak_submit.as_ref(), cx, |screen, cx| {
+                    screen.submit_reprompt(&input_submit, cx);
+                });
+                if let Some(id) = id_submit.get() {
+                    window.close_dialog_by_id(id, cx);
+                }
+            });
+        let weak_ok = weak.clone();
+        let input_ok = input.clone();
+        dialog
+            .title("Regenerate split")
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "The split runs again over this branch's changes. \
+                         An optional comment tells the model how to regroup.",
+                    ),
+            )
+            .child(Input::new(&input).w_full())
+            .button_props(
+                DialogButtonProps::default().on_ok(move |_, _, cx| {
+                    entity::with_weak(weak_ok.as_ref(), cx, |screen, cx| {
+                        screen.submit_reprompt(&input_ok, cx);
+                    });
+                    true
+                }),
+            )
+            .footer(DialogFooter::new().child(cancel).child(submit))
+    });
+    dialog_id.set(Some(id));
 }
 
 /// Center: loading spinner, empty states, or the diff itself. The diff
