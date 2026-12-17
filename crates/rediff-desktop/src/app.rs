@@ -442,6 +442,15 @@ impl RediffApp {
         let Some(repo) = self.project.as_ref().map(|p| p.repo_root.clone()) else {
             return;
         };
+        // One physical click reaches us twice (row on_click + the list's
+        // Confirm); the second would queue a redundant job.
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|r| r.loading && r.branch == branch)
+        {
+            return;
+        }
         self.generation += 1;
         let generation = self.generation;
 
@@ -455,6 +464,7 @@ impl RediffApp {
             loading: true,
             iteration: None,
             selected_chunk: 0,
+            last_installed_chunk: 0,
             diff_state,
             chunks_list: None,
             files_list: None,
@@ -520,7 +530,7 @@ impl RediffApp {
     /// [`DiffState`](gpui_kit::component::diff::DiffState); rebuild the
     /// files sidebar around it (§6.4). Parse errors notify; the review
     /// stays.
-    fn install_chunk(&mut self, cx: &mut Context<Self>) {
+    fn install_chunk(&mut self, cx: &mut Context<Self>) -> bool {
         let Some((chunk_diff, diff_state)) = self.review.as_ref().and_then(|review| {
             let chunk = review
                 .iteration
@@ -528,14 +538,14 @@ impl RediffApp {
                 .and_then(|iteration| iteration.stack.get(review.selected_chunk))?;
             Some((chunk.diff.clone(), review.diff_state.clone()))
         }) else {
-            return;
+            return false;
         };
 
         let files = match gpui_kit::component::diff::DiffFile::parse(&chunk_diff) {
             Ok(files) => files,
             Err(err) => {
                 self.notify(format!("cannot render the diff: {err}"));
-                return;
+                return false;
             }
         };
         let mode = self.diff_mode();
@@ -543,8 +553,12 @@ impl RediffApp {
             state.set_mode(mode, cx);
             state.set_files(files, cx);
         });
+        if let Some(review) = self.review.as_mut() {
+            review.last_installed_chunk = review.selected_chunk;
+        }
 
         self.rebuild_files_list(cx);
+        true
     }
 
     /// (Re)build the chunk list: stack order, position number + title
@@ -578,8 +592,16 @@ impl RediffApp {
             review.chunk_sub = Some(cx.subscribe(
                 &list,
                 |app, _list, ev: &gpui_kit::component::list::ListEvent, cx| {
-                    if let gpui_kit::component::list::ListEvent::Confirm(ix) = ev {
-                        app.select_chunk(ix.row, cx);
+                    // Selection moves with arrow keys *and* clicks (Select),
+                    // Enter confirms (Confirm): both mean "review this
+                    // chunk" (§6.4), so both swap the diff and file list.
+                    match ev {
+                        gpui_kit::component::list::ListEvent::Confirm(ix)
+                        | gpui_kit::component::list::ListEvent::Select(ix) => {
+                            app.select_chunk(ix.row, cx);
+                        }
+                        // ESC deselects; the reviewed chunk stays.
+                        gpui_kit::component::list::ListEvent::Cancel => {}
                     }
                 },
             ));
@@ -600,6 +622,18 @@ impl RediffApp {
             .iter()
             .map(crate::views::review_view::FileRow::from_diff_file)
             .collect();
+        // Mutate the retained list in place. Swapping the `ListState`
+        // entity never reliably re-bound the pane's List element (the
+        // sidebar froze on the first chunk's files while every other pane
+        // updated), whereas delegate mutation + notify repaints — the same
+        // mechanism that keeps the chunk highlight in step.
+        if let Some(list) = review.files_list.clone() {
+            list.update(cx, |list, cx| {
+                list.delegate_mut().set_files(files);
+                cx.notify();
+            });
+            return;
+        }
         let delegate =
             crate::views::review_view::FileListDelegate::new(self.weak.clone(), files);
         let created = self.window_handle.update(cx, |_view, window, cx| {
@@ -635,25 +669,59 @@ impl RediffApp {
 
     /// Select a chunk row: re-install its diff (§6.4).
     pub fn select_chunk(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(review) = self.review.as_mut() else {
+        let Some(chunk_count) = self
+            .review
+            .as_ref()
+            .and_then(|r| r.iteration.as_ref())
+            .map(|iteration| iteration.stack.len())
+        else {
             return;
         };
-        let Some(iteration) = review.iteration.as_ref() else {
-            return;
-        };
-        if index >= iteration.stack.len() || index == review.selected_chunk {
+        let current = self
+            .review
+            .as_ref()
+            .map_or(usize::MAX, |r| r.selected_chunk);
+        if index >= chunk_count || index == current {
             return;
         }
-        review.selected_chunk = index;
+        let previous_installed = self
+            .review
+            .as_ref()
+            .map_or(index, |r| r.last_installed_chunk);
+        if let Some(review) = self.review.as_mut() {
+            review.selected_chunk = index;
+        }
         // Highlight in place — see `rebuild_chunks_list` for why the list
         // entity itself is not replaced here.
-        if let Some(list) = review.chunks_list.clone() {
+        if let Some(list) = self
+            .review
+            .as_ref()
+            .and_then(|r| r.chunks_list.clone())
+        {
             list.update(cx, |list, cx| {
                 list.delegate_mut().selected = index;
                 cx.notify();
             });
         }
-        self.install_chunk(cx);
+        if !self.install_chunk(cx) {
+            // The chunk's diff failed to parse: the notification already
+            // fired, and §6.7 says stay put — so the highlight goes back
+            // to the chunk whose content is on screen instead of pointing
+            // at a chunk we could not install.
+            if let Some(review) = self.review.as_mut() {
+                review.selected_chunk = previous_installed;
+            }
+            if let Some(list) = self
+                .review
+                .as_ref()
+                .and_then(|r| r.chunks_list.clone())
+            {
+                list.update(cx, |list, cx| {
+                    list.delegate_mut().selected = previous_installed;
+                    cx.notify();
+                });
+            }
+        }
         cx.notify();
     }
 
