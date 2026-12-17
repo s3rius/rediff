@@ -1,14 +1,15 @@
-//! The root view (§5.1): the screen state machine, the shared config and
-//! UI settings, the notification hub, and the theme policy. Per-screen
-//! state and behavior live on the screen entities (`screens/`); the root
-//! owns what crosses screens — transitions, live-apply, config writes —
-//! and mediates between them.
+//! The root view (§5.1): navigation is a gpui-base [`NavStack`] of
+//! self-rendering pages — the root owns the stack and mediates every
+//! transition; the screens (`screens/`) own their state and behavior.
+//! Also here: the shared config and the startup gate, the notification
+//! hub, the theme policy, and the window chrome.
 
 use std::{collections::VecDeque, path::PathBuf};
 
 use gpui_kit::{
-    AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable as _, Render, Subscription,
+    AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, Render, Subscription,
     WeakEntity, Window, div, prelude::*,
+    base::{NavMotion, NavStack, NavStackEvent, NavStackState},
     component::{
         ActiveTheme as _, WindowExt as _, h_flex, notification::Notification, spinner::Spinner,
         v_flex,
@@ -17,16 +18,14 @@ use gpui_kit::{
 use rediff_core::RediffConfig;
 
 use crate::{
-    config,
+    config, entity,
     screens::{
         project::ProjectScreen,
         recent::RecentScreen,
-        review::ReviewScreen,
-        settings::{SettingsScreen, SettingsTab},
+        settings::SettingsScreen,
     },
-    settings::{DiffModePref, UiSettings},
     ui,
-    worker::{self, WorkerHandle},
+    worker::{self, Outcome, WorkerHandle},
 };
 
 // App-level actions (§6.8): quit and the branch-search focus key. The
@@ -40,16 +39,6 @@ mod actions {
 }
 // Re-exported so `main.rs` can bind the keys.
 pub use actions::{FocusBranchSearch, Quit};
-
-/// The screens (§5.1). Settings is reachable from every screen, and back
-/// returns to the one Settings was opened from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Screen {
-    Recent,
-    Project,
-    Review,
-    Settings,
-}
 
 /// The root view.
 pub struct RediffApp {
@@ -70,24 +59,26 @@ pub struct RediffApp {
     /// blocked until it validates.
     pub(crate) gate_blocking: bool,
 
-    pub(crate) ui: UiSettings,
-
-    // Navigation.
-    pub(crate) screen: Screen,
-    settings_from: Option<Screen>,
-
+    // Navigation (§5.1): a last-in-first-out stack of pages; the pages
+    // render themselves, the root decides the transitions.
+    stack: Entity<NavStackState>,
+    /// A project open is in flight: the loading state takes the whole
+    /// content area while this is set (§6.1).
+    opening: Option<PathBuf>,
     /// The folder argument from argv (§6.1), if any.
     folder_arg: Option<PathBuf>,
 
-    // The screens (§5.1): each owns its state; the root mediates the
-    // transitions. Project and Review exist only while their screen was
-    // reached.
+    // Pages that outlive their place on the stack: recents and settings
+    // are built once and kept (the settings form preserves unsaved edits);
+    // project and review pages are created per use and the stack owns
+    // them from then on.
     recent: Entity<RecentScreen>,
-    project: Option<Entity<ProjectScreen>>,
-    review: Option<Entity<ReviewScreen>>,
-    settings: Entity<SettingsScreen>,
+    pub(crate) settings: Entity<SettingsScreen>,
 
     worker: WorkerHandle,
+    /// Stamps every open job; results for superseded generations are
+    /// ignored (§5.4).
+    generation: u64,
     /// Notifications queued outside a render (worker replies land in async
     /// contexts with no `Window`) — drained at the top of every render.
     notifications: VecDeque<Notification>,
@@ -116,12 +107,11 @@ impl RediffApp {
             }
             Err(err) => load_error = Some(err),
         }
-        let ui = UiSettings::load();
-
-        // The screens are built with the window at hand; their weak
-        // handles arrive through `set_weak` right after construction.
-        let recent = cx.new(|_cx| RecentScreen::new(worker.clone()));
-        let settings = cx.new(|cx| SettingsScreen::new(&config, &ui, None, window, cx));
+        let stack = cx.new(|_cx| NavStackState::new());
+        let recent = cx.new(|_cx| RecentScreen::new());
+        let settings = cx.new(|cx| SettingsScreen::new(&config, None, stack.clone(), window, cx));
+        let settings_weak_self = settings.downgrade();
+        settings.update(cx, |settings, _| settings.set_weak_self(settings_weak_self));
 
         let mut app = Self {
             weak: None,
@@ -132,17 +122,23 @@ impl RediffApp {
             config,
             gate_missing: Vec::new(),
             gate_blocking: false,
-            ui,
-            screen: Screen::Recent,
-            settings_from: None,
+            stack,
+            opening: None,
             folder_arg,
             recent,
-            project: None,
-            review: None,
             settings,
             worker,
+            generation: 0,
             notifications: VecDeque::new(),
         };
+
+        // The stack emits on every change; the host re-renders on it.
+        let stack_sub =
+            cx.subscribe(&app.stack, |_app, _stack, _: &NavStackEvent, cx| {
+                cx.notify();
+            });
+        app.subscriptions.push(stack_sub);
+
         if let Some(err) = load_error {
             app.notify(format!("cannot load the config: {err}"));
         }
@@ -150,8 +146,8 @@ impl RediffApp {
     }
 
     /// The weak handle, set by the opener right after construction — and
-    /// propagated to the screens that exist already (the others are built
-    /// later, once it is set).
+    /// propagated to the pages that exist already (project and review are
+    /// built later, once it is set).
     pub fn set_weak(&mut self, weak: WeakEntity<Self>, cx: &mut Context<Self>) {
         self.weak = Some(weak.clone());
         self.recent
@@ -161,23 +157,39 @@ impl RediffApp {
     }
 
     /// Post-construction startup (§6.1): the gate check and the argv
-    /// folder open. Both run after `set_weak`, so the screens can reach
-    /// the root by then.
+    /// folder open. Both run after `set_weak`, so the pages can reach the
+    /// root by then.
     pub fn startup(&mut self, cx: &mut Context<Self>) {
-        // The startup gate (§3 #10): an incomplete LLM config opens into
-        // Settings → LLM and blocks progress until it validates. Quit
-        // stays available from the menu at all times.
+        // The root grabs keyboard focus right away: until some element is
+        // focused, every keybinding and action (Quit, `/`) silently dies
+        // until the user happens to click something.
+        let focus = self.focus_handle.clone();
+        let _ = self.window_handle.update(cx, |_view, window, cx| {
+            window.focus(&focus, cx);
+        });
+
         self.gate_missing = config::missing_fields(&self.config);
-        if !self.gate_missing.is_empty() {
-            self.screen = Screen::Settings;
-            self.settings
-                .update(cx, |settings, cx| settings.set_tab(SettingsTab::Llm, cx));
+        if self.gate_missing.is_empty() {
+            // Recent is the root; a folder argument opens over it (§6.1),
+            // with the loading state covering the stack meanwhile.
+            let recent = self.recent.clone();
+            let stack = self.stack.clone();
+            stack.update(cx, |stack, cx| {
+                stack.push(recent, NavMotion::Immediate, cx);
+            });
+            if let Some(folder) = self.folder_arg.clone() {
+                self.dispatch_open_project(folder, cx);
+            }
+        } else {
+            // The startup gate (§3 #10): an incomplete LLM config opens
+            // into Settings → LLM as the stack root — there is nowhere to
+            // go back to until it validates. Quit stays available.
             self.gate_blocking = true;
-        } else if let Some(folder) = self.folder_arg.clone() {
-            // A folder argument opens that project directly (§6.1); the
-            // Recent view shows the opening state meanwhile.
-            self.recent
-                .update(cx, |recent, cx| recent.dispatch_open_project(folder, cx));
+            let settings = self.settings.clone();
+            let stack = self.stack.clone();
+            stack.update(cx, |stack, cx| {
+                stack.push(settings, NavMotion::Immediate, cx);
+            });
         }
     }
 
@@ -193,30 +205,32 @@ impl RediffApp {
     }
 
     // ------------------------------------------------------------------
-    // Navigation
+    // Navigation (§5.1)
     // ------------------------------------------------------------------
 
-    /// Menu → Settings (§6.5): remember where we came from so back works.
+    /// Menu → Settings (§6.5): push the settings page over whatever is
+    /// current; back pops to it. The page is persistent — its form keeps
+    /// unsaved edits — so pushing it twice would stack duplicates.
     pub fn goto_settings(&mut self, cx: &mut Context<Self>) {
-        if self.screen != Screen::Settings {
-            self.settings_from = Some(self.screen);
-        }
-        self.screen = Screen::Settings;
-        cx.notify();
-    }
-
-    /// Settings' back button: return to the previous screen. While the
-    /// gate is blocking there is nowhere to return to (§6.1).
-    pub fn settings_back(&mut self, cx: &mut Context<Self>) {
-        if self.gate_blocking {
+        if self.current_page::<SettingsScreen>(cx).is_some() {
             return;
         }
-        self.screen = self.settings_from.take().unwrap_or(Screen::Recent);
+        let settings = self.settings.clone();
+        let stack = self.stack.clone();
+        stack.update(cx, |stack, cx| {
+            stack.push(settings, NavMotion::Immediate, cx);
+        });
         cx.notify();
     }
 
-    pub fn set_settings_tab(&self, tab: SettingsTab, cx: &mut Context<Self>) {
-        self.settings.update(cx, |settings, cx| settings.set_tab(tab, cx));
+    /// The current page as a given screen type, if that is what is on top.
+    fn current_page<T: 'static>(&self, cx: &App) -> Option<Entity<T>> {
+        self.stack
+            .read(cx)
+            .current()
+            .cloned()?
+            .downcast::<T>()
+            .ok()
     }
 
     // ------------------------------------------------------------------
@@ -240,32 +254,95 @@ impl RediffApp {
                 && let Some(folder) = paths.into_iter().next()
                 && let Some(app) = weak.upgrade()
             {
+                app.update(cx, |app, cx| app.dispatch_open_project(folder, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Kick the worker at `folder`: repo-root check, branch list, current
+    /// marker (§5.3). On success the stack is replaced by the new project;
+    /// on failure the app stays where it is and notifies (§6.2).
+    pub(crate) fn dispatch_open_project(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        self.opening = Some(folder.clone());
+        cx.notify();
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self
+            .worker
+            .send(worker::Job::OpenProject {
+                folder: folder.clone(),
+                generation,
+                reply: tx,
+            })
+        {
+            self.opening = None;
+            self.notify("the review worker is gone — restart the app");
+            return;
+        }
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(app) = this.upgrade() {
                 app.update(cx, |app, cx| {
-                    app.recent.update(cx, |recent, cx| {
-                        recent.dispatch_open_project(folder, cx);
-                    });
+                    app.on_open_outcome(generation, folder, outcome, cx);
                 });
             }
         })
         .detach();
     }
 
-    /// A project landed (§6.2): build the Project screen around it,
-    /// navigate, and title the window. The recents entry is already
-    /// written — the Recent screen owns that store.
+    fn on_open_outcome(
+        &mut self,
+        generation: u64,
+        folder: PathBuf,
+        outcome: Option<Outcome>,
+        cx: &mut Context<Self>,
+    ) {
+        // A superseded job (or one whose reply was dropped): ignore it.
+        if generation != self.generation {
+            return;
+        }
+        self.opening = None;
+        match outcome {
+            Some(Outcome::Project(Ok(info))) => self.project_opened(folder, info, cx),
+            Some(Outcome::Project(Err(err))) => {
+                self.notify(err);
+                cx.notify();
+            }
+            _ => {
+                self.notify("the project open was lost — try again");
+                cx.notify();
+            }
+        }
+    }
+
+    /// A project landed (§6.2): build the Project page around it and hand
+    /// the whole stack to it — there is no way back to whatever was open
+    /// before. The recents entry is written by the Recent page.
     pub fn project_opened(
         &mut self,
         folder: PathBuf,
         info: worker::ProjectInfo,
         cx: &mut Context<Self>,
     ) {
+        self.recent
+            .update(cx, |recent, _| recent.remember(folder.clone()));
+
         let weak = self.weak.clone();
         let window_handle = self.window_handle;
         let worker = self.worker.clone();
+        // The title reads the folder name; snapshot it before the folder
+        // moves into the page-creation closure.
+        let title = entity::display_name(&folder);
+        let page_stack = self.stack.clone();
         let created = self.window_handle.update(cx, move |_view, window, cx| {
             cx.new(|cx| {
                 ProjectScreen::new(
                     weak,
+                    page_stack,
                     folder.clone(),
                     info.repo_root.clone(),
                     &info.branches,
@@ -281,118 +358,26 @@ impl RediffApp {
             self.notify("the window closed underneath us");
             return;
         };
-        self.project = Some(project);
-        self.screen = Screen::Project;
-        self.update_title(cx);
+        let weak_self = project.downgrade();
+        project.update(cx, |project, cx| project.set_weak_self(weak_self, cx));
+        let stack = self.stack.clone();
+        stack.update(cx, |stack, cx| {
+            stack.clear(cx);
+            stack.push(project, NavMotion::Immediate, cx);
+        });
+        self.set_title(&title, cx);
         cx.notify();
     }
 
     // ------------------------------------------------------------------
-    // Review (§6.3, §6.4)
+    // Cross-screen effects the screens cannot do themselves
     // ------------------------------------------------------------------
 
-    /// A branch was clicked (or Enter pressed): start a review session on
-    /// a fresh [`ReviewScreen`] — checkout → default branch → merge-base →
-    /// fetch → split run on the worker (§5.4); the screen owns the
-    /// session and its generation guard.
-    pub fn review_branch(&mut self, branch: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self
-            .project
-            .as_ref()
-            .map(|p| p.update(cx, |p, _| p.repo_root.clone()))
-        else {
-            return;
-        };
-        // One physical click reaches us twice (row on_click + the list's
-        // Confirm); the second would queue a redundant job.
-        if self
-            .review
-            .as_ref()
-            .is_some_and(|r| r.update(cx, |r, _| r.loading && r.branch == branch))
-        {
-            return;
-        }
-        let mode = self.diff_mode();
-        let weak = self.weak.clone();
-        let window_handle = self.window_handle;
-        let worker = self.worker.clone();
-        let branch = branch.to_owned();
-        let review = cx.new(|cx| ReviewScreen::new(weak, window_handle, worker, branch, mode, cx));
-        let weak_self = review.downgrade();
-        review.update(cx, |screen, _| screen.set_weak_self(weak_self));
-        self.review = Some(review.clone());
-        self.screen = Screen::Review;
-        cx.notify();
-
-        let config = self.config.clone();
-        if !review.update(cx, |screen, cx| screen.start(repo, config, cx)) {
-            self.review = None;
-            self.screen = Screen::Project;
-            self.notify("the review worker is gone — restart the app");
-        }
-    }
-
-    /// Review header: back to the branch list (switching branches mid-split
-    /// stays possible — §5.2).
-    pub fn back_to_branches(&mut self, cx: &mut Context<Self>) {
-        self.screen = Screen::Project;
-        if let Some(project) = self.project.as_ref() {
-            project.update(cx, ProjectScreen::refresh_branches);
-        }
-        cx.notify();
-    }
-
-    // ------------------------------------------------------------------
-    // Settings (§6.6)
-    // ------------------------------------------------------------------
-
-    /// Save the LLM form (§6.6): write the `[llm]` section, reload the
-    /// config, and — when the startup gate was what held us here — let the
-    /// app proceed once the fields validate. The form side lives on the
-    /// Settings screen; this is the shared-config write.
-    pub fn save_llm_config(
-        &mut self,
-        api_type: &str,
-        base_url: &str,
-        model: &str,
-        api_key: &str,
-        reasoning: &str,
-        cx: &mut Context<Self>,
-    ) {
-        // Validation mirrors the gate (§5.6): all three non-empty.
-        let mut missing = Vec::new();
-        if base_url.is_empty() {
-            missing.push("base_url");
-        }
-        if api_key.is_empty() {
-            missing.push("api_key");
-        }
-        if model.is_empty() {
-            missing.push("model");
-        }
-        if !missing.is_empty() {
-            self.notify(format!(
-                "the LLM is not configured (missing: {}) — fill them in to continue",
-                missing.join(", ")
-            ));
-            cx.notify();
-            return;
-        }
-
-        if let Err(err) = config::save_llm(
-            &self.config_path,
-            api_type,
-            base_url,
-            reasoning,
-            api_key,
-            model,
-        ) {
-            self.notify(format!("cannot save the config: {err}"));
-            cx.notify();
-            return;
-        }
-
-        // Reload: env overrides still win at runtime (§5.6).
+    /// The Settings screen wrote a valid config (§6.6): reload it (env
+    /// overrides still win at runtime, §5.6) and re-check the gate — when
+    /// the gate was what held the app on Settings, lift it and continue
+    /// with the normal startup flow (§6.1).
+    pub fn config_saved(&mut self, cx: &mut Context<Self>) {
         match config::load() {
             Ok((config, path)) => {
                 self.config = config;
@@ -402,43 +387,26 @@ impl RediffApp {
         }
         self.gate_missing = config::missing_fields(&self.config);
         if self.gate_blocking && self.gate_missing.is_empty() {
-            // The gate lifts: run the normal startup flow (§6.1).
             self.gate_blocking = false;
             if let Some(folder) = self.folder_arg.clone() {
-                self.recent.update(cx, |recent, cx| {
-                    recent.dispatch_open_project(folder, cx);
-                });
+                self.dispatch_open_project(folder, cx);
             } else {
-                self.screen = Screen::Recent;
+                let recent = self.recent.clone();
+                let stack = self.stack.clone();
+                stack.update(cx, |stack, cx| {
+                    stack.replace(recent, NavMotion::Immediate, cx);
+                });
             }
         }
         cx.notify();
     }
 
-    /// UI settings (§6.6): apply immediately, persist immediately.
-    pub fn set_diff_mode(&mut self, mode: DiffModePref, cx: &mut Context<Self>) {
-        self.ui.diff_mode = mode;
-        self.ui.save();
-        // Live-apply to a running review.
-        if let Some(review) = self.review.as_ref() {
-            let mode = self.diff_mode();
-            review.update(cx, |review, cx| review.apply_diff_mode(mode, cx));
-        }
-        cx.notify();
-    }
-
-    pub fn set_syntax_highlight(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.ui.syntax_highlight = on;
-        self.ui.save();
-        cx.notify();
-    }
-
-    pub fn set_theme(&mut self, name: Option<String>, cx: &mut Context<Self>) {
-        self.ui.theme = name;
-        self.ui.save();
-        match self.ui.theme.as_deref() {
+    /// Theme policy (§3): the Settings screen persisted the choice; this
+    /// applies it — an explicit choice wins, with none the app follows the
+    /// system appearance.
+    pub fn apply_theme_pref(&self, name: Option<&str>, cx: &mut Context<Self>) {
+        match name {
             Some(name) => apply_theme(name, cx),
-            // Back to "Default": follow the system appearance again.
             None => {
                 let _ = self.window_handle.update(cx, |_view, window, cx| {
                     gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
@@ -458,34 +426,28 @@ impl RediffApp {
         // A saved theme that no longer exists in the registry is stale:
         // fall back to the system rather than render an unknown theme.
         let pinned = self
+            .settings
+            .read(cx)
             .ui
             .theme
             .as_deref()
-            .filter(|name| ThemeRegistry::global(cx).themes().contains_key(*name));
+            .filter(|name| ThemeRegistry::global(cx).themes().contains_key(*name))
+            .map(str::to_owned);
         if let Some(name) = pinned {
-            apply_theme(name, cx);
+            apply_theme(&name, cx);
         } else {
-            self.ui.theme = None;
+            self.settings.update(cx, |settings, _| settings.ui.theme = None);
             Theme::sync_system_appearance(Some(window), cx);
         }
         let weak = self.weak.clone();
         let subscription = window.observe_window_appearance(move |window, cx| {
-            if let Some(app) = weak.as_ref().and_then(WeakEntity::upgrade) {
-                app.update(cx, |app, cx| {
-                    if app.ui.theme.is_none() {
-                        Theme::sync_system_appearance(Some(window), cx);
-                    }
-                });
-            }
+            entity::with_weak(weak.as_ref(), cx, |app, cx| {
+                if app.settings.read(cx).ui.theme.is_none() {
+                    Theme::sync_system_appearance(Some(window), cx);
+                }
+            });
         });
         self.subscriptions.push(subscription);
-    }
-
-    const fn diff_mode(&self) -> gpui_kit::component::diff::DiffMode {
-        match self.ui.diff_mode {
-            DiffModePref::Unified => gpui_kit::component::diff::DiffMode::Unified,
-            DiffModePref::Split => gpui_kit::component::diff::DiffMode::Split,
-        }
     }
 
     // ------------------------------------------------------------------
@@ -493,37 +455,23 @@ impl RediffApp {
     // ------------------------------------------------------------------
 
     /// `Rediff {repo folder name}` once a project is open (§3 #1).
-    fn update_title(&self, cx: &mut Context<Self>) {
-        let title = self.project.as_ref().map_or_else(
-            || "Rediff".to_owned(),
-            |project| {
-                let folder = project.update(cx, |p, _| p.folder.clone());
-                let name = folder.file_name().map_or_else(
-                    || folder.to_string_lossy().to_string(),
-                    |name| name.to_string_lossy().to_string(),
-                );
-                format!("Rediff {name}")
-            },
-        );
-        let _ = self
-            .window_handle
-            .update(cx, |_view, window, _cx| {
-                window.set_window_title(&title);
-            });
-    }
-
-    fn focus_branch_search(&self, cx: &mut Context<Self>) {
-        if self.screen != Screen::Project {
-            return;
-        }
-        let Some(project) = self.project.as_ref() else {
-            return;
-        };
-        let search = project.update(cx, |p, _| p.search.clone());
-        let _ = self.window_handle.update(cx, |_view, window, cx| {
-            search.read(cx).focus_handle(cx).focus(window, cx);
+    fn set_title(&self, name: &str, cx: &mut Context<Self>) {
+        let _ = self.window_handle.update(cx, move |_view, window, _cx| {
+            window.set_window_title(&format!("Rediff {name}"));
         });
     }
+
+}
+
+/// Queue a toast from anywhere holding the root's weak handle — the
+/// screens' handlers live outside a render and have no window.
+pub fn toast(
+    weak: Option<&WeakEntity<RediffApp>>,
+    message: impl Into<String>,
+    cx: &mut impl AppContext,
+) {
+    let message = message.into();
+    entity::with_weak(weak, cx, |app, _| app.notify(message));
 }
 
 /// Apply a registered theme by name: swap it into its mode's slot and
@@ -532,7 +480,7 @@ fn apply_theme(name: &str, cx: &mut gpui_kit::App) {
     use gpui_kit::component::{Theme, ThemeMode, theme::ThemeRegistry};
     let Some(theme) = ThemeRegistry::global(cx).themes().get(name).cloned() else {
         return;
-    };
+ };
     {
         let current = Theme::global_mut(cx);
         if theme.mode.is_dark() {
@@ -556,13 +504,10 @@ impl Render for RediffApp {
             window.push_notification(note, cx);
         }
 
-        // The opening state lives on the Recent screen; the loading pane
-        // takes the whole content area while it is set (§6.1).
-        let opening = self.recent.update(cx, |recent, _| recent.opening().cloned());
-        let opening_name = opening
-            .as_ref()
-            .and_then(|path| path.file_name())
-            .map(|name| name.to_string_lossy().to_string());
+        // A project open is in flight: loading takes the whole content
+        // area over the stack (§6.1).
+        let opening_name = self.opening.as_deref().map(entity::display_name);
+        let stack = self.stack.clone();
 
         div()
             .size_full()
@@ -575,7 +520,11 @@ impl Render for RediffApp {
                 cx.quit();
             }))
             .on_action(cx.listener(|this, _: &FocusBranchSearch, _window, cx| {
-                this.focus_branch_search(cx);
+                // The search input belongs to the Project page; the root
+                // only knows which page is on top.
+                if let Some(project) = this.current_page::<ProjectScreen>(cx) {
+                    project.update(cx, ProjectScreen::focus_search);
+                }
             }))
             .child(
                 v_flex()
@@ -590,33 +539,18 @@ impl Render for RediffApp {
                                 this.child(ui::menu::menu_button(&weak))
                             }),
                     )
-                    .when(opening.is_some(), |this| {
+                    .when(self.opening.is_some(), |this| {
                         this.child(loading_pane(opening_name, cx))
                     })
-                    .when(opening.is_none(), |this| {
-                        this.child(match self.screen {
-                            Screen::Recent => {
-                                crate::views::recent_view::render(&self.recent, self.weak.clone(), cx)
-                                    .into_any_element()
-                            }
-                            Screen::Project => {
-                                crate::views::project_view::render(self.project.as_ref(), cx)
-                                    .into_any_element()
-                            }
-                            Screen::Review => {
-                                crate::views::review_view::render(
-                                    self.review.as_ref(),
-                                    self.ui.syntax_highlight,
-                                    self.weak.clone(),
-                                    cx,
-                                )
-                                .into_any_element()
-                            }
-                            Screen::Settings => {
-                                crate::views::settings_view::render(self, &self.settings, cx)
-                                    .into_any_element()
-                            }
-                        })
+                    .when(self.opening.is_none(), |this| {
+                        // No transition configured: pages switch on the
+                        // spot, exactly as the hand-rolled enum used to.
+                        this.child(
+                            NavStack::new(&stack)
+                                .size_full()
+                                .overflow_hidden()
+                                .item(|page, _, _| page.into_any_element()),
+                        )
                     }),
             )
     }

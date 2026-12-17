@@ -2,7 +2,7 @@
 //! CLI-compatible config file) and UI settings (theme, diff viewer).
 
 use gpui_kit::{
-    Context, Entity, FontWeight, Window, div, prelude::*, rems,
+    Context, Entity, FontWeight, WeakEntity, Window, div, prelude::*, rems,
     component::{
         ActiveTheme as _, Sizable as _, button::Button, button::ButtonVariants as _,
         h_flex,
@@ -19,7 +19,7 @@ use gpui_kit::{
 use secrecy::ExposeSecret as _;
 
 use crate::{
-    app::RediffApp,
+    entity,
     screens::settings::{SettingsScreen, SettingsTab},
     settings::{DiffModePref, UiSettings},
 };
@@ -64,7 +64,7 @@ impl SettingsForm {
             OptionItem::new("High", "high"),
             OptionItem::new("XHigh", "xhigh"),
         ];
-        let reasoning = reasoning_str(config);
+        let reasoning = reasoning_str(config).to_owned();
         let reasoning_pos = position_of(&reasoning_items, &reasoning);
 
         let base_url = cx.new(|cx| {
@@ -148,18 +148,15 @@ fn position_of(items: &[OptionItem], value: &str) -> Option<gpui_kit::component:
         .map(gpui_kit::component::IndexPath::new)
 }
 
-/// The reasoning level as its TOML spelling (`low`…`xhigh`). `Reasoning`
-/// is not re-exported at the core root, so read it through the config's
-/// own serialization — serde's lowercase rename is exactly what the file
-/// uses.
-fn reasoning_str(config: &rediff_core::RediffConfig) -> String {
-    let raw = toml::to_string(&config.llm).expect("the LLM config serializes");
-    let parsed: toml::Table = raw.parse().expect("the serialized LLM config parses");
-    parsed
-        .get("reasoning")
-        .and_then(|value| value.as_str())
-        .unwrap_or("medium")
-        .to_owned()
+/// The reasoning level as its TOML spelling (`low`…`xhigh`) — the enum's
+/// serde rename is exactly what the file uses.
+const fn reasoning_str(config: &rediff_core::RediffConfig) -> &'static str {
+    match config.llm.reasoning {
+        rediff_core::Reasoning::Low => "low",
+        rediff_core::Reasoning::Medium => "medium",
+        rediff_core::Reasoning::High => "high",
+        rediff_core::Reasoning::XHigh => "xhigh",
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -225,15 +222,32 @@ impl SearchableListDelegate for OptionDelegate {
 // ----------------------------------------------------------------------
 
 pub fn render(
-    app: &RediffApp,
-    settings: &Entity<SettingsScreen>,
-    cx: &mut Context<RediffApp>,
+    screen: &SettingsScreen,
+    cx: &Context<SettingsScreen>,
 ) -> impl IntoElement {
-    let weak = app.weak.clone();
-    let weak_back = weak.clone();
-    let tab = settings.update(cx, |settings, _| settings.tab);
-    let form = settings.update(cx, |settings, _| settings.form.clone());
-    let gate = app.gate_blocking;
+    let weak_self = screen.weak_self.clone();
+    let tab = screen.tab;
+    let highlight = screen.ui.syntax_highlight;
+    // The gate state and the config path live with the root; snapshot the
+    // pieces this view needs as owned values.
+    // The root handle is always set before the first render; the fallback
+    // keeps the back button hidden rather than panic.
+    let (config_path, gate, gate_status) = entity::read_weak(screen.weak.as_ref(), cx, |root| {
+        let gate_status = if root.gate_missing.is_empty() {
+            "The LLM is configured — the gate is open.".to_owned()
+        } else {
+            format!(
+                "Not configured yet (missing: {}) — the app stays here until it validates.",
+                root.gate_missing.join(", ")
+            )
+        };
+        (
+            root.config_path.to_string_lossy().to_string(),
+            root.gate_blocking,
+            gate_status,
+        )
+    })
+    .unwrap_or_else(|| (String::new(), true, String::new()));
 
     v_flex()
         .size_full()
@@ -250,11 +264,10 @@ pub fn render(
                             .ghost()
                             .small()
                             .label("Back")
-                            .on_click(move |_, _, cx| {
-                                if let Some(app) =
-                                    weak_back.as_ref().and_then(gpui_kit::WeakEntity::upgrade)
-                                {
-                                    app.update(cx, super::super::app::RediffApp::settings_back);
+                            .on_click({
+                                let weak_self = weak_self.clone();
+                                move |_, _, cx| {
+                                    entity::with_weak(weak_self.as_ref(), cx, SettingsScreen::go_back);
                                 }
                             }),
                     )
@@ -269,48 +282,49 @@ pub fn render(
         .child(
             TabBar::new("settings-tabs")
                 .selected_index(usize::from(tab == SettingsTab::Ui))
-                .on_click(move |ix, _, cx| {
-                    if let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
+                .on_click({
+                    let weak_self = weak_self.clone();
+                    move |ix, _, cx| {
                         let tab = if *ix == 0 {
                             SettingsTab::Llm
                         } else {
                             SettingsTab::Ui
                         };
-                        app.update(cx, |app, cx| app.set_settings_tab(tab, cx));
+                        entity::with_weak(weak_self.as_ref(), cx, |screen, cx| screen.set_tab(tab, cx));
                     }
                 })
                 .child(Tab::new().label("LLM configuration"))
                 .child(Tab::new().label("UI settings")),
         )
-        .when(tab == SettingsTab::Llm, |this| this.child(llm_tab(app, &form, cx)))
-        .when(tab == SettingsTab::Ui, |this| this.child(ui_tab(app, &form)))
+        .when(tab == SettingsTab::Llm, |this| {
+            this.child(llm_tab(
+                &screen.form,
+                weak_self.clone(),
+                config_path,
+                gate_status,
+                cx,
+            ))
+        })
+        .when(tab == SettingsTab::Ui, |this| {
+            this.child(ui_tab(&screen.form, weak_self, highlight))
+        })
 }
 
 /// The LLM tab (§6.6): provider, base URL, model, masked API key,
 /// reasoning — plus the config file path and the gate status.
 fn llm_tab(
-    app: &RediffApp,
     form: &SettingsForm,
-    cx: &Context<RediffApp>,
+    weak_self: Option<WeakEntity<SettingsScreen>>,
+    config_path: String,
+    gate_status: String,
+    cx: &Context<SettingsScreen>,
 ) -> gpui_kit::AnyElement {
-    let weak = app.weak.clone();
     let base_url = form.base_url.clone();
     let model = form.model.clone();
     let api_key = form.api_key.clone();
-    let api_type = form.api_type.clone();
-    let reasoning = form.reasoning.clone();
     let api_type_select = form.api_type_select.clone();
     let reasoning_select = form.reasoning_select.clone();
     let muted = cx.theme().muted_foreground;
-
-    let gate_status = if app.gate_missing.is_empty() {
-        "The LLM is configured — the gate is open.".to_owned()
-    } else {
-        format!(
-            "Not configured yet (missing: {}) — the app stays here until it validates.",
-            app.gate_missing.join(", ")
-        )
-    };
 
     v_flex()
         .flex_1()
@@ -321,11 +335,7 @@ fn llm_tab(
             v_flex()
                 .gap_1()
                 .child(div().text_sm().text_color(muted).child("Config file"))
-                .child(
-                    div()
-                        .text_sm()
-                        .child(app.config_path.to_string_lossy().to_string()),
-                )
+                .child(div().text_sm().child(config_path))
                 .child(div().text_sm().text_color(muted).child(gate_status)),
         )
         .child(
@@ -366,32 +376,20 @@ fn llm_tab(
             Button::new("save-llm")
                 .label("Save")
                 .on_click(move |_, _, cx| {
-                    let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) else {
-                        return;
-                    };
-                    // Owned first: the borrows of the form entities must
-                    // end before `save_llm_config` takes `app` mutably.
-                    let base_url = base_url.read(cx).value().to_string();
-                    let model = model.read(cx).value().to_string();
-                    let api_key = api_key.read(cx).value().to_string();
-                    app.update(cx, |app, cx| {
-                        app.save_llm_config(
-                            &api_type,
-                            &base_url,
-                            &model,
-                            &api_key,
-                            &reasoning,
-                            cx,
-                        );
-                    });
+                    // The screen reads its own form entities and writes the
+                    // config file; only the reload crosses to the root.
+                    entity::with_weak(weak_self.as_ref(), cx, |screen, cx| screen.save_llm(cx));
                 }),
         )
         .into_any_element()
 }
 
 /// The UI tab (§6.6): theme, diff view mode, syntax highlighting.
-fn ui_tab(app: &RediffApp, form: &SettingsForm) -> gpui_kit::AnyElement {
-    let weak = app.weak.clone();
+fn ui_tab(
+    form: &SettingsForm,
+    weak_self: Option<WeakEntity<SettingsScreen>>,
+    highlight: bool,
+) -> gpui_kit::AnyElement {
     let theme_select = form.theme_select.clone();
     let diff_mode_select = form.diff_mode_select.clone();
 
@@ -417,12 +415,12 @@ fn ui_tab(app: &RediffApp, form: &SettingsForm) -> gpui_kit::AnyElement {
                 .child(div().text_sm().child("Syntax highlighting"))
                 .child(
                     Switch::new("syntax-highlight")
-                        .checked(app.ui.syntax_highlight)
+                        .checked(highlight)
                         .label("Highlight code in the diff viewer")
                         .on_change(move |on, _, cx| {
-                            if let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
-                                app.update(cx, |app, cx| app.set_syntax_highlight(*on, cx));
-                            }
+                            entity::with_weak(weak_self.as_ref(), cx, |screen, cx| {
+                                screen.set_syntax_highlight(*on, cx);
+                            });
                         }),
                 ),
         )

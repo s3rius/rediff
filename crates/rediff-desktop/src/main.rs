@@ -8,6 +8,7 @@
 
 mod app;
 mod config;
+mod entity;
 mod git;
 mod recent;
 mod screens;

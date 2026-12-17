@@ -11,7 +11,7 @@ use gpui_kit::{
     },
 };
 
-use crate::app::RediffApp;
+use crate::{app::RediffApp, entity};
 
 /// The menu button. `app` drives Open… and Settings; About and Quit need
 /// no app state (the dialog is static, quitting is platform-level).
@@ -38,9 +38,11 @@ pub fn menu_button(app: &WeakEntity<RediffApp>) -> impl IntoElement {
                 PopupMenuItem::new("Settings")
                     .icon(IconName::Settings)
                     .on_click(move |_, _, cx| {
-                        if let Some(app) = app_settings.upgrade() {
-                            app.update(cx, super::super::app::RediffApp::goto_settings);
-                        }
+                        entity::with_weak(
+                            Some(&app_settings),
+                            cx,
+                            super::super::app::RediffApp::goto_settings,
+                        );
                     }),
             )
             .item(

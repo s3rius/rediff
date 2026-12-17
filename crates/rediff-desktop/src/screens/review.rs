@@ -1,13 +1,15 @@
 //! The Review screen's entity (§5.2, §6.4): one review session — the
 //! branch, its split iteration, the selection, the two sidebars, and the
 //! retained diff state. The screen owns the whole session: dispatch,
-//! outcome, chunk switching, list rebuilding. The root only creates the
-//! entity (a review is a screen transition) and pushes diff-mode changes.
+//! outcome, chunk switching, list rebuilding. The Project screen creates
+//! it and pushes it; the page pops itself on its back button and picks
+//! the diff mode up from Settings while covered.
 
 use std::path::PathBuf;
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, Subscription, WeakEntity,
+    base::{NavMotion, NavStackState},
     component::{
         diff::{DiffFile, DiffState},
         list::{ListEvent, ListState},
@@ -17,21 +19,27 @@ use rediff_core::{Iteration, RediffConfig};
 
 use crate::{
     app::RediffApp,
+    entity,
+    screens::project::ProjectScreen,
     views::review_view::{ChunkListDelegate, FileListDelegate, FileRow},
     worker::{self, Outcome, WorkerHandle},
 };
 
 pub struct ReviewScreen {
-    /// Toasts and the back navigation reach the root through it.
-    weak: Option<WeakEntity<RediffApp>>,
+    /// Toasts reach the root through it.
+    pub(crate) weak: Option<WeakEntity<RediffApp>>,
+    /// The navigation stack, shared with the root — the back button pops
+    /// it directly.
+    stack: Entity<NavStackState>,
     /// Set by the root right after construction; the sidebar delegates'
     /// row clicks come back through it.
-    weak_self: Option<WeakEntity<Self>>,
+    pub(crate) weak_self: Option<WeakEntity<Self>>,
     window_handle: AnyWindowHandle,
     worker: WorkerHandle,
     /// Stamps the dispatched job; a superseded result is ignored (§5.4).
     generation: u64,
-    /// The diff view mode at construction; the root pushes changes.
+    /// The diff view mode last applied to the state; synced from the
+    /// Settings screen's setting while the page is covered.
     diff_mode: gpui_kit::component::diff::DiffMode,
 
     pub branch: String,
@@ -54,6 +62,7 @@ pub struct ReviewScreen {
 impl ReviewScreen {
     pub fn new(
         weak: Option<WeakEntity<RediffApp>>,
+        stack: Entity<NavStackState>,
         window_handle: AnyWindowHandle,
         worker: WorkerHandle,
         branch: String,
@@ -65,6 +74,7 @@ impl ReviewScreen {
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx).with_mode(diff_mode));
         Self {
             weak,
+            stack,
             weak_self: None,
             window_handle,
             worker,
@@ -91,9 +101,26 @@ impl ReviewScreen {
         self.weak_self = Some(weak);
     }
 
+    /// The header's back button (§5.2): pop to the branch list. The page
+    /// underneath refreshes — a checkout ran while it was covered.
+    pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        let stack = self.stack.clone();
+        stack.update(cx, |stack, cx| {
+            stack.pop(NavMotion::Immediate, cx);
+            if let Some(project) = stack
+                .current()
+                .cloned()
+                .and_then(|view| view.downcast::<ProjectScreen>().ok())
+            {
+                project.update(cx, ProjectScreen::refresh_branches);
+            }
+        });
+        cx.notify();
+    }
+
     /// Dispatch the review job (§5.4) and wait for it on this screen.
-    /// `false` when the worker is gone — the root then unwinds the screen
-    /// transition itself.
+    /// `false` when the worker is gone — the caller then unwinds the
+    /// page's stack transition itself.
     pub fn start(&mut self, repo: PathBuf, config: RediffConfig, cx: &Context<Self>) -> bool {
         self.generation += 1;
         let generation = self.generation;
@@ -140,8 +167,8 @@ impl ReviewScreen {
                 self.install_chunk(cx);
                 self.rebuild_chunks_list(cx);
             }
-            Some(Outcome::Review(Err(err))) => self.notify_root(err, cx),
-            _ => self.notify_root("the review was lost — try again", cx),
+            Some(Outcome::Review(Err(err))) => crate::app::toast(self.weak.as_ref(), err, cx),
+            _ => crate::app::toast(self.weak.as_ref(), "the review was lost — try again", cx),
         }
         cx.notify();
     }
@@ -164,7 +191,7 @@ impl ReviewScreen {
         let files = match DiffFile::parse(&chunk_diff) {
             Ok(files) => files,
             Err(err) => {
-                self.notify_root(format!("cannot render the diff: {err}"), cx);
+                crate::app::toast(self.weak.as_ref(), format!("cannot render the diff: {err}"), cx);
                 return false;
             }
         };
@@ -318,7 +345,8 @@ impl ReviewScreen {
         cx.notify();
     }
 
-    /// The root's diff-mode setting, live-applied (§6.6).
+    /// Apply a diff mode to the retained state (§6.6) — called when the
+    /// setting changed in Settings while this page was covered.
     pub fn apply_diff_mode(
         &mut self,
         mode: gpui_kit::component::diff::DiffMode,
@@ -329,11 +357,28 @@ impl ReviewScreen {
         diff_state.update(cx, |state, cx| state.set_mode(mode, cx));
     }
 
-    /// Toasts live in one place — the root's notification hub (§6.7).
-    fn notify_root(&self, message: impl Into<String>, cx: &mut Context<Self>) {
-        if let Some(root) = self.weak.as_ref().and_then(WeakEntity::upgrade) {
-            let message = message.into();
-            root.update(cx, |app, _cx| app.notify(message));
+}
+
+impl gpui_kit::Render for ReviewScreen {
+    fn render(
+        &mut self,
+        _window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        // The diff mode may have changed in Settings while this page was
+        // covered; pick the current setting up before rendering.
+        let weak = self.weak.clone();
+        let mode = entity::with_weak(weak.as_ref(), cx, |root, cx| {
+            match root.settings.read(cx).ui.diff_mode {
+                crate::settings::DiffModePref::Unified => gpui_kit::component::diff::DiffMode::Unified,
+                crate::settings::DiffModePref::Split => gpui_kit::component::diff::DiffMode::Split,
+            }
+        });
+        if let Some(mode) = mode
+            && self.diff_mode != mode
+        {
+            self.apply_diff_mode(mode, cx);
         }
+        crate::views::review_view::render(self, cx)
     }
 }

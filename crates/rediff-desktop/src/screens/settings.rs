@@ -1,12 +1,18 @@
-//! The Settings screen's entity (§6.6): the form entities, the tab, and
-//! the form subscriptions. Saving the LLM config and the UI toggles are
-//! root concerns — they write the shared config file or apply app-wide —
-//! so the screen routes them through the root's handle.
+//! The Settings screen's entity (§6.6): it owns everything the two tabs
+//! touch — the tab itself, the form entities, the persisted UI settings —
+//! and performs the saves. Only genuinely cross-screen effects travel to
+//! the root: the global theme swap, the config reload + gate re-check,
+//! and the toasts.
 
-use gpui_kit::{Context, Subscription, WeakEntity, Window, component::select::SelectEvent};
+use gpui_kit::{
+    Context, Entity, Subscription, WeakEntity, Window,
+    base::{NavMotion, NavStackState},
+    component::select::SelectEvent,
+};
 
 use crate::{
     app::RediffApp,
+    config, entity,
     settings::{DiffModePref, UiSettings},
     views::settings_view::{OptionDelegate, SettingsForm},
 };
@@ -20,11 +26,20 @@ pub enum SettingsTab {
 }
 
 pub struct SettingsScreen {
-    /// Set by the root right after construction; theme pinning, diff mode
-    /// and the config save travel through it.
-    weak: Option<WeakEntity<RediffApp>>,
+    /// Set by the root right after construction; the config save and the
+    /// back button travel through it.
+    pub(crate) weak: Option<WeakEntity<RediffApp>>,
+    /// The screen's own handle, set right after construction — the view's
+    /// click handlers reach the screen's methods through it.
+    pub(crate) weak_self: Option<WeakEntity<Self>>,
+    /// The navigation stack, shared with the root — the back button pops
+    /// it directly.
+    stack: Entity<NavStackState>,
     pub tab: SettingsTab,
     pub form: SettingsForm,
+    /// The persisted UI settings (§6.6): theme, diff mode, highlighting.
+    /// Owned here because Settings is the only surface that edits them.
+    pub(crate) ui: UiSettings,
     /// Kept alive for the screen's lifetime — dropping a subscription
     /// detaches the event wiring. Never touched again, hence the
     /// underscore: it exists purely to be dropped with `Self`.
@@ -34,12 +49,13 @@ pub struct SettingsScreen {
 impl SettingsScreen {
     pub fn new(
         config: &rediff_core::RediffConfig,
-        ui: &UiSettings,
         weak: Option<WeakEntity<RediffApp>>,
+        stack: Entity<NavStackState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let form = SettingsForm::build(config, ui, window, cx);
+        let ui = UiSettings::load();
+        let form = SettingsForm::build(config, &ui, window, cx);
         let subs = vec![
             // Provider & reasoning: remembered on the form, read on save.
             cx.subscribe(
@@ -58,20 +74,13 @@ impl SettingsScreen {
                     }
                 },
             ),
-            // Theme & diff mode: applied and persisted immediately — root
-            // concerns, routed through the handle.
+            // Theme & diff mode: applied and persisted immediately.
             cx.subscribe(
                 &form.theme_select,
                 |screen, _e, ev: &SelectEvent<OptionDelegate>, cx| {
                     if let SelectEvent::Confirm(Some(value)) = ev {
-                        let name = if value.is_empty() {
-                            None
-                        } else {
-                            Some(value.clone())
-                        };
-                        if let Some(root) = screen.weak.as_ref().and_then(WeakEntity::upgrade) {
-                            root.update(cx, |app, cx| app.set_theme(name, cx));
-                        }
+                        let name = (!value.is_empty()).then_some(value.as_str());
+                        screen.set_theme(name, cx);
                     }
                 },
             ),
@@ -83,19 +92,31 @@ impl SettingsScreen {
                             "split" => DiffModePref::Split,
                             _ => DiffModePref::Unified,
                         };
-                        if let Some(root) = screen.weak.as_ref().and_then(WeakEntity::upgrade) {
-                            root.update(cx, |app, cx| app.set_diff_mode(mode, cx));
-                        }
+                        screen.set_diff_mode(mode, cx);
                     }
                 },
             ),
         ];
         Self {
             weak,
+            weak_self: None,
+            stack,
             tab: SettingsTab::Llm,
             form,
+            ui,
             _subs: subs,
         }
+    }
+
+    /// The header's back button: pop to the page Settings was opened
+    /// from. While the gate is blocking, the button is not rendered at
+    /// all, so there is nothing to guard.
+    pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        let stack = self.stack.clone();
+        stack.update(cx, |stack, cx| {
+            stack.pop(NavMotion::Immediate, cx);
+        });
+        cx.notify();
     }
 
     /// The root's handle, propagated when the root sets its own.
@@ -103,8 +124,97 @@ impl SettingsScreen {
         self.weak = Some(weak);
     }
 
+    /// The screen's own handle, set right after construction.
+    pub fn set_weak_self(&mut self, weak: WeakEntity<Self>) {
+        self.weak_self = Some(weak);
+    }
+
     pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.tab = tab;
         cx.notify();
+    }
+
+    /// Save the LLM form (§6.6): validate (mirroring the gate, §5.6),
+    /// write the `[llm]` section, then let the root reload the config and
+    /// re-check the gate.
+    pub fn save_llm(&self, cx: &mut Context<Self>) {
+        let base_url = self.form.base_url.read(cx).value().to_string();
+        let model = self.form.model.read(cx).value().to_string();
+        let api_key = self.form.api_key.read(cx).value().to_string();
+
+        let mut missing = Vec::new();
+        if base_url.is_empty() {
+            missing.push("base_url");
+        }
+        if api_key.is_empty() {
+            missing.push("api_key");
+        }
+        if model.is_empty() {
+            missing.push("model");
+        }
+        if !missing.is_empty() {
+            crate::app::toast(
+                self.weak.as_ref(),
+                format!(
+                    "the LLM is not configured (missing: {}) — fill them in to continue",
+                    missing.join(", ")
+                ),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        entity::with_weak(self.weak.as_ref(), cx, |root, cx| {
+            if let Err(err) = config::save_llm(
+                &root.config_path,
+                &self.form.api_type,
+                &base_url,
+                &self.form.reasoning,
+                &api_key,
+                &model,
+            ) {
+                root.notify(format!("cannot save the config: {err}"));
+                return;
+            }
+            root.config_saved(cx);
+        });
+        cx.notify();
+    }
+
+    /// Theme (§6.6): persist here, swap the global theme through the root's
+    /// theme policy.
+    pub fn set_theme(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
+        self.ui.theme = name.map(str::to_owned);
+        self.ui.save();
+        entity::with_weak(self.weak.as_ref(), cx, |app, cx| app.apply_theme_pref(name, cx));
+        cx.notify();
+    }
+
+    /// Diff view mode (§6.6): persist here; open review pages pick the
+    /// setting up when they render.
+    pub fn set_diff_mode(&mut self, mode: DiffModePref, cx: &mut Context<Self>) {
+        self.ui.diff_mode = mode;
+        self.ui.save();
+        cx.notify();
+    }
+
+    /// Syntax highlighting (§6.6): persist here; the review view reads the
+    /// setting when it renders.
+    pub fn set_syntax_highlight(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.ui.syntax_highlight = on;
+        self.ui.save();
+        cx.notify();
+    }
+
+}
+
+impl gpui_kit::Render for SettingsScreen {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        crate::views::settings_view::render(self, cx)
     }
 }

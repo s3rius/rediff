@@ -18,7 +18,7 @@ use gpui_kit::{
     },
 };
 
-use crate::{app::RediffApp, screens::review::ReviewScreen};
+use crate::{entity, screens::review::ReviewScreen};
 
 /// One file row of the current chunk.
 pub struct FileRow {
@@ -111,9 +111,7 @@ impl ListDelegate for ChunkListDelegate {
                         .child(div().text_ellipsis().child(title)),
                 )
                 .on_click(move |_, _, cx| {
-                    if let Some(screen) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
-                        screen.update(cx, |screen, cx| screen.select_chunk(ix.row, cx));
-                    }
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| screen.select_chunk(ix.row, cx));
                 }),
         )
     }
@@ -214,53 +212,37 @@ impl ListDelegate for FileListDelegate {
                         ),
                 )
                 .on_click(move |_, _, cx| {
-                    if let Some(screen) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
-                        screen.update(cx, |screen, cx| screen.scroll_to_file(&path, cx));
-                    }
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| screen.scroll_to_file(&path, cx));
                 }),
         )
     }
 }
 
 pub fn render(
-    review: Option<&Entity<ReviewScreen>>,
-    highlight: bool,
-    weak_back: Option<WeakEntity<RediffApp>>,
-    cx: &mut Context<RediffApp>,
+    screen: &ReviewScreen,
+    cx: &Context<ReviewScreen>,
 ) -> gpui_kit::AnyElement {
-    let Some(review) = review else {
-        return div().into_any_element();
-    };
+    // The highlight switch lives in the Settings screen's UI settings.
+    let highlight = entity::read_weak(screen.weak.as_ref(), cx, |root| {
+        root.settings.read(cx).ui.syntax_highlight
+    })
+    .unwrap_or(true);
+    let weak_review = screen.weak_self.clone();
 
     // Snapshot everything the panes need: the panes take owned data so no
     // borrow of the screen outlives the header that reads it.
-    let (
-        branch,
-        loading,
-        files_collapsed,
-        chunks_collapsed,
-        files_list,
-        chunks_list,
-        diff_state,
-        chunk_count,
-    ) = review.update(cx, |review, _| {
-        (
-            review.branch.clone(),
-            review.loading,
-            review.files_collapsed,
-            review.chunks_collapsed,
-            review.files_list.clone(),
-            review.chunks_list.clone(),
-            review.diff_state.clone(),
-            review
-                .iteration
-                .as_ref()
-                .map_or(0, |iteration| iteration.stack.len()),
-        )
-    });
-    let weak_review = review.downgrade();
+    let branch = screen.branch.clone();
+    let loading = screen.loading;
+    let files_collapsed = screen.files_collapsed;
+    let chunks_collapsed = screen.chunks_collapsed;
+    let files_list = screen.files_list.clone();
+    let chunks_list = screen.chunks_list.clone();
+    let diff_state = screen.diff_state.clone();
+    let chunk_count = screen
+        .iteration
+        .as_ref()
+        .map_or(0, |iteration| iteration.stack.len());
     let muted = cx.theme().muted_foreground;
-    let border = cx.theme().border;
 
     v_flex()
         .size_full()
@@ -278,11 +260,10 @@ pub fn render(
                         .small()
                         .icon(IconName::ArrowLeft)
                         .tooltip("Back to branches")
-                        .on_click(move |_, _, cx| {
-                            if let Some(app) =
-                                weak_back.as_ref().and_then(gpui_kit::WeakEntity::upgrade)
-                            {
-                                app.update(cx, super::super::app::RediffApp::back_to_branches);
+                        .on_click({
+                            let weak_review = weak_review.clone();
+                            move |_, _, cx| {
+                                entity::with_weak(weak_review.as_ref(), cx, ReviewScreen::go_back);
                             }
                         }),
                 )
@@ -307,12 +288,17 @@ pub fn render(
             h_flex()
                 .flex_1()
                 .min_h_0()
-                .child(files_pane(
+                .child(side_pane(
                     files_collapsed,
+                    true,
+                    18.,
+                    "files-toggle",
+                    "Files",
+                    "Files in this chunk",
+                    (IconName::PanelLeftOpen, IconName::PanelLeftClose),
                     files_list,
-                    weak_review.clone(),
-                    muted,
-                    border,
+                    cx,
+                    pane_toggle(weak_review.clone(), ReviewScreen::toggle_files_collapsed),
                 ))
                 .child(center_pane(
                     loading,
@@ -322,30 +308,51 @@ pub fn render(
                     highlight,
                     muted,
                 ))
-                .child(chunks_pane(chunks_collapsed, chunks_list, weak_review, muted, border)),
+                .child(side_pane(
+                    chunks_collapsed,
+                    false,
+                    20.,
+                    "chunks-toggle",
+                    "Chunks",
+                    "Review stack",
+                    (IconName::PanelRightOpen, IconName::PanelRightClose),
+                    chunks_list,
+                    cx,
+                    pane_toggle(weak_review, ReviewScreen::toggle_chunks_collapsed),
+                )),
         )
         .into_any_element()
 }
 
-/// Left sidebar: the current chunk's files; clicking a row scrolls the diff
-/// to that file's header. Collapsible via button, expanded by default.
+/// One collapsible sidebar pane (§5.2): a toggle strip on top, the list
+/// below when expanded. Both sidebars are this, mirrored; collapsed the
+/// pane shrinks to its toggle strip so it never occupies blank space.
 #[allow(clippy::too_many_arguments)]
-fn files_pane(
+fn side_pane<D: ListDelegate>(
     collapsed: bool,
-    list: Option<Entity<ListState<FileListDelegate>>>,
-    weak: WeakEntity<ReviewScreen>,
-    muted: gpui_kit::Hsla,
-    border: gpui_kit::Hsla,
+    left: bool,
+    width: f32,
+    id: &'static str,
+    title: &'static str,
+    header: &'static str,
+    icons: (IconName, IconName),
+    list: Option<Entity<ListState<D>>>,
+    cx: &gpui_kit::App,
+    on_toggle: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::AnyElement {
-    let pane = v_flex()
+    let (open, close) = icons;
+    let muted = cx.theme().muted_foreground;
+    let mut pane = v_flex()
         .h_full()
         .flex_none()
-        .border_r_1()
-        .border_color(border)
-        // Collapsed the pane shrinks to its toggle strip; expanded it is a
-        // full sidebar. A fixed width in both states would leave the
-        // collapsed one occupying blank space.
-        .when(!collapsed, |this| this.w(rems(18.)))
+        .border_color(cx.theme().border);
+    pane = if left {
+        pane.border_r_1()
+    } else {
+        pane.border_l_1()
+    };
+    let mut pane = pane
+        .when(!collapsed, |this| this.w(rems(width)))
         .child(
             h_flex()
                 .flex_none()
@@ -354,38 +361,20 @@ fn files_pane(
                 .px_1()
                 .py_1()
                 .child(collapse_toggle(
-                    "files-toggle",
-                    if collapsed {
-                        IconName::PanelLeftOpen
-                    } else {
-                        IconName::PanelLeftClose
-                    },
-                    "Files",
-                    move |_, _, cx| {
-                        if let Some(screen) = weak.upgrade() {
-                            screen.update(cx, ReviewScreen::toggle_files_collapsed);
-                        }
-                    },
+                    id,
+                    if collapsed { open } else { close },
+                    title,
+                    on_toggle,
                 ))
                 .when(!collapsed, |this| {
-                    this.child(
-                        div()
-                            .px_2()
-                            .text_sm()
-                            .text_color(muted)
-                            .child("Files in this chunk"),
-                    )
+                    this.child(div().px_2().text_sm().text_color(muted).child(header))
                 }),
         );
 
-    let pane = if collapsed {
-        pane
-    } else {
-        match list {
-            Some(list) => pane.child(div().flex_1().min_h_0().overflow_hidden().child(List::new(&list))),
-            None => pane,
-        }
-    };
+    if !collapsed && let Some(list) = list {
+        pane = pane
+            .child(div().flex_1().min_h_0().overflow_hidden().child(List::new(&list)));
+    }
     pane.into_any_element()
 }
 
@@ -450,64 +439,14 @@ fn center_pane(
     .into_any_element()
 }
 
-/// Right sidebar: the review stack — chunk order + titles; first selected
-/// by default. Collapsible.
-#[allow(clippy::too_many_arguments)]
-fn chunks_pane(
-    collapsed: bool,
-    list: Option<Entity<ListState<ChunkListDelegate>>>,
-    weak: WeakEntity<ReviewScreen>,
-    muted: gpui_kit::Hsla,
-    border: gpui_kit::Hsla,
-) -> gpui_kit::AnyElement {
-    let pane = v_flex()
-        .h_full()
-        .flex_none()
-        .border_l_1()
-        .border_color(border)
-        // Collapsed: toggle strip only — see files_pane.
-        .when(!collapsed, |this| this.w(rems(20.)))
-        .child(
-            h_flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .px_1()
-                .py_1()
-                .child(collapse_toggle(
-                    "chunks-toggle",
-                    if collapsed {
-                        IconName::PanelRightOpen
-                    } else {
-                        IconName::PanelRightClose
-                    },
-                    "Chunks",
-                    move |_, _, cx| {
-                        if let Some(screen) = weak.upgrade() {
-                            screen.update(cx, ReviewScreen::toggle_chunks_collapsed);
-                        }
-                    },
-                ))
-                .when(!collapsed, |this| {
-                    this.child(
-                        div()
-                            .px_2()
-                            .text_sm()
-                            .text_color(muted)
-                            .child("Review stack"),
-                    )
-                }),
-        );
-
-    let pane = if collapsed {
-        pane
-    } else {
-        match list {
-            Some(list) => pane.child(div().flex_1().min_h_0().overflow_hidden().child(List::new(&list))),
-            None => pane,
-        }
-    };
-    pane.into_any_element()
+/// A sidebar toggle handler: upgrade the screen handle and run `f`.
+fn pane_toggle(
+    weak: Option<WeakEntity<ReviewScreen>>,
+    f: fn(&mut ReviewScreen, &mut Context<ReviewScreen>),
+) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static {
+    move |_, _, cx| {
+        entity::with_weak(weak.as_ref(), cx, f);
+    }
 }
 
 /// The pane's collapse/expand button (§5.2): hides the list completely.
