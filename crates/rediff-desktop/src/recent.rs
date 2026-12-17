@@ -4,7 +4,7 @@
 //! vanished entry is rewritten out of the file on the next open.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +68,19 @@ impl RecentStore {
         self.save();
     }
 
+    /// Forget `path`: drop it from the list and persist (§5.5). Returns
+    /// whether an entry was actually removed — removing something absent
+    /// is a no-op that touches nothing on disk.
+    pub fn remove(&mut self, path: &Path) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.as_path() != path);
+        if self.entries.len() == before {
+            return false;
+        }
+        self.save();
+        true
+    }
+
     fn save(&self) {
         let Some(parent) = self.path.parent() else {
             return;
@@ -117,6 +130,19 @@ mod tests {
             1,
             "no duplicates"
         );
+    }
+
+    #[test]
+    fn remove_drops_the_entry() {
+        let mut store = RecentStore {
+            path: PathBuf::from("/nonexistent-rediff-desktop/recent.json"),
+            entries: vec![PathBuf::from("/repos/a"), PathBuf::from("/repos/b")],
+        };
+        assert!(store.remove(Path::new("/repos/a")), "present entry drops");
+        assert_eq!(store.entries, vec![PathBuf::from("/repos/b")]);
+        // Removing something absent is a no-op: no change, nothing written.
+        assert!(!store.remove(Path::new("/repos/zzz")));
+        assert_eq!(store.entries, vec![PathBuf::from("/repos/b")]);
     }
 
     #[test]

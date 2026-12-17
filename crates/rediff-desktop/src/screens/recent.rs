@@ -2,7 +2,7 @@
 //! open flow itself lives on the root — opening a project replaces the
 //! whole navigation stack, which is the root's to drive.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{Context, Render, WeakEntity, Window};
 
@@ -12,6 +12,9 @@ pub struct RecentScreen {
     /// Set by the root right after construction; row clicks and the Open
     /// button reach the root's open flow through it.
     pub(crate) weak: Option<WeakEntity<RediffApp>>,
+    /// The screen's own handle, set right after construction — the row's
+    /// remove button reaches `forget` through it (§5.5).
+    pub(crate) weak_self: Option<WeakEntity<Self>>,
     store: RecentStore,
 }
 
@@ -19,6 +22,7 @@ impl RecentScreen {
     pub fn new() -> Self {
         Self {
             weak: None,
+            weak_self: None,
             store: RecentStore::load(),
         }
     }
@@ -28,9 +32,22 @@ impl RecentScreen {
         self.weak = Some(weak);
     }
 
+    /// The screen's own handle, set right after construction.
+    pub fn set_weak_self(&mut self, weak: WeakEntity<Self>) {
+        self.weak_self = Some(weak);
+    }
+
     /// Remember a freshly opened folder (§5.5).
     pub fn remember(&mut self, folder: PathBuf) {
         self.store.open(folder);
+    }
+
+    /// Remove a project from recents (§5.5): drop it from the store and
+    /// persist, then re-render so the row disappears. Purely local — it
+    /// never touches the open project or the navigation stack.
+    pub fn forget(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.store.remove(path);
+        cx.notify();
     }
 
     /// The recents, most recent first. Pure read — the store drops
