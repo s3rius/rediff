@@ -412,6 +412,7 @@ impl RediffApp {
             None => {
                 let _ = self.window_handle.update(cx, |_view, window, cx| {
                     gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+                    boost_active_row_contrast(cx);
                 });
             }
         }
@@ -440,12 +441,14 @@ impl RediffApp {
         } else {
             self.settings.update(cx, |settings, _| settings.ui.theme = None);
             Theme::sync_system_appearance(Some(window), cx);
+            boost_active_row_contrast(cx);
         }
         let weak = self.weak.clone();
         let subscription = window.observe_window_appearance(move |window, cx| {
             entity::with_weak(weak.as_ref(), cx, |app, cx| {
                 if app.settings.read(cx).ui.theme.is_none() {
                     Theme::sync_system_appearance(Some(window), cx);
+                    boost_active_row_contrast(cx);
                 }
             });
         });
@@ -497,6 +500,18 @@ fn apply_theme(name: &str, cx: &mut gpui_kit::App) {
         ThemeMode::Light
     };
     Theme::change(mode, None, cx);
+    boost_active_row_contrast(cx);
+}
+
+/// The stock theme tints the selected list row so faintly (~20% opaque) it
+/// barely reads against the background; raise the opacity so the chunk under
+/// review is obviously the active one. `Theme::update` keeps colors, tokens,
+/// and the Base projection in step and refreshes every window.
+fn boost_active_row_contrast(cx: &mut gpui_kit::App) {
+    use gpui_kit::component::Theme;
+    Theme::update(cx, |theme| {
+        theme.list_active.a = 0.6;
+    });
 }
 
 impl Render for RediffApp {
