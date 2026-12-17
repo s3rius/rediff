@@ -285,6 +285,9 @@ pub fn render(app: &RediffApp, cx: &Context<RediffApp>) -> gpui_kit::AnyElement 
                 }),
         )
         .child(
+            // `h_flex` centers its children across the cross axis (gpui-base),
+            // so every pane carries an explicit `h_full` to fill the row —
+            // without it each collapses to header height, centered.
             h_flex()
                 .flex_1()
                 .min_h_0()
@@ -320,6 +323,7 @@ fn files_pane(
 ) -> gpui_kit::AnyElement {
     let pane = v_flex()
         .w(rems(18.))
+        .h_full()
         .flex_none()
         .border_r_1()
         .border_color(border)
@@ -376,7 +380,7 @@ fn center_pane(
     highlight: bool,
     muted: gpui_kit::Hsla,
 ) -> gpui_kit::AnyElement {
-    let pane = div().flex_1().min_w_0();
+    let pane = div().flex_1().min_w_0().h_full();
     if loading {
         return pane
             .child(
@@ -439,6 +443,7 @@ fn chunks_pane(
 ) -> gpui_kit::AnyElement {
     let pane = v_flex()
         .w(rems(20.))
+        .h_full()
         .flex_none()
         .border_l_1()
         .border_color(border)
