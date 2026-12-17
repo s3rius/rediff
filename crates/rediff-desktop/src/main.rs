@@ -65,6 +65,9 @@ fn main() {
                     // The weak handle lets every callback that outlives a
                     // render reach the root view.
                     root.update(cx, |app, _| app.set_weak(root.downgrade()));
+                    // Theme: follow the system appearance unless Settings
+                    // pins an explicit one; re-sync when it flips.
+                    root.update(cx, |app, cx| app.watch_system_appearance(window, cx));
                     root
                 },
             )
