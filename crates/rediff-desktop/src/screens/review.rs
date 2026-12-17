@@ -88,6 +88,7 @@ pub struct ReviewScreen {
     pub diff_state: Entity<DiffState>,
     pub chunks_list: Option<Entity<ListState<ChunkListDelegate>>>,
     pub files_list: Option<Entity<ListState<FileListDelegate>>>,
+    /// The files pane starts collapsed; its toggle opens it.
     pub files_collapsed: bool,
     pub chunks_collapsed: bool,
     /// The files whose detail card is open below their diff header (§6.4).
@@ -131,7 +132,7 @@ impl ReviewScreen {
             diff_state,
             chunks_list: None,
             files_list: None,
-            files_collapsed: false,
+            files_collapsed: true,
             chunks_collapsed: false,
             expanded_files: HashSet::new(),
             chunk_sub: None,
