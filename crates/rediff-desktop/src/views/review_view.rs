@@ -322,11 +322,14 @@ fn files_pane(
     border: gpui_kit::Hsla,
 ) -> gpui_kit::AnyElement {
     let pane = v_flex()
-        .w(rems(18.))
         .h_full()
         .flex_none()
         .border_r_1()
         .border_color(border)
+        // Collapsed the pane shrinks to its toggle strip; expanded it is a
+        // full sidebar. A fixed width in both states would leave the
+        // collapsed one occupying blank space.
+        .when(!collapsed, |this| this.w(rems(18.)))
         .child(
             h_flex()
                 .flex_none()
@@ -442,11 +445,12 @@ fn chunks_pane(
     border: gpui_kit::Hsla,
 ) -> gpui_kit::AnyElement {
     let pane = v_flex()
-        .w(rems(20.))
         .h_full()
         .flex_none()
         .border_l_1()
         .border_color(border)
+        // Collapsed: toggle strip only — see files_pane.
+        .when(!collapsed, |this| this.w(rems(20.)))
         .child(
             h_flex()
                 .flex_none()
