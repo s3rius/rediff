@@ -12,9 +12,25 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use futures::channel::oneshot;
-use rediff_core::{DiskCache, Iteration, RigClient, Splitter, fetch_diff, repo_root};
+use gpui_kit::component::diff::DiffFile;
+use rediff_core::{DiskCache, Iteration, RigClient, Splitter, fetch_diff_with_context, repo_root};
 
 use crate::git;
+
+/// Unchanged lines every review-diff hunk carries (§5.3): git's default
+/// three leave the diff viewer nothing to fold — its disclosure buttons,
+/// which reveal the hidden unchanged lines, only exist when the patch
+/// carries more than the viewer shows (three by default) — so the review
+/// fetch widens every hunk. The split pipeline reads this diff; its
+/// context stops here so the LLM sees hunks, not whole files.
+const REVIEW_DIFF_CONTEXT: usize = 20;
+
+/// The display diff's context (§6.4): far beyond any file's length — git
+/// clamps it to the file, so every hunk carries the whole of its file.
+/// The viewer's fold disclosures can only reveal lines the patch carries,
+/// and they step twenty at a time; this is what lets them reveal an
+/// entire file. Fetched once per review, off the UI thread.
+const REVIEW_DISPLAY_CONTEXT: usize = 1_000_000;
 
 /// What the UI learns about a project once its git state is known.
 pub struct ProjectInfo {
@@ -41,7 +57,7 @@ pub enum Job {
         reply: oneshot::Sender<Outcome>,
     },
     /// The full review flow (§5.3): checkout → default branch → merge-base
-    /// → raw diff → split.
+    /// → raw diff → display diff → split.
     Review {
         repo: PathBuf,
         branch: String,
@@ -61,11 +77,23 @@ impl Job {
     }
 }
 
+/// A finished review (§5.3): the split iteration plus the display patch
+/// (§6.4) — the same review diff with whole-file context, parsed once on
+/// the worker thread. The viewer installs each chunk file's display
+/// version, so its fold disclosures can reveal the entire file.
+pub struct ReviewResult {
+    pub iteration: Iteration,
+    /// Every file of the review diff, each carrying its whole file.
+    /// Empty when the display fetch failed — the UI falls back to the
+    /// chunks' own diffs.
+    pub display: Vec<DiffFile>,
+}
+
 /// What comes back. Every failure path is a string — the UI surfaces it
 /// verbatim as a copyable notification (§3 #6).
 pub enum Outcome {
     Project(Result<ProjectInfo, String>),
-    Review(Result<Iteration, String>),
+    Review(Result<ReviewResult, String>),
 }
 
 /// The UI-side handle: clone-free sends into the worker's inbox. Every
@@ -185,15 +213,16 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
 
 /// The review flow (§5.3), sequentially: checkout the clicked branch,
 /// resolve the default branch `D`, take the merge-base as the diff ref,
-/// fetch the raw diff (working tree vs that ref), and split. Any failure
-/// comes back as a message; the repo is left wherever git left it — no
-/// stash, no auto-restore (§3 #22).
+/// fetch the raw diff (working tree vs that ref) and the display diff
+/// (the same review with whole-file context, §6.4), and split. Any
+/// failure comes back as a message; the repo is left wherever git left
+/// it — no stash, no auto-restore (§3 #22).
 fn review(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
     branch: &str,
     config: &rediff_core::RediffConfig,
-) -> Result<Iteration, String> {
+) -> Result<ReviewResult, String> {
     git::checkout(repo, branch).map_err(|err| err.to_string())?;
 
     let default_ref = git::default_branch_ref(repo)
@@ -203,14 +232,40 @@ fn review(
     })?;
 
     // The key is computed from the raw diff inside the splitter, so the
-    // fetch runs even on a cache hit — the same trade the CLI makes.
+    // fetch runs even on a cache hit — the same trade the CLI makes. The
+    // context is widened (REVIEW_DIFF_CONTEXT): the viewer folds unchanged
+    // lines behind its disclosure buttons, and they need lines to fold.
     let raw = runtime
-        .block_on(fetch_diff(repo, &base))
+        .block_on(fetch_diff_with_context(repo, &base, REVIEW_DIFF_CONTEXT))
         .map_err(|err| err.to_string())?;
+
+    // The display patch (§6.4): the same review diff — same ref, same
+    // hardened fetch, untracked synthesis included — with whole-file
+    // context. A failure here is not fatal: the review still splits and
+    // the UI falls back to the chunks' own diffs, only with the narrower
+    // context they carry.
+    let display = match runtime.block_on(fetch_diff_with_context(
+        repo,
+        &base,
+        REVIEW_DISPLAY_CONTEXT,
+    )) {
+        Ok(patch) => match DiffFile::parse(&patch) {
+            Ok(files) => files,
+            Err(err) => {
+                tracing::warn!("the display diff does not parse: {err}");
+                Vec::new()
+            }
+        },
+        Err(err) => {
+            tracing::warn!("the display diff could not be fetched: {err}");
+            Vec::new()
+        }
+    };
 
     let client = RigClient::new(&config.llm);
     let mut splitter = Splitter::new(config.clone(), repo.to_path_buf(), client, DiskCache);
-    runtime
+    let iteration = runtime
         .block_on(splitter.split(&raw))
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    Ok(ReviewResult { iteration, display })
 }

@@ -4,12 +4,16 @@
 //! and behavior live on [`ReviewScreen`](crate::screens::review::ReviewScreen);
 //! this file draws it.
 
+use std::{collections::HashMap, rc::Rc};
+
 use gpui_kit::{
     Context, Entity, WeakEntity, Window, div, prelude::*, rems,
     component::{
         ActiveTheme as _, IconName, IndexPath, Sizable as _, button::Button,
         button::ButtonVariants as _,
-        diff::{Diff, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffState},
+        diff::{
+            Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffState,
+        },
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
         list::{List, ListDelegate, ListState, ListItem},
@@ -53,6 +57,40 @@ impl FileRow {
             DiffFileStatus::Copied => "C",
             // `#[non_exhaustive]`: anything newer renders as a dot.
             _ => "·",
+        }
+    }
+}
+
+/// What a file's detail card reveals beyond the default header (§6.4):
+/// the facts the parsed patch carries that the header does not show —
+/// the untruncated path, the detected language, the binary flag and
+/// Git's extended headers (file modes, similarity, rename sources).
+/// Snapshotted at render time from the parsed files: the Diff's
+/// header/annotation callbacks receive `App` — never this screen's
+/// context — and must not read the diff state during render.
+pub struct FileDetails {
+    path: String,
+    language: String,
+    binary: bool,
+    extended_headers: Vec<String>,
+}
+
+impl FileDetails {
+    fn from_diff_file(file: &DiffFile) -> Self {
+        Self {
+            // The same rename notation the default header uses, but
+            // untruncated — the full path is the point of the card.
+            path: match (file.original_path(), file.modified_path()) {
+                (Some(old), Some(new)) if old != new => format!("{old} → {new}"),
+                _ => file.path().to_string(),
+            },
+            language: file.language().to_string(),
+            binary: file.is_binary(),
+            extended_headers: file
+                .extended_headers()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         }
     }
 }
@@ -265,6 +303,34 @@ pub fn render(
     let diff_state = screen.diff_state.clone();
     let (chunk_count, visible_count) = screen.chunk_counts(cx);
     let muted = cx.theme().muted_foreground;
+    // While a file's contents are revealed they replace the chunk diff in
+    // the retained state, and the header's actions switch to the way back.
+    let revealed = screen.revealed_file.clone();
+
+    // The detail cards (§6.4): one per expanded file, rendered below the
+    // file's header. The Diff callbacks see `App` — never this screen's
+    // context — and must not read the diff state during render, so every
+    // card's facts are snapshotted here and the closures capture the
+    // snapshot; the toggle state itself lives on the screen.
+    let details = Rc::new(
+        screen
+            .expanded_files
+            .iter()
+            .filter_map(|path| {
+                screen
+                    .diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .find(|file| file.path().as_str() == path.as_str())
+                    .map(|file| (path.clone(), FileDetails::from_diff_file(file)))
+            })
+            .collect::<HashMap<_, _>>(),
+    );
+    let annotations: Vec<DiffAnnotation> = details
+        .keys()
+        .map(|path| DiffAnnotation::file(path.clone(), path.clone()))
+        .collect();
 
     v_flex()
         .size_full()
@@ -305,6 +371,10 @@ pub fn render(
                     highlight,
                     wrap,
                     muted,
+                    annotations,
+                    details,
+                    revealed,
+                    weak_review.clone(),
                 ))
                 .child(side_pane(
                     chunks_collapsed,
@@ -433,7 +503,12 @@ fn side_pane<D: ListDelegate>(
 }
 
 /// Center: loading spinner, empty states, or the diff itself. The diff
-/// wraps long lines when the Options menu's `wrap` flag is on.
+/// wraps long lines when the Options menu's `wrap` flag is on. Every file
+/// header carries the detail toggle and the reveal control (§6.4): the
+/// card below an expanded file's header is application content supplied
+/// as a file annotation, and the reveal shows the file's whole contents
+/// in place of the chunk diff — on a revealed file the same slot carries
+/// the way back.
 #[allow(clippy::too_many_arguments)]
 fn center_pane(
     loading: bool,
@@ -444,6 +519,10 @@ fn center_pane(
     highlight: bool,
     wrap: bool,
     muted: gpui_kit::Hsla,
+    annotations: Vec<DiffAnnotation>,
+    details: Rc<HashMap<String, FileDetails>>,
+    revealed: Option<String>,
+    weak_review: Option<WeakEntity<ReviewScreen>>,
 ) -> gpui_kit::AnyElement {
     let pane = div().flex_1().min_w_0().h_full();
     if loading {
@@ -507,6 +586,12 @@ fn center_pane(
             .into_any_element();
     }
 
+    // Each closure keeps its own handle on the snapshot: the card
+    // renders below the header, the toggle rides the header's suffix
+    // slot — a slot the pinned header repeats, so the control stays
+    // reachable while a long file scrolls.
+    let details_card = details.clone();
+    let details_toggle = details;
     pane.child(
         Diff::new(diff_state)
             .w_full()
@@ -514,7 +599,14 @@ fn center_pane(
             .line_number(true)
             .syntax_highlight(highlight)
             .soft_wrap(wrap)
-            .change_indicator(DiffChangeIndicator::Signs),
+            .change_indicator(DiffChangeIndicator::Signs)
+            .annotations(annotations)
+            .render_annotation(move |annotation, _, cx| {
+                render_file_details(annotation, &details_card, cx)
+            })
+            .render_header_suffix(move |file, _, _| {
+                header_actions(file, &details_toggle, revealed.as_deref(), weak_review.as_ref())
+            }),
     )
     .into_any_element()
 }
@@ -542,4 +634,250 @@ fn collapse_toggle(
         .icon(icon)
         .tooltip(tooltip)
         .on_click(on_click)
+}
+
+/// The header's action slot (§6.4): the detail toggle, plus — while the
+/// chunk's diff shows — the control revealing the file unfolded. On a
+/// revealed file the slot carries only the way back to the diff.
+fn header_actions(
+    file: &DiffFile,
+    details: &HashMap<String, FileDetails>,
+    revealed: Option<&str>,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+) -> gpui_kit::AnyElement {
+    let path = file.path();
+    if revealed == Some(path.as_str()) {
+        return back_to_diff(path.as_str(), weak).into_any_element();
+    }
+    let mut actions = h_flex().gap_1().child(file_details_toggle(file, details, weak));
+    if revealable(file) {
+        actions = actions.child(view_file_contents(path.as_str(), weak));
+    }
+    actions.into_any_element()
+}
+
+/// Whether a file can be revealed unfolded: textual (a binary file has
+/// no lines to step through) and present in the diff (a deleted file's
+/// modified path is `None`).
+fn revealable(file: &DiffFile) -> bool {
+    !file.is_binary() && file.modified_path().is_some()
+}
+
+/// The header's detail toggle (§6.4): opens or closes the file's detail
+/// card below the header. The screen tracks which files are open; the
+/// card's content is built from the snapshot at render time.
+fn file_details_toggle(
+    file: &DiffFile,
+    details: &HashMap<String, FileDetails>,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+) -> Button {
+    let path = file.path().to_string();
+    let open = details.contains_key(path.as_str());
+    // The handler outlives the render — it reaches the screen through
+    // its own owned weak handle, like every other row control here.
+    let weak = weak.cloned();
+    Button::new(format!("details-{path}"))
+        .ghost()
+        .xsmall()
+        .icon(IconName::Info)
+        .tooltip(if open {
+            "Hide file details"
+        } else {
+            "File details"
+        })
+        .accessibility_label(if open {
+            format!("Hide details of {path}")
+        } else {
+            format!("Show details of {path}")
+        })
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                screen.toggle_file_details(&path, cx);
+            });
+        })
+}
+
+/// The header's reveal control (§6.4): the file unfolded in place of the
+/// folded diff — its whole diff against the review's ref, carried by the
+/// display patch, shown with folding cleared: the entire file on screen
+/// at once. The folded view's disclosures remain the step-by-step way
+/// through it.
+fn view_file_contents(path: &str, weak: Option<&WeakEntity<ReviewScreen>>) -> Button {
+    let weak = weak.cloned();
+    let path = path.to_owned();
+    Button::new(format!("view-file-{path}"))
+        .ghost()
+        .xsmall()
+        .icon(IconName::FileText)
+        .tooltip("View whole file")
+        .accessibility_label(format!("View the whole file: {path}"))
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                screen.reveal_file_contents(path.clone(), cx);
+            });
+        })
+}
+
+/// The revealed file's way back to the chunk's diff (§6.4).
+fn back_to_diff(path: &str, weak: Option<&WeakEntity<ReviewScreen>>) -> Button {
+    let weak = weak.cloned();
+    let path = path.to_owned();
+    Button::new(format!("back-to-diff-{path}"))
+        .ghost()
+        .xsmall()
+        .icon(IconName::ArrowLeft)
+        .tooltip("Back to diff")
+        .accessibility_label(format!("Back to the diff of {path}"))
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, ReviewScreen::hide_file_contents);
+        })
+}
+
+/// The detail card below a file's header (§6.4): the facts the parsed
+/// patch carries that the default header does not show. Supplied to the
+/// Diff as a file annotation — the snapshot lookup is by the annotation's
+/// path, which is the file's own path.
+fn render_file_details(
+    annotation: &DiffAnnotation,
+    details: &HashMap<String, FileDetails>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let Some(details) = details.get(annotation.path().as_str()) else {
+        // The file left the diff between the toggle and this render.
+        return div().into_any_element();
+    };
+    let muted = cx.theme().muted_foreground;
+    let row = |label: &'static str, value: String| {
+        h_flex()
+            .gap_2()
+            .text_xs()
+            .child(div().w_24().flex_none().text_color(muted).child(label))
+            .child(div().child(value))
+    };
+    v_flex()
+        .gap_1()
+        .child(row("Path", details.path.clone()))
+        .child(row("Language", details.language.clone()))
+        .when(details.binary, |this| {
+            this.child(row("Binary", "yes".to_owned()))
+        })
+        // Git's own lines — modes, similarity, rename sources — read
+        // better verbatim than re-labelled.
+        .children(
+            details
+                .extended_headers
+                .iter()
+                .map(|header| div().text_xs().text_color(muted).child(header.clone())),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The details of the single file `patch` describes.
+    fn details_of(patch: &str) -> FileDetails {
+        let files = DiffFile::parse(patch).expect("the patch parses");
+        assert_eq!(files.len(), 1, "the patch describes one file");
+        FileDetails::from_diff_file(&files[0])
+    }
+
+    #[test]
+    fn a_plain_change_carries_path_and_language() {
+        let details = details_of(
+            "diff --git a/src/main.rs b/src/main.rs\n\
+             --- a/src/main.rs\n\
+             +++ b/src/main.rs\n\
+             @@ -1 +1 @@\n\
+             -old\n\
+             +new\n",
+        );
+        assert_eq!(details.path, "src/main.rs");
+        assert_eq!(details.language, "rust");
+        assert!(!details.binary);
+        assert_eq!(details.extended_headers, Vec::<String>::new());
+    }
+
+    #[test]
+    fn git_extended_headers_survive_verbatim() {
+        // A mode change carries no hunks at all — the header lines are
+        // the whole story, which is exactly what the card reveals.
+        let details = details_of(
+            "diff --git a/run.sh b/run.sh\n\
+             old mode 100644\n\
+             new mode 100755\n",
+        );
+        assert_eq!(details.path, "run.sh");
+        assert_eq!(
+            details.extended_headers,
+            ["old mode 100644", "new mode 100755"]
+        );
+    }
+
+    #[test]
+    fn a_rename_shows_both_paths() {
+        let details = details_of(
+            "diff --git a/old.rs b/new.rs\n\
+             similarity index 87%\n\
+             rename from old.rs\n\
+             rename to new.rs\n\
+             --- a/old.rs\n\
+             +++ b/new.rs\n\
+             @@ -1 +1 @@\n\
+             -old\n\
+             +new\n",
+        );
+        assert_eq!(details.path, "old.rs → new.rs");
+    }
+
+    #[test]
+    fn a_binary_change_is_flagged() {
+        let details = details_of(
+            "diff --git a/img.png b/img.png\n\
+             Binary files a/img.png and b/img.png differ\n",
+        );
+        assert!(details.binary);
+        assert_eq!(
+            details.extended_headers,
+            ["Binary files a/img.png and b/img.png differ"]
+        );
+    }
+
+    #[test]
+    fn only_text_files_present_in_the_tree_can_be_revealed() {
+        let parse = |patch: &str| DiffFile::parse(patch).expect("the patch parses").remove(0);
+        // A modified text file is in the working tree.
+        assert!(revealable(&parse(
+            "diff --git a/src/main.rs b/src/main.rs\n\
+             --- a/src/main.rs\n\
+             +++ b/src/main.rs\n\
+             @@ -1 +1 @@\n\
+             -old\n\
+             +new\n"
+        )));
+        // So is an added one.
+        assert!(revealable(&parse(
+            "diff --git a/new.rs b/new.rs\n\
+             new file mode 100644\n\
+             --- /dev/null\n\
+             +++ b/new.rs\n\
+             @@ -0,0 +1 @@\n\
+             +new\n"
+        )));
+        // A deleted file is not — its contents are gone.
+        assert!(!revealable(&parse(
+            "diff --git a/gone.rs b/gone.rs\n\
+             deleted file mode 100644\n\
+             --- a/gone.rs\n\
+             +++ /dev/null\n\
+             @@ -1 +0,0 @@\n\
+             -old\n"
+        )));
+        // Neither is a binary one — there is no text to show.
+        assert!(!revealable(&parse(
+            "diff --git a/img.png b/img.png\n\
+             Binary files a/img.png and b/img.png differ\n"
+        )));
+    }
 }
