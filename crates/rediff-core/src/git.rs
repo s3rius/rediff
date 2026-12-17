@@ -47,7 +47,39 @@ const MAX_UNTRACKED_BYTES: u64 = 32 * 1024 * 1024;
 /// * `--src-prefix=a/ --dst-prefix=b/` — `diff.mnemonicprefix` /
 ///   `diff.noprefix` would rewrite the `a/`/`b/` prefixes that the
 ///   synthesized additions and the future parser rely on.
+///
+/// The hunk context is git's default (three unchanged lines, or whatever
+/// `diff.context` says): use [`fetch_diff_with_context`] for a widened one.
 pub async fn fetch_diff(repo: &Path, reference: &str) -> Result<String, RediffError> {
+    fetch_diff_inner(repo, reference, None).await
+}
+
+/// Like [`fetch_diff`], but every hunk carries `context` unchanged lines
+/// around its changes (`git diff --unified=<context>`) instead of git's
+/// default three.
+///
+/// The context is passed explicitly like every other output-shaping flag,
+/// so `diff.context` cannot alter it either. Review frontends want this:
+/// a diff viewer that folds unchanged lines beyond its context count
+/// behind disclosure buttons has nothing to fold when the patch carries
+/// only the default three — the buttons the reviewer reveals more with
+/// only exist when the patch carries more than the viewer shows.
+pub async fn fetch_diff_with_context(
+    repo: &Path,
+    reference: &str,
+    context: usize,
+) -> Result<String, RediffError> {
+    fetch_diff_inner(repo, reference, Some(context)).await
+}
+
+/// The shared body of both fetchers: the hardened `git diff` invocation —
+/// `unified` set to `Some(lines)` widens every hunk with `--unified`,
+/// `None` leaves git's default — plus the untracked synthesis.
+async fn fetch_diff_inner(
+    repo: &Path,
+    reference: &str,
+    unified: Option<usize>,
+) -> Result<String, RediffError> {
     // Git itself refuses ref names starting with `-`; passed through, one
     // would be re-interpreted as a git flag rather than a revision. Fail
     // with a clear message instead of letting git guess.
@@ -57,20 +89,19 @@ pub async fn fetch_diff(repo: &Path, reference: &str) -> Result<String, RediffEr
         ));
     }
 
-    let stdout = run_git(
-        repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "-M",
-            "--find-renames",
-            reference,
-        ],
-    )
-    .await?;
+    let unified = unified.map(|lines| format!("--unified={lines}"));
+    let mut args: Vec<&str> = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-M",
+        "--find-renames",
+    ];
+    args.extend(unified.as_deref());
+    args.push(reference);
+    let stdout = run_git(repo, &args).await?;
     // Git escapes non-ASCII paths in patch output (`core.quotePath`), but file
     // *content* bytes can still be invalid UTF-8. Lossy-convert instead of
     // failing the whole run: the affected hunk visibly carries replacement
@@ -427,6 +458,48 @@ mod tests {
             diff.starts_with("diff --git a/script.sh b/script.sh\nnew file mode 100755\n"),
             "{diff}"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_diff_with_context_widens_the_hunks() {
+        use std::fmt::Write as _;
+
+        let dir = init_repo();
+        let repo = dir.path();
+
+        // Thirty lines, the middle one changed in the working tree.
+        let mut base = String::new();
+        for n in 1..=30 {
+            writeln!(base, "line {n}").expect("writing into a String");
+        }
+        std::fs::write(repo.join("f.txt"), &base).expect("write base");
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "base"]);
+        let mut changed = String::new();
+        for n in 1..=30 {
+            if n == 15 {
+                writeln!(changed, "CHANGED").expect("writing into a String");
+            } else {
+                writeln!(changed, "line {n}").expect("writing into a String");
+            }
+        }
+        std::fs::write(repo.join("f.txt"), changed).expect("write change");
+
+        // git's default: three unchanged lines around the change. The
+        // assertions are newline-delimited — the bare text also appears
+        // in the hunk header's enclosing scope (`@@ … @@ line 11`).
+        let default = fetch_diff(repo, "HEAD").await.expect("fetch");
+        assert!(default.contains("\n line 12\n"), "{default}");
+        assert!(default.contains("\n line 18\n"), "{default}");
+        assert!(!default.contains("\n line 11\n"), "{default}");
+
+        // The widened fetch carries twenty on each side — enough for a
+        // viewer folding at three to offer its reveal disclosures.
+        let wide = fetch_diff_with_context(repo, "HEAD", 20)
+            .await
+            .expect("fetch with context");
+        assert!(wide.contains("\n line 1\n"), "{wide}");
+        assert!(wide.contains("\n line 30\n"), "{wide}");
     }
 
     #[tokio::test]
