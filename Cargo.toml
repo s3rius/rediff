@@ -64,3 +64,8 @@ pedantic = { level = "warn", priority = -1 }
 # below override them.
 [workspace.lints.rust]
 unexpected_cfgs = "allow"
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"
+codegen-units = 1
