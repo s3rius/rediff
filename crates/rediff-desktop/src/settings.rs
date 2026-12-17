@@ -20,18 +20,19 @@ pub enum DiffModePref {
     Split,
 }
 
-/// Which chunks the review stack shows, by test content (the Options
-/// menu's Tests submenu). A chunk carries tests when its `test_hunks`
-/// list is non-empty.
+/// Which hunks the review stack shows, by test content (the Options
+/// menu's Tests submenu). A hunk is a test hunk when its chunk lists it
+/// in `test_hunks`; the filter slices each shown chunk's diff down to
+/// the hunks that pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TestsFilter {
-    /// Show every chunk — test chunks included (the default).
+    /// Show every hunk — test hunks included (the default).
     #[default]
     With,
-    /// Hide the chunks that carry tests.
+    /// Hide test hunks; a chunk left with only test hunks drops out.
     Without,
-    /// Show only the chunks that carry tests.
+    /// Show only test hunks; a chunk without them drops out.
     Only,
 }
 

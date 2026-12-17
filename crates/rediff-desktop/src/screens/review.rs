@@ -17,10 +17,11 @@ use gpui_kit::{
         IndexPath,
     },
 };
-use rediff_core::{Iteration, RediffConfig};
+use rediff_core::{DiffChunk, Iteration, RediffConfig};
 
 use crate::{
     app::RediffApp,
+    chunk_display,
     entity,
     screens::project::ProjectScreen,
     settings::TestsFilter,
@@ -230,7 +231,24 @@ impl ReviewScreen {
         else {
             return false;
         };
-        let chunk_diff = chunk.diff.clone();
+        // The Tests filter slices the chunk's diff by hunk (§6.4):
+        // `Without` hides its test hunks, `Only` keeps just those. The
+        // worker's display files mark every hunk of the chunk, so they
+        // serve the unfiltered view alone.
+        let filter = self.tests_filter(cx);
+        let chunk_diff = match filter {
+            TestsFilter::With => chunk.diff.clone(),
+            TestsFilter::Without => chunk_display::filter_hunks(
+                &chunk.diff,
+                &chunk.hunk_ids,
+                |id| !chunk.test_hunks.contains(&id),
+            ),
+            TestsFilter::Only => chunk_display::filter_hunks(
+                &chunk.diff,
+                &chunk.hunk_ids,
+                |id| chunk.test_hunks.contains(&id),
+            ),
+        };
         let diff_state = self.diff_state.clone();
 
         let chunk_files = match DiffFile::parse(&chunk_diff) {
@@ -246,12 +264,15 @@ impl ReviewScreen {
         // chunks of one file still render their own hunks. An empty
         // entry (a failed synthesis) falls back to the chunk's own
         // parse.
-        let files = self
-            .chunk_display
-            .get(self.selected_chunk)
-            .filter(|files| !files.is_empty())
-            .cloned()
-            .unwrap_or(chunk_files);
+        let files = match filter {
+            TestsFilter::With => self
+                .chunk_display
+                .get(self.selected_chunk)
+                .filter(|files| !files.is_empty())
+                .cloned()
+                .unwrap_or(chunk_files),
+            _ => chunk_files,
+        };
         // Installing a chunk always lands on the diff view: a revealed
         // file belongs to the chunk that was on screen when it opened.
         self.revealed_file = None;
@@ -428,25 +449,24 @@ impl ReviewScreen {
     }
 
     /// The stack indices of the chunks the Tests filter shows, in stack
-    /// order — the rows of the chunks sidebar. `With` keeps every chunk,
-    /// `Without` drops the ones carrying test hunks, `Only` keeps just
-    /// those (the Options menu).
+    /// order — the rows of the chunks sidebar (§6.4).
     fn visible_chunk_indices(&self, cx: &gpui_kit::App) -> Vec<usize> {
-        let filter = entity::read_weak(self.weak.as_ref(), cx, |root| {
-            root.settings.read(cx).ui.tests_filter
-        })
-        .unwrap_or_default();
+        let filter = self.tests_filter(cx);
         self.iteration
             .as_ref()
             .map_or_default(|iteration| {
                 (0..iteration.stack.len())
-                    .filter(|&ix| match filter {
-                        TestsFilter::With => true,
-                        TestsFilter::Without => iteration.stack[ix].test_hunks.is_empty(),
-                        TestsFilter::Only => !iteration.stack[ix].test_hunks.is_empty(),
-                    })
+                    .filter(|&ix| chunk_visible(&iteration.stack[ix], filter))
                     .collect()
             })
+    }
+
+    /// The Tests filter the Options menu holds right now (§6.4).
+    fn tests_filter(&self, cx: &gpui_kit::App) -> TestsFilter {
+        entity::read_weak(self.weak.as_ref(), cx, |root| {
+            root.settings.read(cx).ui.tests_filter
+        })
+        .unwrap_or_default()
     }
 
     /// (total chunks, chunks the Tests filter shows) — the center pane
@@ -462,10 +482,14 @@ impl ReviewScreen {
     /// The Options menu changed the Tests filter: recompute the visible
     /// chunks, move the selection onto a visible one when the current
     /// chunk is filtered out, and rebuild the sidebar around the new set.
+    /// The installed chunk's hunks are sliced by the filter too, so the
+    /// diff re-installs even when the selection survives.
     pub fn apply_tests_filter(&mut self, cx: &mut Context<Self>) {
         let visible = self.visible_chunk_indices(cx);
-        if !visible.is_empty() && !visible.contains(&self.selected_chunk) {
-            self.selected_chunk = visible[0];
+        if !visible.is_empty() {
+            if !visible.contains(&self.selected_chunk) {
+                self.selected_chunk = visible[0];
+            }
             self.install_chunk(cx);
         }
         self.rebuild_chunks_list(cx);
@@ -628,5 +652,55 @@ impl gpui_kit::Render for ReviewScreen {
             self.apply_diff_mode(mode, cx);
         }
         crate::views::review_view::render(self, cx)
+    }
+}
+
+/// Whether a chunk shows under the Tests filter (§6.4): `With` keeps
+/// every chunk; `Without` hides its test hunks — the chunk drops out
+/// when only test hunks remain; `Only` keeps a chunk's test hunks —
+/// the chunk drops out when it carries none.
+const fn chunk_visible(chunk: &DiffChunk, filter: TestsFilter) -> bool {
+    match filter {
+        TestsFilter::With => true,
+        // `test_hunks` is restricted to the chunk's own hunks by
+        // finalize, so the difference counts the production ones.
+        TestsFilter::Without => chunk.hunk_ids.len() > chunk.test_hunks.len(),
+        TestsFilter::Only => !chunk.test_hunks.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(hunks: Vec<usize>, test_hunks: Vec<usize>) -> DiffChunk {
+        DiffChunk {
+            title: "chunk".to_owned(),
+            diff: String::new(),
+            hunk_ids: hunks,
+            test_hunks,
+        }
+    }
+
+    #[test]
+    fn a_chunk_survives_without_when_a_production_hunk_remains() {
+        // The reported case: hunks 0, 1, 2, 7 with tests 1, 2, 7 —
+        // hunk 0 is production, so the chunk shows under `Without`.
+        let mixed = chunk(vec![0, 1, 2, 7], vec![1, 2, 7]);
+        assert!(chunk_visible(&mixed, TestsFilter::With));
+        assert!(chunk_visible(&mixed, TestsFilter::Without));
+        assert!(chunk_visible(&mixed, TestsFilter::Only));
+
+        // A chunk of nothing but tests drops out of `Without`.
+        let pure_test = chunk(vec![5, 6], vec![5, 6]);
+        assert!(chunk_visible(&pure_test, TestsFilter::With));
+        assert!(!chunk_visible(&pure_test, TestsFilter::Without));
+        assert!(chunk_visible(&pure_test, TestsFilter::Only));
+
+        // A chunk without tests drops out of `Only`.
+        let pure_prod = chunk(vec![3], Vec::new());
+        assert!(chunk_visible(&pure_prod, TestsFilter::With));
+        assert!(chunk_visible(&pure_prod, TestsFilter::Without));
+        assert!(!chunk_visible(&pure_prod, TestsFilter::Only));
     }
 }
