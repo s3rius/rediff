@@ -1,9 +1,11 @@
 //! The Review view (§5.2, §6.4): files sidebar (left, collapsible), the
 //! diff (center), chunks sidebar (right, collapsible). The diff owns its
-//! scrolling — never nest it in another scroll region.
+//! scrolling — never nest it in another scroll region. The screen's state
+//! and behavior live on [`ReviewScreen`](crate::screens::review::ReviewScreen);
+//! this file draws it.
 
 use gpui_kit::{
-    Context, Entity, Subscription, WeakEntity, Window, div, prelude::*, rems,
+    Context, Entity, WeakEntity, Window, div, prelude::*, rems,
     component::{
         ActiveTheme as _, IconName, IndexPath, Sizable as _, button::Button,
         button::ButtonVariants as _,
@@ -15,29 +17,8 @@ use gpui_kit::{
         v_flex,
     },
 };
-use rediff_core::Iteration;
 
-use crate::app::RediffApp;
-
-/// The review screen's state: one retained [`DiffState`], the two sidebars,
-/// and the selection.
-pub struct ReviewState {
-    pub branch: String,
-    pub loading: bool,
-    pub iteration: Option<Iteration>,
-    pub selected_chunk: usize,
-    /// The chunk whose content is actually on screen — equals
-    /// `selected_chunk` unless a switch failed to parse and was reverted.
-    pub last_installed_chunk: usize,
-    pub diff_state: Entity<DiffState>,
-    pub chunks_list: Option<Entity<ListState<ChunkListDelegate>>>,
-    pub files_list: Option<Entity<ListState<FileListDelegate>>>,
-    pub files_collapsed: bool,
-    pub chunks_collapsed: bool,
-    /// Subscriptions to the sidebar lists; replaced with the lists.
-    pub chunk_sub: Option<Subscription>,
-    pub files_sub: Option<Subscription>,
-}
+use crate::{app::RediffApp, screens::review::ReviewScreen};
 
 /// One file row of the current chunk.
 pub struct FileRow {
@@ -73,13 +54,17 @@ impl FileRow {
 
 /// The chunks sidebar's delegate: stack order, position number + title.
 pub struct ChunkListDelegate {
-    weak: Option<WeakEntity<RediffApp>>,
+    weak: Option<WeakEntity<ReviewScreen>>,
     titles: Vec<String>,
     pub selected: usize,
 }
 
 impl ChunkListDelegate {
-    pub const fn new(weak: Option<WeakEntity<RediffApp>>, titles: Vec<String>, selected: usize) -> Self {
+    pub const fn new(
+        weak: Option<WeakEntity<ReviewScreen>>,
+        titles: Vec<String>,
+        selected: usize,
+    ) -> Self {
         Self {
             weak,
             titles,
@@ -126,8 +111,8 @@ impl ListDelegate for ChunkListDelegate {
                         .child(div().text_ellipsis().child(title)),
                 )
                 .on_click(move |_, _, cx| {
-                    if let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
-                        app.update(cx, |app, cx| app.select_chunk(ix.row, cx));
+                    if let Some(screen) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
+                        screen.update(cx, |screen, cx| screen.select_chunk(ix.row, cx));
                     }
                 }),
         )
@@ -148,12 +133,15 @@ impl ListDelegate for ChunkListDelegate {
 /// The files sidebar's delegate: the current chunk's files — path, status,
 /// ±counts (§6.4).
 pub struct FileListDelegate {
-    weak: Option<WeakEntity<RediffApp>>,
+    weak: Option<WeakEntity<ReviewScreen>>,
     files: Vec<FileRow>,
 }
 
 impl FileListDelegate {
-    pub const fn new(weak: Option<WeakEntity<RediffApp>>, files: Vec<FileRow>) -> Self {
+    pub const fn new(
+        weak: Option<WeakEntity<ReviewScreen>>,
+        files: Vec<FileRow>,
+    ) -> Self {
         Self { weak, files }
     }
 
@@ -226,35 +214,51 @@ impl ListDelegate for FileListDelegate {
                         ),
                 )
                 .on_click(move |_, _, cx| {
-                    if let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
-                        app.update(cx, |app, cx| app.scroll_to_file(&path, cx));
+                    if let Some(screen) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
+                        screen.update(cx, |screen, cx| screen.scroll_to_file(&path, cx));
                     }
                 }),
         )
     }
 }
 
-pub fn render(app: &RediffApp, cx: &Context<RediffApp>) -> gpui_kit::AnyElement {
-    let Some(review) = app.review.as_ref() else {
+pub fn render(
+    review: Option<&Entity<ReviewScreen>>,
+    highlight: bool,
+    weak_back: Option<WeakEntity<RediffApp>>,
+    cx: &mut Context<RediffApp>,
+) -> gpui_kit::AnyElement {
+    let Some(review) = review else {
         return div().into_any_element();
     };
 
     // Snapshot everything the panes need: the panes take owned data so no
-    // borrow of `app`/`review` outlives the header that reads them.
-    let branch = review.branch.clone();
-    let loading = review.loading;
-    let files_collapsed = review.files_collapsed;
-    let chunks_collapsed = review.chunks_collapsed;
-    let files_list = review.files_list.clone();
-    let chunks_list = review.chunks_list.clone();
-    let diff_state = review.diff_state.clone();
-    let chunk_count = review
-        .iteration
-        .as_ref()
-        .map_or(0, |iteration| iteration.stack.len());
-    let highlight = app.ui.syntax_highlight;
-    let weak = app.weak.clone();
-    let weak_back = weak.clone();
+    // borrow of the screen outlives the header that reads it.
+    let (
+        branch,
+        loading,
+        files_collapsed,
+        chunks_collapsed,
+        files_list,
+        chunks_list,
+        diff_state,
+        chunk_count,
+    ) = review.update(cx, |review, _| {
+        (
+            review.branch.clone(),
+            review.loading,
+            review.files_collapsed,
+            review.chunks_collapsed,
+            review.files_list.clone(),
+            review.chunks_list.clone(),
+            review.diff_state.clone(),
+            review
+                .iteration
+                .as_ref()
+                .map_or(0, |iteration| iteration.stack.len()),
+        )
+    });
+    let weak_review = review.downgrade();
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border;
 
@@ -275,7 +279,9 @@ pub fn render(app: &RediffApp, cx: &Context<RediffApp>) -> gpui_kit::AnyElement 
                         .icon(IconName::ArrowLeft)
                         .tooltip("Back to branches")
                         .on_click(move |_, _, cx| {
-                            if let Some(app) = weak_back.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
+                            if let Some(app) =
+                                weak_back.as_ref().and_then(gpui_kit::WeakEntity::upgrade)
+                            {
                                 app.update(cx, super::super::app::RediffApp::back_to_branches);
                             }
                         }),
@@ -304,7 +310,7 @@ pub fn render(app: &RediffApp, cx: &Context<RediffApp>) -> gpui_kit::AnyElement 
                 .child(files_pane(
                     files_collapsed,
                     files_list,
-                    weak.clone(),
+                    weak_review.clone(),
                     muted,
                     border,
                 ))
@@ -316,7 +322,7 @@ pub fn render(app: &RediffApp, cx: &Context<RediffApp>) -> gpui_kit::AnyElement 
                     highlight,
                     muted,
                 ))
-                .child(chunks_pane(chunks_collapsed, chunks_list, weak, muted, border)),
+                .child(chunks_pane(chunks_collapsed, chunks_list, weak_review, muted, border)),
         )
         .into_any_element()
 }
@@ -327,7 +333,7 @@ pub fn render(app: &RediffApp, cx: &Context<RediffApp>) -> gpui_kit::AnyElement 
 fn files_pane(
     collapsed: bool,
     list: Option<Entity<ListState<FileListDelegate>>>,
-    weak: Option<WeakEntity<RediffApp>>,
+    weak: WeakEntity<ReviewScreen>,
     muted: gpui_kit::Hsla,
     border: gpui_kit::Hsla,
 ) -> gpui_kit::AnyElement {
@@ -356,8 +362,8 @@ fn files_pane(
                     },
                     "Files",
                     move |_, _, cx| {
-                        if let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
-                            app.update(cx, super::super::app::RediffApp::toggle_files_collapsed);
+                        if let Some(screen) = weak.upgrade() {
+                            screen.update(cx, ReviewScreen::toggle_files_collapsed);
                         }
                     },
                 ))
@@ -450,7 +456,7 @@ fn center_pane(
 fn chunks_pane(
     collapsed: bool,
     list: Option<Entity<ListState<ChunkListDelegate>>>,
-    weak: Option<WeakEntity<RediffApp>>,
+    weak: WeakEntity<ReviewScreen>,
     muted: gpui_kit::Hsla,
     border: gpui_kit::Hsla,
 ) -> gpui_kit::AnyElement {
@@ -477,8 +483,8 @@ fn chunks_pane(
                     },
                     "Chunks",
                     move |_, _, cx| {
-                        if let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
-                            app.update(cx, super::super::app::RediffApp::toggle_chunks_collapsed);
+                        if let Some(screen) = weak.upgrade() {
+                            screen.update(cx, ReviewScreen::toggle_chunks_collapsed);
                         }
                     },
                 ))

@@ -1,0 +1,339 @@
+//! The Review screen's entity (§5.2, §6.4): one review session — the
+//! branch, its split iteration, the selection, the two sidebars, and the
+//! retained diff state. The screen owns the whole session: dispatch,
+//! outcome, chunk switching, list rebuilding. The root only creates the
+//! entity (a review is a screen transition) and pushes diff-mode changes.
+
+use std::path::PathBuf;
+
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Context, Entity, Subscription, WeakEntity,
+    component::{
+        diff::{DiffFile, DiffState},
+        list::{ListEvent, ListState},
+    },
+};
+use rediff_core::{Iteration, RediffConfig};
+
+use crate::{
+    app::RediffApp,
+    views::review_view::{ChunkListDelegate, FileListDelegate, FileRow},
+    worker::{self, Outcome, WorkerHandle},
+};
+
+pub struct ReviewScreen {
+    /// Toasts and the back navigation reach the root through it.
+    weak: Option<WeakEntity<RediffApp>>,
+    /// Set by the root right after construction; the sidebar delegates'
+    /// row clicks come back through it.
+    weak_self: Option<WeakEntity<Self>>,
+    window_handle: AnyWindowHandle,
+    worker: WorkerHandle,
+    /// Stamps the dispatched job; a superseded result is ignored (§5.4).
+    generation: u64,
+    /// The diff view mode at construction; the root pushes changes.
+    diff_mode: gpui_kit::component::diff::DiffMode,
+
+    pub branch: String,
+    pub loading: bool,
+    pub iteration: Option<Iteration>,
+    pub selected_chunk: usize,
+    /// The chunk whose content is actually on screen — equals
+    /// `selected_chunk` unless a switch failed to parse and was reverted.
+    pub last_installed_chunk: usize,
+    pub diff_state: Entity<DiffState>,
+    pub chunks_list: Option<Entity<ListState<ChunkListDelegate>>>,
+    pub files_list: Option<Entity<ListState<FileListDelegate>>>,
+    pub files_collapsed: bool,
+    pub chunks_collapsed: bool,
+    /// Subscriptions to the sidebar lists; replaced with the lists.
+    chunk_sub: Option<Subscription>,
+    files_sub: Option<Subscription>,
+}
+
+impl ReviewScreen {
+    pub fn new(
+        weak: Option<WeakEntity<RediffApp>>,
+        window_handle: AnyWindowHandle,
+        worker: WorkerHandle,
+        branch: String,
+        diff_mode: gpui_kit::component::diff::DiffMode,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // The diff state lives for the whole review session: one retained
+        // entity, `set_files` on every chunk change (§4.4).
+        let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx).with_mode(diff_mode));
+        Self {
+            weak,
+            weak_self: None,
+            window_handle,
+            worker,
+            generation: 0,
+            diff_mode,
+            branch,
+            loading: true,
+            iteration: None,
+            selected_chunk: 0,
+            last_installed_chunk: 0,
+            diff_state,
+            chunks_list: None,
+            files_list: None,
+            files_collapsed: false,
+            chunks_collapsed: false,
+            chunk_sub: None,
+            files_sub: None,
+        }
+    }
+
+    /// The screen's own weak handle, set right after construction — the
+    /// delegates need it before the first render.
+    pub fn set_weak_self(&mut self, weak: WeakEntity<Self>) {
+        self.weak_self = Some(weak);
+    }
+
+    /// Dispatch the review job (§5.4) and wait for it on this screen.
+    /// `false` when the worker is gone — the root then unwinds the screen
+    /// transition itself.
+    pub fn start(&mut self, repo: PathBuf, config: RediffConfig, cx: &Context<Self>) -> bool {
+        self.generation += 1;
+        let generation = self.generation;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self
+            .worker
+            .send(worker::Job::Review {
+                repo,
+                branch: self.branch.clone(),
+                config,
+                generation,
+                reply: tx,
+            })
+        {
+            return false;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| {
+                    screen.on_review_outcome(generation, outcome, cx);
+                });
+            }
+        })
+        .detach();
+        true
+    }
+
+    fn on_review_outcome(
+        &mut self,
+        generation: u64,
+        outcome: Option<Outcome>,
+        cx: &mut Context<Self>,
+    ) {
+        // Stale results are ignored (§5.4): a newer branch took over.
+        if generation != self.generation {
+            return;
+        }
+        self.loading = false;
+        match outcome {
+            Some(Outcome::Review(Ok(iteration))) => {
+                self.iteration = Some(iteration);
+                self.selected_chunk = 0;
+                self.install_chunk(cx);
+                self.rebuild_chunks_list(cx);
+            }
+            Some(Outcome::Review(Err(err))) => self.notify_root(err, cx),
+            _ => self.notify_root("the review was lost — try again", cx),
+        }
+        cx.notify();
+    }
+
+    /// Parse the selected chunk's diff and install it into the retained
+    /// [`DiffState`](gpui_kit::component::diff::DiffState); rebuild the
+    /// files sidebar around it (§6.4). Parse errors notify; the review
+    /// stays.
+    fn install_chunk(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(chunk) = self
+            .iteration
+            .as_ref()
+            .and_then(|iteration| iteration.stack.get(self.selected_chunk))
+        else {
+            return false;
+        };
+        let chunk_diff = chunk.diff.clone();
+        let diff_state = self.diff_state.clone();
+
+        let files = match DiffFile::parse(&chunk_diff) {
+            Ok(files) => files,
+            Err(err) => {
+                self.notify_root(format!("cannot render the diff: {err}"), cx);
+                return false;
+            }
+        };
+        diff_state.update(cx, |state, cx| {
+            state.set_mode(self.diff_mode, cx);
+            state.set_files(files, cx);
+        });
+        self.last_installed_chunk = self.selected_chunk;
+
+        self.rebuild_files_list(cx);
+        true
+    }
+
+    /// (Re)build the chunk list: stack order, position number + title
+    /// (§5.2). Only rebuilt when a fresh iteration arrives — selecting
+    /// another chunk updates the delegate's highlight in place, because we
+    /// may be inside this very list's confirm event and replacing it
+    /// mid-emit would drop it under our feet.
+    fn rebuild_chunks_list(&mut self, cx: &mut Context<Self>) {
+        let titles: Vec<String> = self
+            .iteration
+            .as_ref()
+            .map_or_default(|iteration| {
+                iteration
+                    .stack
+                    .iter()
+                    .map(|chunk| chunk.title.clone())
+                    .collect()
+            });
+        let delegate =
+            ChunkListDelegate::new(self.weak_self.clone(), titles, self.selected_chunk);
+        let created = self.window_handle.update(cx, |_view, window, cx| {
+            cx.new(|cx| ListState::new(delegate, window, cx))
+        });
+        if let Ok(list) = created {
+            self.chunk_sub = Some(cx.subscribe(&list, |screen, _list, ev: &ListEvent, cx| {
+                // Selection moves with arrow keys *and* clicks (Select),
+                // Enter confirms (Confirm): both mean "review this
+                // chunk" (§6.4), so both swap the diff and file list.
+                match ev {
+                    ListEvent::Confirm(ix) | ListEvent::Select(ix) => {
+                        screen.select_chunk(ix.row, cx);
+                    }
+                    // ESC deselects; the reviewed chunk stays.
+                    ListEvent::Cancel => {}
+                }
+            }));
+            self.chunks_list = Some(list);
+        }
+    }
+
+    /// (Re)build the files sidebar: the current chunk's parsed files
+    /// (§6.4). Row click scrolls the diff to the file's header.
+    fn rebuild_files_list(&mut self, cx: &mut Context<Self>) {
+        let files: Vec<FileRow> = self
+            .diff_state
+            .read(cx)
+            .files()
+            .iter()
+            .map(FileRow::from_diff_file)
+            .collect();
+        // Mutate the retained list in place. Swapping the `ListState`
+        // entity never reliably re-bound the pane's List element (the
+        // sidebar froze on the first chunk's files while every other pane
+        // updated), whereas delegate mutation + notify repaints — the same
+        // mechanism that keeps the chunk highlight in step.
+        if let Some(list) = self.files_list.clone() {
+            list.update(cx, |list, cx| {
+                list.delegate_mut().set_files(files);
+                cx.notify();
+            });
+            return;
+        }
+        let delegate = FileListDelegate::new(self.weak_self.clone(), files);
+        let created = self.window_handle.update(cx, |_view, window, cx| {
+            cx.new(|cx| ListState::new(delegate, window, cx))
+        });
+        if let Ok(list) = created {
+            let sub = cx.subscribe(&list, |screen, _list, ev: &ListEvent, cx| {
+                if let ListEvent::Confirm(ix) = ev
+                    && let Some(path) = screen.file_path_at(ix.row, cx)
+                {
+                    screen.scroll_to_file(&path, cx);
+                }
+            });
+            self.files_sub = Some(sub);
+            self.files_list = Some(list);
+        }
+    }
+
+    /// The file path at files-sidebar row `row`, if any.
+    fn file_path_at(&self, row: usize, cx: &gpui_kit::App) -> Option<String> {
+        self.files_list
+            .as_ref()
+            .and_then(|list| list.read(cx).delegate().path_at(row))
+            .map(str::to_owned)
+    }
+
+    /// Select a chunk row: re-install its diff (§6.4).
+    pub fn select_chunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(chunk_count) = self
+            .iteration
+            .as_ref()
+            .map(|iteration| iteration.stack.len())
+        else {
+            return;
+        };
+        if index >= chunk_count || index == self.selected_chunk {
+            return;
+        }
+        let previous_installed = self.last_installed_chunk;
+        self.selected_chunk = index;
+        // Highlight in place — see `rebuild_chunks_list` for why the list
+        // entity itself is not replaced here.
+        if let Some(list) = self.chunks_list.clone() {
+            list.update(cx, |list, cx| {
+                list.delegate_mut().selected = index;
+                cx.notify();
+            });
+        }
+        if !self.install_chunk(cx) {
+            // The chunk's diff failed to parse: the notification already
+            // fired, and §6.7 says stay put — so the highlight goes back
+            // to the chunk whose content is on screen instead of pointing
+            // at a chunk we could not install.
+            self.selected_chunk = previous_installed;
+            if let Some(list) = self.chunks_list.clone() {
+                list.update(cx, |list, cx| {
+                    list.delegate_mut().selected = previous_installed;
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// A files-sidebar row: scroll the diff to that file's header (§6.4).
+    pub fn scroll_to_file(&self, path: &str, cx: &mut Context<Self>) {
+        let diff_state = self.diff_state.clone();
+        let path = path.to_owned();
+        diff_state.update(cx, move |state, cx| state.scroll_to_file(&path, cx));
+    }
+
+    pub fn toggle_files_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.files_collapsed = !self.files_collapsed;
+        cx.notify();
+    }
+
+    pub fn toggle_chunks_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.chunks_collapsed = !self.chunks_collapsed;
+        cx.notify();
+    }
+
+    /// The root's diff-mode setting, live-applied (§6.6).
+    pub fn apply_diff_mode(
+        &mut self,
+        mode: gpui_kit::component::diff::DiffMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_mode = mode;
+        let diff_state = self.diff_state.clone();
+        diff_state.update(cx, |state, cx| state.set_mode(mode, cx));
+    }
+
+    /// Toasts live in one place — the root's notification hub (§6.7).
+    fn notify_root(&self, message: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(root) = self.weak.as_ref().and_then(WeakEntity::upgrade) {
+            let message = message.into();
+            root.update(cx, |app, _cx| app.notify(message));
+        }
+    }
+}

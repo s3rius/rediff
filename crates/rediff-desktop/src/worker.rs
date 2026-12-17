@@ -68,7 +68,9 @@ pub enum Outcome {
     Review(Result<Iteration, String>),
 }
 
-/// The UI-side handle: clone-free sends into the worker's inbox.
+/// The UI-side handle: clone-free sends into the worker's inbox. Every
+/// screen that dispatches jobs holds a clone — one inbox, one thread.
+#[derive(Clone)]
 pub struct WorkerHandle {
     tx: Sender<Job>,
 }

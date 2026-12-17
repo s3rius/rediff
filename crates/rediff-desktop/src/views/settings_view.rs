@@ -19,11 +19,13 @@ use gpui_kit::{
 use secrecy::ExposeSecret as _;
 
 use crate::{
-    app::{RediffApp, SettingsTab},
-    settings::DiffModePref,
+    app::RediffApp,
+    screens::settings::{SettingsScreen, SettingsTab},
+    settings::{DiffModePref, UiSettings},
 };
 
 /// The settings form's entities — created once, at app startup.
+#[derive(Clone)]
 pub struct SettingsForm {
     /// The selected provider, as the config wants it (`openai`/`anthropic`).
     pub api_type: String,
@@ -40,12 +42,17 @@ pub struct SettingsForm {
 
 impl SettingsForm {
     /// Build every form entity from the current config + UI settings.
-    pub fn build(app: &RediffApp, window: &mut Window, cx: &mut Context<RediffApp>) -> Self {
+    pub fn build(
+        config: &rediff_core::RediffConfig,
+        ui: &UiSettings,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> Self {
         let api_items = vec![
             OptionItem::new("OpenAI", "openai"),
             OptionItem::new("Anthropic", "anthropic"),
         ];
-        let api_type = match app.config.llm.api_type {
+        let api_type = match config.llm.api_type {
             rediff_core::ApiType::OpenAi => "openai",
             rediff_core::ApiType::Anthropic => "anthropic",
         };
@@ -57,26 +64,22 @@ impl SettingsForm {
             OptionItem::new("High", "high"),
             OptionItem::new("XHigh", "xhigh"),
         ];
-        let reasoning = reasoning_str(&app.config);
+        let reasoning = reasoning_str(config);
         let reasoning_pos = position_of(&reasoning_items, &reasoning);
 
         let base_url = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
-            input.set_value(app.config.llm.base_url.clone(), window, cx);
+            input.set_value(config.llm.base_url.clone(), window, cx);
             input
         });
         let model = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
-            input.set_value(app.config.llm.model.clone(), window, cx);
+            input.set_value(config.llm.model.clone(), window, cx);
             input
         });
         let api_key = cx.new(|cx| {
             let mut input = InputState::new(window, cx).masked(true);
-            input.set_value(
-                app.config.llm.api_key.expose_secret().to_owned(),
-                window,
-                cx,
-            );
+            input.set_value(config.llm.api_key.expose_secret().to_owned(), window, cx);
             input
         });
 
@@ -85,8 +88,7 @@ impl SettingsForm {
         // explicit theme is pinned.
         let system_row = gpui_kit::component::IndexPath::new(0);
         let theme_pos = Some(
-            app.ui
-                .theme
+            ui.theme
                 .as_deref()
                 .and_then(|name| position_of(&theme_items, name))
                 .unwrap_or(system_row),
@@ -96,7 +98,7 @@ impl SettingsForm {
             OptionItem::new("Unified", "unified"),
             OptionItem::new("Split", "split"),
         ];
-        let diff_mode = match app.ui.diff_mode {
+        let diff_mode = match ui.diff_mode {
             DiffModePref::Unified => "unified",
             DiffModePref::Split => "split",
         };
@@ -105,49 +107,25 @@ impl SettingsForm {
         Self {
             api_type: api_type.to_owned(),
             reasoning,
-            api_type_select: cx.new(|cx| {
-                SelectState::new(
-                    OptionDelegate { items: api_items },
-                    api_pos,
-                    window,
-                    cx,
-                )
-            }),
+            api_type_select: select(api_items, api_pos, window, cx),
             base_url,
             model,
             api_key,
-            reasoning_select: cx.new(|cx| {
-                SelectState::new(
-                    OptionDelegate {
-                        items: reasoning_items,
-                    },
-                    reasoning_pos,
-                    window,
-                    cx,
-                )
-            }),
-            theme_select: cx.new(|cx| {
-                SelectState::new(
-                    OptionDelegate {
-                        items: theme_items,
-                    },
-                    theme_pos,
-                    window,
-                    cx,
-                )
-            }),
-            diff_mode_select: cx.new(|cx| {
-                SelectState::new(
-                    OptionDelegate {
-                        items: diff_mode_items,
-                    },
-                    diff_mode_pos,
-                    window,
-                    cx,
-                )
-            }),
+            reasoning_select: select(reasoning_items, reasoning_pos, window, cx),
+            theme_select: select(theme_items, theme_pos, window, cx),
+            diff_mode_select: select(diff_mode_items, diff_mode_pos, window, cx),
         }
     }
+}
+
+/// One select entity: the items plus the initially selected row.
+fn select(
+    items: Vec<OptionItem>,
+    selected: Option<gpui_kit::component::IndexPath>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> Entity<SelectState<OptionDelegate>> {
+    cx.new(|cx| SelectState::new(OptionDelegate { items }, selected, window, cx))
 }
 
 /// The registry's themes, headed by "System" — follow the OS appearance
@@ -246,10 +224,15 @@ impl SearchableListDelegate for OptionDelegate {
 // Rendering
 // ----------------------------------------------------------------------
 
-pub fn render(app: &RediffApp, cx: &Context<RediffApp>) -> impl IntoElement {
+pub fn render(
+    app: &RediffApp,
+    settings: &Entity<SettingsScreen>,
+    cx: &mut Context<RediffApp>,
+) -> impl IntoElement {
     let weak = app.weak.clone();
     let weak_back = weak.clone();
-    let tab = app.settings_tab;
+    let tab = settings.update(cx, |settings, _| settings.tab);
+    let form = settings.update(cx, |settings, _| settings.form.clone());
     let gate = app.gate_blocking;
 
     v_flex()
@@ -299,22 +282,23 @@ pub fn render(app: &RediffApp, cx: &Context<RediffApp>) -> impl IntoElement {
                 .child(Tab::new().label("LLM configuration"))
                 .child(Tab::new().label("UI settings")),
         )
-        .when(tab == SettingsTab::Llm, |this| {
-            this.child(llm_tab(app, cx))
-        })
-        .when(tab == SettingsTab::Ui, |this| this.child(ui_tab(app)))
+        .when(tab == SettingsTab::Llm, |this| this.child(llm_tab(app, &form, cx)))
+        .when(tab == SettingsTab::Ui, |this| this.child(ui_tab(app, &form)))
 }
 
 /// The LLM tab (§6.6): provider, base URL, model, masked API key,
 /// reasoning — plus the config file path and the gate status.
-fn llm_tab(app: &RediffApp, cx: &Context<RediffApp>) -> gpui_kit::AnyElement {
-    let Some(form) = app.settings_form.as_ref() else {
-        return div().into_any_element();
-    };
+fn llm_tab(
+    app: &RediffApp,
+    form: &SettingsForm,
+    cx: &Context<RediffApp>,
+) -> gpui_kit::AnyElement {
     let weak = app.weak.clone();
     let base_url = form.base_url.clone();
     let model = form.model.clone();
     let api_key = form.api_key.clone();
+    let api_type = form.api_type.clone();
+    let reasoning = form.reasoning.clone();
     let api_type_select = form.api_type_select.clone();
     let reasoning_select = form.reasoning_select.clone();
     let muted = cx.theme().muted_foreground;
@@ -385,17 +369,12 @@ fn llm_tab(app: &RediffApp, cx: &Context<RediffApp>) -> gpui_kit::AnyElement {
                     let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) else {
                         return;
                     };
+                    // Owned first: the borrows of the form entities must
+                    // end before `save_llm_config` takes `app` mutably.
+                    let base_url = base_url.read(cx).value().to_string();
+                    let model = model.read(cx).value().to_string();
+                    let api_key = api_key.read(cx).value().to_string();
                     app.update(cx, |app, cx| {
-                        let Some(form) = app.settings_form.as_ref() else {
-                            return;
-                        };
-                        // Owned first: the borrow of the form must end
-                        // before `save_llm_config` takes `app` mutably.
-                        let base_url = form.base_url.read(cx).value().to_string();
-                        let model = form.model.read(cx).value().to_string();
-                        let api_key = form.api_key.read(cx).value().to_string();
-                        let api_type = form.api_type.clone();
-                        let reasoning = form.reasoning.clone();
                         app.save_llm_config(
                             &api_type,
                             &base_url,
@@ -411,10 +390,7 @@ fn llm_tab(app: &RediffApp, cx: &Context<RediffApp>) -> gpui_kit::AnyElement {
 }
 
 /// The UI tab (§6.6): theme, diff view mode, syntax highlighting.
-fn ui_tab(app: &RediffApp) -> gpui_kit::AnyElement {
-    let Some(form) = app.settings_form.as_ref() else {
-        return div().into_any_element();
-    };
+fn ui_tab(app: &RediffApp, form: &SettingsForm) -> gpui_kit::AnyElement {
     let weak = app.weak.clone();
     let theme_select = form.theme_select.clone();
     let diff_mode_select = form.diff_mode_select.clone();

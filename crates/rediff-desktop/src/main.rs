@@ -10,6 +10,7 @@ mod app;
 mod config;
 mod git;
 mod recent;
+mod screens;
 mod settings;
 mod ui;
 mod views;
@@ -63,11 +64,15 @@ fn main() {
                 move |window, cx| {
                     let root = cx.new(|cx| app::RediffApp::new(folder_arg.clone(), window, cx));
                     // The weak handle lets every callback that outlives a
-                    // render reach the root view.
-                    root.update(cx, |app, _| app.set_weak(root.downgrade()));
+                    // render reach the root view — and propagates to the
+                    // screens built alongside it.
+                    root.update(cx, |app, cx| app.set_weak(root.downgrade(), cx));
                     // Theme: follow the system appearance unless Settings
                     // pins an explicit one; re-sync when it flips.
                     root.update(cx, |app, cx| app.watch_system_appearance(window, cx));
+                    // Startup: the gate check and the argv folder open —
+                    // after the weak handles are in place (§6.1).
+                    root.update(cx, app::RediffApp::startup);
                     root
                 },
             )

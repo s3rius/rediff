@@ -1,6 +1,8 @@
-//! The root view: the screen state machine (§5.1), the three-dot menu on
-//! every screen, and the notification hub. Everything else hangs off the
-//! state this file owns.
+//! The root view (§5.1): the screen state machine, the shared config and
+//! UI settings, the notification hub, and the theme policy. Per-screen
+//! state and behavior live on the screen entities (`screens/`); the root
+//! owns what crosses screens — transitions, live-apply, config writes —
+//! and mediates between them.
 
 use std::{collections::VecDeque, path::PathBuf};
 
@@ -8,23 +10,23 @@ use gpui_kit::{
     AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable as _, Render, Subscription,
     WeakEntity, Window, div, prelude::*,
     component::{
-        ActiveTheme as _, WindowExt as _, h_flex, input::InputEvent, input::InputState,
-        list::ListState, notification::Notification, spinner::Spinner, v_flex,
+        ActiveTheme as _, WindowExt as _, h_flex, notification::Notification, spinner::Spinner,
+        v_flex,
     },
 };
 use rediff_core::RediffConfig;
 
 use crate::{
     config,
-    recent::RecentStore,
+    screens::{
+        project::ProjectScreen,
+        recent::RecentScreen,
+        review::ReviewScreen,
+        settings::{SettingsScreen, SettingsTab},
+    },
     settings::{DiffModePref, UiSettings},
     ui,
-    views::{
-        project_view::{BranchListDelegate, ProjectState},
-        review_view::ReviewState,
-        settings_view::SettingsForm,
-    },
-    worker::{self, Outcome, WorkerHandle},
+    worker::{self, WorkerHandle},
 };
 
 // App-level actions (§6.8): quit and the branch-search focus key. The
@@ -47,14 +49,6 @@ pub enum Screen {
     Project,
     Review,
     Settings,
-}
-
-/// Which settings tab is showing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsTab {
-    #[default]
-    Llm,
-    Ui,
 }
 
 /// The root view.
@@ -80,23 +74,20 @@ pub struct RediffApp {
 
     // Navigation.
     pub(crate) screen: Screen,
-    pub(crate) settings_tab: SettingsTab,
     settings_from: Option<Screen>,
-    pub(crate) settings_form: Option<SettingsForm>,
 
     /// The folder argument from argv (§6.1), if any.
     folder_arg: Option<PathBuf>,
-    /// A project open is in flight: the UI shows its loading state.
-    pub(crate) opening: Option<PathBuf>,
 
-    pub(crate) recent: RecentStore,
-    pub(crate) project: Option<ProjectState>,
-    pub(crate) review: Option<ReviewState>,
+    // The screens (§5.1): each owns its state; the root mediates the
+    // transitions. Project and Review exist only while their screen was
+    // reached.
+    recent: Entity<RecentScreen>,
+    project: Option<Entity<ProjectScreen>>,
+    review: Option<Entity<ReviewScreen>>,
+    settings: Entity<SettingsScreen>,
 
     worker: WorkerHandle,
-    /// Stamps every dispatched job; results for superseded generations are
-    /// ignored (§5.4).
-    generation: u64,
     /// Notifications queued outside a render (worker replies land in async
     /// contexts with no `Window`) — drained at the top of every render.
     notifications: VecDeque<Notification>,
@@ -109,70 +100,85 @@ impl RediffApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let mut app = Self {
-            weak: None,
-            window_handle: window.window_handle(),
-            focus_handle,
-            subscriptions: Vec::new(),
-            config_path: PathBuf::new(),
-            config: config::defaults(),
-            gate_missing: Vec::new(),
-            gate_blocking: false,
-            ui: UiSettings::load(),
-            screen: Screen::Recent,
-            settings_tab: SettingsTab::Llm,
-            settings_from: None,
-            settings_form: None,
-            folder_arg: folder_arg.clone(),
-            opening: None,
-            recent: RecentStore::load(),
-            project: None,
-            review: None,
-            worker: worker::spawn(),
-            generation: 0,
-            notifications: VecDeque::new(),
-        };
+        let window_handle = window.window_handle();
+        let worker = worker::spawn();
 
         // Config: the CLI-compatible loader (§5.6). A load failure is a
         // notification, not a crash — the defaults stand in, and the gate
         // (if it bites) sends the user to Settings to fix it.
+        let mut config = config::defaults();
+        let mut config_path = config::config_path().unwrap_or_default();
+        let mut load_error = None;
         match config::load() {
-            Ok((config, path)) => {
-                app.config = config;
-                app.config_path = path;
+            Ok((loaded, path)) => {
+                config = loaded;
+                config_path = path;
             }
-            Err(err) => {
-                app.config_path = config::config_path().unwrap_or_default();
-                app.notify(format!("cannot load the config: {err}"));
-            }
+            Err(err) => load_error = Some(err),
         }
+        let ui = UiSettings::load();
 
-        // The settings form is built once, with the window at hand.
-        let form = SettingsForm::build(&app, window, cx);
-        app.subscribe_settings_form(&form, cx);
-        app.settings_form = Some(form);
+        // The screens are built with the window at hand; their weak
+        // handles arrive through `set_weak` right after construction.
+        let recent = cx.new(|_cx| RecentScreen::new(worker.clone()));
+        let settings = cx.new(|cx| SettingsScreen::new(&config, &ui, None, window, cx));
 
-        // The startup gate (§3 #10): an incomplete LLM config opens into
-        // Settings → LLM and blocks progress until it validates. Quit
-        // stays available from the menu at all times.
-        app.gate_missing = config::missing_fields(&app.config);
-        if !app.gate_missing.is_empty() {
-            app.screen = Screen::Settings;
-            app.settings_tab = SettingsTab::Llm;
-            app.gate_blocking = true;
-        } else if let Some(folder) = folder_arg {
-            // A folder argument opens that project directly (§6.1); the
-            // Recent view shows the opening state meanwhile.
-            app.opening = Some(folder.clone());
-            app.dispatch_open_project(folder, cx);
+        let mut app = Self {
+            weak: None,
+            window_handle,
+            focus_handle,
+            subscriptions: Vec::new(),
+            config_path,
+            config,
+            gate_missing: Vec::new(),
+            gate_blocking: false,
+            ui,
+            screen: Screen::Recent,
+            settings_from: None,
+            folder_arg,
+            recent,
+            project: None,
+            review: None,
+            settings,
+            worker,
+            notifications: VecDeque::new(),
+        };
+        if let Some(err) = load_error {
+            app.notify(format!("cannot load the config: {err}"));
         }
-
         app
     }
 
-    /// The weak handle, set by the opener right after construction.
-    pub fn set_weak(&mut self, weak: WeakEntity<Self>) {
-        self.weak = Some(weak);
+    /// The weak handle, set by the opener right after construction — and
+    /// propagated to the screens that exist already (the others are built
+    /// later, once it is set).
+    pub fn set_weak(&mut self, weak: WeakEntity<Self>, cx: &mut Context<Self>) {
+        self.weak = Some(weak.clone());
+        self.recent
+            .update(cx, |recent, _| recent.set_weak(weak.clone()));
+        self.settings
+            .update(cx, |settings, _| settings.set_weak(weak));
+    }
+
+    /// Post-construction startup (§6.1): the gate check and the argv
+    /// folder open. Both run after `set_weak`, so the screens can reach
+    /// the root by then.
+    pub fn startup(&mut self, cx: &mut Context<Self>) {
+        // The startup gate (§3 #10): an incomplete LLM config opens into
+        // Settings → LLM and blocks progress until it validates. Quit
+        // stays available from the menu at all times.
+        self.gate_missing = config::missing_fields(&self.config);
+        if !self.gate_missing.is_empty() {
+            self.screen = Screen::Settings;
+            self.settings
+                .update(cx, |settings, cx| settings.set_tab(SettingsTab::Llm, cx));
+            self.gate_blocking = true;
+        } else if let Some(folder) = self.folder_arg.clone() {
+            // A folder argument opens that project directly (§6.1); the
+            // Recent view shows the opening state meanwhile.
+            self.recent
+                .update(cx, |recent, cx| recent.dispatch_open_project(folder, cx));
+        }
     }
 
     // ------------------------------------------------------------------
@@ -180,7 +186,8 @@ impl RediffApp {
     // ------------------------------------------------------------------
 
     /// Queue an error notification. The render drain pushes it through the
-    /// window's notification layer.
+    /// window's notification layer. Screens reach this through their root
+    /// handle — toasts live in one place.
     pub fn notify(&mut self, message: impl Into<String>) {
         self.notifications.push_back(ui::notify::error(message));
     }
@@ -208,9 +215,8 @@ impl RediffApp {
         cx.notify();
     }
 
-    pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        self.settings_tab = tab;
-        cx.notify();
+    pub fn set_settings_tab(&self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings.update(cx, |settings, cx| settings.set_tab(tab, cx));
     }
 
     // ------------------------------------------------------------------
@@ -234,212 +240,67 @@ impl RediffApp {
                 && let Some(folder) = paths.into_iter().next()
                 && let Some(app) = weak.upgrade()
             {
-                app.update(cx, |app, cx| app.dispatch_open_project(folder, cx));
-            }
-        })
-        .detach();
-    }
-
-    /// Kick the worker at `folder`: repo-root check, branch list, current
-    /// marker (§5.3). On success the Project view takes over; on failure
-    /// the app stays where it is and notifies (§6.2).
-    pub(crate) fn dispatch_open_project(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
-        self.opening = Some(folder.clone());
-        cx.notify();
-
-        let (tx, rx) = futures::channel::oneshot::channel();
-        if !self
-            .worker
-            .send(worker::Job::OpenProject {
-                folder: folder.clone(),
-                generation,
-                reply: tx,
-            })
-        {
-            self.opening = None;
-            self.notify("the review worker is gone — restart the app");
-            return;
-        }
-
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            if let Some(app) = this.upgrade() {
                 app.update(cx, |app, cx| {
-                    app.on_open_outcome(generation, folder, outcome, cx);
+                    app.recent.update(cx, |recent, cx| {
+                        recent.dispatch_open_project(folder, cx);
+                    });
                 });
             }
         })
         .detach();
     }
 
-    fn on_open_outcome(
-        &mut self,
-        generation: u64,
-        folder: PathBuf,
-        outcome: Option<Outcome>,
-        cx: &mut Context<Self>,
-    ) {
-        // A superseded job (or one whose reply was dropped): ignore it.
-        if generation != self.generation {
-            return;
-        }
-        self.opening = None;
-        match outcome {
-            Some(Outcome::Project(Ok(info))) => self.setup_project(folder, info, true, cx),
-            Some(Outcome::Project(Err(err))) => {
-                self.notify(err);
-                cx.notify();
-            }
-            _ => {
-                self.notify("the project open was lost — try again");
-                cx.notify();
-            }
-        }
-    }
-
-    /// Build the Project view state from the worker's answer. `fresh`
-    /// distinguishes a newly opened project (review dropped, recents and
-    /// title updated) from a branch-list refresh after a checkout.
-    fn setup_project(
+    /// A project landed (§6.2): build the Project screen around it,
+    /// navigate, and title the window. The recents entry is already
+    /// written — the Recent screen owns that store.
+    pub fn project_opened(
         &mut self,
         folder: PathBuf,
         info: worker::ProjectInfo,
-        fresh: bool,
         cx: &mut Context<Self>,
     ) {
-        let delegate =
-            BranchListDelegate::new(self.weak.clone(), &info.branches, info.current.as_deref());
-        let created = self.window_handle.update(cx, |_view, window, cx| {
-            let search = cx.new(|cx| {
-                let mut input = InputState::new(window, cx);
-                input.set_placeholder("Search branches…", window, cx);
-                input
-            });
-            let list = cx.new(|cx| ListState::new(delegate, window, cx));
-            (search, list)
+        let weak = self.weak.clone();
+        let window_handle = self.window_handle;
+        let worker = self.worker.clone();
+        let created = self.window_handle.update(cx, move |_view, window, cx| {
+            cx.new(|cx| {
+                ProjectScreen::new(
+                    weak,
+                    folder.clone(),
+                    info.repo_root.clone(),
+                    &info.branches,
+                    info.current.as_deref(),
+                    window_handle,
+                    worker,
+                    window,
+                    cx,
+                )
+            })
         });
-        let Ok((search, list)) = created else {
+        let Ok(project) = created else {
             self.notify("the window closed underneath us");
             return;
         };
-
-        // Search wiring: every change re-filters the branch list instantly
-        // (§6.3). The subscriptions die with the ProjectState they belong to.
-        let search_sub = cx.subscribe(
-            &search,
-            |app, input, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    app.on_search_changed(&input, cx);
-                }
-            },
-        );
-        // List activation: Enter confirms the selected branch; clicks are
-        // handled by the rows themselves.
-        let list_sub = cx.subscribe(
-            &list,
-            |app,
-             _list,
-             ev: &gpui_kit::component::list::ListEvent,
-             cx| {
-                if let gpui_kit::component::list::ListEvent::Confirm(ix) = ev
-                    && let Some(branch) = app.branch_at(ix.row, cx)
-                {
-                    app.review_branch(branch, cx);
-                }
-            },
-        );
-
-        if fresh {
-            self.recent.open(folder.clone());
-            self.review = None;
-        }
-        self.project = Some(ProjectState {
-            folder,
-            repo_root: info.repo_root,
-            search,
-            list,
-            _subs: vec![search_sub, list_sub],
-        });
+        self.project = Some(project);
         self.screen = Screen::Project;
         self.update_title(cx);
         cx.notify();
-    }
-
-    /// Re-read the branch list + current marker — after a checkout, or
-    /// whenever the Project view is re-entered (§6.3).
-    fn refresh_branches(&mut self, cx: &Context<Self>) {
-        let Some(repo) = self.project.as_ref().map(|p| p.repo_root.clone()) else {
-            return;
-        };
-        self.generation += 1;
-        let generation = self.generation;
-        let (tx, rx) = futures::channel::oneshot::channel();
-        if !self
-            .worker
-            .send(worker::Job::RefreshBranches {
-                repo,
-                generation,
-                reply: tx,
-            })
-        {
-            return;
-        }
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            if let Some(app) = this.upgrade() {
-                app.update(cx, |app, cx| {
-                    // Stale (a newer job took over): ignore.
-                    if generation != app.generation {
-                        return;
-                    }
-                    let Some(folder) = app.project.as_ref().map(|p| p.folder.clone()) else {
-                        return;
-                    };
-                    match outcome {
-                        Some(Outcome::Project(Ok(info))) => {
-                            app.setup_project(folder, info, false, cx);
-                        }
-                        Some(Outcome::Project(Err(err))) => app.notify(err),
-                        _ => {}
-                    }
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn on_search_changed(&self, input: &Entity<InputState>, cx: &mut Context<Self>) {
-        let Some(project) = self.project.as_ref() else {
-            return;
-        };
-        let text = input.read(cx).value().to_string();
-        let list = project.list.clone();
-        // `set_query` needs the window; the entity read needed the app
-        // context — both arrive here.
-        let _ = self.window_handle.update(cx, |_view, window, cx| {
-            list.update(cx, |list, cx| list.set_query(text.trim(), window, cx));
-        });
-    }
-
-    /// The branch name at filtered row `row`, if any.
-    fn branch_at(&self, row: usize, cx: &gpui_kit::App) -> Option<String> {
-        self.project
-            .as_ref()
-            .and_then(|p| p.list.read(cx).delegate().branch_at(row))
     }
 
     // ------------------------------------------------------------------
     // Review (§6.3, §6.4)
     // ------------------------------------------------------------------
 
-    /// A branch was clicked (or Enter pressed): checkout → default branch
-    /// → merge-base → fetch → split, on the worker (§5.4). Switching
-    /// branches mid-split supersedes the running job; stale results are
-    /// ignored by the generation counter.
-    pub fn review_branch(&mut self, branch: String, cx: &mut Context<Self>) {
-        let Some(repo) = self.project.as_ref().map(|p| p.repo_root.clone()) else {
+    /// A branch was clicked (or Enter pressed): start a review session on
+    /// a fresh [`ReviewScreen`] — checkout → default branch → merge-base →
+    /// fetch → split run on the worker (§5.4); the screen owns the
+    /// session and its generation guard.
+    pub fn review_branch(&mut self, branch: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self
+            .project
+            .as_ref()
+            .map(|p| p.update(cx, |p, _| p.repo_root.clone()))
+        else {
             return;
         };
         // One physical click reaches us twice (row on_click + the list's
@@ -447,312 +308,36 @@ impl RediffApp {
         if self
             .review
             .as_ref()
-            .is_some_and(|r| r.loading && r.branch == branch)
+            .is_some_and(|r| r.update(cx, |r, _| r.loading && r.branch == branch))
         {
             return;
         }
-        self.generation += 1;
-        let generation = self.generation;
-
-        // The diff state lives for the whole review session: one retained
-        // entity, `set_files` on every chunk change (§4.4).
         let mode = self.diff_mode();
-        let diff_state =
-            cx.new(|cx| gpui_kit::component::diff::DiffState::new(Vec::new(), cx).with_mode(mode));
-        self.review = Some(ReviewState {
-            branch: branch.clone(),
-            loading: true,
-            iteration: None,
-            selected_chunk: 0,
-            last_installed_chunk: 0,
-            diff_state,
-            chunks_list: None,
-            files_list: None,
-            files_collapsed: false,
-            chunks_collapsed: false,
-            chunk_sub: None,
-            files_sub: None,
-        });
+        let weak = self.weak.clone();
+        let window_handle = self.window_handle;
+        let worker = self.worker.clone();
+        let branch = branch.to_owned();
+        let review = cx.new(|cx| ReviewScreen::new(weak, window_handle, worker, branch, mode, cx));
+        let weak_self = review.downgrade();
+        review.update(cx, |screen, _| screen.set_weak_self(weak_self));
+        self.review = Some(review.clone());
         self.screen = Screen::Review;
         cx.notify();
 
-        let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::Review {
-            repo,
-            branch,
-            config: self.config.clone(),
-            generation,
-            reply: tx,
-        }) {
+        let config = self.config.clone();
+        if !review.update(cx, |screen, cx| screen.start(repo, config, cx)) {
             self.review = None;
             self.screen = Screen::Project;
             self.notify("the review worker is gone — restart the app");
-            return;
         }
-
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            if let Some(app) = this.upgrade() {
-                app.update(cx, |app, cx| app.on_review_outcome(generation, outcome, cx));
-            }
-        })
-        .detach();
-    }
-
-    fn on_review_outcome(
-        &mut self,
-        generation: u64,
-        outcome: Option<Outcome>,
-        cx: &mut Context<Self>,
-    ) {
-        // Stale results are ignored (§5.4): a newer branch took over.
-        if generation != self.generation {
-            return;
-        }
-        let Some(review) = self.review.as_mut() else {
-            return;
-        };
-        review.loading = false;
-        match outcome {
-            Some(Outcome::Review(Ok(iteration))) => {
-                review.iteration = Some(iteration);
-                review.selected_chunk = 0;
-                self.install_chunk(cx);
-                self.rebuild_chunks_list(cx);
-            }
-            Some(Outcome::Review(Err(err))) => self.notify(err),
-            _ => self.notify("the review was lost — try again"),
-        }
-        cx.notify();
-    }
-
-    /// Parse the selected chunk's diff and install it into the retained
-    /// [`DiffState`](gpui_kit::component::diff::DiffState); rebuild the
-    /// files sidebar around it (§6.4). Parse errors notify; the review
-    /// stays.
-    fn install_chunk(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((chunk_diff, diff_state)) = self.review.as_ref().and_then(|review| {
-            let chunk = review
-                .iteration
-                .as_ref()
-                .and_then(|iteration| iteration.stack.get(review.selected_chunk))?;
-            Some((chunk.diff.clone(), review.diff_state.clone()))
-        }) else {
-            return false;
-        };
-
-        let files = match gpui_kit::component::diff::DiffFile::parse(&chunk_diff) {
-            Ok(files) => files,
-            Err(err) => {
-                self.notify(format!("cannot render the diff: {err}"));
-                return false;
-            }
-        };
-        let mode = self.diff_mode();
-        diff_state.update(cx, |state, cx| {
-            state.set_mode(mode, cx);
-            state.set_files(files, cx);
-        });
-        if let Some(review) = self.review.as_mut() {
-            review.last_installed_chunk = review.selected_chunk;
-        }
-
-        self.rebuild_files_list(cx);
-        true
-    }
-
-    /// (Re)build the chunk list: stack order, position number + title
-    /// (§5.2). Only rebuilt when a fresh iteration arrives — selecting
-    /// another chunk updates the delegate's highlight in place, because we
-    /// may be inside this very list's confirm event and replacing it
-    /// mid-emit would drop it under our feet.
-    fn rebuild_chunks_list(&mut self, cx: &mut Context<Self>) {
-        let Some(review) = self.review.as_mut() else {
-            return;
-        };
-        let titles: Vec<String> = review
-            .iteration
-            .as_ref()
-            .map_or_default(|iteration| {
-                iteration
-                    .stack
-                    .iter()
-                    .map(|chunk| chunk.title.clone())
-                    .collect()
-            });
-        let delegate = crate::views::review_view::ChunkListDelegate::new(
-            self.weak.clone(),
-            titles,
-            review.selected_chunk,
-        );
-        let created = self.window_handle.update(cx, |_view, window, cx| {
-            cx.new(|cx| ListState::new(delegate, window, cx))
-        });
-        if let Ok(list) = created {
-            review.chunk_sub = Some(cx.subscribe(
-                &list,
-                |app, _list, ev: &gpui_kit::component::list::ListEvent, cx| {
-                    // Selection moves with arrow keys *and* clicks (Select),
-                    // Enter confirms (Confirm): both mean "review this
-                    // chunk" (§6.4), so both swap the diff and file list.
-                    match ev {
-                        gpui_kit::component::list::ListEvent::Confirm(ix)
-                        | gpui_kit::component::list::ListEvent::Select(ix) => {
-                            app.select_chunk(ix.row, cx);
-                        }
-                        // ESC deselects; the reviewed chunk stays.
-                        gpui_kit::component::list::ListEvent::Cancel => {}
-                    }
-                },
-            ));
-            review.chunks_list = Some(list);
-        }
-    }
-
-    /// (Re)build the files sidebar: the current chunk's parsed files
-    /// (§6.4). Row click scrolls the diff to the file's header.
-    fn rebuild_files_list(&mut self, cx: &mut Context<Self>) {
-        let Some(review) = self.review.as_ref() else {
-            return;
-        };
-        let files: Vec<crate::views::review_view::FileRow> = review
-            .diff_state
-            .read(cx)
-            .files()
-            .iter()
-            .map(crate::views::review_view::FileRow::from_diff_file)
-            .collect();
-        // Mutate the retained list in place. Swapping the `ListState`
-        // entity never reliably re-bound the pane's List element (the
-        // sidebar froze on the first chunk's files while every other pane
-        // updated), whereas delegate mutation + notify repaints — the same
-        // mechanism that keeps the chunk highlight in step.
-        if let Some(list) = review.files_list.clone() {
-            list.update(cx, |list, cx| {
-                list.delegate_mut().set_files(files);
-                cx.notify();
-            });
-            return;
-        }
-        let delegate =
-            crate::views::review_view::FileListDelegate::new(self.weak.clone(), files);
-        let created = self.window_handle.update(cx, |_view, window, cx| {
-            cx.new(|cx| ListState::new(delegate, window, cx))
-        });
-        if let Ok(list) = created {
-            let sub = cx.subscribe(
-                &list,
-                |app, _list, ev: &gpui_kit::component::list::ListEvent, cx| {
-                    if let gpui_kit::component::list::ListEvent::Confirm(ix) = ev
-                        && let Some(path) = app.file_path_at(ix.row, cx)
-                    {
-                        app.scroll_to_file(&path, cx);
-                    }
-                },
-            );
-            let review = self.review.as_mut().expect("checked above");
-            review.files_sub = Some(sub);
-            review.files_list = Some(list);
-        }
-    }
-
-    /// The file path at files-sidebar row `row`, if any.
-    fn file_path_at(&self, row: usize, cx: &gpui_kit::App) -> Option<String> {
-        self.review.as_ref().and_then(|review| {
-            review
-                .files_list
-                .as_ref()
-                .and_then(|list| list.read(cx).delegate().path_at(row))
-                .map(str::to_owned)
-        })
-    }
-
-    /// Select a chunk row: re-install its diff (§6.4).
-    pub fn select_chunk(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(chunk_count) = self
-            .review
-            .as_ref()
-            .and_then(|r| r.iteration.as_ref())
-            .map(|iteration| iteration.stack.len())
-        else {
-            return;
-        };
-        let current = self
-            .review
-            .as_ref()
-            .map_or(usize::MAX, |r| r.selected_chunk);
-        if index >= chunk_count || index == current {
-            return;
-        }
-        let previous_installed = self
-            .review
-            .as_ref()
-            .map_or(index, |r| r.last_installed_chunk);
-        if let Some(review) = self.review.as_mut() {
-            review.selected_chunk = index;
-        }
-        // Highlight in place — see `rebuild_chunks_list` for why the list
-        // entity itself is not replaced here.
-        if let Some(list) = self
-            .review
-            .as_ref()
-            .and_then(|r| r.chunks_list.clone())
-        {
-            list.update(cx, |list, cx| {
-                list.delegate_mut().selected = index;
-                cx.notify();
-            });
-        }
-        if !self.install_chunk(cx) {
-            // The chunk's diff failed to parse: the notification already
-            // fired, and §6.7 says stay put — so the highlight goes back
-            // to the chunk whose content is on screen instead of pointing
-            // at a chunk we could not install.
-            if let Some(review) = self.review.as_mut() {
-                review.selected_chunk = previous_installed;
-            }
-            if let Some(list) = self
-                .review
-                .as_ref()
-                .and_then(|r| r.chunks_list.clone())
-            {
-                list.update(cx, |list, cx| {
-                    list.delegate_mut().selected = previous_installed;
-                    cx.notify();
-                });
-            }
-        }
-        cx.notify();
-    }
-
-    /// A files-sidebar row: scroll the diff to that file's header (§6.4).
-    pub fn scroll_to_file(&self, path: &str, cx: &mut Context<Self>) {
-        let Some(review) = self.review.as_ref() else {
-            return;
-        };
-        let diff_state = review.diff_state.clone();
-        let path = path.to_owned();
-        diff_state.update(cx, move |state, cx| state.scroll_to_file(&path, cx));
     }
 
     /// Review header: back to the branch list (switching branches mid-split
     /// stays possible — §5.2).
     pub fn back_to_branches(&mut self, cx: &mut Context<Self>) {
         self.screen = Screen::Project;
-        self.refresh_branches(cx);
-        cx.notify();
-    }
-
-    pub fn toggle_files_collapsed(&mut self, cx: &mut Context<Self>) {
-        if let Some(review) = self.review.as_mut() {
-            review.files_collapsed = !review.files_collapsed;
-        }
-        cx.notify();
-    }
-
-    pub fn toggle_chunks_collapsed(&mut self, cx: &mut Context<Self>) {
-        if let Some(review) = self.review.as_mut() {
-            review.chunks_collapsed = !review.chunks_collapsed;
+        if let Some(project) = self.project.as_ref() {
+            project.update(cx, ProjectScreen::refresh_branches);
         }
         cx.notify();
     }
@@ -761,61 +346,10 @@ impl RediffApp {
     // Settings (§6.6)
     // ------------------------------------------------------------------
 
-    fn subscribe_settings_form(&mut self, form: &SettingsForm, cx: &mut Context<Self>) {
-        // Provider & reasoning: remembered on the form, read on save.
-        let provider_sub = cx.subscribe(&form.api_type_select, {
-            |app, _e, ev: &gpui_kit::component::select::SelectEvent<crate::views::settings_view::OptionDelegate>, _cx| {
-                if let gpui_kit::component::select::SelectEvent::Confirm(Some(value)) = ev
-                    && let Some(form) = app.settings_form.as_mut()
-                {
-                    form.api_type.clone_from(value);
-                }
-            }
-        });
-        let reasoning_sub = cx.subscribe(&form.reasoning_select, {
-            |app, _e, ev: &gpui_kit::component::select::SelectEvent<crate::views::settings_view::OptionDelegate>, _cx| {
-                if let gpui_kit::component::select::SelectEvent::Confirm(Some(value)) = ev
-                    && let Some(form) = app.settings_form.as_mut()
-                {
-                    form.reasoning.clone_from(value);
-                }
-            }
-        });
-        // Theme & diff mode: applied and persisted immediately.
-        let theme_sub = cx.subscribe(
-            &form.theme_select,
-            |app, _e, ev: &gpui_kit::component::select::SelectEvent<crate::views::settings_view::OptionDelegate>, cx| {
-                if let gpui_kit::component::select::SelectEvent::Confirm(Some(value)) = ev {
-                    app.set_theme(
-                        if value.is_empty() {
-                            None
-                        } else {
-                            Some(value.clone())
-                        },
-                        cx,
-                    );
-                }
-            },
-        );
-        let diff_mode_sub = cx.subscribe(
-            &form.diff_mode_select,
-            |app, _e, ev: &gpui_kit::component::select::SelectEvent<crate::views::settings_view::OptionDelegate>, cx| {
-                if let gpui_kit::component::select::SelectEvent::Confirm(Some(value)) = ev {
-                    let mode = match value.as_str() {
-                        "split" => DiffModePref::Split,
-                        _ => DiffModePref::Unified,
-                    };
-                    app.set_diff_mode(mode, cx);
-                }
-            },
-        );
-        self.subscriptions
-            .extend([provider_sub, reasoning_sub, theme_sub, diff_mode_sub]);
-    }
-
     /// Save the LLM form (§6.6): write the `[llm]` section, reload the
     /// config, and — when the startup gate was what held us here — let the
-    /// app proceed once the fields validate.
+    /// app proceed once the fields validate. The form side lives on the
+    /// Settings screen; this is the shared-config write.
     pub fn save_llm_config(
         &mut self,
         api_type: &str,
@@ -871,7 +405,9 @@ impl RediffApp {
             // The gate lifts: run the normal startup flow (§6.1).
             self.gate_blocking = false;
             if let Some(folder) = self.folder_arg.clone() {
-                self.dispatch_open_project(folder, cx);
+                self.recent.update(cx, |recent, cx| {
+                    recent.dispatch_open_project(folder, cx);
+                });
             } else {
                 self.screen = Screen::Recent;
             }
@@ -885,9 +421,8 @@ impl RediffApp {
         self.ui.save();
         // Live-apply to a running review.
         if let Some(review) = self.review.as_ref() {
-            let diff_state = review.diff_state.clone();
             let mode = self.diff_mode();
-            diff_state.update(cx, |state, cx| state.set_mode(mode, cx));
+            review.update(cx, |review, cx| review.apply_diff_mode(mode, cx));
         }
         cx.notify();
     }
@@ -935,7 +470,7 @@ impl RediffApp {
         }
         let weak = self.weak.clone();
         let subscription = window.observe_window_appearance(move |window, cx| {
-            if let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
+            if let Some(app) = weak.as_ref().and_then(WeakEntity::upgrade) {
                 app.update(cx, |app, cx| {
                     if app.ui.theme.is_none() {
                         Theme::sync_system_appearance(Some(window), cx);
@@ -962,10 +497,11 @@ impl RediffApp {
         let title = self.project.as_ref().map_or_else(
             || "Rediff".to_owned(),
             |project| {
-                let name = project
-                    .folder
-                    .file_name()
-                    .map_or_else(|| project.folder.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
+                let folder = project.update(cx, |p, _| p.folder.clone());
+                let name = folder.file_name().map_or_else(
+                    || folder.to_string_lossy().to_string(),
+                    |name| name.to_string_lossy().to_string(),
+                );
                 format!("Rediff {name}")
             },
         );
@@ -983,7 +519,7 @@ impl RediffApp {
         let Some(project) = self.project.as_ref() else {
             return;
         };
-        let search = project.search.clone();
+        let search = project.update(cx, |p, _| p.search.clone());
         let _ = self.window_handle.update(cx, |_view, window, cx| {
             search.read(cx).focus_handle(cx).focus(window, cx);
         });
@@ -1020,6 +556,14 @@ impl Render for RediffApp {
             window.push_notification(note, cx);
         }
 
+        // The opening state lives on the Recent screen; the loading pane
+        // takes the whole content area while it is set (§6.1).
+        let opening = self.recent.update(cx, |recent, _| recent.opening().cloned());
+        let opening_name = opening
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().to_string());
+
         div()
             .size_full()
             // The theme's background paints the whole window — without it
@@ -1046,29 +590,31 @@ impl Render for RediffApp {
                                 this.child(ui::menu::menu_button(&weak))
                             }),
                     )
-                    .when(self.opening.is_some(), |this| {
-                        // A project open is in flight: loading takes the
-                        // whole content area (§6.1).
-                        let name = self
-                            .opening
-                            .as_deref()
-                            .and_then(|path| path.file_name())
-                            .map(|name| name.to_string_lossy().to_string());
-                        this.child(loading_pane(name, cx))
+                    .when(opening.is_some(), |this| {
+                        this.child(loading_pane(opening_name, cx))
                     })
-                    .when(self.opening.is_none(), |this| {
+                    .when(opening.is_none(), |this| {
                         this.child(match self.screen {
                             Screen::Recent => {
-                                crate::views::recent_view::render(self, cx).into_any_element()
+                                crate::views::recent_view::render(&self.recent, self.weak.clone(), cx)
+                                    .into_any_element()
                             }
                             Screen::Project => {
-                                crate::views::project_view::render(self).into_any_element()
+                                crate::views::project_view::render(self.project.as_ref(), cx)
+                                    .into_any_element()
                             }
                             Screen::Review => {
-                                crate::views::review_view::render(self, cx).into_any_element()
+                                crate::views::review_view::render(
+                                    self.review.as_ref(),
+                                    self.ui.syntax_highlight,
+                                    self.weak.clone(),
+                                    cx,
+                                )
+                                .into_any_element()
                             }
                             Screen::Settings => {
-                                crate::views::settings_view::render(self, cx).into_any_element()
+                                crate::views::settings_view::render(self, &self.settings, cx)
+                                    .into_any_element()
                             }
                         })
                     }),

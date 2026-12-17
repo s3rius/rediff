@@ -3,10 +3,9 @@
 //! search updates.
 
 use gpui_kit::{
-    Context, Entity, FontWeight, Subscription, Task, WeakEntity, Window, div, prelude::*,
+    Context, Entity, FontWeight, Task, WeakEntity, Window, div, prelude::*,
     component::{
-        Icon, IconName, IndexPath, Sizable as _, h_flex,
-        input::{Input, InputState},
+        Icon, IconName, IndexPath, Sizable as _, h_flex, input::Input,
         list::{List, ListDelegate, ListState, ListItem},
         tag::Tag,
         theme::ColorName,
@@ -14,17 +13,7 @@ use gpui_kit::{
     },
 };
 
-use crate::app::RediffApp;
-
-/// The project screen's state: everything the branch list needs.
-pub struct ProjectState {
-    pub folder: std::path::PathBuf,
-    pub repo_root: std::path::PathBuf,
-    pub search: Entity<InputState>,
-    pub list: Entity<ListState<BranchListDelegate>>,
-    /// Subscriptions die with the state they belong to.
-    pub _subs: Vec<Subscription>,
-}
+use crate::{app::RediffApp, screens::project::ProjectScreen};
 
 /// One branch row's data.
 struct BranchRow {
@@ -133,7 +122,7 @@ impl ListDelegate for BranchListDelegate {
                 )
                 .on_click(move |_, _, cx| {
                     if let Some(app) = weak.as_ref().and_then(gpui_kit::WeakEntity::upgrade) {
-                        app.update(cx, |app, cx| app.review_branch(name.clone(), cx));
+                        app.update(cx, |app, cx| app.review_branch(&name, cx));
                     }
                 }),
         )
@@ -149,17 +138,22 @@ impl ListDelegate for BranchListDelegate {
     }
 }
 
-pub fn render(app: &RediffApp) -> impl IntoElement {
-    let Some(project) = app.project.as_ref() else {
+pub fn render(
+    project: Option<&Entity<ProjectScreen>>,
+    cx: &mut Context<RediffApp>,
+) -> impl IntoElement {
+    let Some(project) = project else {
         // Should not happen: the Project screen is only reached with a
         // project loaded. Show nothing rather than panic.
         return div();
     };
-    let search = project.search.clone();
-    let list = project.list.clone();
-    let folder_name = project
-        .folder
-        .file_name().map_or_else(|| project.folder.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
+    let (folder_name, search, list) = project.update(cx, |project, _| {
+        let folder_name = project
+            .folder
+            .file_name()
+            .map_or_else(|| project.folder.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string());
+        (folder_name, project.search.clone(), project.list.clone())
+    });
 
     v_flex()
         .size_full()
