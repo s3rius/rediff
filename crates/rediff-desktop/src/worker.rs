@@ -94,14 +94,28 @@ impl Job {
 /// A finished review (§5.3): the split iteration plus each chunk's
 /// display files (§6.4), synthesized on the worker thread. A chunk's
 /// display files are its files carrying their whole file — with only
-/// that chunk's hunks marked — so the viewer's fold disclosures reveal
-/// the entire file without two chunks of one file rendering alike.
+/// the marked hunks — so the viewer's fold disclosures reveal the
+/// entire file without two chunks of one file rendering alike.
 pub struct ReviewResult {
     pub iteration: Iteration,
-    /// Parallel to `iteration.stack`: the display files per chunk. An
-    /// empty entry (a failed synthesis) falls back to the chunk's own
-    /// parsed diff in the UI.
-    pub chunk_display: Vec<Vec<DiffFile>>,
+    /// Parallel to `iteration.stack`: the display files per chunk, one
+    /// set per Tests filter state. An empty set (a failed synthesis)
+    /// falls back to the chunk's own parsed diff in the UI.
+    pub chunk_display: Vec<ChunkDisplay>,
+}
+
+/// A chunk's display files (§6.4), one set per Tests filter state: its
+/// files carrying their whole file, with only the hunks that state
+/// keeps marked — production hunks for `Without`, test hunks for
+/// `Only`, every hunk for `With`. The fold disclosures step through
+/// the file whatever the filter shows.
+pub struct ChunkDisplay {
+    /// The unfiltered set: every hunk of the chunk marked.
+    pub with: Vec<DiffFile>,
+    /// The production-only set: test hunks fallen back to base content.
+    pub without: Vec<DiffFile>,
+    /// The test-only set: production hunks fallen back to base content.
+    pub only: Vec<DiffFile>,
 }
 
 /// What comes back. Every failure path is a string — the UI surfaces it
@@ -330,24 +344,48 @@ fn review_with_session(
         .map_err(|err| err.to_string())?;
 
     // Each chunk's display files (§6.4): its files carrying their whole
-    // file, with only that chunk's hunks marked — the viewer installs
-    // them, so the fold disclosures step through the entire file while
-    // two chunks of one file still render their own hunks. A chunk
-    // whose synthesis fails to parse falls back to its own diff in the
-    // UI.
-    let chunk_display: Vec<Vec<DiffFile>> = iteration
+    // file with only the marked hunks — one set per Tests filter state,
+    // so the fold disclosures step through the entire file whatever the
+    // filter shows, and two chunks of one file still render their own
+    // hunks. A set whose synthesis fails to parse falls back to the
+    // chunk's own diff in the UI.
+    let chunk_display: Vec<ChunkDisplay> = iteration
         .stack
         .iter()
         .map(|chunk| {
-            let patch = crate::chunk_display::synthesize(&display_patch, &chunk.diff);
-            match DiffFile::parse(&patch) {
-                Ok(files) => files,
-                Err(err) => {
-                    tracing::warn!("the display patch does not parse: {err}");
-                    Vec::new()
-                }
+            let is_test = |id: usize| chunk.test_hunks.contains(&id);
+            ChunkDisplay {
+                with: display_files(&display_patch, &chunk.diff),
+                without: display_files(
+                    &display_patch,
+                    &crate::chunk_display::filter_hunks(&chunk.diff, &chunk.hunk_ids, |id| {
+                        !is_test(id)
+                    }),
+                ),
+                only: display_files(
+                    &display_patch,
+                    &crate::chunk_display::filter_hunks(&chunk.diff, &chunk.hunk_ids, is_test),
+                ),
             }
         })
         .collect();
     Ok((ReviewResult { iteration, chunk_display }, splitter))
+}
+
+/// One chunk's display files for `chunk_text` (§6.4): the display patch
+/// rewritten to that text's hunks and parsed. An empty text yields an
+/// empty set — nothing to mark; a patch that does not parse warns and
+/// yields an empty set, the UI falling back to the chunk's own diff.
+fn display_files(display_patch: &str, chunk_text: &str) -> Vec<DiffFile> {
+    if chunk_text.is_empty() {
+        return Vec::new();
+    }
+    let patch = crate::chunk_display::synthesize(display_patch, chunk_text);
+    match DiffFile::parse(&patch) {
+        Ok(files) => files,
+        Err(err) => {
+            tracing::warn!("the display patch does not parse: {err}");
+            Vec::new()
+        }
+    }
 }

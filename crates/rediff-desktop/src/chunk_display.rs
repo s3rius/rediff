@@ -490,4 +490,41 @@ mod tests {
         // model promises: the diff passes through untouched.
         assert_eq!(filter_hunks(&diff, &[0], |_| true), diff);
     }
+
+    #[test]
+    fn a_filtered_view_marks_only_its_hunks_over_the_whole_file() {
+        // The Tests filter slices a chunk, then the display synthesis
+        // runs over the slice — the worker's pipeline per filter state.
+        let display = display_patch();
+        let header = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n";
+        let chunk = format!(
+            "{}{}",
+            chunk_patch(10, "TEN"),
+            &chunk_patch(100, "HUNDRED")[header.len()..]
+        );
+        let ids = [0, 1];
+
+        // Production hunks only: TEN marked over the whole file, the
+        // HUNDRED change fallen back to base content.
+        let production = filter_hunks(&chunk, &ids, |id| id != 1);
+        let view = synthesize(&display, &production);
+        assert!(view.contains("+TEN\n"), "{view}");
+        assert!(view.contains("-line 10\n"), "{view}");
+        assert!(view.contains(" line 100\n"), "{view}");
+        assert!(!view.contains("+HUNDRED"), "{view}");
+        let files = DiffFile::parse(&view).expect("the synthesized patch parses");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].additions(), 1);
+        assert_eq!(files[0].deletions(), 1);
+
+        // Test hunks only: the symmetric view.
+        let tests = filter_hunks(&chunk, &ids, |id| id == 1);
+        let view = synthesize(&display, &tests);
+        assert!(view.contains("+HUNDRED\n"), "{view}");
+        assert!(view.contains("-line 100\n"), "{view}");
+        assert!(!view.contains("+TEN"), "{view}");
+        let files = DiffFile::parse(&view).expect("the synthesized patch parses");
+        assert_eq!(files[0].additions(), 1);
+        assert_eq!(files[0].deletions(), 1);
+    }
 }
