@@ -46,6 +46,10 @@ pub struct ProjectInfo {
     pub repo_root: PathBuf,
     /// Local branches, most recent commit first (§6.3).
     pub branches: Vec<String>,
+    /// The remote-tracking branches (`origin/feature-x`), most recent
+    /// commit first — they reflect the last fetch, the app never
+    /// fetches on the user's behalf. Empty without remotes (§6.3).
+    pub remote_branches: Vec<String>,
     /// The checked-out branch, `None` on a detached HEAD.
     pub current: Option<String>,
     /// The resolved default branch as a display name (`main`) — what
@@ -397,9 +401,19 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
             None
         }
     };
+    // Remote branches are decoration like the labels above: a failure
+    // hides the section rather than blocking the open.
+    let remote_branches = git::list_remote_branches(repo).unwrap_or_else(|err| {
+        tracing::warn!(
+            "cannot list the remote branches of `{}`: {err}",
+            repo.display()
+        );
+        Vec::new()
+    });
     Ok(ProjectInfo {
         repo_root: repo.to_path_buf(),
         branches,
+        remote_branches,
         current: git::current_branch(repo),
         default_branch,
         working_tree,
@@ -784,6 +798,47 @@ mod tests {
     }
 
     #[test]
+    fn branch_inputs_review_a_remote_ref_like_any_branch() {
+        // An origin repository: `main` with a base commit, `topic`
+        // branching with a commit of its own.
+        let origin = tempfile::tempdir().expect("tempdir");
+        let origin_repo = origin.path();
+        run_git(origin_repo, &["init", "--initial-branch=main", "."]);
+        std::fs::write(origin_repo.join("base.txt"), "b\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        run_git(origin_repo, &["commit", "-qm", "origin base"]);
+        run_git(origin_repo, &["checkout", "-qb", "topic"]);
+        std::fs::write(origin_repo.join("topic.txt"), "t\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        run_git(origin_repo, &["commit", "-qm", "topic work"]);
+
+        // A fresh clone: the remote refs in place, the origin's HEAD
+        // (`topic`) checked out — no local `main` to be had.
+        let work = tempfile::tempdir().expect("tempdir");
+        let repo = work.path();
+        run_git(
+            repo,
+            &["clone", "-q", origin_repo.to_str().expect("utf8 path"), "."],
+        );
+
+        // A remote ref flows through the whole branch path unchanged:
+        // the worktree materializes its tip, the diff runs against the
+        // default branch (here `origin/main`, the only main around),
+        // and the breadcrumb names it by its short name.
+        let mut live: LiveWorktrees = Vec::new();
+        let (raw, _display, splitter_repo, description) =
+            branch_inputs(&runtime(), repo, "origin/topic", &mut live).expect("inputs");
+
+        assert!(raw.contains("topic.txt"), "{raw}");
+        assert!(splitter_repo.is_dir());
+        assert_eq!(description.source, "origin/topic");
+        let comparison = description.comparison.expect("a comparison");
+        assert!(comparison.starts_with("main @ "), "{comparison}");
+
+        clear_worktrees(&mut live);
+    }
+
+    #[test]
     fn branch_description_names_the_base_and_the_branching_point() {
         let description = branch_description(
             "feature/x",
@@ -804,6 +859,7 @@ mod tests {
         // Both branches sit on the initial commit: equal dates, so the
         // name tie-break orders them.
         assert_eq!(info.branches, vec!["feature".to_owned(), "main".to_owned()]);
+        assert!(info.remote_branches.is_empty(), "no remote here");
         assert_eq!(info.current.as_deref(), Some("main"));
         assert_eq!(info.default_branch.as_deref(), Some("main"));
         assert_eq!(

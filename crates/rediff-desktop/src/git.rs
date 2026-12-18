@@ -69,38 +69,53 @@ fn git_quiet(repo: &std::path::Path, args: &[&str]) -> Option<String> {
     }
 }
 
-/// Local branches only (§3 #12): short names from one `for-each-ref`
-/// call carrying each branch's committer date, most recent commit
-/// first — the branch the reviewer works on usually carries the newest
-/// commit. Equal dates fall back to the name, ascending.
+/// The `for-each-ref` format every branch listing shares: short name,
+/// symbolic-ref target (empty for real branches), committer date.
+const REF_FORMAT: &str = "%(refname:short)%09%(symref)%09%(committerdate:raw)";
+
+/// Local branches only (§3 #12): most recent commit first — the branch
+/// the reviewer works on usually carries the newest commit (§6.3).
 pub fn list_branches(repo: &std::path::Path) -> Result<Vec<String>, GitError> {
+    list_refs(repo, "refs/heads")
+}
+
+/// The remote-tracking branches: `origin/feature-x` display names, most
+/// recent commit first (§6.3). They reflect the last fetch — the app
+/// never fetches on the user's behalf.
+pub fn list_remote_branches(repo: &std::path::Path) -> Result<Vec<String>, GitError> {
+    list_refs(repo, "refs/remotes")
+}
+
+/// List the refs under `namespace` as short names, most recent commit
+/// first — one `for-each-ref` call carrying each ref's committer date.
+/// Equal dates fall back to the name, ascending. Symbolic refs are
+/// skipped: they name pointers, not branches — `<remote>/HEAD` and the
+/// like among them.
+fn list_refs(repo: &std::path::Path, namespace: &str) -> Result<Vec<String>, GitError> {
     let stdout = git(
         repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname:short)%09%(committerdate:raw)",
-            "refs/heads",
-        ],
+        &["for-each-ref", &format!("--format={REF_FORMAT}"), namespace],
     )?;
-    let mut branches: Vec<(String, i64)> = stdout
+    let mut refs: Vec<(String, i64)> = stdout
         .lines()
         .filter_map(|line| {
-            let (name, date) = line.split_once('\t')?;
+            let (name, rest) = line.split_once('\t')?;
+            let (symref, date) = rest.split_once('\t')?;
             let name = name.trim();
-            if name.is_empty() {
+            if name.is_empty() || !symref.trim().is_empty() {
                 return None;
             }
             // `committerdate:raw` is the timestamp plus its zone offset;
             // the leading token is the timestamp. An unparseable date
-            // sorts as "oldest" rather than dropping the branch — every
-            // ref is reviewable.
+            // sorts as "oldest" rather than dropping the ref — every
+            // branch is reviewable.
             let timestamp = date.split_whitespace().next().unwrap_or("0");
             Some((name.to_owned(), timestamp.parse().unwrap_or(0)))
         })
         .collect();
-    branches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    branches.dedup_by(|a, b| a.0 == b.0);
-    Ok(branches.into_iter().map(|(name, _)| name).collect())
+    refs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    refs.dedup_by(|a, b| a.0 == b.0);
+    Ok(refs.into_iter().map(|(name, _)| name).collect())
 }
 
 /// The checked-out branch (`symbolic-ref --short HEAD`). A detached HEAD
@@ -429,6 +444,52 @@ mod tests {
         assert_eq!(
             list_branches(repo).expect("list"),
             vec!["main".to_owned(), "feature".to_owned()]
+        );
+    }
+
+    #[test]
+    fn remote_branches_list_by_date_without_symbolic_refs() {
+        // An origin repository: `main` from January, `topic` branched
+        // with a June commit.
+        let origin = tempfile::tempdir().expect("tempdir");
+        let origin_repo = origin.path();
+        run_git(origin_repo, &["init", "--initial-branch=main", "."]);
+        std::fs::write(origin_repo.join("a.txt"), "a\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        commit_at(origin_repo, "2024-01-01T00:00:00", "origin main");
+        run_git(origin_repo, &["checkout", "-qb", "topic"]);
+        std::fs::write(origin_repo.join("t.txt"), "t\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        commit_at(origin_repo, "2024-06-01T00:00:00", "origin topic");
+
+        // A fresh clone carries the remote-tracking refs — including the
+        // `origin/HEAD` symbolic ref, which is a pointer, not a branch.
+        let work = tempfile::tempdir().expect("tempdir");
+        run_git(
+            work.path(),
+            &["clone", "-q", origin_repo.to_str().expect("utf8 path"), "."],
+        );
+
+        // Date order — `topic`'s June commit leads — and no symbolic refs.
+        assert_eq!(
+            list_remote_branches(work.path()).expect("list"),
+            vec!["origin/topic".to_owned(), "origin/main".to_owned()]
+        );
+        // The clone checks out the origin's HEAD (`topic`); remote refs
+        // stay in their own namespace — the local listing never carries
+        // them.
+        assert_eq!(
+            list_branches(work.path()).expect("list"),
+            vec!["topic".to_owned()]
+        );
+    }
+
+    #[test]
+    fn remote_branches_are_empty_without_remotes() {
+        let dir = repo_with_branches();
+        assert_eq!(
+            list_remote_branches(dir.path()).expect("list"),
+            Vec::<String>::new()
         );
     }
 
