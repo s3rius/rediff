@@ -1,4 +1,4 @@
-//! UI settings (§5.5): `settings.json` under
+//! UI settings: `settings.json` under
 //! `dirs::cache_dir()/rediff-desktop/` — theme, diff view mode, syntax
 //! highlighting, the Options menu's Tests filter, and line wrapping.
 //! Defaults: system/default theme, Unified, highlighting on, every chunk
@@ -26,6 +26,27 @@ pub enum DiffModePref {
     Dynamic,
 }
 
+impl DiffModePref {
+    /// The TOML spelling — the serde rename; the round-trip test pins it
+    /// to the derive.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unified => "unified",
+            Self::Split => "split",
+            Self::Dynamic => "dynamic",
+        }
+    }
+
+    /// Parse the TOML spelling; anything unknown stands at the default.
+    pub fn from_spelling(spelling: &str) -> Self {
+        match spelling {
+            "split" => Self::Split,
+            "dynamic" => Self::Dynamic,
+            _ => Self::default(),
+        }
+    }
+}
+
 /// Which hunks the review stack shows, by test content (the Options
 /// menu's Tests submenu). A hunk is a test hunk when its chunk lists it
 /// in `test_hunks`; the filter slices each shown chunk's diff down to
@@ -40,6 +61,27 @@ pub enum TestsFilter {
     Without,
     /// Show only test hunks; a chunk without them drops out.
     Only,
+}
+
+impl TestsFilter {
+    /// The TOML spelling — the serde rename; the round-trip test pins it
+    /// to the derive.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::With => "with",
+            Self::Without => "without",
+            Self::Only => "only",
+        }
+    }
+
+    /// Parse the TOML spelling; anything unknown stands at the default.
+    pub fn from_spelling(spelling: &str) -> Self {
+        match spelling {
+            "without" => Self::Without,
+            "only" => Self::Only,
+            _ => Self::default(),
+        }
+    }
 }
 
 /// The persisted UI preferences.
@@ -85,16 +127,23 @@ impl UiSettings {
 
     pub fn save(&self) {
         let Some(path) = settings_path() else {
+            // No cache directory on this platform: settings are not kept.
             return;
         };
         let Some(parent) = path.parent() else {
             return;
         };
-        if fs::create_dir_all(parent).is_err() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            tracing::warn!("the settings directory could not be created: {err}");
             return;
         }
-        if let Ok(raw) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, raw);
+        match serde_json::to_string_pretty(self) {
+            Ok(raw) => {
+                if let Err(err) = fs::write(path, raw) {
+                    tracing::warn!("the settings file could not be written: {err}");
+                }
+            }
+            Err(err) => tracing::warn!("the settings could not be serialized: {err}"),
         }
     }
 }
@@ -153,5 +202,36 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&parsed).expect("serializes"))
                 .expect("parses again");
         assert_eq!(back.diff_mode, DiffModePref::Dynamic);
+    }
+
+    #[test]
+    fn the_spellings_match_the_serde_renames() {
+        for mode in [
+            DiffModePref::Unified,
+            DiffModePref::Split,
+            DiffModePref::Dynamic,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&mode).expect("serializes"),
+                format!("\"{}\"", mode.as_str()),
+            );
+            assert_eq!(DiffModePref::from_spelling(mode.as_str()), mode);
+        }
+        for filter in [TestsFilter::With, TestsFilter::Without, TestsFilter::Only] {
+            assert_eq!(
+                serde_json::to_string(&filter).expect("serializes"),
+                format!("\"{}\"", filter.as_str()),
+            );
+            assert_eq!(TestsFilter::from_spelling(filter.as_str()), filter);
+        }
+        // Unknown spellings stand at the defaults.
+        assert_eq!(
+            DiffModePref::from_spelling("nonsense"),
+            DiffModePref::default()
+        );
+        assert_eq!(
+            TestsFilter::from_spelling("nonsense"),
+            TestsFilter::default()
+        );
     }
 }

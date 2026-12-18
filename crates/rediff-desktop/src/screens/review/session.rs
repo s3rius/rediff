@@ -1,0 +1,377 @@
+//! The session side of the review screen: the worker dispatch and its
+//! outcome, the progress drain that feeds the loading line, the repo
+//! watcher that raises the outdated banner, regenerate/resplit, and the
+//! diff-mode policy.
+
+use std::path::PathBuf;
+
+use futures::StreamExt as _;
+use gpui_kit::{Context, WeakEntity};
+use rediff_core::{RediffConfig, SplitEvent};
+
+use crate::{
+    app::Toast,
+    settings::DiffModePref,
+    worker::{self, Outcome},
+};
+
+use super::ReviewScreen;
+
+impl ReviewScreen {
+    /// Dispatch the review job and wait for it on this screen. `false`
+    /// when the worker is gone — the caller then unwinds the page's stack
+    /// transition itself.
+    pub fn start(&mut self, repo: PathBuf, config: RediffConfig, cx: &mut Context<Self>) -> bool {
+        self.generation += 1;
+        let generation = self.generation;
+        // The re-generate control re-dispatches the same flow — keep what
+        // the job took.
+        self.repo = Some(repo.clone());
+        self.config = Some(config.clone());
+        // The stored comments of this review, read back once its identity
+        // is known. The page still shows the spinner — the comments ride
+        // the first render of the diff.
+        self.load_stored_comments();
+        let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::Review {
+            repo,
+            target: self.target.clone(),
+            config,
+            reply: tx,
+            progress: progress_tx,
+        }) {
+            return false;
+        }
+        self.begin_dispatch(generation, rx, progress_rx, cx);
+        true
+    }
+
+    /// Submit the re-generate dialog: the trimmed comment — when there is
+    /// one — steers the regrouping; empty means a plain re-run. The job
+    /// carries the running generation: a branch switch supersedes it, and
+    /// its outcome installs like any review's.
+    pub(super) fn submit_reprompt(
+        &mut self,
+        input: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        // A dispatch already running speaks for itself; a second submit
+        // would queue a job whose reply the worker's latest-wins drain
+        // drops.
+        if self.loading {
+            return;
+        }
+        let comment = input.read(cx).value().trim().to_owned();
+        let comment = if comment.is_empty() {
+            None
+        } else {
+            Some(comment)
+        };
+        let Some((repo, config)) = self.stored_job_inputs(cx) else {
+            return;
+        };
+        let generation = self.generation;
+        let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::Regenerate {
+            repo,
+            target: self.target.clone(),
+            config,
+            comment,
+            reply: tx,
+            progress: progress_tx,
+        }) {
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the review was lost — try again",
+                cx,
+            );
+            return;
+        }
+        self.begin_dispatch(generation, rx, progress_rx, cx);
+    }
+
+    /// The repo + config a re-dispatch needs, or `None` with the reason
+    /// toasted: the regenerate and re-split controls re-run the flow
+    /// `start` ran.
+    fn stored_job_inputs(&self, cx: &mut Context<Self>) -> Option<(PathBuf, RediffConfig)> {
+        let Some(repo) = self.repo.clone() else {
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the repository is unknown",
+                cx,
+            );
+            return None;
+        };
+        let Some(config) = self.config.clone() else {
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the review configuration is unknown",
+                cx,
+            );
+            return None;
+        };
+        Some((repo, config))
+    }
+
+    /// The outdated banner's re-split button: run the full review flow
+    /// again over the target — the worker clears its worktrees, so the
+    /// branch is re-materialized at its current tip and the diff fetched
+    /// fresh. The banner goes with the click; a re-split that fails
+    /// leaves the old result on screen, and the next watcher tick raises
+    /// the banner again — the repository has not moved back.
+    pub(super) fn resplit(&mut self, cx: &mut Context<Self>) {
+        let Some((repo, config)) = self.stored_job_inputs(cx) else {
+            return;
+        };
+        self.outdated = false;
+        if !self.start(repo, config, cx) {
+            // The worker is gone — nothing can re-split: put the banner
+            // back rather than show the stale diff as current.
+            self.outdated = true;
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the review worker is gone — restart the app",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// The error pane's retry: re-run the review flow over the same
+    /// inputs the failed dispatch took.
+    pub(super) fn retry(&mut self, cx: &mut Context<Self>) {
+        let Some((repo, config)) = self.stored_job_inputs(cx) else {
+            return;
+        };
+        if !self.start(repo, config, cx) {
+            // The worker is gone: the pane stays up with the reason
+            // rather than falling through to an empty state.
+            self.failed = Some("the review worker is gone — restart the app".to_owned());
+            cx.notify();
+        }
+    }
+
+    /// A dispatch is on its way: the spinner takes the page and the
+    /// failure pane clears, the progress drain feeds the loading line,
+    /// and the outcome lands through the generation guard.
+    fn begin_dispatch(
+        &mut self,
+        generation: u64,
+        rx: futures::channel::oneshot::Receiver<Outcome>,
+        progress: futures::channel::mpsc::UnboundedReceiver<SplitEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading = true;
+        self.failed = None;
+        self.last_event = None;
+        cx.notify();
+        Self::drain_progress(progress, generation, cx);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| {
+                    screen.on_review_outcome(generation, outcome, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Drain a dispatch's progress channel into the loading line: every
+    /// event lands on the screen until the dispatch is superseded (then
+    /// the drain stops) or the screen dies. The generation stamp is the
+    /// same one the outcome carries — a stale dispatch's events are not
+    /// this screen's business.
+    fn drain_progress(
+        mut progress: futures::channel::mpsc::UnboundedReceiver<SplitEvent>,
+        generation: u64,
+        cx: &Context<Self>,
+    ) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Some(event) = progress.next().await {
+                let Some(screen) = this.upgrade() else {
+                    break;
+                };
+                let live = screen.update(cx, |screen, cx| {
+                    if screen.generation != generation {
+                        return false;
+                    }
+                    screen.last_event = Some(event);
+                    cx.notify();
+                    true
+                });
+                if !live {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_review_outcome(
+        &mut self,
+        generation: u64,
+        outcome: Option<Outcome>,
+        cx: &mut Context<Self>,
+    ) {
+        // Stale results are ignored: a newer branch took over.
+        if generation != self.generation {
+            return;
+        }
+        // The reviewer left the page mid-flight — a newer review took the
+        // stack, or this one was abandoned. Its reply was either dropped
+        // by the worker's latest-wins drain or belongs to a screen nobody
+        // sees: applying it would mutate a hidden page and toast over
+        // whatever is showing. Stay quiet.
+        if !self.is_current_page(cx) {
+            return;
+        }
+        self.loading = false;
+        match outcome {
+            Some(Outcome::Review(Ok(result))) => {
+                // The display files ride back with the iteration:
+                // per-chunk whole-file versions, one set per Tests filter
+                // state, ready for the viewer. The worker also named the
+                // breadcrumb the header shows.
+                self.chunk_display = result.chunk_display;
+                self.iteration = Some(result.iteration);
+                self.description = Some(result.description);
+                // The watcher baselines on the state this result was
+                // fetched from; a previous banner — raised for the split
+                // this one replaces — goes with it.
+                self.fingerprint = result.fingerprint;
+                self.outdated = false;
+                // The selection lands on the first chunk the Tests filter
+                // shows — chunk 0 may be filtered out.
+                let visible = self.visible_chunk_indices(cx);
+                self.selected_chunk = visible.first().copied().unwrap_or(0);
+                self.install_chunk(cx);
+                self.rebuild_chunks_list(cx);
+            }
+            Some(Outcome::Review(Err(err))) => {
+                // The failure pane carries the message with its retry;
+                // the toast is the app-wide surface for it — copyable,
+                // fading.
+                self.failed = Some(err.clone());
+                crate::app::toast(self.weak.as_ref(), Toast::Error, err, cx);
+            }
+            _ => {
+                self.failed = Some("the review was lost — try again".to_owned());
+                crate::app::toast(
+                    self.weak.as_ref(),
+                    Toast::Error,
+                    "the review was lost — try again",
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // The repo watcher
+    // ------------------------------------------------------------------
+
+    /// The watcher loop: every
+    /// [`REPO_WATCH_INTERVAL`](worker::REPO_WATCH_INTERVAL) it asks the
+    /// worker for the target's current fingerprint and lets
+    /// [`watch_tick`](Self::watch_tick) judge the answer.
+    pub(super) fn spawn_repo_watch(cx: &Context<Self>) {
+        crate::screens::spawn_repo_watch(cx, |screen, cx| {
+            // Worth watching only while the page shows: a covered page
+            // (the reviewer left for the picker or Settings) has nothing
+            // to keep current.
+            if screen.is_current_page(cx) {
+                screen.watch_tick(cx);
+            }
+        });
+    }
+
+    /// One watcher tick: ask for the target's current fingerprint when
+    /// there is something to compare — no dispatch running, no banner
+    /// already up, a baseline to compare against — and raise the banner
+    /// when the answer disagrees with it. A git failure keeps quiet: the
+    /// next tick asks again.
+    fn watch_tick(&self, cx: &Context<Self>) {
+        // A running dispatch speaks for itself, and a raised banner
+        // stands until the reviewer acts on it.
+        if self.loading || self.outdated || self.fingerprint.is_none() {
+            return;
+        }
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let generation = self.generation;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::RepoFingerprint {
+            repo,
+            target: self.target.clone(),
+            reply: tx,
+        }) {
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| {
+                    // A newer dispatch took over: its own baseline
+                    // decides from here on.
+                    if generation != screen.generation {
+                        return;
+                    }
+                    let Some(Outcome::Fingerprint(Ok(current))) = outcome else {
+                        // A git failure or a lost reply keeps quiet —
+                        // the next tick asks again.
+                        return;
+                    };
+                    // Compare against the baseline as it stands when the
+                    // answer lands: a result that re-baselined meanwhile
+                    // has already spoken for itself.
+                    if screen.fingerprint.as_deref() != current.as_deref() {
+                        screen.outdated = true;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Whether this screen is the page on top of the navigation stack:
+    /// the watcher only queries for the page actually showing it.
+    fn is_current_page(&self, cx: &Context<Self>) -> bool {
+        self.stack
+            .read(cx)
+            .current()
+            .is_some_and(|view| view.entity_id() == cx.entity_id())
+    }
+
+    // ------------------------------------------------------------------
+    // The diff-mode policy
+    // ------------------------------------------------------------------
+
+    /// Apply a diff mode to the retained state — called when the setting
+    /// changed in Settings while this page was covered.
+    pub fn apply_diff_mode(
+        &mut self,
+        mode: gpui_kit::component::diff::DiffMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_mode = mode;
+        let diff_state = self.diff_state.clone();
+        diff_state.update(cx, |state, cx| state.set_mode(mode, cx));
+    }
+
+    /// The style Dynamic resolves to for the files standing in the state
+    /// now: the Options menu's View row lands it on click; the explicit
+    /// styles never need it.
+    pub fn dynamic_diff_mode(&self, cx: &gpui_kit::App) -> gpui_kit::component::diff::DiffMode {
+        super::resolve_diff_style(DiffModePref::Dynamic, self.diff_state.read(cx).files())
+    }
+}

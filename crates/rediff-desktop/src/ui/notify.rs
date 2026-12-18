@@ -1,4 +1,4 @@
-//! Unified notifications (§6.7): every failure surfaces as a dismissible,
+//! Unified notifications: every failure surfaces as a dismissible,
 //! copyable, sticky toast; hints and confirmations as plain auto-dismissing
 //! ones — no modals, and the app never navigates away because of an error.
 

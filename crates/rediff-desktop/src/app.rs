@@ -1,10 +1,11 @@
-//! The root view (§5.1): navigation is a gpui-base [`NavStack`] of
+//! The root view: navigation is a gpui-base [`NavStack`] of
 //! self-rendering pages — the root owns the stack and mediates every
 //! transition; the screens (`screens/`) own their state and behavior.
 //! The window's chrome is a vertical sidebar on the left — projects list,
 //! current project, Settings — rendered on every page but the diff
 //! viewer, which takes the whole window. Also here: the shared config and
-//! the startup gate, the notification hub, and the theme policy.
+//! the startup gate, the global UI settings every screen reads, the
+//! notification hub, and the hand-off to the theme policy (`theme.rs`).
 
 use std::{collections::VecDeque, path::PathBuf};
 
@@ -27,13 +28,14 @@ use crate::{
         project::ProjectScreen, recent::RecentScreen, review::ReviewScreen,
         settings::SettingsScreen,
     },
-    ui,
+    settings::{DiffModePref, TestsFilter, UiSettings},
+    theme, ui,
     worker::{self, Outcome, WorkerHandle},
 };
 
-// App-level actions (§6.8): quit and the branch-search focus key. The
-// macro derives PartialEq on the unit-struct actions — Eq would be the
-// honest companion, but the derive set is the macro's decision; the inner
+// App-level actions: quit and the branch-search focus key. The macro
+// derives PartialEq on the unit-struct actions — Eq would be the honest
+// companion, but the derive set is the macro's decision; the inner
 // attribute silences the nursery lint against its expansion (an outer
 // attribute on a macro invocation never reaches the generated items).
 mod actions {
@@ -43,32 +45,48 @@ mod actions {
 // Re-exported so `main.rs` can bind the keys.
 pub use actions::{FocusBranchSearch, Quit};
 
+/// How a notification reads: errors stick with a Copy action — a long git
+/// stderr must not evaporate mid-read; hints and confirmations fade on
+/// their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toast {
+    Error,
+    Info,
+    Success,
+}
+
 /// The root view.
 pub struct RediffApp {
     /// Set by the opener right after construction (the entity does not
     /// exist yet inside `new`); callbacks that outlive a render capture it
     /// instead of borrowing `self`.
-    pub(crate) weak: Option<WeakEntity<Self>>,
-    pub(crate) window_handle: AnyWindowHandle,
+    weak: Option<WeakEntity<Self>>,
+    window_handle: AnyWindowHandle,
     focus_handle: FocusHandle,
     subscriptions: Vec<Subscription>,
 
-    // Config & the startup gate (§5.6, §3 #10).
+    // Config & the startup gate.
     pub(crate) config_path: PathBuf,
     pub(crate) config: RediffConfig,
     /// Empty ⇒ the LLM is configured; otherwise the startup gate holds.
     pub(crate) gate_missing: Vec<String>,
     /// The gate is active: Settings shows the LLM tab and progress is
     /// blocked until it validates.
-    pub(crate) gate_blocking: bool,
+    gate_blocking: bool,
 
-    // Navigation (§5.1): a last-in-first-out stack of pages; the pages
-    // render themselves, the root decides the transitions.
+    // The global UI settings — theme, diff style, highlighting, the
+    // Tests filter, wrapping. Every screen reads them; the Settings page
+    // and the review page's Options menu write them through the setters
+    // below, so persistence has one path.
+    pub ui: UiSettings,
+
+    // Navigation: a last-in-first-out stack of pages; the pages render
+    // themselves, the root decides the transitions.
     stack: Entity<NavStackState>,
     /// A project open is in flight: the loading state takes the whole
-    /// content area while this is set (§6.1).
+    /// content area while this is set.
     opening: Option<PathBuf>,
-    /// The folder argument from argv (§6.1), if any.
+    /// The folder argument from argv, if any.
     folder_arg: Option<PathBuf>,
 
     // Pages that outlive their place on the stack: recents and settings
@@ -78,15 +96,15 @@ pub struct RediffApp {
     // navigate back to it even after the projects list replaced it on the
     // stack; review pages are created per use and the stack owns them.
     recent: Entity<RecentScreen>,
-    pub(crate) settings: Entity<SettingsScreen>,
+    settings: Entity<SettingsScreen>,
     /// The open project's page, kept alive by the root: the sidebar's
     /// current-project item navigates back to it. `None` until a project
-    /// opens (§6.1).
+    /// opens.
     current_project: Option<Entity<ProjectScreen>>,
 
     worker: WorkerHandle,
     /// Stamps every open job; results for superseded generations are
-    /// ignored (§5.4).
+    /// ignored.
     generation: u64,
     /// Notifications queued outside a render (worker replies land in async
     /// contexts with no `Window`) — drained at the top of every render.
@@ -99,7 +117,7 @@ impl RediffApp {
         let window_handle = window.window_handle();
         let worker = worker::spawn();
 
-        // Config: the CLI-compatible loader (§5.6). A load failure is a
+        // Config: the CLI-compatible loader. A load failure is a
         // notification, not a crash — the defaults stand in, and the gate
         // (if it bites) sends the user to Settings to fix it.
         let mut config = config::defaults();
@@ -129,6 +147,7 @@ impl RediffApp {
             config,
             gate_missing: Vec::new(),
             gate_blocking: false,
+            ui: UiSettings::load(),
             stack,
             opening: None,
             folder_arg,
@@ -147,15 +166,31 @@ impl RediffApp {
         app.subscriptions.push(stack_sub);
 
         if let Some(err) = load_error {
-            app.notify(format!("cannot load the config: {err}"));
+            // Queued without a render to pair with — the first render
+            // drains it.
+            app.queue(Toast::Error, format!("cannot load the config: {err}"));
         }
         app
     }
 
-    /// The weak handle, set by the opener right after construction — and
-    /// propagated to the pages that exist already (project and review are
-    /// built later, once it is set).
-    pub fn set_weak(&mut self, weak: WeakEntity<Self>, cx: &mut Context<Self>) {
+    /// Post-construction bootstrap, called by the window opener: the weak
+    /// handles propagate to the pages that exist already (project and
+    /// review are built later, once it is set), the theme policy applies,
+    /// and the startup gate runs. Everything after `set_weak` can reach
+    /// the root through it.
+    pub fn initialize(
+        &mut self,
+        weak: WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_weak(weak, cx);
+        self.watch_system_appearance(window, cx);
+        self.startup(cx);
+    }
+
+    /// The weak handle, propagated to the pages that exist already.
+    fn set_weak(&mut self, weak: WeakEntity<Self>, cx: &mut Context<Self>) {
         self.weak = Some(weak.clone());
         self.recent
             .update(cx, |recent, _| recent.set_weak(weak.clone()));
@@ -163,10 +198,8 @@ impl RediffApp {
             .update(cx, |settings, _| settings.set_weak(weak));
     }
 
-    /// Post-construction startup (§6.1): the gate check and the argv
-    /// folder open. Both run after `set_weak`, so the pages can reach the
-    /// root by then.
-    pub fn startup(&mut self, cx: &mut Context<Self>) {
+    /// Startup: the gate check and the argv folder open.
+    fn startup(&mut self, cx: &mut Context<Self>) {
         // The root grabs keyboard focus right away: until some element is
         // focused, every keybinding and action (Quit, `/`) silently dies
         // until the user happens to click something.
@@ -177,8 +210,8 @@ impl RediffApp {
 
         self.gate_missing = config::missing_fields(&self.config);
         if self.gate_missing.is_empty() {
-            // Recent is the root; a folder argument opens over it (§6.1),
-            // with the loading state covering the stack meanwhile.
+            // Recent is the root; a folder argument opens over it, with
+            // the loading state covering the stack meanwhile.
             let recent = self.recent.clone();
             let stack = self.stack.clone();
             stack.update(cx, |stack, cx| {
@@ -188,9 +221,9 @@ impl RediffApp {
                 self.dispatch_open_project(folder, cx);
             }
         } else {
-            // The startup gate (§3 #10): an incomplete LLM config opens
-            // into Settings → LLM as the stack root — there is nowhere to
-            // go back to until it validates. Quit stays available.
+            // The startup gate: an incomplete LLM config opens into
+            // Settings → LLM as the stack root — there is nowhere to go
+            // back to until it validates. Quit stays available.
             self.gate_blocking = true;
             let settings = self.settings.clone();
             let stack = self.stack.clone();
@@ -201,30 +234,30 @@ impl RediffApp {
     }
 
     // ------------------------------------------------------------------
-    // Notifications (§6.7)
+    // Notifications
     // ------------------------------------------------------------------
 
-    /// Queue an error notification. The render drain pushes it through the
-    /// window's notification layer. Screens reach this through their root
-    /// handle — toasts live in one place.
-    pub fn notify(&mut self, message: impl Into<String>) {
-        self.notifications.push_back(ui::notify::error(message));
+    /// Queue a notification and re-render: the render drain pushes it
+    /// through the window's notification layer. Queueing and notifying
+    /// are one step, so no call site can forget the render that makes
+    /// the toast appear.
+    pub fn notify(&mut self, toast: Toast, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.queue(toast, message);
+        cx.notify();
     }
 
-    /// Queue an informational notification — plain and auto-dismissing,
-    /// unlike `notify`'s sticky error (§6.7).
-    pub fn notify_info(&mut self, message: impl Into<String>) {
-        self.notifications.push_back(ui::notify::info(message));
-    }
-
-    /// Queue a success notification — the same auto-dismissing shape as
-    /// `notify_info` (§6.7).
-    pub fn notify_success(&mut self, message: impl Into<String>) {
-        self.notifications.push_back(ui::notify::success(message));
+    /// Queue without a render to pair with — construction-time failures
+    /// only; the first render drains whatever accumulated.
+    fn queue(&mut self, toast: Toast, message: impl Into<String>) {
+        self.notifications.push_back(match toast {
+            Toast::Error => ui::notify::error(message),
+            Toast::Info => ui::notify::info(message),
+            Toast::Success => ui::notify::success(message),
+        });
     }
 
     // ------------------------------------------------------------------
-    // Navigation (§5.1)
+    // Navigation
     // ------------------------------------------------------------------
 
     /// Sidebar → Settings: push the settings page over whatever is
@@ -303,7 +336,7 @@ impl RediffApp {
     }
 
     // ------------------------------------------------------------------
-    // Opening projects (§6.1, §6.2)
+    // Opening projects
     // ------------------------------------------------------------------
 
     /// The Recent view's Open button: the directory picker. Takes a weak
@@ -330,8 +363,8 @@ impl RediffApp {
     }
 
     /// Kick the worker at `folder`: repo-root check, branch list, current
-    /// marker (§5.3). On success the stack is replaced by the new project;
-    /// on failure the app stays where it is and notifies (§6.2).
+    /// marker. On success the stack is replaced by the new project; on
+    /// failure the app stays where it is and notifies.
     pub(crate) fn dispatch_open_project(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
@@ -341,11 +374,14 @@ impl RediffApp {
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::OpenProject {
             folder: folder.clone(),
-            generation,
             reply: tx,
         }) {
             self.opening = None;
-            self.notify("the review worker is gone — restart the app");
+            self.notify(
+                Toast::Error,
+                "the review worker is gone — restart the app",
+                cx,
+            );
             return;
         }
 
@@ -375,20 +411,18 @@ impl RediffApp {
         match outcome {
             Some(Outcome::Project(Ok(info))) => self.project_opened(folder, info, cx),
             Some(Outcome::Project(Err(err))) => {
-                self.notify(err);
-                cx.notify();
+                self.notify(Toast::Error, err, cx);
             }
             _ => {
-                self.notify("the project open was lost — try again");
-                cx.notify();
+                self.notify(Toast::Error, "the project open was lost — try again", cx);
             }
         }
     }
 
-    /// A project landed (§6.2): build the Project page around it and hand
-    /// the whole stack to it — there is no way back to whatever was open
+    /// A project landed: build the Project page around it and hand the
+    /// whole stack to it — there is no way back to whatever was open
     /// before. The recents entry is written by the Recent page.
-    pub fn project_opened(
+    fn project_opened(
         &mut self,
         folder: PathBuf,
         info: worker::ProjectInfo,
@@ -419,7 +453,7 @@ impl RediffApp {
             })
         });
         let Ok(project) = created else {
-            self.notify("the window closed underneath us");
+            self.notify(Toast::Error, "the window closed underneath us", cx);
             return;
         };
         let weak_self = project.downgrade();
@@ -441,17 +475,17 @@ impl RediffApp {
     // Cross-screen effects the screens cannot do themselves
     // ------------------------------------------------------------------
 
-    /// The Settings screen wrote a valid config (§6.6): reload it (env
-    /// overrides still win at runtime, §5.6) and re-check the gate — when
-    /// the gate was what held the app on Settings, lift it and continue
-    /// with the normal startup flow (§6.1).
+    /// The Settings screen wrote a valid config: reload it (env overrides
+    /// still win at runtime) and re-check the gate — when the gate was
+    /// what held the app on Settings, lift it and continue with the
+    /// normal startup flow.
     pub fn config_saved(&mut self, cx: &mut Context<Self>) {
         match config::load() {
             Ok((config, path)) => {
                 self.config = config;
                 self.config_path = path;
             }
-            Err(err) => self.notify(format!("cannot reload the config: {err}")),
+            Err(err) => self.notify(Toast::Error, format!("cannot reload the config: {err}"), cx),
         }
         self.gate_missing = config::missing_fields(&self.config);
         if self.gate_blocking && self.gate_missing.is_empty() {
@@ -469,53 +503,79 @@ impl RediffApp {
         cx.notify();
     }
 
-    /// Theme policy (§3): the Settings screen persisted the choice; this
-    /// applies it — an explicit choice wins, with none the app follows the
-    /// system appearance.
-    pub fn apply_theme_pref(&self, name: Option<&str>, cx: &mut Context<Self>) {
-        match name {
-            Some(name) => apply_theme(name, cx),
-            None => {
-                let _ = self.window_handle.update(cx, |_view, window, cx| {
-                    gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
-                    boost_active_row_contrast(cx);
-                });
-            }
-        }
+    /// The UI settings — the write path every screen goes through. Each
+    /// setter persists and notifies; the theme one additionally swaps
+    /// the global theme through the policy in `theme.rs`.
+    pub fn set_theme(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
+        self.ui.theme = name.map(str::to_owned);
+        self.ui.save();
+        self.apply_theme_pref(name, cx);
+    }
+
+    /// The diff style: persisted here; open review pages pick the setting
+    /// up when they render.
+    pub fn set_diff_mode(&mut self, mode: DiffModePref, cx: &mut Context<Self>) {
+        self.ui.diff_mode = mode;
+        self.ui.save();
         cx.notify();
     }
 
-    /// Theme policy (§3): an explicit Settings choice wins; with none, the
-    /// app follows the system appearance. The Linux wayland backend reads
-    /// the color scheme via xdg-desktop-portal and fires the window's
-    /// appearance observers whenever it flips — the observer below keeps
-    /// the two in step for as long as the app runs.
-    pub fn watch_system_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use gpui_kit::component::{Theme, theme::ThemeRegistry};
+    /// Syntax highlighting: persisted here; the review view reads it when
+    /// it renders.
+    pub fn set_syntax_highlight(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.ui.syntax_highlight = on;
+        self.ui.save();
+        cx.notify();
+    }
+
+    /// The Tests filter: persisted here; live review pages apply it on
+    /// the menu click, future ones read it when they render.
+    pub fn set_tests_filter(&mut self, filter: TestsFilter, cx: &mut Context<Self>) {
+        self.ui.tests_filter = filter;
+        self.ui.save();
+        cx.notify();
+    }
+
+    /// Line wrapping: persisted here; the review view reads it when it
+    /// renders.
+    pub fn set_wrap(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.ui.wrap = on;
+        self.ui.save();
+        cx.notify();
+    }
+
+    /// Theme policy hand-off: an explicit choice wins, with none the app
+    /// follows the system appearance.
+    fn apply_theme_pref(&self, name: Option<&str>, cx: &mut Context<Self>) {
+        let _ = self.window_handle.update(cx, |_view, window, cx| {
+            theme::apply(name, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Theme policy: apply the saved choice now, and keep the two in step
+    /// for as long as the app runs — the Linux wayland backend reads the
+    /// color scheme via xdg-desktop-portal and fires the window's
+    /// appearance observers whenever it flips. While no explicit theme is
+    /// pinned, every flip re-syncs.
+    fn watch_system_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A saved theme that no longer exists in the registry is stale:
         // fall back to the system rather than render an unknown theme.
         let pinned = self
-            .settings
-            .read(cx)
             .ui
             .theme
             .as_deref()
-            .filter(|name| ThemeRegistry::global(cx).themes().contains_key(*name))
+            .filter(|name| theme::is_registered(name, cx))
             .map(str::to_owned);
-        if let Some(name) = pinned {
-            apply_theme(&name, cx);
-        } else {
-            self.settings
-                .update(cx, |settings, _| settings.ui.theme = None);
-            Theme::sync_system_appearance(Some(window), cx);
-            boost_active_row_contrast(cx);
+        if pinned.is_none() {
+            self.ui.theme = None;
         }
+        theme::apply(pinned.as_deref(), window, cx);
         let weak = self.weak.clone();
         let subscription = window.observe_window_appearance(move |window, cx| {
             entity::with_weak(weak.as_ref(), cx, |app, cx| {
-                if app.settings.read(cx).ui.theme.is_none() {
-                    Theme::sync_system_appearance(Some(window), cx);
-                    boost_active_row_contrast(cx);
+                if app.ui.theme.is_none() {
+                    theme::follow_system(window, cx);
                 }
             });
         });
@@ -526,7 +586,7 @@ impl RediffApp {
     // Window chrome
     // ------------------------------------------------------------------
 
-    /// `Rediff {repo folder name}` once a project is open (§3 #1).
+    /// `Rediff {repo folder name}` once a project is open.
     fn set_title(&self, name: &str, cx: &mut Context<Self>) {
         let _ = self.window_handle.update(cx, move |_view, window, _cx| {
             window.set_window_title(&format!("Rediff {name}"));
@@ -535,96 +595,46 @@ impl RediffApp {
 }
 
 /// Queue a toast from anywhere holding the root's weak handle — the
-/// screens' handlers live outside a render and have no window.
+/// screens' handlers live outside a render and have no window. The
+/// upgrade hands the root its own context, so the queue-then-render
+/// pairing holds here too.
 pub fn toast(
     weak: Option<&WeakEntity<RediffApp>>,
+    toast: Toast,
     message: impl Into<String>,
     cx: &mut impl AppContext,
 ) {
     let message = message.into();
-    entity::with_weak(weak, cx, |app, _| app.notify(message));
-}
-
-/// Queue an info toast — the auto-dismissing sibling of `toast`, for
-/// hints that should not pile up on screen.
-pub fn toast_info(
-    weak: Option<&WeakEntity<RediffApp>>,
-    message: impl Into<String>,
-    cx: &mut impl AppContext,
-) {
-    let message = message.into();
-    entity::with_weak(weak, cx, |app, _| app.notify_info(message));
-}
-
-/// Queue a success toast — for confirmations like "N comments copied".
-pub fn toast_success(
-    weak: Option<&WeakEntity<RediffApp>>,
-    message: impl Into<String>,
-    cx: &mut impl AppContext,
-) {
-    let message = message.into();
-    entity::with_weak(weak, cx, |app, _| app.notify_success(message));
-}
-
-/// Apply a registered theme by name: swap it into its mode's slot and
-/// switch mode — the registry lookup and the swap are the whole mechanism.
-fn apply_theme(name: &str, cx: &mut gpui_kit::App) {
-    use gpui_kit::component::{Theme, ThemeMode, theme::ThemeRegistry};
-    let Some(theme) = ThemeRegistry::global(cx).themes().get(name).cloned() else {
-        return;
-    };
-    {
-        let current = Theme::global_mut(cx);
-        if theme.mode.is_dark() {
-            current.dark_theme = theme.clone();
-        } else {
-            current.light_theme = theme.clone();
-        }
-    }
-    let mode = if theme.mode.is_dark() {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
-    Theme::change(mode, None, cx);
-    boost_active_row_contrast(cx);
-}
-
-/// The stock theme tints the selected list row so faintly (~20% opaque) it
-/// barely reads against the background; raise the opacity so the chunk under
-/// review is obviously the active one. `Theme::update` keeps colors, tokens,
-/// and the Base projection in step and refreshes every window.
-fn boost_active_row_contrast(cx: &mut gpui_kit::App) {
-    use gpui_kit::component::Theme;
-    Theme::update(cx, |theme| {
-        theme.list_active.a = 0.6;
-    });
+    entity::with_weak(weak, cx, |app, cx| app.notify(toast, message, cx));
 }
 
 impl Render for RediffApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Drain queued notifications (worker replies land without a Window).
+        // Drain queued notifications (worker replies land without a
+        // Window).
         while let Some(note) = self.notifications.pop_front() {
             window.push_notification(note, cx);
         }
 
         // A project open is in flight: loading takes the whole content
-        // area over the stack (§6.1).
+        // area over the stack. The sidebar hides too — its navigation
+        // would mutate the covered stack, and the completed open replaces
+        // it anyway.
         let opening_name = self.opening.as_deref().map(entity::display_name);
         let stack = self.stack.clone();
-
-        // The sidebar rides beside the content; the diff viewer and the
-        // startup gate hide it (see `sidebar_page`).
-        let project_open = self.current_project.is_some();
-        let sidebar = self
-            .sidebar_page(cx)
-            .map(|page| ui::sidebar::render(self.weak.as_ref(), page, project_open, cx));
+        let sidebar = if self.opening.is_some() {
+            None
+        } else {
+            let project_open = self.current_project.is_some();
+            self.sidebar_page(cx)
+                .map(|page| ui::sidebar::render(self.weak.as_ref(), page, project_open, cx))
+        };
 
         div()
             .size_full()
             // The theme's background paints the whole window — without it
             // the platform default (white) shows through every unpainted
-            // surface (§3: system colors, light or dark).
+            // surface.
             .bg(cx.theme().background)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|_, _: &Quit, _window, cx| {
@@ -641,34 +651,28 @@ impl Render for RediffApp {
                 h_flex()
                     .size_full()
                     .when_some(sidebar, gpui_kit::ParentElement::child)
-                    .child(
+                    .child({
                         // The content column fills the row beside the
                         // sidebar — `h_flex` centers its children on the
-                        // cross axis, so the height is explicit.
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .when(self.opening.is_some(), |this| {
-                                this.child(loading_pane(opening_name, cx))
-                            })
-                            .when(self.opening.is_none(), |this| {
-                                // No transition configured: pages switch
-                                // on the spot, exactly as the hand-rolled
-                                // enum used to.
-                                this.child(
-                                    NavStack::new(&stack)
-                                        .size_full()
-                                        .overflow_hidden()
-                                        .item(|page, _, _| page.into_any_element()),
-                                )
-                            }),
-                    ),
+                        // cross axis, so the height is explicit. Pages
+                        // switch on the spot: no transition configured.
+                        let column = v_flex().flex_1().min_w_0().h_full();
+                        if self.opening.is_some() {
+                            column.child(loading_pane(opening_name, cx))
+                        } else {
+                            column.child(
+                                NavStack::new(&stack)
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .item(|page, _, _| page.into_any_element()),
+                            )
+                        }
+                    }),
             )
     }
 }
 
-/// The centered loading pane: spinner + a line of text (§5.2).
+/// The centered loading pane: spinner + a line of text.
 fn loading_pane(name: Option<String>, cx: &Context<RediffApp>) -> impl IntoElement {
     v_flex()
         .size_full()

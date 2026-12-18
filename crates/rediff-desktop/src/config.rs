@@ -1,15 +1,15 @@
-//! Config loading and saving — the desktop mirror of `rediff-cli`'s config
-//! rules (§5.6 of the plan). The core never reads config from disk; this
-//! module is the frontend's boundary: file location, first-run template,
-//! env overrides, the LLM completeness gate, and writing the `[llm]`
-//! section back from Settings without touching the rest of the document.
+//! Config loading and saving — the desktop mirror of `rediff-cli`'s
+//! config rules. The core never reads config from disk; this module is
+//! the frontend's boundary: file location, first-run template, env
+//! overrides, the LLM completeness gate, and writing the `[llm]` section
+//! back from Settings without touching the rest of the document.
 
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use rediff_core::RediffConfig;
+use rediff_core::{ApiType, Reasoning, RediffConfig};
 use secrecy::{ExposeSecret, SecretString};
 
 /// The default template, embedded from the CLI's crate root — one source
@@ -141,17 +141,28 @@ fn generate_default(path: &Path) {
     }
 }
 
-/// The fields the run still needs (§5.6): all three non-empty, or the
-/// startup gate holds the app in Settings until they are filled.
+/// The fields the run still needs: all three non-empty, or the startup
+/// gate holds the app in Settings until they are filled. Both the gate
+/// and the settings form's Save validate through this one list.
 pub fn missing_fields(config: &RediffConfig) -> Vec<String> {
+    missing_llm_fields(
+        &config.llm.base_url,
+        config.llm.api_key.expose_secret(),
+        &config.llm.model,
+    )
+}
+
+/// The LLM fields a configuration needs to be complete: all three
+/// non-empty, in the order the notifications list them.
+pub fn missing_llm_fields(base_url: &str, api_key: &str, model: &str) -> Vec<String> {
     let mut missing = Vec::new();
-    if config.llm.base_url.is_empty() {
+    if base_url.is_empty() {
         missing.push("base_url".to_owned());
     }
-    if config.llm.api_key.expose_secret().is_empty() {
+    if api_key.is_empty() {
         missing.push("api_key".to_owned());
     }
-    if config.llm.model.is_empty() {
+    if model.is_empty() {
         missing.push("model".to_owned());
     }
     missing
@@ -161,12 +172,14 @@ pub fn missing_fields(config: &RediffConfig) -> Vec<String> {
 /// `[llm]` keys, serialize the whole thing back. The `[[lsp]]` entries and
 /// every other section ride through untouched. A missing file gets the
 /// embedded template first. Env overrides are *not* written — they stay a
-/// per-run affair; the file records what the user typed.
+/// per-run affair; the file records what the user typed. The write is
+/// atomic — a temp file renamed over the target — so an interrupted save
+/// never leaves a truncated config behind.
 pub fn save_llm(
     path: &Path,
-    api_type: &str,
+    api_type: ApiType,
     base_url: &str,
-    reasoning: &str,
+    reasoning: Reasoning,
     api_key: &str,
     model: &str,
 ) -> Result<(), ConfigError> {
@@ -192,9 +205,13 @@ pub fn save_llm(
     let Some(llm) = llm.as_table_mut() else {
         unreachable!("the entry was just normalized to a table")
     };
-    llm.insert("api_type".to_owned(), toml::Value::from(api_type));
+    // The enums serialize to exactly the TOML spellings the loader reads
+    // back — no hand-rolled strings here.
+    let api_type = toml_value(&api_type, path)?;
+    let reasoning = toml_value(&reasoning, path)?;
+    llm.insert("api_type".to_owned(), api_type);
     llm.insert("base_url".to_owned(), toml::Value::from(base_url));
-    llm.insert("reasoning".to_owned(), toml::Value::from(reasoning));
+    llm.insert("reasoning".to_owned(), reasoning);
     llm.insert("api_key".to_owned(), toml::Value::from(api_key));
     llm.insert("model".to_owned(), toml::Value::from(model));
 
@@ -202,7 +219,39 @@ pub fn save_llm(
         path: path.to_path_buf(),
         source: io::Error::other(err),
     })?;
-    fs::write(path, serialized).map_err(|source| ConfigError::Write {
+    write_atomic(path, &serialized)
+}
+
+/// Serialize a config enum to its TOML value — the serde rename is the
+/// only spelling that matters, and a failure here would mean the derive
+/// and the loader disagree.
+fn toml_value<T: serde::Serialize>(value: &T, path: &Path) -> Result<toml::Value, ConfigError> {
+    toml::Value::try_from(value).map_err(|err| ConfigError::Write {
+        path: path.to_path_buf(),
+        source: io::Error::other(err),
+    })
+}
+
+/// Write `contents` over `path` atomically: a temp file in the same
+/// directory, renamed over the target — an interrupted write never leaves
+/// a truncated file behind (the same rule the comments file follows).
+fn write_atomic(path: &Path, contents: &str) -> Result<(), ConfigError> {
+    let Some(dir) = path.parent() else {
+        return Err(ConfigError::Write {
+            path: path.to_path_buf(),
+            source: io::Error::other("the config path has no parent directory"),
+        });
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|source| ConfigError::Write {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    tmp.write_all(contents.as_bytes())
+        .map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    fs::rename(tmp.path(), path).map_err(|source| ConfigError::Write {
         path: path.to_path_buf(),
         source,
     })
@@ -238,5 +287,62 @@ mod tests {
         assert_eq!(config.llm.api_key.expose_secret(), "env-key");
         assert_eq!(config.llm.base_url, "https://env.example/v1");
         assert_eq!(config.llm.model, "env-model");
+    }
+
+    #[test]
+    fn missing_llm_fields_lists_every_empty_field() {
+        assert!(
+            missing_llm_fields("https://x", "k", "m").is_empty(),
+            "a complete configuration lists nothing missing"
+        );
+        let missing = missing_llm_fields("", "", "");
+        assert_eq!(missing, vec!["base_url", "api_key", "model"]);
+    }
+
+    #[test]
+    fn save_llm_rewrites_the_section_and_leaves_the_rest_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            r"[llm]
+api_type = 'openai'
+base_url = 'https://old.example/v1'
+reasoning = 'low'
+api_key = 'old-key'
+model = 'old-model'
+
+[diffs]
+max_tokens = 500
+
+[[lsp]]
+cmd = ['rust-analyzer']
+filetypes = ['rs']
+root_markers = ['Cargo.toml']
+",
+        )
+        .expect("writes");
+
+        save_llm(
+            &path,
+            ApiType::Anthropic,
+            "https://new.example/v1",
+            Reasoning::High,
+            "new-key",
+            "new-model",
+        )
+        .expect("saves");
+
+        // The file still parses, the `[llm]` section carries the new
+        // values, and everything else rode through untouched.
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert_eq!(config.llm.api_type, ApiType::Anthropic);
+        assert_eq!(config.llm.reasoning, Reasoning::High);
+        assert_eq!(config.llm.base_url, "https://new.example/v1");
+        assert_eq!(config.llm.model, "new-model");
+        assert_eq!(config.diffs.max_tokens, Some(500));
+        assert_eq!(config.lsp.len(), 1);
+        assert_eq!(config.lsp[0].cmd, ["rust-analyzer"]);
     }
 }

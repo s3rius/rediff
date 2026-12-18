@@ -12,25 +12,24 @@ use gpui_kit::{
 };
 
 use crate::{
+    app::RediffApp,
     entity,
     screens::review::ReviewScreen,
     settings::{DiffModePref, TestsFilter},
 };
 
-// ----------------------------------------------------------------------
-// The review page's Options menu
-// ----------------------------------------------------------------------
-
 /// The diff view page's Options menu: the **Tests** filter over the
 /// review stack (With / Without / Only), the **View** mode (Unified /
 /// Split / Dynamic), and **wrap** — the boolean line-wrapping flag.
-/// Every choice is written to the global UI settings, so all diff views
-/// use it — this one included, and every one opened afterwards.
+/// Every choice is written to the global UI settings on the root, so all
+/// diff views use it — this one included, and every one opened
+/// afterwards.
 ///
 /// The snapshot arguments (`tests`, `view`, `wrap`) drive the checkmarks:
 /// the caller reads them from the settings right before building, and the
 /// menu rebuilds on every open.
 pub fn options_menu(
+    root: &WeakEntity<RediffApp>,
     review: &WeakEntity<ReviewScreen>,
     tests: TestsFilter,
     view: DiffModePref,
@@ -38,6 +37,7 @@ pub fn options_menu(
 ) -> impl IntoElement {
     // Each menu level's builder and click handlers outlive the builder
     // call on their own — every one gets an owned clone of its own.
+    let root = root.clone();
     let review = review.clone();
     Button::new("options-menu")
         .ghost()
@@ -45,26 +45,32 @@ pub fn options_menu(
         .accessibility_label("Options")
         .tooltip("Options")
         .dropdown_menu(move |menu, window, cx| {
+            let root_tests = root.clone();
             let review_tests = review.clone();
+            let root_view = root.clone();
             let review_view = review.clone();
+            let root_wrap = root.clone();
             let review_wrap = review.clone();
             menu.submenu("Tests", window, cx, move |menu, _window, _cx| {
                 menu.item(test_item(
                     "With",
                     TestsFilter::With,
                     tests == TestsFilter::With,
+                    root_tests.clone(),
                     review_tests.clone(),
                 ))
                 .item(test_item(
                     "Without",
                     TestsFilter::Without,
                     tests == TestsFilter::Without,
+                    root_tests.clone(),
                     review_tests.clone(),
                 ))
                 .item(test_item(
                     "Only",
                     TestsFilter::Only,
                     tests == TestsFilter::Only,
+                    root_tests.clone(),
                     review_tests.clone(),
                 ))
             })
@@ -73,18 +79,21 @@ pub fn options_menu(
                     "Unified",
                     DiffModePref::Unified,
                     view == DiffModePref::Unified,
+                    root_view.clone(),
                     review_view.clone(),
                 ))
                 .item(view_item(
                     "Split",
                     DiffModePref::Split,
                     view == DiffModePref::Split,
+                    root_view.clone(),
                     review_view.clone(),
                 ))
                 .item(view_item(
                     "Dynamic",
                     DiffModePref::Dynamic,
                     view == DiffModePref::Dynamic,
+                    root_view.clone(),
                     review_view.clone(),
                 ))
             })
@@ -93,14 +102,12 @@ pub fn options_menu(
                 PopupMenuItem::new("Wrap")
                     .checked(wrap)
                     .on_click(move |_, _, cx| {
-                        entity::with_weak(Some(&review_wrap), cx, |screen, cx| {
-                            entity::with_weak(screen.weak.as_ref(), cx, |root, cx| {
-                                let target = !root.settings.read(cx).ui.wrap;
-                                root.settings.update(cx, |settings, cx| {
-                                    settings.set_wrap(target, cx);
-                                });
+                        entity::with_weak(Some(&review_wrap), cx, |_screen, cx| {
+                            entity::with_weak(Some(&root_wrap), cx, |root, cx| {
+                                root.set_wrap(!root.ui.wrap, cx);
                             });
-                            // The diff element reads the flag when it renders.
+                            // The diff element reads the flag when it
+                            // renders.
                             cx.notify();
                         });
                     }),
@@ -114,17 +121,16 @@ fn test_item(
     label: &'static str,
     filter: TestsFilter,
     checked: bool,
+    root: WeakEntity<RediffApp>,
     review: WeakEntity<ReviewScreen>,
 ) -> PopupMenuItem {
     PopupMenuItem::new(label)
         .checked(checked)
         .on_click(move |_, _, cx| {
+            entity::with_weak(Some(&root), cx, |root, cx| {
+                root.set_tests_filter(filter, cx);
+            });
             entity::with_weak(Some(&review), cx, |screen, cx| {
-                entity::with_weak(screen.weak.as_ref(), cx, |root, cx| {
-                    root.settings.update(cx, |settings, cx| {
-                        settings.set_tests_filter(filter, cx);
-                    });
-                });
                 // The global setting changed; this review applies it now.
                 screen.apply_tests_filter(cx);
             });
@@ -133,23 +139,22 @@ fn test_item(
 
 /// One View-mode row: checked when it is the active mode; clicking
 /// persists the choice globally and applies it to this review. Dynamic
-/// resolves against the chunk's files as they stand — the style lands
-/// on the spot, not on the next chunk.
+/// resolves against the chunk's files as they stand — the style lands on
+/// the spot, not on the next chunk.
 fn view_item(
     label: &'static str,
     mode: DiffModePref,
     checked: bool,
+    root: WeakEntity<RediffApp>,
     review: WeakEntity<ReviewScreen>,
 ) -> PopupMenuItem {
     PopupMenuItem::new(label)
         .checked(checked)
         .on_click(move |_, _, cx| {
+            entity::with_weak(Some(&root), cx, |root, cx| {
+                root.set_diff_mode(mode, cx);
+            });
             entity::with_weak(Some(&review), cx, |screen, cx| {
-                entity::with_weak(screen.weak.as_ref(), cx, |root, cx| {
-                    root.settings.update(cx, |settings, cx| {
-                        settings.set_diff_mode(mode, cx);
-                    });
-                });
                 let diff_mode = match mode {
                     DiffModePref::Unified => DiffMode::Unified,
                     DiffModePref::Split => DiffMode::Split,

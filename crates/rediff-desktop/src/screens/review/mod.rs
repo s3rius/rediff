@@ -1,0 +1,592 @@
+//! The Review screen: one review session — the review target, its split
+//! iteration, the selection, the two sidebars, and the retained diff
+//! state. The screen owns the whole session: dispatch, outcome, chunk
+//! switching, list rebuilding, the repo watcher that tells the reviewer
+//! when the split went stale, and the re-split that answers it. The
+//! Project screen creates it and pushes it; the page pops itself on its
+//! back button and picks the diff mode up from the UI settings while
+//! covered.
+//!
+//! The screen is big, so it is split by concern:
+//!
+//! - [`session`] — the worker dispatch, the progress drain, the repo
+//!   watcher, regenerate/resplit, and the diff-mode policy;
+//! - [`chunks`] — chunk and file selection, the Tests filter, the two
+//!   sidebar lists, reveal/copy/detail toggles;
+//! - [`comments`] — the reviewer's comments: the store, its persistence,
+//!   and the inline composer;
+//! - [`view`] — the elements: header, banner, panes, diff annotations;
+//! - [`delegates`] — the sidebar lists' delegates and row types.
+
+mod chunks;
+mod comments;
+mod delegates;
+mod session;
+mod view;
+
+use std::{collections::HashSet, path::PathBuf};
+
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Context, Entity, IntoElement, Render, Subscription,
+    WeakEntity, Window,
+    base::{NavMotion, NavStackState},
+    component::{
+        diff::{DiffFile, DiffMode, DiffState},
+        list::ListState,
+    },
+};
+use rediff_core::{Iteration, RediffConfig, SplitEvent};
+
+use crate::{
+    app::RediffApp,
+    settings::DiffModePref,
+    worker::{self, ReviewTarget, WorkerHandle},
+};
+
+// The page's own action: the composer's save key. The binding is
+// registered with the page and handled on the composer itself — local to
+// the comment, not at the app's root.
+mod actions {
+    #![allow(clippy::derive_partial_eq_without_eq)]
+    gpui_kit::actions!(review, [SaveComment]);
+}
+pub use actions::SaveComment;
+
+use comments::DraftComment;
+use delegates::{ChunkListDelegate, FileListDelegate};
+use view::render;
+
+/// The Review screen's state. `loading` and `outdated` are independent
+/// session flags; the two pane-collapse toggles are independent UI
+/// state — none of them bundles into a single mode.
+#[expect(clippy::struct_excessive_bools)]
+pub struct ReviewScreen {
+    /// Toasts reach the root through it.
+    weak: Option<WeakEntity<RediffApp>>,
+    /// The navigation stack, shared with the root — the back button pops
+    /// it directly.
+    stack: Entity<NavStackState>,
+    /// Set by the root right after construction; the sidebar delegates'
+    /// row clicks come back through it.
+    weak_self: Option<WeakEntity<Self>>,
+    window_handle: AnyWindowHandle,
+    worker: WorkerHandle,
+    /// Stamps the dispatched job; a superseded result is ignored.
+    generation: u64,
+    /// The diff mode last applied to the state: the persisted style
+    /// preference resolved against the installed chunk's files, picked
+    /// up again while the page is covered.
+    diff_mode: DiffMode,
+
+    /// What this session reviews: the working tree or a branch.
+    pub target: ReviewTarget,
+    /// The header breadcrumb the worker named; `None` while the review
+    /// runs.
+    description: Option<worker::ReviewDescription>,
+    /// The loading state takes the page while a dispatch runs. Read from
+    /// outside (the Project screen's duplicate-click guard).
+    pub loading: bool,
+    /// A failed dispatch's message: the center pane renders it with a
+    /// retry instead of falling through to an empty state. Mutually
+    /// exclusive with `loading` — a dispatch in flight clears it.
+    failed: Option<String>,
+    /// The last progress event the running dispatch's split reported:
+    /// the page's loading line reads it. `None` until the first event of
+    /// the dispatch arrives.
+    last_event: Option<SplitEvent>,
+    iteration: Option<Iteration>,
+    selected_chunk: usize,
+    /// The chunk whose content is actually on screen — equals
+    /// `selected_chunk` unless a switch failed to parse and was reverted.
+    last_installed_chunk: usize,
+    /// The repo-state fingerprint the split ran on: the branch tip SHA
+    /// or the working tree digest the worker named with its result.
+    /// `None` until the first result lands — or when the fingerprint
+    /// could not be determined, which leaves the review unwatched.
+    fingerprint: Option<String>,
+    /// The repository moved under the session since the split ran: the
+    /// diff on screen is outdated. The banner stays until the reviewer
+    /// re-splits or leaves the page.
+    outdated: bool,
+    /// Each chunk's display files, parallel to the stack: one set per
+    /// Tests filter state — its files carrying their whole file with
+    /// only that state's hunks marked, synthesized by the worker.
+    /// Installing a chunk uses its entry, so the fold disclosures can
+    /// reveal the entire file whatever the filter shows while two chunks
+    /// of one file still render their own hunks. An empty set (a failed
+    /// synthesis) falls back to the chunk's own parsed diff.
+    chunk_display: Vec<worker::ChunkDisplay>,
+    /// The file whose whole contents currently replace the chunk diff,
+    /// unfolded; `None` while the folded diff shows.
+    revealed_file: Option<String>,
+    /// The file whose copy control is showing the "Copied" bubble: the
+    /// control's click sets it, a timer clears it — a newer copy
+    /// supersedes it.
+    copied_file: Option<String>,
+    /// What a re-generation re-dispatches with: the repo root and config
+    /// `start` ran the review with — kept because the re-generate
+    /// control re-runs the same flow, possibly steered by a comment.
+    repo: Option<PathBuf>,
+    config: Option<RediffConfig>,
+    diff_state: Entity<DiffState>,
+    /// The review's comments: one per diff position, spanning every
+    /// chunk of the split — and every change lands on disk in the
+    /// review's comments file, so closing the app keeps them and
+    /// reopening the same review reads them back.
+    comments: Vec<crate::comments::DiffComment>,
+    /// The file the comments ride: derived from the repo and the target
+    /// when the review starts, written on every change. `None` while the
+    /// identity is unknown or the platform has no data directory —
+    /// comments then live in memory alone.
+    comment_path: Option<PathBuf>,
+    /// The open inline composer: at most one position being commented;
+    /// the view draws its box beneath that line.
+    draft: Option<DraftComment>,
+    chunks_list: Option<Entity<ListState<ChunkListDelegate>>>,
+    files_list: Option<Entity<ListState<FileListDelegate>>>,
+    /// The files pane starts collapsed; its toggle opens it.
+    pub files_collapsed: bool,
+    pub chunks_collapsed: bool,
+    /// The files whose detail card is open below their diff header. The
+    /// header's info toggle drives it; the view builds each card's
+    /// content from the parsed files at render time. Cleared when a new
+    /// chunk installs — `set_files` resets expansion for the same
+    /// reason.
+    expanded_files: HashSet<String>,
+    /// Subscriptions to the sidebar lists; replaced with the lists.
+    chunk_sub: Option<Subscription>,
+    files_sub: Option<Subscription>,
+}
+
+impl ReviewScreen {
+    pub fn new(
+        weak: Option<WeakEntity<RediffApp>>,
+        stack: Entity<NavStackState>,
+        window_handle: AnyWindowHandle,
+        worker: WorkerHandle,
+        target: ReviewTarget,
+        diff_mode: DiffMode,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // The diff state lives for the whole review session: one retained
+        // entity, `set_files` on every chunk change.
+        let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx).with_mode(diff_mode));
+        // The composer's save key belongs to this page: the binding only
+        // fires while the comment box holds the focus.
+        cx.bind_keys([
+            gpui_kit::KeyBinding::new("ctrl-enter", SaveComment, Some("CommentComposer")),
+            gpui_kit::KeyBinding::new("cmd-enter", SaveComment, Some("CommentComposer")),
+        ]);
+        // The watcher rides the page from birth: it wakes, finds the page
+        // not on top yet (the push comes right after), and starts asking
+        // once the result gives it a baseline.
+        Self::spawn_repo_watch(cx);
+        Self {
+            weak,
+            stack,
+            weak_self: None,
+            window_handle,
+            worker,
+            generation: 0,
+            diff_mode,
+            target,
+            description: None,
+            loading: true,
+            failed: None,
+            last_event: None,
+            iteration: None,
+            selected_chunk: 0,
+            last_installed_chunk: 0,
+            fingerprint: None,
+            outdated: false,
+            chunk_display: Vec::new(),
+            revealed_file: None,
+            copied_file: None,
+            repo: None,
+            config: None,
+            diff_state,
+            comments: Vec::new(),
+            comment_path: None,
+            draft: None,
+            chunks_list: None,
+            files_list: None,
+            files_collapsed: true,
+            chunks_collapsed: false,
+            expanded_files: HashSet::new(),
+            chunk_sub: None,
+            files_sub: None,
+        }
+    }
+
+    /// The screen's own weak handle, set right after construction — the
+    /// delegates need it before the first render.
+    pub fn set_weak_self(&mut self, weak: WeakEntity<Self>) {
+        self.weak_self = Some(weak);
+    }
+
+    /// The header's back button: pop to the picker. The session's
+    /// worktree goes with it — the review is over. The page underneath
+    /// refreshes: the tree may have moved outside the app while this
+    /// page was covered.
+    pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
+        // Fire-and-forget: cleanup is best-effort, and a removal the
+        // worker misses prunes at the next project open.
+        if !self.worker.send(worker::Job::CleanupWorktree) {
+            tracing::warn!(
+                "the review worker is gone — its worktrees prune at the next project open"
+            );
+        }
+        let stack = self.stack.clone();
+        stack.update(cx, |stack, cx| {
+            stack.pop(NavMotion::Immediate, cx);
+            if let Some(project) = stack.current().cloned().and_then(|view| {
+                view.downcast::<crate::screens::project::ProjectScreen>()
+                    .ok()
+            }) {
+                project.update(cx, crate::screens::project::ProjectScreen::refresh_branches);
+            }
+        });
+        cx.notify();
+    }
+}
+
+impl Render for ReviewScreen {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The diff style may have changed in Settings while this page was
+        // covered; pick the current setting up before rendering. Dynamic
+        // resolves against the files standing in the state right now.
+        let pref = crate::entity::read_weak(self.weak.as_ref(), cx, |root| root.ui.diff_mode);
+        if let Some(pref) = pref {
+            let mode = resolve_diff_style(pref, self.diff_state.read(cx).files());
+            if self.diff_mode != mode {
+                self.apply_diff_mode(mode, cx);
+            }
+        }
+        render(self, cx)
+    }
+}
+
+/// The diff style as it lands: the persisted preference resolved against
+/// the chunk's files. Dynamic reads them — a chunk whose every file
+/// carries only additions or only deletions renders unified, the missing
+/// side would otherwise be a column of empty cells; anything mixed keeps
+/// the split. An empty chunk stands at split, the default.
+fn resolve_diff_style(pref: DiffModePref, files: &[DiffFile]) -> DiffMode {
+    match pref {
+        DiffModePref::Unified => DiffMode::Unified,
+        DiffModePref::Split => DiffMode::Split,
+        DiffModePref::Dynamic => {
+            let pure = |file: &DiffFile| file.additions() == 0 || file.deletions() == 0;
+            if !files.is_empty() && files.iter().all(pure) {
+                DiffMode::Unified
+            } else {
+                DiffMode::Split
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::diff::DiffSide;
+    use rediff_core::DiffChunk;
+
+    use crate::chunk_display;
+
+    use super::*;
+
+    const ADDED: &str = "diff --git a/new.txt b/new.txt\nnew file mode 100644\n\
+--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n";
+    const DELETED: &str = "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n\
+--- a/gone.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n";
+    const MIXED: &str = "diff --git a/old.txt b/old.txt\n--- a/old.txt\n+++ b/old.txt\n\
+@@ -1,2 +1,2 @@\n-gone\n+here\n keep\n";
+
+    fn parsed(diff: &str) -> Vec<DiffFile> {
+        DiffFile::parse(diff).expect("the fixture parses")
+    }
+
+    #[test]
+    fn dynamic_style_reads_the_chunk_s_own_mix() {
+        let added = parsed(ADDED);
+        let deleted = parsed(DELETED);
+        let mixed = parsed(MIXED);
+        // The fixtures carry what their names say.
+        assert_eq!(added[0].additions(), 2);
+        assert_eq!(added[0].deletions(), 0);
+        assert_eq!(deleted[0].deletions(), 2);
+        assert_eq!(deleted[0].additions(), 0);
+        assert!(mixed[0].additions() > 0 && mixed[0].deletions() > 0);
+
+        // A chunk of nothing but pure files lands unified.
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Dynamic, &added),
+            DiffMode::Unified
+        );
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Dynamic, &deleted),
+            DiffMode::Unified
+        );
+        assert_eq!(
+            resolve_diff_style(
+                DiffModePref::Dynamic,
+                &[added[0].clone(), deleted[0].clone()]
+            ),
+            DiffMode::Unified
+        );
+        // One mixed file keeps the whole chunk split.
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Dynamic, &[added[0].clone(), mixed[0].clone()]),
+            DiffMode::Split
+        );
+        // An empty chunk stands at split, the default.
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Dynamic, &[]),
+            DiffMode::Split
+        );
+        // The explicit styles stand as they are, whatever the files carry.
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Split, &added),
+            DiffMode::Split
+        );
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Unified, &mixed),
+            DiffMode::Unified
+        );
+    }
+
+    // The comment feature's end-to-end tests. They drive the real
+    // screen — `install_chunk`, `select_chunk`, the store, the render —
+    // over the worker's real synthesis pipeline: the creation path, the
+    // round trip between chunks, and the close-and-reopen the store
+    // exists for.
+
+    /// Park the executor and draw the window a few times: layout settles
+    /// over frames, and an annotation's card only exists once its row
+    /// has been measured and drawn.
+    fn settle(cx: &mut gpui_kit::VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        }
+    }
+
+    /// A review screen on a window with `chunks` landed: every chunk's
+    /// diff synthesized over `display` into its display files, the first
+    /// chunk installed — what the review outcome produces, minus the
+    /// dispatch. Everything downstream is real: `install_chunk`,
+    /// `select_chunk`, the store, the render.
+    fn review_over<'a>(
+        cx: &'a mut gpui_kit::TestAppContext,
+        mode: DiffMode,
+        display: &str,
+        chunks: &[String],
+    ) -> (Entity<ReviewScreen>, &'a mut gpui_kit::VisualTestContext) {
+        let worker = worker::spawn();
+        let stack = cx.new(|_| NavStackState::new());
+        let (screen, cx) = cx.add_window_view({
+            move |window, cx| {
+                ReviewScreen::new(
+                    None,
+                    stack.clone(),
+                    window.window_handle(),
+                    worker.clone(),
+                    ReviewTarget::WorkingTree,
+                    mode,
+                    cx,
+                )
+            }
+        });
+        // The screen's own weak handle, set right after construction like
+        // the picker does — every UI handler reaches the screen through it.
+        let weak_self = screen.downgrade();
+        screen.update(cx, |screen, _| screen.set_weak_self(weak_self));
+        screen.update(cx, |screen, cx| {
+            screen.loading = false;
+            screen.iteration = Some(Iteration {
+                comment: None,
+                stack: chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, diff)| DiffChunk {
+                        title: format!("chunk {ix}"),
+                        diff: diff.clone(),
+                        hunk_ids: vec![0],
+                        test_hunks: Vec::new(),
+                    })
+                    .collect(),
+            });
+            screen.chunk_display = chunks
+                .iter()
+                .map(|diff| worker::ChunkDisplay {
+                    with: DiffFile::parse(&chunk_display::synthesize(display, diff))
+                        .expect("the synthesized view parses"),
+                    without: Vec::new(),
+                    only: Vec::new(),
+                })
+                .collect();
+            screen.install_chunk(cx);
+        });
+        settle(cx);
+        (screen, cx)
+    }
+
+    /// The baseline: one file, a replacement hunk per chunk, unified.
+    /// The comment renders in its own chunk, folds away in the other
+    /// one — and stands again once the reviewer comes back.
+    #[gpui_kit::test]
+    fn a_saved_comment_survives_a_chunk_round_trip(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("comment-card").is_some(),
+            "the saved comment renders under its line in its own chunk"
+        );
+        // Away to the other chunk: the comment's line folds there with
+        // everything outside this chunk's hunks — the card must be gone.
+        screen.update(cx, |screen, cx| screen.select_chunk(1, cx));
+        settle(cx);
+        let installed = cx.update(|_window, cx| screen.read(cx).last_installed_chunk);
+        assert_eq!(installed, 1, "the trip to chunk B installed");
+        assert!(
+            cx.debug_bounds("comment-card").is_none(),
+            "the comment folds away in the chunk that does not show its line"
+        );
+        // And back — the comment stands again under its line.
+        screen.update(cx, |screen, cx| screen.select_chunk(0, cx));
+        settle(cx);
+        let installed = cx.update(|_window, cx| screen.read(cx).last_installed_chunk);
+        assert_eq!(installed, 0, "the trip back installed chunk A");
+        assert!(
+            cx.debug_bounds("comment-card").is_some(),
+            "the comment survives the round trip between chunks"
+        );
+    }
+
+    /// The creation path end to end: the composer opens over the line,
+    /// the reviewer types with real key events, Ctrl+Enter saves — the
+    /// text must reach the store through the binding, the composer must
+    /// close, and the card must render in its place.
+    #[gpui_kit::test]
+    fn typed_text_reaches_the_store_through_the_composer(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        // The reviewer points at the changed line: the composer opens
+        // where the add button would have opened it.
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.start_comment("f.txt".to_owned(), DiffSide::Modified, 10, 10, window, cx);
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("comment-composer").is_some(),
+            "the composer renders beneath the line"
+        );
+        // Real typing: the keystrokes must land in the box.
+        cx.simulate_input("check this");
+        let typed = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .draft
+                .as_ref()
+                .map(|draft| draft.input.read(cx).value().to_string())
+        });
+        assert_eq!(
+            typed.as_deref(),
+            Some("check this"),
+            "the keystrokes reach the box"
+        );
+        // Ctrl+Enter saves — the page's binding, the composer's handler,
+        // the store.
+        cx.simulate_keystrokes("ctrl-enter");
+        settle(cx);
+        let stored = cx.update(|_window, cx| screen.read(cx).comments.clone());
+        assert_eq!(stored.len(), 1, "Ctrl+Enter saved the comment");
+        assert_eq!(
+            stored[0].text, "check this",
+            "the saved text is the typed text"
+        );
+        assert_eq!(stored[0].start, 10);
+        assert_eq!(stored[0].end, 10);
+        let draft_gone = cx.update(|_window, cx| screen.read(cx).draft.is_none());
+        assert!(draft_gone, "the composer closed after the save");
+        assert!(
+            cx.debug_bounds("comment-card").is_some(),
+            "the card renders in place of the composer"
+        );
+    }
+
+    /// The reviewer's exact complaint as a test: write a comment, close
+    /// the app, reopen the same review — the comment must be back. The
+    /// comments file is injected so the test never touches the
+    /// machine's real data directory; the file's derivation is tested
+    /// in `comments`.
+    #[gpui_kit::test]
+    fn a_comment_survives_closing_and_reopening_the_review(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("comments.json");
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+
+        // The first session: the comment is saved — and it lands on disk.
+        let (screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            &[first.clone(), second.clone()],
+        );
+        screen.update(cx, |screen, _| screen.comment_path = Some(file.clone()));
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+        });
+        let written = cx.update(|_window, _cx| {
+            std::fs::read_to_string(&file).expect("the save wrote the file")
+        });
+        assert!(
+            written.contains("check this"),
+            "the comment is on disk: {written}"
+        );
+
+        // The second session: a fresh screen over the same file reads
+        // the store back.
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        screen.update(cx, |screen, _| screen.comment_path = Some(file));
+        screen.update(cx, |screen, _| screen.read_stored_comments());
+        let loaded = cx.update(|_window, cx| screen.read(cx).comments.clone());
+        assert_eq!(loaded.len(), 1, "the reopened review carries the comment");
+        assert_eq!(loaded[0].path, "f.txt");
+        assert_eq!(loaded[0].side, DiffSide::Modified);
+        assert_eq!(loaded[0].start, 10);
+        assert_eq!(loaded[0].end, 10);
+        assert_eq!(loaded[0].text, "check this");
+    }
+}

@@ -1,4 +1,4 @@
-//! The per-chunk display patch (§6.4): the review's display diff carries
+//! The per-chunk display patch: the review's display diff carries
 //! every file whole — far beyond the default context, so each hunk spans
 //! its file and the viewer's fold disclosures can reveal an entire file.
 //! A whole-file patch marks every change of the file, though: two chunks
@@ -25,13 +25,25 @@ use std::fmt::Write as _;
 /// line count, exactly as the `@@` header carries them.
 type Range = (usize, usize);
 
-/// Rewrites `chunk_diff`'s view of `display_patch`: every file the chunk
-/// carries comes back whole, with only the chunk's own hunks marked.
+/// [`synthesize_over`] over a display patch split on the spot: the
+/// one-shot convenience the tests use — a review splits its display
+/// patch once and synthesizes every chunk's view over the shared
+/// sections instead.
+#[cfg(test)]
 pub fn synthesize(display_patch: &str, chunk_diff: &str) -> String {
-    let display = split_sections(display_patch);
+    synthesize_over(&split_sections(display_patch), chunk_diff)
+}
+
+/// Rewrites `chunk_diff`'s view of a display patch already split into
+/// its file sections: every file the chunk carries comes back whole,
+/// with only the chunk's own hunks marked. A review splits the
+/// (potentially large) display patch once and synthesizes every
+/// chunk's view over the shared sections instead of re-splitting per
+/// chunk.
+pub fn synthesize_over(display_sections: &[(String, String)], chunk_diff: &str) -> String {
     let mut out = String::new();
     for (key, section) in split_sections(chunk_diff) {
-        let display_section = display
+        let display_section = display_sections
             .iter()
             .find(|(display_key, _)| **display_key == key)
             .map(|(_, text)| text);
@@ -51,7 +63,7 @@ pub fn synthesize(display_patch: &str, chunk_diff: &str) -> String {
 /// Splits a patch into its file sections: each begins at a `diff --git`
 /// line — the section's key, verbatim — and runs to the next one (or to
 /// the end). Text before the first header belongs to no section.
-fn split_sections(patch: &str) -> Vec<(String, String)> {
+pub fn split_sections(patch: &str) -> Vec<(String, String)> {
     let mut sections: Vec<(String, String)> = Vec::new();
     let mut key: Option<String> = None;
     let mut body = String::new();
@@ -145,13 +157,23 @@ fn rewrite_hunk(
     // describes the line before it and must go the same way.
     let mut last_dropped = false;
     while let Some(line) = lines.peek().copied() {
-        if !line.starts_with([' ', '+', '-', '\\']) {
+        // An empty line is an empty context line — emitters vary on
+        // whether the space prefix survives; breaking here instead
+        // would leak the rest of the hunk into the file body.
+        if !(line.is_empty() || line.starts_with([' ', '+', '-', '\\'])) {
             break;
         }
         let line = lines.next().expect("peeked a line");
         match line.chars().next() {
-            Some(' ') => {
-                body.push(line.to_owned());
+            // Context — an empty line included: it stands on both sides,
+            // written back in the canonical space-prefixed form so the
+            // recomputed counts see it.
+            None | Some(' ') => {
+                body.push(if line.is_empty() {
+                    ' '.to_string()
+                } else {
+                    line.to_owned()
+                });
                 last_dropped = false;
                 original_line += 1;
                 modified_line += 1;
@@ -217,9 +239,11 @@ fn covers(ranges: &[Range], line: usize) -> bool {
 /// Tests filter slices a chunk this way. Hunks align positionally with
 /// `hunk_ids` — ascending, per the model's contract — so the kth `@@`
 /// section carries hunk `hunk_ids[k]`. A file section that loses every
-/// hunk disappears with it. A diff whose hunk count does not match
-/// `hunk_ids` passes through untouched: it is not the shape the model
-/// promises, and slicing it would corrupt it.
+/// hunk disappears with it — but a section that never carried a hunk at
+/// all (a binary difference, a mode change) has nothing for the filter
+/// to decide about and rides verbatim. A diff whose hunk count does not
+/// match `hunk_ids` passes through untouched: it is not the shape the
+/// model promises, and slicing it would corrupt it.
 pub fn filter_hunks(diff: &str, hunk_ids: &[usize], keep: impl Fn(usize) -> bool) -> String {
     let hunk_count = diff.lines().filter(|line| line.starts_with("@@ ")).count();
     if hunk_count != hunk_ids.len() {
@@ -232,6 +256,7 @@ pub fn filter_hunks(diff: &str, hunk_ids: &[usize], keep: impl Fn(usize) -> bool
         // keeps a hunk; buffer them until then.
         let mut preamble = String::new();
         let mut body = String::new();
+        let mut had_hunk = false;
         let mut lines = section.lines().peekable();
         while let Some(line) = lines.next() {
             if !line.starts_with("@@ ") {
@@ -239,6 +264,7 @@ pub fn filter_hunks(diff: &str, hunk_ids: &[usize], keep: impl Fn(usize) -> bool
                 preamble.push('\n');
                 continue;
             }
+            had_hunk = true;
             // The count check above bounds this: one id per `@@`, in order.
             let id = hunk_ids[next_id];
             next_id += 1;
@@ -248,8 +274,10 @@ pub fn filter_hunks(diff: &str, hunk_ids: &[usize], keep: impl Fn(usize) -> bool
                 body.push('\n');
             }
             // The hunk body rides the header — kept or skipped together.
+            // An empty line is an empty context line: it rides the hunk
+            // like any other body line.
             while let Some(body_line) = lines.peek() {
-                if !body_line.starts_with([' ', '+', '-', '\\']) {
+                if !(body_line.is_empty() || body_line.starts_with([' ', '+', '-', '\\'])) {
                     break;
                 }
                 let body_line = *body_line;
@@ -260,7 +288,13 @@ pub fn filter_hunks(diff: &str, hunk_ids: &[usize], keep: impl Fn(usize) -> bool
                 }
             }
         }
-        if !body.is_empty() {
+        if !had_hunk {
+            // A section without a single hunk — a binary file's
+            // difference note, a mode change — carries nothing the
+            // filter can decide about: it rides verbatim instead of
+            // disappearing with the emptied files.
+            out.push_str(&preamble);
+        } else if !body.is_empty() {
             out.push_str(&preamble);
             out.push_str(&body);
         }
@@ -495,6 +529,58 @@ mod tests {
         // A hunk count that does not match the ids is not the shape the
         // model promises: the diff passes through untouched.
         assert_eq!(filter_hunks(&diff, &[0], |_| true), diff);
+    }
+
+    #[test]
+    fn a_headerless_section_rides_the_filter_verbatim() {
+        // The two-file chunk plus a binary file's section: no hunks at
+        // all — nothing the Tests filter can decide about.
+        let mut diff = two_file_chunk();
+        diff.push_str("diff --git a/bin.dat b/bin.dat\n");
+        diff.push_str("index 1234567..89abcde 100644\n");
+        diff.push_str("Binary files a/bin.dat and b/bin.dat differ\n");
+        let ids = [0, 1, 2];
+
+        // Every hunk dropped: the text files disappear with theirs, the
+        // binary note stays — it must not vanish with the filter.
+        let out = filter_hunks(&diff, &ids, |_| false);
+        assert!(
+            out.contains("Binary files a/bin.dat and b/bin.dat differ"),
+            "{out}"
+        );
+        assert!(out.contains("diff --git a/bin.dat b/bin.dat"), "{out}");
+        assert!(!out.contains("a.txt"), "{out}");
+        assert!(!out.contains("b.txt"), "{out}");
+
+        // And with every hunk kept, the section rides in its place.
+        let out = filter_hunks(&diff, &ids, |_| true);
+        assert!(out.contains("+SECOND\n"), "{out}");
+        assert!(out.contains("Binary files"), "{out}");
+    }
+
+    #[test]
+    fn an_empty_context_line_rides_the_rewrite() {
+        // A display hunk carrying an empty context line — emitters vary
+        // on whether the space prefix survives. The rewrite must walk
+        // past it, not break the hunk there and leak the rest into the
+        // file body.
+        let display = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n a\n\n-b\n+B\n c\n";
+        // A chunk whose ranges sit far below: nothing of the display's
+        // change is this chunk's — every mark falls back.
+        let chunk = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -100,1 +100,1 @@\n x\n-y\n+Y\n";
+
+        let synth = synthesize(display, chunk);
+        // The hunk survived whole: the empty line stands as context (in
+        // the canonical space-prefixed form), the out-of-chunk change
+        // fell back to context, the +B line is gone.
+        assert!(synth.contains(" a\n \n b\n c\n"), "{synth}");
+        assert!(!synth.contains("+B"), "{synth}");
+        // The counts recount over the rewritten body: four context
+        // lines on each side.
+        assert!(synth.contains("@@ -1,4 +1,4 @@"), "{synth}");
+        let files = DiffFile::parse(&synth).expect("the synthesized patch parses");
+        assert_eq!(files[0].additions(), 0);
+        assert_eq!(files[0].deletions(), 0);
     }
 
     #[test]

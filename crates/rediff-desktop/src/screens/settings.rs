@@ -1,83 +1,127 @@
-//! The Settings screen's entity (§6.6): it owns everything the settings
-//! page touches — the LLM form's pending values, the persisted UI
-//! settings — and performs the saves. Only genuinely cross-screen effects
-//! travel to the root: the global theme swap, the config reload + gate
-//! re-check, and the toasts.
+//! The Settings screen: the LLM configuration form and the global UI
+//! settings. The screen owns the form's pending values — what the fields
+//! hold until Save writes them to the config file — and performs the
+//! saves. The persisted UI settings live on the root (every screen reads
+//! them); this screen is the surface that edits them. Only genuinely
+//! cross-screen effects travel to the root: the theme swap, the config
+//! reload + gate re-check, and the toasts.
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, WeakEntity, Window, component::input::InputState,
+    AppContext as _, Context, Entity, IntoElement, Render, SharedString, WeakEntity, Window,
+    component::{
+        ActiveTheme as _, IconName, Sizable as _,
+        button::Button,
+        h_flex,
+        input::{Input, InputState},
+        setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings},
+        theme::ThemeRegistry,
+        v_flex,
+    },
+    div,
+    prelude::*,
+    rems,
 };
+use rediff_core::{ApiType, Reasoning, RediffConfig};
 use secrecy::ExposeSecret as _;
 
 use crate::{
-    app::RediffApp,
+    app::{RediffApp, Toast},
     config, entity,
-    settings::{DiffModePref, TestsFilter, UiSettings},
+    settings::{DiffModePref, TestsFilter},
 };
 
-/// The LLM form's pending values (§6.6): what the fields hold until
-/// Save writes them to the config file. The screen outlives its place on
-/// the stack, so unsaved edits survive navigation.
+/// The LLM form's pending values: what the fields hold until Save writes
+/// them to the config file. The screen outlives its place on the stack,
+/// so unsaved edits survive navigation.
 pub struct LlmForm {
-    /// The provider as the config wants it (`openai`/`anthropic`).
-    pub api_type: String,
-    /// The reasoning level (`low`…`xhigh`).
-    pub reasoning: String,
+    pub api_type: ApiType,
+    pub reasoning: Reasoning,
     pub base_url: String,
     pub model: String,
 }
 
 impl LlmForm {
-    fn from_config(config: &rediff_core::RediffConfig) -> Self {
+    fn from_config(config: &RediffConfig) -> Self {
         Self {
-            api_type: match config.llm.api_type {
-                rediff_core::ApiType::OpenAi => "openai",
-                rediff_core::ApiType::Anthropic => "anthropic",
-            }
-            .to_owned(),
-            reasoning: reasoning_str(config).to_owned(),
+            api_type: config.llm.api_type,
+            reasoning: config.llm.reasoning,
             base_url: config.llm.base_url.clone(),
             model: config.llm.model.clone(),
         }
     }
 }
 
-/// The reasoning level as its TOML spelling (`low`…`xhigh`) — the enum's
-/// serde rename is exactly what the file uses.
-const fn reasoning_str(config: &rediff_core::RediffConfig) -> &'static str {
-    match config.llm.reasoning {
-        rediff_core::Reasoning::Low => "low",
-        rediff_core::Reasoning::Medium => "medium",
-        rediff_core::Reasoning::High => "high",
-        rediff_core::Reasoning::XHigh => "xhigh",
+/// The provider and reasoning options the dropdowns offer, in menu
+/// order: (variant, label). The dropdown round-trips the variant's
+/// config spelling ([`api_type_str`] / [`reasoning_str`]).
+const API_TYPE_OPTIONS: [(ApiType, &str); 2] = [
+    (ApiType::OpenAi, "OpenAI"),
+    (ApiType::Anthropic, "Anthropic"),
+];
+const REASONING_OPTIONS: [(Reasoning, &str); 4] = [
+    (Reasoning::Low, "Low"),
+    (Reasoning::Medium, "Medium"),
+    (Reasoning::High, "High"),
+    (Reasoning::XHigh, "XHigh"),
+];
+
+/// The provider as its config spelling — the serde rename the TOML uses.
+/// [`api_type_spelling_matches_serde`] pins it to the derive.
+const fn api_type_str(api_type: ApiType) -> &'static str {
+    match api_type {
+        ApiType::OpenAi => "openai",
+        ApiType::Anthropic => "anthropic",
+    }
+}
+
+fn api_type_from(spelling: &str) -> ApiType {
+    match spelling {
+        "anthropic" => ApiType::Anthropic,
+        _ => ApiType::OpenAi,
+    }
+}
+
+/// The reasoning level as its config spelling — the serde rename the
+/// TOML uses. [`reasoning_spelling_matches_serde`] pins it to the derive.
+const fn reasoning_str(reasoning: Reasoning) -> &'static str {
+    match reasoning {
+        Reasoning::Low => "low",
+        Reasoning::Medium => "medium",
+        Reasoning::High => "high",
+        Reasoning::XHigh => "xhigh",
+    }
+}
+
+fn reasoning_from(spelling: &str) -> Reasoning {
+    match spelling {
+        "medium" => Reasoning::Medium,
+        "high" => Reasoning::High,
+        "xhigh" => Reasoning::XHigh,
+        _ => Reasoning::Low,
     }
 }
 
 pub struct SettingsScreen {
     /// Set by the root right after construction; the config save and the
     /// toasts travel through it.
-    pub(crate) weak: Option<WeakEntity<RediffApp>>,
+    weak: Option<WeakEntity<RediffApp>>,
     /// The screen's own handle, set right after construction — the view's
-    /// field closures reach the screen's state through it.
-    pub(crate) weak_self: Option<WeakEntity<Self>>,
-    /// The LLM form's pending values: Save persists them (§6.6).
-    pub(crate) llm_form: LlmForm,
+    /// field closures reach the form through it.
+    weak_self: Option<WeakEntity<Self>>,
+    /// The LLM form's pending values: Save persists them.
+    llm_form: LlmForm,
     /// The API-key input — its own entity because the settings component's
-    /// built-in input field cannot mask; Save reads it (§6.6).
-    pub(crate) api_key: Entity<InputState>,
-    /// The persisted UI settings (§6.6): theme, diff mode, highlighting.
-    /// Owned here because Settings is the only surface that edits them.
-    pub(crate) ui: UiSettings,
+    /// built-in input field cannot mask; Save reads it.
+    api_key: Entity<InputState>,
 }
 
 impl SettingsScreen {
     pub fn new(
-        config: &rediff_core::RediffConfig,
+        config: &RediffConfig,
         weak: Option<WeakEntity<RediffApp>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let ui = UiSettings::load();
         let llm_form = LlmForm::from_config(config);
         let api_key = cx.new(|cx| {
             let mut input = InputState::new(window, cx).masked(true);
@@ -89,7 +133,6 @@ impl SettingsScreen {
             weak_self: None,
             llm_form,
             api_key,
-            ui,
         }
     }
 
@@ -103,27 +146,19 @@ impl SettingsScreen {
         self.weak_self = Some(weak);
     }
 
-    /// Save the LLM form (§6.6): validate (mirroring the gate, §5.6),
-    /// write the `[llm]` section, then let the root reload the config and
-    /// re-check the gate.
+    /// Save the LLM form: validate (the same list the startup gate
+    /// checks), write the `[llm]` section, then let the root reload the
+    /// config and re-check the gate.
     pub fn save_llm(&self, cx: &mut Context<Self>) {
         let base_url = self.llm_form.base_url.clone();
         let model = self.llm_form.model.clone();
         let api_key = self.api_key.read(cx).value().to_string();
 
-        let mut missing = Vec::new();
-        if base_url.is_empty() {
-            missing.push("base_url");
-        }
-        if api_key.is_empty() {
-            missing.push("api_key");
-        }
-        if model.is_empty() {
-            missing.push("model");
-        }
+        let missing = config::missing_llm_fields(&base_url, &api_key, &model);
         if !missing.is_empty() {
             crate::app::toast(
                 self.weak.as_ref(),
+                Toast::Error,
                 format!(
                     "the LLM is not configured (missing: {}) — fill them in to continue",
                     missing.join(", ")
@@ -137,71 +172,451 @@ impl SettingsScreen {
         entity::with_weak(self.weak.as_ref(), cx, |root, cx| {
             if let Err(err) = config::save_llm(
                 &root.config_path,
-                &self.llm_form.api_type,
+                self.llm_form.api_type,
                 &base_url,
-                &self.llm_form.reasoning,
+                self.llm_form.reasoning,
                 &api_key,
                 &model,
             ) {
-                root.notify(format!("cannot save the config: {err}"));
+                root.notify(Toast::Error, format!("cannot save the config: {err}"), cx);
                 return;
             }
             root.config_saved(cx);
         });
         cx.notify();
     }
+}
 
-    /// Theme (§6.6): persist here, swap the global theme through the root's
-    /// theme policy.
-    pub fn set_theme(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
-        self.ui.theme = name.map(str::to_owned);
-        self.ui.save();
-        entity::with_weak(self.weak.as_ref(), cx, |app, cx| {
-            app.apply_theme_pref(name, cx);
-        });
-        cx.notify();
-    }
+impl Render for SettingsScreen {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The config path and the gate status live with the root;
+        // snapshot the pieces this view needs as owned values. The root
+        // handle is always set before the first render; the fallback
+        // stands in rather than panic.
+        let (config_path, gate_status) = entity::read_weak(self.weak.as_ref(), cx, |root| {
+            let gate_status = if root.gate_missing.is_empty() {
+                "The LLM is configured — the gate is open.".to_owned()
+            } else {
+                format!(
+                    "Not configured yet (missing: {}) — the app stays here until it validates.",
+                    root.gate_missing.join(", ")
+                )
+            };
+            (root.config_path.to_string_lossy().to_string(), gate_status)
+        })
+        .unwrap_or_else(|| (String::new(), String::new()));
 
-    /// The diff style (§6.6): persist here; open review pages pick the
-    /// setting up when they render. Also written from the review page's
-    /// Options menu — the value is global, every diff view reads it.
-    pub fn set_diff_mode(&mut self, mode: DiffModePref, cx: &mut Context<Self>) {
-        self.ui.diff_mode = mode;
-        self.ui.save();
-        cx.notify();
-    }
-
-    /// Syntax highlighting (§6.6): persist here; the review view reads the
-    /// setting when it renders.
-    pub fn set_syntax_highlight(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.ui.syntax_highlight = on;
-        self.ui.save();
-        cx.notify();
-    }
-
-    /// The Options menu's Tests filter: persist here; live review pages
-    /// apply it on the menu click, future ones read it when they render.
-    pub fn set_tests_filter(&mut self, filter: TestsFilter, cx: &mut Context<Self>) {
-        self.ui.tests_filter = filter;
-        self.ui.save();
-        cx.notify();
-    }
-
-    /// Line wrapping (the Options menu's `wrap` flag): persist here; the
-    /// review view reads it when it renders.
-    pub fn set_wrap(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.ui.wrap = on;
-        self.ui.save();
-        cx.notify();
+        v_flex()
+            .size_full()
+            .p_4()
+            .gap_4()
+            .child(
+                h_flex().flex_none().items_center().child(
+                    div()
+                        .text_lg()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child("Settings"),
+                ),
+            )
+            // Three pages: the search box would match a handful of
+            // settings — leave it out (the component's own guidance for
+            // small sets).
+            .child(
+                div().flex_1().min_h_0().child(
+                    Settings::new("rediff-settings")
+                        .searchable(false)
+                        .pages(vec![
+                            llm_page(
+                                self.weak_self.as_ref(),
+                                &self.api_key,
+                                config_path,
+                                gate_status,
+                                cx,
+                            ),
+                            ui_page(self.weak.as_ref(), cx),
+                            about_page(cx),
+                        ]),
+                ),
+            )
     }
 }
 
-impl gpui_kit::Render for SettingsScreen {
-    fn render(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl gpui_kit::IntoElement {
-        crate::views::settings_view::render(self, cx)
+/// The LLM configuration page: the provider and reasoning level, the
+/// connection fields with the config file and gate status below them,
+/// and the Save row. The form's values stay pending until Save writes
+/// them to the config file.
+fn llm_page(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    api_key: &Entity<InputState>,
+    config_path: String,
+    gate_status: String,
+    cx: &Context<SettingsScreen>,
+) -> SettingPage {
+    let muted = cx.theme().muted_foreground;
+    SettingPage::new("LLM configuration")
+        .icon(IconName::Bot)
+        .default_open(true)
+        .groups(vec![
+            SettingGroup::new().title("Provider").items(vec![
+                SettingItem::new(
+                    "Provider",
+                    form_dropdown(
+                        weak_self,
+                        option_pairs(&API_TYPE_OPTIONS, api_type_str),
+                        |form| api_type_str(form.api_type).into(),
+                        |form, val| form.api_type = api_type_from(&val),
+                    ),
+                )
+                .description("The API family the endpoint speaks."),
+                SettingItem::new(
+                    "Reasoning level",
+                    form_dropdown(
+                        weak_self,
+                        option_pairs(&REASONING_OPTIONS, reasoning_str),
+                        |form| reasoning_str(form.reasoning).into(),
+                        |form, val| form.reasoning = reasoning_from(&val),
+                    ),
+                )
+                .description("How much the model reasons before answering."),
+            ]),
+            SettingGroup::new()
+                .title("Connection")
+                .items(vec![
+                    SettingItem::new(
+                        "Base URL",
+                        form_input(
+                            weak_self,
+                            |form| form.base_url.clone(),
+                            |form, val| form.base_url = val,
+                        ),
+                    )
+                    .description("The endpoint's root URL."),
+                    SettingItem::new(
+                        "Model",
+                        form_input(
+                            weak_self,
+                            |form| form.model.clone(),
+                            |form, val| {
+                                form.model = val;
+                            },
+                        ),
+                    )
+                    .description("The model to run reviews with."),
+                    SettingItem::new("API key", api_key_field(api_key))
+                        .description("The credential sent to the endpoint."),
+                ])
+                .footer(move |_window, _cx| {
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(format!("Config file: {config_path}")),
+                        )
+                        .child(div().text_sm().text_color(muted).child(gate_status.clone()))
+                }),
+            SettingGroup::new().item(save_item(weak_self)),
+        ])
+}
+
+/// The UI settings page: theme, the diff viewer's style, line wrapping,
+/// the Tests filter, and highlighting — each applied and persisted as it
+/// changes. The values live on the root; the fields write through it.
+fn ui_page(weak_root: Option<&WeakEntity<RediffApp>>, cx: &Context<SettingsScreen>) -> SettingPage {
+    SettingPage::new("UI settings")
+        .icon(IconName::Palette)
+        .groups(vec![
+            SettingGroup::new().title("Appearance").item(
+                SettingItem::new("Theme", theme_field(weak_root, cx))
+                    .description("Follow the system appearance, or pin a theme."),
+            ),
+            SettingGroup::new().title("Diff viewer").items(vec![
+                SettingItem::new("Diff style", diff_mode_field(weak_root))
+                    .description("How the diff viewer lays out a chunk."),
+                SettingItem::new("Wrap lines", wrap_field(weak_root))
+                    .description("Wrap long diff lines at the pane width."),
+                SettingItem::new("Tests in diffs", tests_field(weak_root))
+                    .description("Show every hunk, hide the test hunks, or show only them."),
+                SettingItem::new("Syntax highlighting", syntax_field(weak_root))
+                    .description("Highlight code in the diff viewer."),
+            ]),
+        ])
+}
+
+/// The About page: the app's identity — moved here from the top menu's
+/// old About dialog. The tagline rides the page description; the version
+/// is the one item the group carries.
+fn about_page(cx: &Context<SettingsScreen>) -> SettingPage {
+    let muted = cx.theme().muted_foreground;
+    SettingPage::new("About")
+        .icon(IconName::Info)
+        .description(
+            "Code review, chunk by chunk — diffs split into LLM-grouped, readable reviews.",
+        )
+        .groups(vec![SettingGroup::new().item(SettingItem::new(
+            "Version",
+            SettingField::render(move |_options, _window, _cx| {
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(env!("CARGO_PKG_VERSION"))
+            }),
+        ))])
+}
+
+// ----------------------------------------------------------------------
+// The fields
+// ----------------------------------------------------------------------
+
+/// Dropdown options as owned (value, label) pairs: the settings
+/// component wants `SharedString`s.
+fn option_pairs<T: Copy>(
+    options: &[(T, &str)],
+    spelling: fn(T) -> &'static str,
+) -> Vec<(SharedString, SharedString)> {
+    options
+        .iter()
+        .map(|(variant, label)| (spelling(*variant).into(), (*label).into()))
+        .collect()
+}
+
+/// A dropdown over one of the LLM form's fields: the value and set
+/// closures travel through the screen's handle. The set notifies — the
+/// dropdown's label reads the value at render time.
+fn form_dropdown(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    options: Vec<(SharedString, SharedString)>,
+    read: fn(&LlmForm) -> SharedString,
+    write: fn(&mut LlmForm, String),
+) -> SettingField<SharedString> {
+    let weak_read = weak_self.cloned();
+    let weak_write = weak_self.cloned();
+    SettingField::dropdown(
+        options,
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |screen| read(&screen.llm_form))
+                .unwrap_or_default()
+        },
+        move |val: SharedString, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |screen, cx| {
+                write(&mut screen.llm_form, val.to_string());
+                cx.notify();
+            });
+        },
+    )
+}
+
+/// An input over one of the LLM form's string fields. The set stays
+/// quiet: the input repaints itself, and Save reads the pending value.
+fn form_input(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    read: fn(&LlmForm) -> String,
+    write: fn(&mut LlmForm, String),
+) -> SettingField<SharedString> {
+    let weak_read = weak_self.cloned();
+    let weak_write = weak_self.cloned();
+    SettingField::input(
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |screen| {
+                read(&screen.llm_form).into()
+            })
+            .unwrap_or_default()
+        },
+        move |val: SharedString, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |screen, _cx| {
+                write(&mut screen.llm_form, val.to_string());
+            });
+        },
+    )
+}
+
+/// The API-key field: the built-in input cannot mask, so it renders the
+/// screen's masked input entity directly.
+fn api_key_field(api_key: &Entity<InputState>) -> SettingField<SharedString> {
+    let input = api_key.clone();
+    SettingField::render(move |_options, _window, _cx| {
+        Input::new(&input).w(rems(16.)).mask_toggle()
+    })
+}
+
+/// The Save row: reads the form, writes the config file, lets the root
+/// reload it and re-check the gate.
+fn save_item(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingItem {
+    let weak = weak_self.cloned();
+    SettingItem::render(move |options, _window, _cx| {
+        // The render closure runs on every frame — the click handler
+        // takes its own handle per run.
+        let weak = weak.clone();
+        h_flex().w_full().justify_end().child(
+            Button::new("save-llm")
+                .label("Save")
+                .with_size(options.size())
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        screen.save_llm(cx);
+                    });
+                }),
+        )
+    })
+}
+
+/// The theme dropdown: the registry's themes headed by "System" — follow
+/// the OS appearance (the default); a named theme pins it explicitly.
+/// Applied and persisted as it changes. The list is long, so the menu
+/// scrolls.
+fn theme_field(
+    weak_root: Option<&WeakEntity<RediffApp>>,
+    cx: &Context<SettingsScreen>,
+) -> SettingField<SharedString> {
+    let mut options: Vec<(SharedString, SharedString)> = vec![("".into(), "System".into())];
+    options.extend(
+        ThemeRegistry::global(cx)
+            .sorted_themes()
+            .iter()
+            .map(|theme| {
+                let name: SharedString = theme.name.clone();
+                (name.clone(), name)
+            }),
+    );
+    let weak_read = weak_root.cloned();
+    let weak_write = weak_root.cloned();
+    SettingField::scrollable_dropdown(
+        options,
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |root| {
+                root.ui.theme.as_deref().unwrap_or("").into()
+            })
+            .unwrap_or_default()
+        },
+        move |val: SharedString, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |root, cx| {
+                let name = (!val.is_empty()).then(|| val.to_string());
+                root.set_theme(name.as_deref(), cx);
+            });
+        },
+    )
+}
+
+/// The diff style dropdown (Unified | Split | Dynamic): applied and
+/// persisted as it changes; open review pages pick the setting up when
+/// they render. Dynamic resolves per chunk — split by default, unified
+/// when the chunk's files carry only additions or only deletions.
+fn diff_mode_field(weak_root: Option<&WeakEntity<RediffApp>>) -> SettingField<SharedString> {
+    let options = [
+        (DiffModePref::Unified, "Unified"),
+        (DiffModePref::Split, "Split"),
+        (DiffModePref::Dynamic, "Dynamic"),
+    ];
+    let weak_read = weak_root.cloned();
+    let weak_write = weak_root.cloned();
+    SettingField::dropdown(
+        option_pairs(&options, DiffModePref::as_str),
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |root| {
+                root.ui.diff_mode.as_str().into()
+            })
+            .unwrap_or_default()
+        },
+        move |val: SharedString, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |root, cx| {
+                root.set_diff_mode(DiffModePref::from_spelling(&val), cx);
+            });
+        },
+    )
+}
+
+/// The wrap-lines switch: long diff lines wrap at the pane width instead
+/// of scrolling horizontally. Applied and persisted as it flips; open
+/// review pages pick the setting up when they render.
+fn wrap_field(weak_root: Option<&WeakEntity<RediffApp>>) -> SettingField<bool> {
+    let weak_read = weak_root.cloned();
+    let weak_write = weak_root.cloned();
+    SettingField::switch(
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |root| root.ui.wrap).unwrap_or_default()
+        },
+        move |val: bool, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |root, cx| {
+                root.set_wrap(val, cx);
+            });
+        },
+    )
+}
+
+/// The Tests-in-diffs dropdown: which hunks the review stack shows, by
+/// test content — Show (every hunk), Hide (test hunks out; a chunk left
+/// with only test hunks drops out), Only tests (test hunks in; a chunk
+/// without them drops out). Applied and persisted as it changes; the
+/// value is the same one the review page's Options menu writes.
+fn tests_field(weak_root: Option<&WeakEntity<RediffApp>>) -> SettingField<SharedString> {
+    // The labels here are the settings page's own; the Options menu
+    // spells the same values With / Without / Only.
+    let options = [
+        (TestsFilter::With, "Show"),
+        (TestsFilter::Without, "Hide"),
+        (TestsFilter::Only, "Only tests"),
+    ];
+    let weak_read = weak_root.cloned();
+    let weak_write = weak_root.cloned();
+    SettingField::dropdown(
+        option_pairs(&options, TestsFilter::as_str),
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |root| {
+                root.ui.tests_filter.as_str().into()
+            })
+            .unwrap_or_default()
+        },
+        move |val: SharedString, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |root, cx| {
+                root.set_tests_filter(TestsFilter::from_spelling(&val), cx);
+            });
+        },
+    )
+}
+
+/// The syntax-highlighting switch: applied and persisted as it flips.
+fn syntax_field(weak_root: Option<&WeakEntity<RediffApp>>) -> SettingField<bool> {
+    let weak_read = weak_root.cloned();
+    let weak_write = weak_root.cloned();
+    SettingField::switch(
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |root| root.ui.syntax_highlight)
+                .unwrap_or_default()
+        },
+        move |val: bool, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |root, cx| {
+                root.set_syntax_highlight(val, cx);
+            });
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_type_spelling_matches_serde() {
+        for (api_type, _) in API_TYPE_OPTIONS {
+            let spelled = api_type_str(api_type);
+            assert_eq!(
+                serde_json::to_string(&api_type).expect("serializes"),
+                format!("\"{spelled}\""),
+            );
+            assert_eq!(api_type_from(spelled), api_type);
+        }
+    }
+
+    #[test]
+    fn reasoning_spelling_matches_serde() {
+        for (reasoning, _) in REASONING_OPTIONS {
+            let spelled = reasoning_str(reasoning);
+            assert_eq!(
+                serde_json::to_string(&reasoning).expect("serializes"),
+                format!("\"{spelled}\""),
+            );
+            assert_eq!(reasoning_from(spelled), reasoning);
+        }
     }
 }

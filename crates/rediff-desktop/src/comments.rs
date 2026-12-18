@@ -1,4 +1,4 @@
-//! Review comments on disk (§6.4): one JSON file per review — the repo
+//! Review comments on disk: one JSON file per review — the repo
 //! and the target — under `dirs::data_dir()/rediff-desktop/comments/`.
 //! The review page reads its file when the session starts and writes it
 //! on every change, so a comment outlives the app: closing and reopening
@@ -8,6 +8,9 @@
 //! is non-fatal: a missing file is an empty review, a broken one warns
 //! and reads empty — the same rules the split cache and the recents
 //! follow.
+//!
+//! The comment's shape and its clipboard formatting live here too —
+//! beside the store, so the storage never reaches up into a screen.
 
 use std::{
     fmt::Write as _,
@@ -19,11 +22,70 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{
-    screens::review::{DiffComment, side_name},
-    worker::ReviewTarget,
-};
+use crate::worker::ReviewTarget;
 use gpui_kit::component::diff::DiffSide;
+
+/// A reviewer's comment on one diff range: the file path, the side, the
+/// one-based source lines it covers (inclusive — a single line is a
+/// range of one), and the text. The card and the composer ride the
+/// range's last line, and the copy control lists every range. The store
+/// spans every chunk of the split: a comment shows in whichever chunk's
+/// view carries its lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffComment {
+    pub path: String,
+    pub side: DiffSide,
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+impl DiffComment {
+    /// Whether this comment is the one at the given range — the single
+    /// identity check the store, the composer, and the cards share.
+    pub fn covers(&self, path: &str, side: DiffSide, start: usize, end: usize) -> bool {
+        self.path == path && self.side == side && self.start == start && self.end == end
+    }
+}
+
+/// A side's name as the clipboard and annotation ids spell it.
+pub const fn side_name(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Original => "original",
+        DiffSide::Modified => "modified",
+    }
+}
+
+/// Every comment as clipboard text with its position: the path, line and
+/// side on one line, the comment's lines under it, a blank line between
+/// comments.
+pub fn comments_clipboard(comments: &[DiffComment]) -> String {
+    let mut out = String::new();
+    for comment in comments {
+        let position = if comment.start == comment.end {
+            format!(
+                "{}:{} ({})",
+                comment.path,
+                comment.start,
+                side_name(comment.side)
+            )
+        } else {
+            format!(
+                "{}:{}-{} ({})",
+                comment.path,
+                comment.start,
+                comment.end,
+                side_name(comment.side)
+            )
+        };
+        let _ = writeln!(out, "{position}");
+        for line in comment.text.lines() {
+            let _ = writeln!(out, "{line}");
+        }
+        out.push('\n');
+    }
+    out
+}
 
 /// The filename digest's version: a future shape gets a new version and
 /// never reads an old file.
@@ -197,6 +259,31 @@ mod tests {
             end,
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn comments_carry_their_positions_to_the_clipboard() {
+        let comments = vec![
+            comment(
+                "a.py",
+                DiffSide::Modified,
+                10,
+                12,
+                "keep tests together\nwith their prod change",
+            ),
+            comment("b.py", DiffSide::Original, 3, 3, "use the shared client"),
+        ];
+        // A range reads as `start-end`, a single line as just its line.
+        assert_eq!(
+            comments_clipboard(&comments),
+            "a.py:10-12 (modified)\n\
+             keep tests together\n\
+             with their prod change\n\
+             \n\
+             b.py:3 (original)\n\
+             use the shared client\n\
+             \n"
+        );
     }
 
     #[test]

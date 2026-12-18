@@ -1,4 +1,4 @@
-//! Recent project directories (§5.5): `recent.json` under
+//! Recent project directories: `recent.json` under
 //! `dirs::cache_dir()/rediff-desktop/`, most-recent-first, capped at five.
 //! Entries whose directory vanished are silently dropped at load; a
 //! vanished entry is rewritten out of the file on the next open.
@@ -68,7 +68,7 @@ impl RecentStore {
         self.save();
     }
 
-    /// Forget `path`: drop it from the list and persist (§5.5). Returns
+    /// Forget `path`: drop it from the list and persist. Returns
     /// whether an entry was actually removed — removing something absent
     /// is a no-op that touches nothing on disk.
     pub fn remove(&mut self, path: &Path) -> bool {
@@ -83,16 +83,23 @@ impl RecentStore {
 
     fn save(&self) {
         let Some(parent) = self.path.parent() else {
+            // No cache directory on this platform: recents are off.
             return;
         };
-        if fs::create_dir_all(parent).is_err() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            tracing::warn!("the recents directory could not be created: {err}");
             return;
         }
         let file = RecentFile {
             entries: self.entries.clone(),
         };
-        if let Ok(raw) = serde_json::to_string_pretty(&file) {
-            let _ = fs::write(&self.path, raw);
+        match serde_json::to_string_pretty(&file) {
+            Ok(raw) => {
+                if let Err(err) = fs::write(&self.path, raw) {
+                    tracing::warn!("the recents file could not be written: {err}");
+                }
+            }
+            Err(err) => tracing::warn!("the recents list could not be serialized: {err}"),
         }
     }
 }

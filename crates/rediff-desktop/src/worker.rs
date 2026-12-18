@@ -1,4 +1,4 @@
-//! The review worker (§5.4): one dedicated OS thread owning the git +
+//! The review worker: one dedicated OS thread owning the git +
 //! split pipeline, with its own tokio runtime.
 //!
 //! The [`Splitter`](rediff_core::Splitter) futures are deliberately `!Send`,
@@ -28,7 +28,7 @@ use rediff_core::{
 
 use crate::git;
 
-/// Unchanged lines every review-diff hunk carries (§5.3): git's default
+/// Unchanged lines every review-diff hunk carries: git's default
 /// three leave the diff viewer nothing to fold — its disclosure buttons,
 /// which reveal the hidden unchanged lines, only exist when the patch
 /// carries more than the viewer shows (three by default) — so the review
@@ -36,14 +36,14 @@ use crate::git;
 /// context stops here so the LLM sees hunks, not whole files.
 const REVIEW_DIFF_CONTEXT: usize = 20;
 
-/// The display diff's context (§6.4): far beyond any file's length — git
+/// The display diff's context: far beyond any file's length — git
 /// clamps it to the file, so every hunk carries the whole of its file.
 /// The viewer's fold disclosures can only reveal lines the patch carries,
 /// and they step twenty at a time; this is what lets them reveal an
 /// entire file. Fetched once per review, off the UI thread.
 const REVIEW_DISPLAY_CONTEXT: usize = 1_000_000;
 
-/// The repo watcher's polling period (§ watcher): how often each visible
+/// The repo watcher's polling period: how often each visible
 /// page re-reads the git state behind it — the branch list on the project
 /// page, the reviewed target's fingerprint on the review page. Five
 /// seconds is fast enough to feel live, slow enough to stay out of the
@@ -53,15 +53,15 @@ pub const REPO_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_s
 
 /// What the UI learns about a project once its git state is known.
 /// The watcher compares fresh reads against the state the picker was
-/// built from (§ watcher), so every field takes part in the equality.
+/// built from, so every field takes part in the equality.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProjectInfo {
     pub repo_root: PathBuf,
-    /// Local branches, most recent commit first (§6.3).
+    /// Local branches, most recent commit first.
     pub branches: Vec<String>,
     /// The remote-tracking branches (`origin/feature-x`), most recent
     /// commit first — they reflect the last fetch, the app never
-    /// fetches on the user's behalf. Empty without remotes (§6.3).
+    /// fetches on the user's behalf. Empty without remotes.
     pub remote_branches: Vec<String>,
     /// The checked-out branch, `None` on a detached HEAD.
     pub current: Option<String>,
@@ -74,7 +74,7 @@ pub struct ProjectInfo {
     pub working_tree: Option<git::WorkingTreeStats>,
 }
 
-/// What a review session reviews (§5.3). A `PullRequest` variant slots
+/// What a review session reviews. A `PullRequest` variant slots
 /// in when the GitHub integration lands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewTarget {
@@ -87,7 +87,7 @@ pub enum ReviewTarget {
     Branch { branch: String },
 }
 
-/// What the review header names (§6.4): `source` is what is reviewed —
+/// What the review header names: `source` is what is reviewed —
 /// a branch, or the working tree — and `comparison` what it is weighed
 /// against when there is one: `main @ 4a2f1c9` for a branch review, the
 /// branch the tree sits on for a working-tree review.
@@ -97,35 +97,34 @@ pub struct ReviewDescription {
     pub comparison: Option<String>,
 }
 
-/// A unit of work for the worker thread. Every job carries the UI's
-/// generation counter — results for superseded generations are ignored.
+/// A unit of work for the worker thread. The UI stamps its own
+/// generation counter on the outcomes it awaits — a result for a
+/// superseded generation is simply ignored there; the worker needs no
+/// copy of it.
 pub enum Job {
     /// Resolve `folder` to its repository root and list its branches.
     OpenProject {
         folder: PathBuf,
-        generation: u64,
         reply: oneshot::Sender<Outcome>,
     },
     /// Re-read the branch list and the current marker (the tree may have
     /// moved outside the app since the last read).
     RefreshBranches {
         repo: PathBuf,
-        generation: u64,
         reply: oneshot::Sender<Outcome>,
     },
-    /// The repo watcher's fingerprint query (§ watcher): the target's
-    /// current git state — the branch's tip SHA or the working tree's
-    /// shape digest — which the review page compares against the
-    /// fingerprint its split ran on. `Ok(None)` means the branch is
-    /// gone; an `Err` means git itself failed and the watcher stays
-    /// quiet this tick rather than cry wolf.
+    /// The repo watcher's fingerprint query: the target's current git
+    /// state — the branch's tip SHA or the working tree's shape digest —
+    /// which the review page compares against the fingerprint its split
+    /// ran on. `Ok(None)` means the branch is gone; an `Err` means git
+    /// itself failed and the watcher stays quiet this tick rather than
+    /// cry wolf.
     RepoFingerprint {
         repo: PathBuf,
         target: ReviewTarget,
-        generation: u64,
         reply: oneshot::Sender<Outcome>,
     },
-    /// The full review flow (§5.3) for a target: a branch resolves the
+    /// The full review flow for a target: a branch resolves the
     /// default branch, guards the merge-base, fetches the committed diff
     /// (ref-vs-ref), materializes the worktree, and splits; the working
     /// tree diffs against HEAD with synthesis and splits in place.
@@ -134,12 +133,11 @@ pub enum Job {
         repo: PathBuf,
         target: ReviewTarget,
         config: rediff_core::RediffConfig,
-        generation: u64,
         reply: oneshot::Sender<Outcome>,
         progress: fmpsc::UnboundedSender<SplitEvent>,
     },
     /// Re-run the review flow for `target` and re-group the hunks,
-    /// steered by an optional reviewer comment (§6.4): the comment bases
+    /// steered by an optional reviewer comment: the comment bases
     /// on the newest iteration and joins the conversation the model
     /// corrects itself with. Replies exactly like a Review; `progress`
     /// carries the re-grouping's events out to the UI.
@@ -149,7 +147,6 @@ pub enum Job {
         config: rediff_core::RediffConfig,
         /// The reviewer's comment; `None` re-runs the split as-is.
         comment: Option<String>,
-        generation: u64,
         reply: oneshot::Sender<Outcome>,
         progress: fmpsc::UnboundedSender<SplitEvent>,
     },
@@ -160,27 +157,56 @@ pub enum Job {
 }
 
 impl Job {
-    const fn generation(&self) -> u64 {
+    /// What the drain weighs: a user-initiated job — the kind a waiting
+    /// screen blocks on — never drops behind a watcher's poll, and a
+    /// watcher's poll never drops one. Within one class the latest job
+    /// wins, as before.
+    const fn priority(&self) -> u8 {
         match self {
-            Self::OpenProject { generation, .. }
-            | Self::RefreshBranches { generation, .. }
-            | Self::RepoFingerprint { generation, .. }
-            | Self::Review { generation, .. }
-            | Self::Regenerate { generation, .. } => *generation,
-            // Cleanup carries no generation — there is no result to
-            // supersede.
-            Self::CleanupWorktree => 0,
+            Self::OpenProject { .. } | Self::Review { .. } | Self::Regenerate { .. } => 2,
+            // Cleanup is best-effort: the next Review clears the
+            // worktree list before creating its own, and the prune at
+            // the next open sweeps whatever is left.
+            Self::CleanupWorktree => 1,
+            // Watcher polls: a dropped one costs a skipped tick — the
+            // next tick asks again.
+            Self::RefreshBranches { .. } | Self::RepoFingerprint { .. } => 0,
+        }
+    }
+
+    /// The job's class, for the log line — what ran, nothing more.
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::OpenProject { .. } => "open-project",
+            Self::RefreshBranches { .. } => "refresh-branches",
+            Self::RepoFingerprint { .. } => "repo-fingerprint",
+            Self::Review { .. } => "review",
+            Self::Regenerate { .. } => "regenerate",
+            Self::CleanupWorktree => "cleanup-worktree",
         }
     }
 }
 
-/// The worktrees live review sessions hold: pairs of (main repo, the
-/// worktree created for it). The worker owns their lifecycle — screen
-/// pop, superseding review, and shutdown each drain the list.
-type LiveWorktrees = Vec<(PathBuf, PathBuf)>;
+/// A worktree a live session holds: the main repo it was created for,
+/// the worktree directory itself, and the branch tip it materialized.
+/// The worker owns their lifecycle — screen pop, superseding review,
+/// and shutdown each drain the list.
+struct LiveWorktree {
+    repo: PathBuf,
+    path: PathBuf,
+    /// The branch tip the checkout carries: a re-generate whose branch
+    /// moved on recreates the worktree — the fresh diff would describe
+    /// content the stale checkout does not carry, and the LSP servers
+    /// rooting there would resolve symbols against it. `None` when the
+    /// tip could not be read: a worktree of unknown vintage is never
+    /// reused.
+    tip: Option<String>,
+}
 
-/// A finished review (§5.3): the split iteration plus each chunk's
-/// display files (§6.4), synthesized on the worker thread. A chunk's
+type LiveWorktrees = Vec<LiveWorktree>;
+
+/// A finished review: the split iteration plus each chunk's
+/// display files, synthesized on the worker thread. A chunk's
 /// display files are its files carrying their whole file — with only
 /// the marked hunks — so the viewer's fold disclosures reveal the
 /// entire file without two chunks of one file rendering alike.
@@ -190,10 +216,10 @@ pub struct ReviewResult {
     /// set per Tests filter state. An empty set (a failed synthesis)
     /// falls back to the chunk's own parsed diff in the UI.
     pub chunk_display: Vec<ChunkDisplay>,
-    /// The header breadcrumb for this review (§6.4).
+    /// The header breadcrumb for this review.
     pub description: ReviewDescription,
-    /// The repo-state fingerprint the reviewed diff was fetched from
-    /// (§ watcher): the branch's tip SHA or the working tree's shape
+    /// The repo-state fingerprint the reviewed diff was fetched from:
+    /// the branch's tip SHA or the working tree's shape
     /// digest. The review page watches for it moving and tells the
     /// reviewer the split is outdated when it does. `None` when the
     /// fingerprint could not be determined — the watcher stays quiet
@@ -201,7 +227,7 @@ pub struct ReviewResult {
     pub fingerprint: Option<String>,
 }
 
-/// A chunk's display files (§6.4), one set per Tests filter state: its
+/// A chunk's display files, one set per Tests filter state: its
 /// files carrying their whole file, with only the hunks that state
 /// keeps marked — production hunks for `Without`, test hunks for
 /// `Only`, every hunk for `With`. The fold disclosures step through
@@ -216,11 +242,11 @@ pub struct ChunkDisplay {
 }
 
 /// What comes back. Every failure path is a string — the UI surfaces it
-/// verbatim as a copyable notification (§3 #6).
+/// verbatim as a copyable notification.
 pub enum Outcome {
     Project(Result<ProjectInfo, String>),
     Review(Result<ReviewResult, String>),
-    /// The watcher's fingerprint answer (§ watcher): `Ok(None)` is a
+    /// The watcher's fingerprint answer: `Ok(None)` is a
     /// branch that no longer exists — a change like any other; `Err` a
     /// git failure the watcher ignores rather than surfaces.
     Fingerprint(Result<Option<String>, String>),
@@ -276,32 +302,35 @@ fn run(rx: &Receiver<Job>) {
     let mut live_worktrees: LiveWorktrees = Vec::new();
 
     while let Ok(job) = rx.recv() {
-        // Latest-job-wins: anything queued behind the received job
-        // supersedes it. Their oneshot replies drop with the jobs, and the
-        // awaiting UI tasks resolve to "no outcome" — ignored by the
-        // generation guard. A dropped `CleanupWorktree` leaks nothing: a
-        // superseding review clears the list before creating its own
-        // worktree, and the shutdown drains whatever is left.
+        // Drain the inbox down to one job — but not simply the latest:
+        // the highest-priority queued job runs, the latest of its class
+        // (see [`Job::priority`]). Their oneshot replies drop with the
+        // jobs: a watcher's dropped reply costs one skipped tick, a
+        // dropped user job surfaces as the screen's retry pane, and a
+        // dropped [`Job::CleanupWorktree`] leaks nothing — the next
+        // Review clears the worktree list before creating its own, and
+        // the shutdown drains whatever is left.
         let mut job = job;
         while let Ok(next) = rx.try_recv() {
-            job = next;
+            if next.priority() >= job.priority() {
+                job = next;
+            }
         }
-        tracing::debug!("running job generation {}", job.generation());
+        tracing::debug!("running {}", job.label());
         // The job is consumed: every branch takes its reply sender out and
         // answers it. A dropped sender resolves the UI side to "no
         // outcome", which the generation guard ignores.
         match job {
-            Job::OpenProject { folder, reply, .. } => {
+            Job::OpenProject { folder, reply } => {
                 let _ = reply.send(execute_open(&runtime, &folder));
             }
-            Job::RefreshBranches { repo, reply, .. } => {
+            Job::RefreshBranches { repo, reply } => {
                 let _ = reply.send(Outcome::Project(project_info(&repo)));
             }
             Job::RepoFingerprint {
                 repo,
                 target,
                 reply,
-                ..
             } => {
                 let _ = reply.send(Outcome::Fingerprint(repo_fingerprint(&repo, &target)));
             }
@@ -311,7 +340,6 @@ fn run(rx: &Receiver<Job>) {
                 config,
                 reply,
                 progress,
-                ..
             } => {
                 // A fresh session: a worktree a previous one left behind
                 // is abandoned — remove it before this review creates
@@ -333,7 +361,6 @@ fn run(rx: &Receiver<Job>) {
                 comment,
                 reply,
                 progress,
-                ..
             } => {
                 let _ = reply.send(Outcome::Review(regenerate(
                     &runtime,
@@ -357,45 +384,60 @@ fn run(rx: &Receiver<Job>) {
 /// logged, never propagated — the prune at the next project open is the
 /// safety net.
 fn clear_worktrees(live: &mut LiveWorktrees) {
-    for (repo, path) in live.drain(..) {
-        match git::worktree_remove(&repo, &path) {
-            Ok(()) => tracing::debug!("removed worktree `{}`", path.display()),
-            Err(err) => tracing::warn!("could not remove worktree `{}`: {err}", path.display()),
+    for entry in live.drain(..) {
+        match git::worktree_remove(&entry.repo, &entry.path) {
+            Ok(()) => tracing::debug!("removed worktree `{}`", entry.path.display()),
+            Err(err) => tracing::warn!(
+                "could not remove worktree `{}`: {err}",
+                entry.path.display()
+            ),
         }
     }
 }
 
-/// The worktree this session reviews `branch` in: the live one when it is
-/// still on disk — a re-generate reuses it, a fresh checkout per comment
-/// round-trip would be wasteful — and a new one otherwise. A fresh review
+/// The worktree this session reviews `branch` in: the live one when it
+/// is still on disk and still at `tip` — a re-generate reuses it, a
+/// fresh checkout per comment round-trip would be wasteful — and a new
+/// one otherwise: the branch moved on since the checkout, the tip could
+/// not be read, or the directory vanished from under it. A fresh review
 /// arrives after its caller cleared the list, so it always creates.
 fn ensure_worktree(
     repo: &std::path::Path,
     branch: &str,
+    tip: Option<&str>,
     live: &mut LiveWorktrees,
 ) -> Result<PathBuf, String> {
-    if let Some(pos) = live
-        .iter()
-        .position(|(tracked, _)| tracked.as_path() == repo)
-    {
-        let path = live[pos].1.clone();
-        if path.is_dir() {
-            return Ok(path);
+    if let Some(pos) = live.iter().position(|entry| entry.repo.as_path() == repo) {
+        let entry = &live[pos];
+        if entry.path.is_dir() && entry.tip.as_deref() == tip {
+            return Ok(entry.path.clone());
         }
-        // The directory is gone from under us: drop the stale entry —
-        // the fresh checkout below replaces it. Its administrative entry
-        // prunes at the next project open.
+        // Stale — the tip moved or the directory is gone (a tmp cleaner,
+        // a reboot): drop the entry and materialize fresh below.
+        // Removal is best-effort; a failure leaves the directory to the
+        // prune at the next open.
+        let stale = entry.path.clone();
         live.remove(pos);
+        if let Err(err) = git::worktree_remove(repo, &stale) {
+            tracing::warn!(
+                "could not remove the stale worktree `{}`: {err}",
+                stale.display()
+            );
+        }
     }
     let path = git::worktree_add_detached(repo, branch).map_err(|err| err.to_string())?;
-    live.push((repo.to_path_buf(), path.clone()));
+    live.push(LiveWorktree {
+        repo: repo.to_path_buf(),
+        path: path.clone(),
+        tip: tip.map(str::to_owned),
+    });
     Ok(path)
 }
 
 /// Resolve `folder` to its repository root and list its branches.
 fn execute_open(runtime: &tokio::runtime::Runtime, folder: &std::path::Path) -> Outcome {
     // repo_root doubles as the "is this a git repository?" check: its
-    // failure is exactly the not-a-repo notification (§6.2).
+    // failure is exactly the not-a-repo notification.
     let repo = runtime
         .block_on(repo_root(folder))
         .map_err(|err| format!("`{}` is not a git repository ({err})", folder.display()));
@@ -420,7 +462,7 @@ fn execute_open(runtime: &tokio::runtime::Runtime, folder: &std::path::Path) -> 
 
 /// Branch list + current marker + working-tree state for an
 /// already-resolved repo root. An empty branch list is a failure
-/// (§6.7 "no branches"): the app stays put and notifies rather than
+/// : : the app stays put and notifies rather than
 /// rendering an empty Project view.
 fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
     let branches = git::list_branches(repo).map_err(|err| err.to_string())?;
@@ -473,7 +515,7 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
     })
 }
 
-/// The current fingerprint of a review target (§ watcher): the branch's
+/// The current fingerprint of a review target: the branch's
 /// tip SHA — `Ok(None)` when the branch is gone — or the working tree's
 /// shape digest. The same reads the review flow baselines on, so the
 /// comparison is apples to apples.
@@ -503,7 +545,7 @@ impl SplitObserver for MpscObserver {
     }
 }
 
-/// The review flow (§5.3) for a target, then split. The split stays
+/// The review flow for a target, then split. The split stays
 /// cache-friendly: reopening the same diff resumes the stored history
 /// instead of re-running the pipeline. Any failure comes back as a
 /// message. The user's workspace is never touched: a branch review
@@ -517,12 +559,11 @@ fn review(
     live: &mut LiveWorktrees,
     progress: fmpsc::UnboundedSender<SplitEvent>,
 ) -> Result<ReviewResult, String> {
-    let (result, _session) =
-        review_with_session(runtime, repo, target, config, live, progress, false)?;
-    Ok(result)
+    let run = review_with_session(runtime, repo, target, config, live, progress, false)?;
+    Ok(finish(run))
 }
 
-/// Re-run the review flow and re-group the hunks (§6.4): with a comment,
+/// Re-run the review flow and re-group the hunks: with a comment,
 /// the comment bases on the newest iteration — the one the screen shows
 /// — joins the conversation, and the LLM corrects its own grouping; the
 /// fresh iteration replaces the one on screen. The commented path
@@ -535,7 +576,7 @@ fn review(
 /// reviewer asked for the split to run again. The re-run is the full
 /// flow: whatever moved since the last review splits fresh — a tree that
 /// changed, commits a branch gained — and the session's worktree is
-/// reused.
+/// reused while the branch stands still.
 fn regenerate(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
@@ -545,7 +586,7 @@ fn regenerate(
     live: &mut LiveWorktrees,
     progress: fmpsc::UnboundedSender<SplitEvent>,
 ) -> Result<ReviewResult, String> {
-    let (mut result, mut session) = review_with_session(
+    let mut run = review_with_session(
         runtime,
         repo,
         target,
@@ -557,12 +598,49 @@ fn regenerate(
     if let Some(comment) = comment {
         // The comment bases on the iteration on screen — the newest one
         // the session holds.
-        let base = session.iterations().len().saturating_sub(1);
-        result.iteration = runtime
-            .block_on(session.comment_with(&comment, base, Arc::new(MpscObserver(progress))))
+        let base = run.session.iterations().len().saturating_sub(1);
+        let commented = runtime
+            .block_on(
+                run.session
+                    .comment_with(&comment, base, Arc::new(MpscObserver(progress))),
+            )
             .map_err(|err| err.to_string())?;
+        run.iteration = commented;
     }
-    Ok(result)
+    // The display files synthesize over the iteration that lands — the
+    // post-comment one where there was a comment: the screen shows its
+    // hunks, so its chunks carry their display files.
+    Ok(finish(run))
+}
+
+/// What a review flow brings to its finish: the split iteration, the
+/// header breadcrumb, the fingerprint of the repo state the diff was
+/// fetched from, the display patch the display files synthesize over,
+/// and the session a comment round-trip runs on.
+struct SplitRun {
+    iteration: Iteration,
+    description: ReviewDescription,
+    fingerprint: Option<String>,
+    display_patch: String,
+    session: SplitSession,
+}
+
+/// The split done: the iteration — post-comment where there was one —
+/// plus its display files synthesized over the review's display patch.
+fn finish(run: SplitRun) -> ReviewResult {
+    let SplitRun {
+        iteration,
+        description,
+        fingerprint,
+        display_patch,
+        ..
+    } = run;
+    ReviewResult {
+        chunk_display: synthesize_chunk_display(&iteration, &display_patch),
+        iteration,
+        description,
+        fingerprint,
+    }
 }
 
 /// The split session the review flow runs: the config, the repo, the LLM
@@ -570,10 +648,9 @@ fn regenerate(
 type SplitSession = Splitter<RigClient, DiskCache>;
 
 /// What a review brings to the split, whatever the target: the raw
-/// diff, the display patch (§6.4), the repo path the Splitter roots at —
-/// the main workspace or the temp worktree — the header breadcrumb, and
-/// the fingerprint of the repo state the diff was fetched from (§
-/// watcher).
+/// diff, the display patch, the repo path the Splitter roots at — the
+/// main workspace or the temp worktree — the header breadcrumb, and the
+/// fingerprint of the repo state the diff was fetched from.
 struct ReviewInputs {
     raw: String,
     display_patch: String,
@@ -582,10 +659,10 @@ struct ReviewInputs {
     fingerprint: Option<String>,
 }
 
-/// The working tree's review inputs (§5.3): the tree against HEAD —
-/// staged + unstaged plus the untracked synthesis, exactly what the
-/// picker's uncommitted row promises — with the main workspace as the
-/// splitter's repo. No worktree: the tree itself is what gets reviewed.
+/// The working tree's review inputs: the tree against HEAD — staged +
+/// unstaged plus the untracked synthesis, exactly what the picker's
+/// uncommitted row promises — with the main workspace as the splitter's
+/// repo. No worktree: the tree itself is what gets reviewed.
 fn working_tree_inputs(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
@@ -608,10 +685,10 @@ fn working_tree_inputs(
     let raw = runtime
         .block_on(fetch_diff_with_context(repo, "HEAD", REVIEW_DIFF_CONTEXT))
         .map_err(|err| err.to_string())?;
-    // The display patch (§6.4): the same diff with whole-file context.
-    // It stays raw text until the split: each chunk's view of it is
-    // synthesized per file afterwards. A failure here is not fatal: the
-    // chunks' own diffs stand in, with the narrower context they carry.
+    // The display patch: the same diff with whole-file context. It stays
+    // raw text until the split: each chunk's view of it is synthesized
+    // per file afterwards. A failure here is not fatal: the chunks' own
+    // diffs stand in, with the narrower context they carry.
     let display_patch = match runtime.block_on(fetch_diff_with_context(
         repo,
         "HEAD",
@@ -638,12 +715,12 @@ fn working_tree_inputs(
     })
 }
 
-/// A branch's review inputs (§5.3): resolve the default branch `D`,
-/// guard the comparison against the branch sitting on `D` itself, fetch
-/// the committed diff (ref-vs-ref) and the display patch (the same
-/// range with whole-file context, §6.4), and materialize the branch in
-/// a temporary detached worktree — created only once the diff is in
-/// hand, so a review that fails before this point leaves nothing behind.
+/// A branch's review inputs: resolve the default branch `D`, guard the
+/// comparison against the branch sitting on `D` itself, fetch the
+/// committed diff (ref-vs-ref) and the display patch (the same range
+/// with whole-file context), and materialize the branch in a temporary
+/// detached worktree — created only once the diff is in hand, so a
+/// review that fails before this point leaves nothing behind.
 fn branch_inputs(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
@@ -685,10 +762,10 @@ fn branch_inputs(
         ))
         .map_err(|err| err.to_string())?;
 
-    // The display patch (§6.4): the same committed diff — same range,
-    // same hardened fetch — with whole-file context. A failure here is
-    // not fatal: the chunks' own diffs stand in, with the narrower
-    // context they carry.
+    // The display patch: the same committed diff — same range, same
+    // hardened fetch — with whole-file context. A failure here is not
+    // fatal: the chunks' own diffs stand in, with the narrower context
+    // they carry.
     let display_patch = match runtime.block_on(fetch_branch_diff(
         repo,
         &default_ref,
@@ -705,8 +782,10 @@ fn branch_inputs(
     // The worktree: the branch's tip materialized under the temp
     // directory, so routing and the LSP servers resolve symbols against
     // exactly the content the diff describes — without checking the
-    // branch out over the user's workspace.
-    let worktree = ensure_worktree(repo, branch, live)?;
+    // branch out over the user's workspace. A re-generate reuses the
+    // live worktree while the branch stands at the tip it carries; a
+    // branch that moved on gets a fresh checkout.
+    let worktree = ensure_worktree(repo, branch, fingerprint.as_deref(), live)?;
     let description = branch_description(branch, &default_ref, &merge_base);
     Ok(ReviewInputs {
         raw,
@@ -744,7 +823,7 @@ fn review_with_session(
     live: &mut LiveWorktrees,
     progress: fmpsc::UnboundedSender<SplitEvent>,
     fresh: bool,
-) -> Result<(ReviewResult, SplitSession), String> {
+) -> Result<SplitRun, String> {
     let ReviewInputs {
         raw,
         display_patch,
@@ -772,52 +851,58 @@ fn review_with_session(
             .map_err(|err| err.to_string())?
     };
 
-    // Each chunk's display files (§6.4): its files carrying their whole
-    // file with only the marked hunks — one set per Tests filter state,
-    // so the fold disclosures step through the entire file whatever the
-    // filter shows, and two chunks of one file still render their own
-    // hunks. A set whose synthesis fails to parse falls back to the
-    // chunk's own diff in the UI.
-    let chunk_display: Vec<ChunkDisplay> = iteration
+    Ok(SplitRun {
+        iteration,
+        description,
+        fingerprint,
+        display_patch,
+        session: splitter,
+    })
+}
+
+/// Each chunk's display files: its files carrying their whole file with
+/// only the marked hunks — one set per Tests filter state, so the fold
+/// disclosures step through the entire file whatever the filter shows,
+/// and two chunks of one file still render their own hunks. A set whose
+/// synthesis fails to parse falls back to the chunk's own diff in the
+/// UI.
+fn synthesize_chunk_display(iteration: &Iteration, display_patch: &str) -> Vec<ChunkDisplay> {
+    // The display patch splits once for the whole review: every chunk's
+    // three filter views synthesize over the shared sections instead of
+    // re-splitting the (potentially large) patch per chunk.
+    let sections = crate::chunk_display::split_sections(display_patch);
+    iteration
         .stack
         .iter()
         .map(|chunk| {
             let is_test = |id: usize| chunk.test_hunks.contains(&id);
             ChunkDisplay {
-                with: display_files(&display_patch, &chunk.diff),
+                with: display_files(&sections, &chunk.diff),
                 without: display_files(
-                    &display_patch,
+                    &sections,
                     &crate::chunk_display::filter_hunks(&chunk.diff, &chunk.hunk_ids, |id| {
                         !is_test(id)
                     }),
                 ),
                 only: display_files(
-                    &display_patch,
+                    &sections,
                     &crate::chunk_display::filter_hunks(&chunk.diff, &chunk.hunk_ids, is_test),
                 ),
             }
         })
-        .collect();
-    Ok((
-        ReviewResult {
-            iteration,
-            chunk_display,
-            description,
-            fingerprint,
-        },
-        splitter,
-    ))
+        .collect()
 }
 
-/// One chunk's display files for `chunk_text` (§6.4): the display patch
-/// rewritten to that text's hunks and parsed. An empty text yields an
-/// empty set — nothing to mark; a patch that does not parse warns and
-/// yields an empty set, the UI falling back to the chunk's own diff.
-fn display_files(display_patch: &str, chunk_text: &str) -> Vec<DiffFile> {
+/// One chunk's display files for `chunk_text`: the display patch's
+/// sections rewritten to that text's hunks and parsed. An empty text
+/// yields an empty set — nothing to mark; a patch that does not parse
+/// warns and yields an empty set, the UI falling back to the chunk's
+/// own diff.
+fn display_files(sections: &[(String, String)], chunk_text: &str) -> Vec<DiffFile> {
     if chunk_text.is_empty() {
         return Vec::new();
     }
-    let patch = crate::chunk_display::synthesize(display_patch, chunk_text);
+    let patch = crate::chunk_display::synthesize_over(sections, chunk_text);
     match DiffFile::parse(&patch) {
         Ok(files) => files,
         Err(err) => {
@@ -830,45 +915,7 @@ fn display_files(display_patch: &str, chunk_text: &str) -> Vec<DiffFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A git invocation for test setup: identity env set, and the
-    /// machine's global/system gitconfig kept out (it can inject e.g.
-    /// `commit.gpgsign`), failure panics with git's stderr.
-    fn run_git(repo: &std::path::Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "rediff")
-            .env("GIT_AUTHOR_EMAIL", "rediff@example.com")
-            .env("GIT_COMMITTER_NAME", "rediff")
-            .env("GIT_COMMITTER_EMAIL", "rediff@example.com")
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    /// Build a throwaway repository with a `feature` branch off `main`.
-    fn repo_with_branches() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let repo = dir.path();
-        run_git(repo, &["init", "--initial-branch=main", "."]);
-        run_git(repo, &["commit", "--allow-empty", "-m", "initial"]);
-        run_git(repo, &["branch", "feature"]);
-        dir
-    }
-
-    /// Switch the main workspace's branch with raw git — fixtures may;
-    /// the app never does.
-    fn raw_checkout(repo: &std::path::Path, branch: &str) {
-        run_git(repo, &["checkout", "-q", branch]);
-    }
+    use crate::testutil::{raw_checkout, repo_with_branches, run_git};
 
     /// A current-thread runtime for the input fetchers — the worker's own
     /// shape, minus the thread.
@@ -880,28 +927,61 @@ mod tests {
     }
 
     #[test]
-    fn ensure_worktree_creates_once_and_reuses_while_the_directory_lives() {
+    fn ensure_worktree_reuses_while_tip_and_directory_hold_and_recreates_otherwise() {
         let dir = repo_with_branches();
         let repo = dir.path();
         let mut live: LiveWorktrees = Vec::new();
 
-        let first = ensure_worktree(repo, "feature", &mut live).expect("create");
+        let first = ensure_worktree(repo, "feature", Some("tip-a"), &mut live).expect("create");
         assert!(first.is_dir());
-        // A re-generate reuses the live worktree — no second checkout.
-        let second = ensure_worktree(repo, "feature", &mut live).expect("reuse");
+        // A re-generate at the same tip reuses the live worktree — no
+        // second checkout.
+        let second = ensure_worktree(repo, "feature", Some("tip-a"), &mut live).expect("reuse");
         assert_eq!(first, second);
+        assert_eq!(live.len(), 1);
+
+        // The branch moved on: the checkout carries the old tip — drop
+        // it and materialize the new one.
+        let moved = ensure_worktree(repo, "feature", Some("tip-b"), &mut live).expect("moved");
+        assert_ne!(first, moved);
+        assert!(moved.is_dir());
+        assert!(!first.exists(), "the stale worktree is removed");
         assert_eq!(live.len(), 1);
 
         // The directory gone from under us (a tmp cleaner, a reboot):
         // the next round creates a fresh one.
-        std::fs::remove_dir_all(&first).expect("remove");
-        let third = ensure_worktree(repo, "feature", &mut live).expect("recreate");
-        assert_ne!(first, third);
+        std::fs::remove_dir_all(&moved).expect("remove");
+        let third = ensure_worktree(repo, "feature", Some("tip-b"), &mut live).expect("recreate");
+        assert_ne!(moved, third);
         assert!(third.is_dir());
         assert_eq!(live.len(), 1);
 
+        // An unreadable tip (None): a worktree of unknown vintage is
+        // never reused.
+        let unknown = ensure_worktree(repo, "feature", None, &mut live).expect("unknown tip");
+        assert_ne!(third, unknown);
+        assert!(
+            !third.exists(),
+            "the of-unknown-vintage worktree is removed"
+        );
+
         clear_worktrees(&mut live);
-        assert!(!third.exists());
+        assert!(!unknown.exists());
+    }
+
+    #[test]
+    fn ensure_worktree_recreates_when_the_tip_cannot_be_read() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        let mut live: LiveWorktrees = Vec::new();
+
+        let known = ensure_worktree(repo, "feature", Some("tip-a"), &mut live).expect("create");
+        // The next round cannot read the tip: it must not review against
+        // a checkout of unknown vintage.
+        let unknown = ensure_worktree(repo, "feature", None, &mut live).expect("unknown");
+        assert_ne!(known, unknown);
+
+        clear_worktrees(&mut live);
     }
 
     #[test]
@@ -909,11 +989,11 @@ mod tests {
         let dir = repo_with_branches();
         let repo = dir.path();
         let mut live: LiveWorktrees = Vec::new();
-        let path = ensure_worktree(repo, "feature", &mut live).expect("create");
+        let path = ensure_worktree(repo, "feature", Some("tip-a"), &mut live).expect("create");
         assert!(path.is_dir());
 
         clear_worktrees(&mut live);
-        assert_eq!(live, LiveWorktrees::new());
+        assert!(live.is_empty(), "the list is drained");
         assert!(!path.exists());
     }
 
@@ -930,7 +1010,7 @@ mod tests {
         assert_eq!(inputs.repo, repo, "the main workspace, not a worktree");
         assert_eq!(inputs.description.source, "uncommitted changes");
         assert_eq!(inputs.description.comparison.as_deref(), Some("main"));
-        // The fingerprint baselines on the tree as it stands (§ watcher).
+        // The fingerprint baselines on the tree as it stands.
         let expected = git::working_tree_fingerprint(repo).expect("fingerprint");
         assert_eq!(inputs.fingerprint.as_deref(), Some(expected.as_str()));
     }
@@ -954,7 +1034,7 @@ mod tests {
         assert_eq!(inputs.fingerprint.as_deref(), Some(tip.as_str()));
 
         // The branch gains a commit outside the app: the next review's
-        // fingerprint moves with the tip — the watcher's signal (§ watcher).
+        // fingerprint moves with the tip — the watcher's signal.
         raw_checkout(repo, "feature");
         std::fs::write(repo.join("more.txt"), "more\n").expect("write");
         run_git(repo, &["add", "-A"]);
@@ -963,6 +1043,10 @@ mod tests {
 
         let moved = branch_inputs(&runtime(), repo, "feature", &mut live).expect("inputs");
         assert_ne!(moved.fingerprint, inputs.fingerprint);
+        // The worktree moved with the tip: the fresh diff describes
+        // content the stale checkout does not carry, so it is replaced.
+        assert_ne!(moved.repo, inputs.repo);
+        assert!(!inputs.repo.exists(), "the stale worktree is removed");
 
         clear_worktrees(&mut live);
     }
@@ -1010,6 +1094,10 @@ mod tests {
         std::fs::write(origin_repo.join("topic.txt"), "t\n").expect("write");
         run_git(origin_repo, &["add", "-A"]);
         run_git(origin_repo, &["commit", "-qm", "topic work"]);
+        // The remote's HEAD stands on `main` — what a clone carries in
+        // `origin/HEAD`, the default every branch review compares
+        // against.
+        run_git(origin_repo, &["checkout", "-q", "main"]);
 
         // A fresh clone with `main` checked out: the remote refs in
         // place, no local twin for `topic` — the state in which the
@@ -1040,7 +1128,7 @@ mod tests {
         assert_eq!(inputs.description.source, "origin/topic");
         let comparison = inputs.description.comparison.expect("a comparison");
         assert!(comparison.starts_with("main @ "), "{comparison}");
-        // The fingerprint reads the remote ref's tip like any branch (§ watcher).
+        // The fingerprint reads the remote ref's tip like any branch.
         let tip = git::rev_parse_commit(repo, "origin/topic")
             .expect("git runs")
             .expect("the tip");

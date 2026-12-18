@@ -1,4 +1,4 @@
-//! Git operations the app owns (§5.3) — all via shelling out to the `git`
+//! Git operations the app owns — all via shelling out to the `git`
 //! binary, no git crate. These run on the review worker thread, never on
 //! the UI thread.
 //!
@@ -33,15 +33,21 @@ impl std::fmt::Display for GitError {
 
 impl std::error::Error for GitError {}
 
-/// Run git in `repo`, returning trimmed stdout on success. Failure carries
-/// git's stderr (or the spawn error) into the message.
-fn git(repo: &std::path::Path, args: &[&str]) -> Result<String, GitError> {
-    let output = Command::new("git")
+/// Run git in `repo`: the one spawn every call rides — argument order and
+/// working directory never drift between the helpers built on it.
+fn git_output(repo: &std::path::Path, args: &[&str]) -> Result<std::process::Output, GitError> {
+    Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(args)
         .output()
-        .map_err(|err| GitError::new(format!("cannot run git: {err}")))?;
+        .map_err(|err| GitError::new(format!("cannot run git: {err}")))
+}
+
+/// Run git in `repo`, returning trimmed stdout on success. Failure carries
+/// git's stderr (or the spawn error) into the message.
+fn git(repo: &std::path::Path, args: &[&str]) -> Result<String, GitError> {
+    let output = git_output(repo, args)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(GitError::new(if stderr.is_empty() {
@@ -56,12 +62,7 @@ fn git(repo: &std::path::Path, args: &[&str]) -> Result<String, GitError> {
 /// Run git, tolerating a non-zero exit (the probe pattern: existence
 /// checks). `None` means git itself failed to run or errored loudly.
 fn git_quiet(repo: &std::path::Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .ok()?;
+    let output = git_output(repo, args).ok()?;
     if output.status.success() {
         Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
@@ -69,12 +70,26 @@ fn git_quiet(repo: &std::path::Path, args: &[&str]) -> Option<String> {
     }
 }
 
+/// A reference must not open with `-`: git would read it as one of its own
+/// options instead of the argument it is. The names reach here from the
+/// repository itself — branch listings, a user's `init.defaultBranch` —
+/// so the guard is cheap hardening, not a formality; rediff-core applies
+/// the same one.
+fn ensure_ref(reference: &str) -> Result<(), GitError> {
+    if reference.starts_with('-') {
+        return Err(GitError::new(format!(
+            "the git reference `{reference}` must not start with `-`"
+        )));
+    }
+    Ok(())
+}
+
 /// The `for-each-ref` format every branch listing shares: short name,
 /// symbolic-ref target (empty for real branches), committer date.
 const REF_FORMAT: &str = "%(refname:short)%09%(symref)%09%(committerdate:raw)";
 
-/// Local branches only (§3 #12): most recent commit first — the branch
-/// the reviewer works on usually carries the newest commit (§6.3).
+/// Local branches only: most recent commit first — the branch
+/// the reviewer works on usually carries the newest commit.
 pub fn list_branches(repo: &std::path::Path) -> Result<Vec<String>, GitError> {
     list_refs(repo, "refs/heads")
 }
@@ -129,7 +144,6 @@ fn list_refs(repo: &std::path::Path, namespace: &str) -> Result<Vec<String>, Git
         })
         .collect();
     refs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    refs.dedup_by(|a, b| a.0 == b.0);
     Ok(refs.into_iter().map(|(name, _)| name).collect())
 }
 
@@ -140,12 +154,18 @@ pub fn current_branch(repo: &std::path::Path) -> Option<String> {
 }
 
 /// A ref as a display name: `refs/heads/main` and
-/// `refs/remotes/origin/main` both read as `main`.
+/// `refs/remotes/origin/main` both read as `main` — whatever remote holds
+/// it, the display names the branch.
 pub fn short_ref(reference: &str) -> &str {
+    if let Some(name) = reference.strip_prefix("refs/heads/") {
+        return name;
+    }
+    // `refs/remotes/<remote>/<branch>`: the remote's own name goes with
+    // the prefix; a bare `refs/remotes/<remote>` keeps what there is.
+    if let Some(rest) = reference.strip_prefix("refs/remotes/") {
+        return rest.split_once('/').map_or(rest, |(_, branch)| branch);
+    }
     reference
-        .strip_prefix("refs/heads/")
-        .or_else(|| reference.strip_prefix("refs/remotes/origin/"))
-        .unwrap_or(reference)
 }
 
 /// The working tree's uncommitted state: how many files changed, and by
@@ -201,9 +221,9 @@ pub fn working_tree_stats(repo: &std::path::Path) -> Result<Option<WorkingTreeSt
 }
 
 // ----------------------------------------------------------------------
-// The repo watcher (§ watcher): fingerprints of the git state a review
-// was fetched from, so the app can tell "the repository moved" from
-// "the repository stands as it was".
+// The repo watcher: fingerprints of the git state a review was fetched
+// from, so the app can tell "the repository moved" from "the repository
+// stands as it was".
 // ----------------------------------------------------------------------
 
 /// The commit SHA a ref names: `git rev-parse --verify --quiet <ref>`.
@@ -217,12 +237,8 @@ pub fn rev_parse_commit(
     repo: &std::path::Path,
     reference: &str,
 ) -> Result<Option<String>, GitError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "--verify", "--quiet", reference])
-        .output()
-        .map_err(|err| GitError::new(format!("cannot run git: {err}")))?;
+    ensure_ref(reference)?;
+    let output = git_output(repo, &["rev-parse", "--verify", "--quiet", reference])?;
     match output.status.code() {
         Some(0) => Ok(Some(
             String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -307,6 +323,7 @@ pub fn worktree_add_detached(
     repo: &std::path::Path,
     branch: &str,
 ) -> Result<std::path::PathBuf, GitError> {
+    ensure_ref(branch)?;
     // The name carries the pid and the current nanoseconds: unique across
     // processes and sessions alike. The exists-check plus retry covers
     // the vanishingly rare collision.
@@ -321,9 +338,17 @@ pub fn worktree_add_detached(
             &["worktree", "add", "--detach", path_str.as_str(), branch],
         ) {
             Ok(_) => return Ok(path),
-            // Lost the race for the name: the next round takes a fresh candidate.
-            Err(err) if err.message.contains("already exists") => {}
-            Err(err) => return Err(err),
+            Err(err) => {
+                // Lost the race for the name: the path exists now even
+                // though it did not a moment ago. The retry keys on
+                // that — git's own wording for the refusal is
+                // translated, and matching it would break the retry in
+                // every locale but English.
+                if path.exists() {
+                    continue;
+                }
+                return Err(err);
+            }
         }
     }
     Err(GitError::new(
@@ -367,6 +392,10 @@ pub fn worktree_list(repo: &std::path::Path) -> Result<Vec<std::path::PathBuf>, 
 /// At project-open time no review session is live, so every worktree
 /// directory under the temp dir carrying the rediff prefix belongs to a
 /// dead session. A worktree that is not ours is never touched.
+///
+/// The assumption is one rediff process at a time: a second running
+/// instance's live review worktrees carry the same prefix and would be
+/// pruned under its feet.
 pub fn prune_temp_worktrees(repo: &std::path::Path) -> Result<(), GitError> {
     let temp = std::env::temp_dir();
     let stale = worktree_list(repo)?
@@ -392,13 +421,32 @@ pub fn prune_temp_worktrees(repo: &std::path::Path) -> Result<(), GitError> {
     git(repo, &["worktree", "prune"]).map(|_| ())
 }
 
-/// The default branch `D` (§3 #9): the first existing of `main, master,
-/// dev, develop, trunk, default` — local branch first, then
-/// `origin/<name>`. Nothing of the six resolves: fall back to
-/// `git var GIT_DEFAULT_BRANCH`, whose answer must itself resolve to an
-/// existing local or `origin/` ref. Nothing at all: an error.
+/// The default branch `D`: the repository's own answer first — a clone
+/// sets `origin/HEAD` to the remote's default, and it outranks any guess
+/// — then the first existing of `main, master, dev, develop, trunk,
+/// default`: local branch first, then `origin/<name>`. Nothing of the six
+/// resolves: fall back to `git var GIT_DEFAULT_BRANCH`, whose answer must
+/// itself resolve to an existing local or `origin/` ref. Nothing at all:
+/// an error.
 pub fn default_branch_ref(repo: &std::path::Path) -> Result<String, GitError> {
     const CANDIDATES: [&str; 6] = ["main", "master", "dev", "develop", "trunk", "default"];
+    // `origin/HEAD`'s target is a real ref — `refs/remotes/origin/main`,
+    // the shape the callers need — and `--verify` answers `None` for a
+    // missing or dangling symbolic ref, so a repository without one
+    // simply falls through to the heuristic below.
+    if let Some(target) = git_quiet(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--symbolic-full-name",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .filter(|target| !target.is_empty())
+    {
+        return Ok(target);
+    }
     for name in CANDIDATES {
         if let Some(found) = resolve_ref(repo, name) {
             return Ok(found);
@@ -432,17 +480,19 @@ fn resolve_ref(repo: &std::path::Path, name: &str) -> Option<String> {
     .find(|candidate| git_quiet(repo, &["rev-parse", "--verify", "--quiet", candidate]).is_some())
 }
 
-/// The closest branching point (§3 #8): `git merge-base <X> <D-ref>` →
-/// SHA. Two failures per §5.4 #5: unrelated histories (git exits 1) and
-/// X == D — git does *not* fail there (a commit is its own merge-base),
-/// so the two sides are normalized to full ref names and compared first.
-/// (Name comparison, not SHA: two branches sitting on one commit still
-/// have a legitimate — if empty — diff.)
+/// The closest branching point: `git merge-base <X> <D-ref>` → SHA. Two
+/// failures to guard: unrelated histories (git exits 1) and X == D — git
+/// does *not* fail there (a commit is its own merge-base), so the two
+/// sides are normalized to full ref names and compared first. (Name
+/// comparison, not SHA: two branches sitting on one commit still have a
+/// legitimate — if empty — diff.)
 pub fn merge_base(
     repo: &std::path::Path,
     branch: &str,
     default_ref: &str,
 ) -> Result<String, GitError> {
+    ensure_ref(branch)?;
+    ensure_ref(default_ref)?;
     let x_ref = git(repo, &["rev-parse", "--symbolic-full-name", branch])?;
     let d_ref = git(repo, &["rev-parse", "--symbolic-full-name", default_ref])?;
     if x_ref == d_ref {
@@ -462,49 +512,11 @@ pub fn merge_base(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A git invocation for test setup: identity env set, and the
-    /// machine's global/system gitconfig kept out (it can inject e.g.
-    /// `commit.gpgsign`), failure panics with git's stderr.
-    fn run_git(repo: &std::path::Path, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "rediff")
-            .env("GIT_AUTHOR_EMAIL", "rediff@example.com")
-            .env("GIT_COMMITTER_NAME", "rediff")
-            .env("GIT_COMMITTER_EMAIL", "rediff@example.com")
-            .output()
-            .expect("git runs");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    /// Build a throwaway repository with a couple of branches.
-    fn repo_with_branches() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let repo = dir.path();
-        run_git(repo, &["init", "--initial-branch=main", "."]);
-        run_git(repo, &["commit", "--allow-empty", "-m", "initial"]);
-        run_git(repo, &["branch", "feature"]);
-        dir
-    }
-
-    /// Switch the main workspace's branch with raw git — the app itself
-    /// never checks out anymore, but a fixture may.
-    fn raw_checkout(repo: &std::path::Path, branch: &str) {
-        run_git(repo, &["checkout", "-q", branch]);
-    }
+    use crate::testutil::{raw_checkout, repo_with_branches, run_git};
 
     /// An empty commit at a fixed committer date — the date-sorted
     /// listing needs control over the clock. Isolated from the machine's
-    /// gitconfig like [`run_git`].
+    /// gitconfig like [`run_git`](crate::testutil::run_git).
     fn commit_at(repo: &std::path::Path, date: &str, message: &str) {
         let out = Command::new("git")
             .arg("-C")
@@ -652,6 +664,10 @@ mod tests {
     fn short_ref_strips_its_prefixes() {
         assert_eq!(short_ref("refs/heads/main"), "main");
         assert_eq!(short_ref("refs/remotes/origin/main"), "main");
+        // Any remote, not just origin — and a nested branch name keeps
+        // its shape past the remote.
+        assert_eq!(short_ref("refs/remotes/upstream/main"), "main");
+        assert_eq!(short_ref("refs/remotes/origin/feature/x"), "feature/x");
         assert_eq!(short_ref("HEAD"), "HEAD");
     }
 
@@ -717,6 +733,49 @@ mod tests {
             default_branch_ref(dir.path()).expect("default"),
             "refs/heads/main"
         );
+    }
+
+    #[test]
+    fn default_branch_trusts_origin_head_over_the_guess() {
+        // An origin whose default branch is not one of the six the
+        // heuristic knows: `release`.
+        let origin = tempfile::tempdir().expect("tempdir");
+        run_git(
+            origin.path(),
+            &["init", "-q", "--initial-branch=release", "."],
+        );
+        std::fs::write(origin.path().join("base.txt"), "b\n").expect("write");
+        run_git(origin.path(), &["add", "-A"]);
+        run_git(origin.path(), &["commit", "-qm", "origin base"]);
+
+        // The clone carries `origin/HEAD` pointing at the remote's
+        // default — the repository's own answer, which outranks the
+        // heuristic (the six names find nothing here) and `git var`.
+        let work = tempfile::tempdir().expect("tempdir");
+        run_git(
+            work.path(),
+            &[
+                "clone",
+                "-q",
+                origin.path().to_str().expect("utf8 path"),
+                ".",
+            ],
+        );
+        assert_eq!(
+            default_branch_ref(work.path()).expect("default"),
+            "refs/remotes/origin/release"
+        );
+    }
+
+    #[test]
+    fn references_opening_with_a_dash_are_refused() {
+        // A `-`-opening name would be read as one of git's options
+        // instead of the argument: the guard refuses it before the run.
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        assert!(rev_parse_commit(repo, "-main").is_err());
+        assert!(merge_base(repo, "-feature", "refs/heads/main").is_err());
+        assert!(worktree_add_detached(repo, "-feature").is_err());
     }
 
     #[test]

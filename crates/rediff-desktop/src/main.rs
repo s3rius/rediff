@@ -1,10 +1,10 @@
 //! `rediff-desktop` — the GPUI desktop front-end for rediff.
 //!
 //! argv is parsed here, before GPUI takes over (GPUI never touches it):
-//! an optional single folder argument opens that project directly (§6.1).
+//! an optional single folder argument opens that project directly.
 //! Without one, the app opens into its Recent view — unless the LLM
 //! config is incomplete, in which case the startup gate holds it in
-//! Settings until it validates (§3 #10).
+//! Settings until it validates.
 
 mod app;
 mod chunk_display;
@@ -15,8 +15,10 @@ mod git;
 mod recent;
 mod screens;
 mod settings;
+#[cfg(test)]
+mod testutil;
+mod theme;
 mod ui;
-mod views;
 mod worker;
 
 use std::{borrow::Cow, path::PathBuf};
@@ -52,22 +54,24 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
-    // The optional folder argument (§6.1). Everything past the first is
-    // ignored: one window, one project at a time.
+    init_logging();
+
+    // The optional folder argument. Everything past the first is ignored:
+    // one window, one project at a time.
     let folder_arg = std::env::args_os().nth(1).map(PathBuf::from);
 
     gpui_kit::application()
         // Assets are mandatory: without them the component icons render
-        // blank (§4.3).
+        // blank.
         .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
 
-            // §6.8: the basic keyboard set. Arrows/Enter inside the lists
-            // are bound by the list component itself; `/` focuses the
-            // branch search (only meaningful on the Project screen — the
-            // handler checks), and Ctrl/Cmd+Q quits. The comment
-            // composer's save key is bound by the review page (§6.4).
+            // The basic keyboard set. Arrows/Enter inside the lists are
+            // bound by the list component itself; `/` focuses the branch
+            // search (the handler checks it is meaningful — only on the
+            // Project screen), and Ctrl/Cmd+Q quits. The comment
+            // composer's save key is bound by the review page.
             cx.bind_keys([
                 gpui_kit::KeyBinding::new("ctrl-q", app::Quit, None),
                 gpui_kit::KeyBinding::new("cmd-q", app::Quit, None),
@@ -75,7 +79,7 @@ fn main() {
             ]);
 
             gpui_kit::open_window(
-                // 1280×720, 16:9 (§3 #1).
+                // 1280×720, 16:9.
                 WindowOptions {
                     window_bounds: Some(WindowBounds::centered(
                         None,
@@ -93,19 +97,29 @@ fn main() {
                 cx,
                 move |window, cx| {
                     let root = cx.new(|cx| app::RediffApp::new(folder_arg.clone(), window, cx));
-                    // The weak handle lets every callback that outlives a
-                    // render reach the root view — and propagates to the
-                    // screens built alongside it.
-                    root.update(cx, |app, cx| app.set_weak(root.downgrade(), cx));
-                    // Theme: follow the system appearance unless Settings
-                    // pins an explicit one; re-sync when it flips.
-                    root.update(cx, |app, cx| app.watch_system_appearance(window, cx));
-                    // Startup: the gate check and the argv folder open —
-                    // after the weak handles are in place (§6.1).
-                    root.update(cx, app::RediffApp::startup);
+                    // One call finishes the bootstrap: the weak handles
+                    // propagate to the pages, the theme policy applies,
+                    // and the startup gate runs — all after the handles
+                    // are in place.
+                    let weak = root.downgrade();
+                    root.update(cx, |app, cx| app.initialize(weak, window, cx));
                     root
                 },
             )
             .detach_and_log_err(cx);
         });
+}
+
+/// Install the log subscriber: logs go to stderr. `RUST_LOG` selects the
+/// filter; otherwise rediff's own diagnostics run at `info` while
+/// third-party crates stay quiet at `warn` — the same shape the CLI
+/// installs.
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("warn,rediff=info,rediff_core=info")
+    });
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .init();
 }
