@@ -1,9 +1,11 @@
 //! The Review screen's entity (§5.2, §6.4): one review session — the
 //! review target, its split iteration, the selection, the two sidebars,
 //! and the retained diff state. The screen owns the whole session:
-//! dispatch, outcome, chunk switching, list rebuilding. The Project
-//! screen creates it and pushes it; the page pops itself on its back
-//! button and picks the diff mode up from Settings while covered.
+//! dispatch, outcome, chunk switching, list rebuilding, the repo watcher
+//! that tells the reviewer when the split went stale (§ watcher), and
+//! the re-split that answers it. The Project screen creates it and
+//! pushes it; the page pops itself on its back button and picks the diff
+//! mode up from Settings while covered.
 
 use std::{collections::HashSet, path::PathBuf};
 
@@ -35,6 +37,10 @@ use crate::{
 /// context. The reveal clears folding; installing a chunk restores this.
 const DIFF_CONTEXT_LINES: usize = 3;
 
+/// The Review screen's state. Four independent flags each carry a single
+/// bit of page state (`loading`, `outdated`, and the two pane-collapse
+/// toggles); they are not a bundled mode, so they stay as they are.
+#[expect(clippy::struct_excessive_bools)]
 pub struct ReviewScreen {
     /// Toasts reach the root through it.
     pub(crate) weak: Option<WeakEntity<RediffApp>>,
@@ -67,6 +73,16 @@ pub struct ReviewScreen {
     /// The chunk whose content is actually on screen — equals
     /// `selected_chunk` unless a switch failed to parse and was reverted.
     pub last_installed_chunk: usize,
+    /// The repo-state fingerprint the split ran on (§ watcher): the
+    /// branch tip SHA or the working tree digest the worker named with
+    /// its result. `None` until the first result lands — or when the
+    /// fingerprint could not be determined, which leaves the review
+    /// unwatched.
+    fingerprint: Option<String>,
+    /// The repository moved under the session since the split ran (§
+    /// watcher): the diff on screen is outdated. The banner stays until
+    /// the reviewer re-splits or leaves the page.
+    pub outdated: bool,
     /// Each chunk's display files (§6.4), parallel to the stack: one set
     /// per Tests filter state — its files carrying their whole file with
     /// only that state's hunks marked, synthesized by the worker.
@@ -112,6 +128,10 @@ impl ReviewScreen {
         // The diff state lives for the whole review session: one retained
         // entity, `set_files` on every chunk change (§4.4).
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx).with_mode(diff_mode));
+        // The watcher rides the page from birth: it wakes, finds the page
+        // not on top yet (the push comes right after), and starts asking
+        // once the result gives it a baseline (§ watcher).
+        Self::spawn_repo_watch(cx);
         Self {
             weak,
             stack,
@@ -127,6 +147,8 @@ impl ReviewScreen {
             iteration: None,
             selected_chunk: 0,
             last_installed_chunk: 0,
+            fingerprint: None,
+            outdated: false,
             chunk_display: Vec::new(),
             revealed_file: None,
             repo: None,
@@ -174,6 +196,100 @@ impl ReviewScreen {
         cx.notify();
     }
 
+    // ------------------------------------------------------------------
+    // The repo watcher (§ watcher)
+    // ------------------------------------------------------------------
+
+    /// The watcher loop: every [`REPO_WATCH_INTERVAL`](worker::REPO_WATCH_INTERVAL)
+    /// it asks the worker for the target's current fingerprint and lets
+    /// [`watch_tick`](Self::watch_tick) judge the answer. The loop rides
+    /// the page's entity: once the reviewer leaves, the page sinks into
+    /// the stack's forward branch and every tick finds it not on top and
+    /// sleeps again; when the entity finally drops, the loop drops with
+    /// it.
+    fn spawn_repo_watch(cx: &Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(worker::REPO_WATCH_INTERVAL)
+                    .await;
+                let Some(screen) = this.upgrade() else {
+                    return;
+                };
+                screen.update(cx, |screen, cx| {
+                    // Worth watching only while the page shows: a
+                    // covered page (the reviewer left for the picker or
+                    // Settings) has nothing to keep current (§ watcher).
+                    if screen.is_current_page(cx) {
+                        screen.watch_tick(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// One watcher tick (§ watcher): ask for the target's current
+    /// fingerprint when there is something to compare — no dispatch
+    /// running, no banner already up, a baseline to compare against —
+    /// and raise the banner when the answer disagrees with it. A git
+    /// failure keeps quiet: the next tick asks again.
+    fn watch_tick(&self, cx: &Context<Self>) {
+        // A running dispatch speaks for itself, and a raised banner
+        // stands until the reviewer acts on it (§ watcher).
+        if self.loading || self.outdated || self.fingerprint.is_none() {
+            return;
+        }
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let generation = self.generation;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::RepoFingerprint {
+            repo,
+            target: self.target.clone(),
+            generation,
+            reply: tx,
+        }) {
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| {
+                    // A newer dispatch took over (§5.4): its own
+                    // baseline decides from here on.
+                    if generation != screen.generation {
+                        return;
+                    }
+                    let Some(Outcome::Fingerprint(Ok(current))) = outcome else {
+                        // A git failure or a lost reply keeps quiet —
+                        // the next tick asks again.
+                        return;
+                    };
+                    // Compare against the baseline as it stands when the
+                    // answer lands: a result that re-baselined meanwhile
+                    // has already spoken for itself.
+                    if screen.fingerprint.as_deref() != current.as_deref() {
+                        screen.outdated = true;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Whether this screen is the page on top of the navigation stack:
+    /// the watcher only queries for the page actually showing it (§
+    /// watcher).
+    fn is_current_page(&self, cx: &Context<Self>) -> bool {
+        self.stack
+            .read(cx)
+            .current()
+            .is_some_and(|view| view.entity_id() == cx.entity_id())
+    }
+
     /// Dispatch the review job (§5.4) and wait for it on this screen.
     /// `false` when the worker is gone — the caller then unwinds the
     /// page's stack transition itself.
@@ -200,6 +316,10 @@ impl ReviewScreen {
         }) {
             return false;
         }
+        // The spinner takes the page while the flow runs (§5.2) — a
+        // re-split's dispatch lands here too, the page already showing
+        // its previous result.
+        self.loading = true;
         Self::drain_progress(progress_rx, generation, cx);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
@@ -264,6 +384,11 @@ impl ReviewScreen {
                 self.chunk_display = result.chunk_display;
                 self.iteration = Some(result.iteration);
                 self.description = Some(result.description);
+                // The watcher baselines on the state this result was
+                // fetched from (§ watcher); a previous banner — raised
+                // for the split this one replaces — goes with it.
+                self.fingerprint = result.fingerprint;
+                self.outdated = false;
                 // The selection lands on the first chunk the Tests filter
                 // shows — chunk 0 may be filtered out.
                 let visible = self.visible_chunk_indices(cx);
@@ -682,6 +807,40 @@ impl ReviewScreen {
             }
         })
         .detach();
+    }
+
+    /// The outdated banner's re-split button (§ watcher): run the full
+    /// review flow again over the target — the worker clears its
+    /// worktrees, so the branch is re-materialized at its current tip
+    /// and the diff fetched fresh. The banner goes with the click; a
+    /// re-split that fails leaves the old result on screen, and the next
+    /// watcher tick raises the banner again — the repository has not
+    /// moved back.
+    pub fn resplit(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo.clone() else {
+            crate::app::toast(self.weak.as_ref(), "the repository is unknown", cx);
+            return;
+        };
+        let Some(config) = self.config.clone() else {
+            crate::app::toast(
+                self.weak.as_ref(),
+                "the review configuration is unknown",
+                cx,
+            );
+            return;
+        };
+        self.outdated = false;
+        if !self.start(repo, config, cx) {
+            // The worker is gone — nothing can re-split: put the banner
+            // back rather than show the stale diff as current.
+            self.outdated = true;
+            crate::app::toast(
+                self.weak.as_ref(),
+                "the review worker is gone — restart the app",
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     /// Apply a diff mode to the retained state (§6.6) — called when the

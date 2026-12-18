@@ -57,45 +57,56 @@ pub struct PickerDelegate {
     /// the mirrors): never the checkout, never disabled — reviewing
     /// one is always meaningful.
     remote_branches: Vec<BranchRow>,
+    /// The query the search still holds (§ watcher): a row update
+    /// re-filters with it, so the picker shows what the reviewer asked
+    /// to see across every refresh.
+    query: String,
     /// Indices into each section surviving the current query. Section
     /// 0 holds its single row's index while it shows.
     filtered: [Vec<usize>; 3],
     selected: Option<(usize, usize)>,
 }
 
+/// The local branch rows of a worker answer (§6.3): the worker sorts the
+/// branches and the order stands; every branch compares against the same
+/// resolved base, and the default branch itself is the base — disabled,
+/// a diff against itself carries no committed changes.
+fn branch_rows(info: &ProjectInfo) -> Vec<BranchRow> {
+    info.branches
+        .iter()
+        .map(|name| BranchRow {
+            name: name.clone(),
+            current: Some(name.as_str()) == info.current.as_deref(),
+            base: info.default_branch.clone(),
+            disabled: Some(name.as_str()) == info.default_branch.as_deref(),
+        })
+        .collect()
+}
+
+/// The remote-tracking rows of a worker answer (§6.3): a remote ref is
+/// never the checkout — no tag, and no disabled row; reviewing one is
+/// always meaningful.
+fn remote_rows(info: &ProjectInfo) -> Vec<BranchRow> {
+    info.remote_branches
+        .iter()
+        .map(|name| BranchRow {
+            name: name.clone(),
+            current: false,
+            disabled: false,
+            base: info.default_branch.clone(),
+        })
+        .collect()
+}
+
 impl PickerDelegate {
     pub fn new(weak: Option<WeakEntity<ProjectScreen>>, info: &ProjectInfo) -> Self {
-        let branches = info
-            .branches
-            .iter()
-            .map(|name| BranchRow {
-                name: name.clone(),
-                // The worker sorts the branches; the order stands.
-                current: Some(name.as_str()) == info.current.as_deref(),
-                // Every branch compares against the same resolved base.
-                base: info.default_branch.clone(),
-                // The default branch is the comparison base itself.
-                disabled: Some(name.as_str()) == info.default_branch.as_deref(),
-            })
-            .collect();
-        let remote_branches = info
-            .remote_branches
-            .iter()
-            .map(|name| BranchRow {
-                name: name.clone(),
-                // A remote ref is never the checkout: no tag, and no
-                // disabled row — reviewing it is always meaningful.
-                current: false,
-                disabled: false,
-                base: info.default_branch.clone(),
-            })
-            .collect();
         let mut delegate = Self {
             weak,
             working_tree: info.working_tree.clone(),
             current: info.current.clone(),
-            branches,
-            remote_branches,
+            branches: branch_rows(info),
+            remote_branches: remote_rows(info),
+            query: String::new(),
             filtered: [Vec::new(), Vec::new(), Vec::new()],
             selected: None,
         };
@@ -104,10 +115,25 @@ impl PickerDelegate {
         delegate
     }
 
+    /// Swap the rows under a standing list (§ watcher): the branches,
+    /// remote refs, markers and stats a fresh worker answer carries,
+    /// then a re-filter with the query the search still holds. The
+    /// selection goes — the rows it pointed at may be gone or moved.
+    pub fn update_info(&mut self, info: &ProjectInfo) {
+        self.branches = branch_rows(info);
+        self.remote_branches = remote_rows(info);
+        self.current.clone_from(&info.current);
+        self.working_tree.clone_from(&info.working_tree);
+        let query = self.query.clone();
+        self.apply_query(&query);
+    }
+
     /// Refilter every section against the lowercased query — the
     /// search's whole job (§6.3). The selection resets: the old row may
     /// be gone.
     fn apply_query(&mut self, query: &str) {
+        // The standing query: a row update re-filters with it (§ watcher).
+        query.clone_into(&mut self.query);
         let uncommitted_shows =
             self.working_tree.is_some() && (query.is_empty() || UNCOMMITTED_LABEL.contains(query));
         self.filtered[0] = if uncommitted_shows { vec![0] } else { vec![] };
@@ -533,6 +559,46 @@ mod tests {
         picker.apply_query("origin/topic");
         assert_eq!(picker.filtered[1], Vec::<usize>::new());
         assert_eq!(picker.filtered[2], vec![0]);
+    }
+
+    #[test]
+    fn update_info_swaps_the_rows_and_keeps_the_query() {
+        let mut picker = delegate(&["feature", "main"], Some("main"), Some("main"), None, &[]);
+        picker.apply_query("feat");
+        picker.selected = Some((1, 0));
+        assert_eq!(picker.filtered[1], vec![0]);
+
+        // A fresh answer (§ watcher): `feature` is gone — `feature-x`
+        // took its place — and the tree picked up a file.
+        let info = info(
+            &["feature-x", "main"],
+            Some("main"),
+            Some("main"),
+            Some(WorkingTreeStats {
+                files: 1,
+                added: 2,
+                deleted: 0,
+            }),
+            &[],
+        );
+        picker.update_info(&info);
+
+        // The rows swapped…
+        assert_eq!(picker.branches[0].name, "feature-x");
+        // …the standing query still holds: it picks the new branch out.
+        assert_eq!(picker.filtered[1], vec![0]);
+        // The markers and stats came with the answer.
+        assert_eq!(picker.working_tree_detail(), "on main · 1 file · +2 −0");
+        // The selection went with the rows.
+        assert_eq!(picker.selected, None);
+
+        // An unchanged answer leaves the picker exactly as it was.
+        let before = (picker.filtered.clone(), picker.branches.len());
+        picker.update_info(&info);
+        assert_eq!(
+            (picker.filtered.clone(), picker.branches.len()),
+            before
+        );
     }
 
     #[test]

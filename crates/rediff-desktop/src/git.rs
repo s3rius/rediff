@@ -200,6 +200,89 @@ pub fn working_tree_stats(repo: &std::path::Path) -> Result<Option<WorkingTreeSt
     }))
 }
 
+// ----------------------------------------------------------------------
+// The repo watcher (§ watcher): fingerprints of the git state a review
+// was fetched from, so the app can tell "the repository moved" from
+// "the repository stands as it was".
+// ----------------------------------------------------------------------
+
+/// The commit SHA a ref names: `git rev-parse --verify --quiet <ref>`.
+///
+/// `None` when the ref does not exist — `--quiet` turns the missing-ref
+/// exit into a silent one — and an error when git itself failed (a
+/// broken repository, say): the two must never be confused. The watcher
+/// reads a vanished ref as the change it is; a failed command is no
+/// signal at all.
+pub fn rev_parse_commit(
+    repo: &std::path::Path,
+    reference: &str,
+) -> Result<Option<String>, GitError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet", reference])
+        .output()
+        .map_err(|err| GitError::new(format!("cannot run git: {err}")))?;
+    match output.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())),
+        // `--quiet`: a ref that does not exist exits 1 without a word.
+        Some(1) => Ok(None),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Err(GitError::new(if stderr.is_empty() {
+                format!("git rev-parse {reference} failed")
+            } else {
+                stderr
+            }))
+        }
+    }
+}
+
+/// The working tree's fingerprint: a digest over HEAD, the porcelain
+/// status, and the numstat line counts. A commit, a checkout, a file
+/// gained or lost, staged or unstaged, or the line counts of the changes
+/// all move it. An edit that keeps every file's status shape *and* its
+/// line count does not — the watcher trades that blind spot for a check
+/// that stays cheap on big repositories (no patch bytes are read).
+pub fn working_tree_fingerprint(repo: &std::path::Path) -> Result<String, GitError> {
+    let head = git(repo, &["rev-parse", "HEAD"])?;
+    let status = git(repo, &["status", "--porcelain", "-uall"])?;
+    let numstat = git(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--find-renames",
+            "--numstat",
+            "HEAD",
+        ],
+    )?;
+    Ok(digest([&head, &status, &numstat]))
+}
+
+/// A hex SHA-256 over length-prefixed parts: no two part tuples hash
+/// alike, whatever the parts contain — a fingerprint is only ever
+/// compared for equality, never read.
+fn digest(parts: [&str; 3]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            use std::fmt::Write as _;
+            // Writing to a String fails only on bad formatting; the
+            // two-digit hex never fails.
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
 /// The prefix every rediff worktree directory carries — the prune keys on
 /// it to tell a session's leftovers apart from anything else.
 const WORKTREE_PREFIX: &str = "rediff-";
@@ -568,6 +651,52 @@ mod tests {
         assert_eq!(short_ref("refs/heads/main"), "main");
         assert_eq!(short_ref("refs/remotes/origin/main"), "main");
         assert_eq!(short_ref("HEAD"), "HEAD");
+    }
+
+    #[test]
+    fn rev_parse_commit_resolves_refs_and_reports_missing_ones() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        // An existing branch: its tip SHA, the same one plain git reads.
+        let sha = rev_parse_commit(repo, "main")
+            .expect("git runs")
+            .expect("main exists");
+        assert_eq!(sha.len(), 40, "a sha1: {sha}");
+        assert_eq!(Some(sha), git(repo, &["rev-parse", "main"]).ok());
+        // A branch that never existed: `None`, not an error.
+        assert_eq!(rev_parse_commit(repo, "no-such-branch").expect("git runs"), None);
+        // A branch deleted under the watcher's feet vanishes the same way.
+        run_git(repo, &["branch", "-D", "feature"]);
+        assert_eq!(rev_parse_commit(repo, "feature").expect("git runs"), None);
+    }
+
+    #[test]
+    fn the_working_tree_fingerprint_moves_with_the_repository() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        let stable = working_tree_fingerprint(repo).expect("fingerprint");
+        // The same state hashes the same.
+        assert_eq!(
+            working_tree_fingerprint(repo).expect("fingerprint"),
+            stable
+        );
+        // An untracked file moves it…
+        std::fs::write(repo.join("loose.txt"), "wip\n").expect("write");
+        let dirty = working_tree_fingerprint(repo).expect("fingerprint");
+        assert_ne!(dirty, stable);
+        // …and so does committing that file on top (HEAD moves, the
+        // status empties, the numstat with it).
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "loose work"]);
+        let committed = working_tree_fingerprint(repo).expect("fingerprint");
+        assert_ne!(committed, dirty);
+        // A further edit that keeps the status shape but changes the
+        // line counts moves it too.
+        std::fs::write(repo.join("loose.txt"), "wip\nmore\n").expect("write");
+        assert_ne!(
+            working_tree_fingerprint(repo).expect("fingerprint"),
+            committed
+        );
     }
 
     #[test]

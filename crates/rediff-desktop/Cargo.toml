@@ -22,6 +22,8 @@ dirs = "6"
 # App::prompt_for_paths).
 futures = "0.3"
 secrecy.workspace = true
+# The repo watcher's fingerprints: digests over git state reads (§ watcher).
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

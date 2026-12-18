@@ -9,7 +9,7 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 use gpui_kit::{
     Context, Entity, Focusable as _, WeakEntity, Window,
     component::{
-        ActiveTheme as _, IconName, IndexPath, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, WindowExt as _,
         button::Button,
         button::ButtonVariants as _,
         dialog::DialogButtonProps,
@@ -340,6 +340,12 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
             view_mode,
             wrap,
         ))
+        // The outdated banner (§ watcher): the repository moved under
+        // the session since the split ran — it stands between the
+        // header and the panes until the reviewer re-splits or leaves.
+        .when(screen.outdated, |this| {
+            this.child(outdated_banner(weak_review.as_ref(), &target, cx))
+        })
         .child(
             // `h_flex` centers its children across the cross axis (gpui-base),
             // so every pane carries an explicit `h_full` to fill the row —
@@ -502,6 +508,60 @@ fn header(
                     .child(options_menu(weak, tests_filter, view_mode, wrap)),
             )
         })
+        .into_any_element()
+}
+
+/// The outdated banner (§ watcher): a warning strip between the header
+/// and the panes — the repository moved under the session since the
+/// split ran, so the diff on screen is outdated. The re-split button
+/// runs the review flow again over the repository as it stands now; the
+/// strip stays until that click or the page's end.
+fn outdated_banner(
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    target: &ReviewTarget,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let (label, note) = match target {
+        ReviewTarget::Branch { .. } => (
+            "Re-split branch",
+            "The repository changed since this branch was split — the diff on screen is outdated.",
+        ),
+        ReviewTarget::WorkingTree => (
+            "Re-split changes",
+            "The repository changed since these changes were split — the diff on screen is outdated.",
+        ),
+    };
+    // The handler outlives the render — own the handle, like every other
+    // control here.
+    let weak = weak.cloned();
+    h_flex()
+        .flex_none()
+        .gap_2()
+        .items_center()
+        .px_3()
+        .py_2()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        // A faint wash of the warning color: the strip reads as an
+        // alert in both themes without shouting over the diff.
+        .bg(cx.theme().colors.warning.alpha(0.12))
+        .child(
+            Icon::new(IconName::TriangleAlert)
+                .size_4()
+                .text_color(cx.theme().warning),
+        )
+        .child(div().flex_1().text_sm().child(note))
+        .child(
+            Button::new("resplit-outdated")
+                .warning()
+                .small()
+                .icon(IconName::RefreshCw)
+                .label(label)
+                .tooltip("Run the split again over the repository as it stands now")
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak.as_ref(), cx, ReviewScreen::resplit);
+                }),
+        )
         .into_any_element()
 }
 

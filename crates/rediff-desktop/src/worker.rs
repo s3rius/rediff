@@ -43,7 +43,18 @@ const REVIEW_DIFF_CONTEXT: usize = 20;
 /// entire file. Fetched once per review, off the UI thread.
 const REVIEW_DISPLAY_CONTEXT: usize = 1_000_000;
 
+/// The repo watcher's polling period (§ watcher): how often each visible
+/// page re-reads the git state behind it — the branch list on the project
+/// page, the reviewed target's fingerprint on the review page. Five
+/// seconds is fast enough to feel live, slow enough to stay out of the
+/// way of real work: every poll is a handful of git reads on the worker
+/// thread.
+pub const REPO_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the UI learns about a project once its git state is known.
+/// The watcher compares fresh reads against the state the picker was
+/// built from (§ watcher), so every field takes part in the equality.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProjectInfo {
     pub repo_root: PathBuf,
     /// Local branches, most recent commit first (§6.3).
@@ -102,6 +113,18 @@ pub enum Job {
         generation: u64,
         reply: oneshot::Sender<Outcome>,
     },
+    /// The repo watcher's fingerprint query (§ watcher): the target's
+    /// current git state — the branch's tip SHA or the working tree's
+    /// shape digest — which the review page compares against the
+    /// fingerprint its split ran on. `Ok(None)` means the branch is
+    /// gone; an `Err` means git itself failed and the watcher stays
+    /// quiet this tick rather than cry wolf.
+    RepoFingerprint {
+        repo: PathBuf,
+        target: ReviewTarget,
+        generation: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
     /// The full review flow (§5.3) for a target: a branch resolves the
     /// default branch, guards the merge-base, fetches the committed diff
     /// (ref-vs-ref), materializes the worktree, and splits; the working
@@ -141,6 +164,7 @@ impl Job {
         match self {
             Self::OpenProject { generation, .. }
             | Self::RefreshBranches { generation, .. }
+            | Self::RepoFingerprint { generation, .. }
             | Self::Review { generation, .. }
             | Self::Regenerate { generation, .. } => *generation,
             // Cleanup carries no generation — there is no result to
@@ -168,6 +192,13 @@ pub struct ReviewResult {
     pub chunk_display: Vec<ChunkDisplay>,
     /// The header breadcrumb for this review (§6.4).
     pub description: ReviewDescription,
+    /// The repo-state fingerprint the reviewed diff was fetched from
+    /// (§ watcher): the branch's tip SHA or the working tree's shape
+    /// digest. The review page watches for it moving and tells the
+    /// reviewer the split is outdated when it does. `None` when the
+    /// fingerprint could not be determined — the watcher stays quiet
+    /// for such reviews.
+    pub fingerprint: Option<String>,
 }
 
 /// A chunk's display files (§6.4), one set per Tests filter state: its
@@ -189,6 +220,10 @@ pub struct ChunkDisplay {
 pub enum Outcome {
     Project(Result<ProjectInfo, String>),
     Review(Result<ReviewResult, String>),
+    /// The watcher's fingerprint answer (§ watcher): `Ok(None)` is a
+    /// branch that no longer exists — a change like any other; `Err` a
+    /// git failure the watcher ignores rather than surfaces.
+    Fingerprint(Result<Option<String>, String>),
 }
 
 /// The UI-side handle: clone-free sends into the worker's inbox. Every
@@ -261,6 +296,14 @@ fn run(rx: &Receiver<Job>) {
             }
             Job::RefreshBranches { repo, reply, .. } => {
                 let _ = reply.send(Outcome::Project(project_info(&repo)));
+            }
+            Job::RepoFingerprint {
+                repo,
+                target,
+                reply,
+                ..
+            } => {
+                let _ = reply.send(Outcome::Fingerprint(repo_fingerprint(&repo, &target)));
             }
             Job::Review {
                 repo,
@@ -430,6 +473,24 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
     })
 }
 
+/// The current fingerprint of a review target (§ watcher): the branch's
+/// tip SHA — `Ok(None)` when the branch is gone — or the working tree's
+/// shape digest. The same reads the review flow baselines on, so the
+/// comparison is apples to apples.
+fn repo_fingerprint(
+    repo: &std::path::Path,
+    target: &ReviewTarget,
+) -> Result<Option<String>, String> {
+    match target {
+        ReviewTarget::Branch { branch } => {
+            git::rev_parse_commit(repo, branch).map_err(|err| err.to_string())
+        }
+        ReviewTarget::WorkingTree => git::working_tree_fingerprint(repo)
+            .map(Some)
+            .map_err(|err| err.to_string()),
+    }
+}
+
 /// The observer backed by the UI's progress channel: events ride out
 /// unbounded — the review screen drains them — and a gone receiver means
 /// the UI moved on. Progress is best-effort, exactly like the worktree
@@ -493,8 +554,16 @@ type SplitSession = Splitter<RigClient, DiskCache>;
 
 /// What a review brings to the split, whatever the target: the raw
 /// diff, the display patch (§6.4), the repo path the Splitter roots at —
-/// the main workspace or the temp worktree — and the header breadcrumb.
-type ReviewInputs = (String, String, PathBuf, ReviewDescription);
+/// the main workspace or the temp worktree — the header breadcrumb, and
+/// the fingerprint of the repo state the diff was fetched from (§
+/// watcher).
+struct ReviewInputs {
+    raw: String,
+    display_patch: String,
+    repo: PathBuf,
+    description: ReviewDescription,
+    fingerprint: Option<String>,
+}
 
 /// The working tree's review inputs (§5.3): the tree against HEAD —
 /// staged + unstaged plus the untracked synthesis, exactly what the
@@ -504,6 +573,17 @@ fn working_tree_inputs(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
 ) -> Result<ReviewInputs, String> {
+    // The fingerprint is taken before the fetch: whatever the tree does
+    // afterwards, the watcher sees the move against this baseline. A
+    // fingerprint that cannot be read leaves the review unwatched rather
+    // than failing it — the diff below is the review's substance.
+    let fingerprint = match git::working_tree_fingerprint(repo) {
+        Ok(fingerprint) => Some(fingerprint),
+        Err(err) => {
+            tracing::warn!("the working-tree fingerprint could not be read: {err}");
+            None
+        }
+    };
     // The key is computed from the raw diff inside the splitter, so the
     // fetch runs even on a cache hit — the same trade the CLI makes. The
     // context is widened (REVIEW_DIFF_CONTEXT): the viewer folds unchanged
@@ -532,7 +612,13 @@ fn working_tree_inputs(
         source: "uncommitted changes".to_owned(),
         comparison: git::current_branch(repo),
     };
-    Ok((raw, display_patch, repo.to_path_buf(), description))
+    Ok(ReviewInputs {
+        raw,
+        display_patch,
+        repo: repo.to_path_buf(),
+        description,
+        fingerprint,
+    })
 }
 
 /// A branch's review inputs (§5.3): resolve the default branch `D`,
@@ -547,6 +633,18 @@ fn branch_inputs(
     branch: &str,
     live: &mut LiveWorktrees,
 ) -> Result<ReviewInputs, String> {
+    // The fingerprint is taken before the fetch: whatever the branch does
+    // afterwards — a commit, a rebase, a delete — the watcher sees the
+    // move against this baseline. A branch that cannot be read leaves the
+    // review unwatched rather than failing it; the diff below is the
+    // review's substance.
+    let fingerprint = match git::rev_parse_commit(repo, branch) {
+        Ok(fingerprint) => fingerprint,
+        Err(err) => {
+            tracing::warn!("the fingerprint of `{branch}` could not be read: {err}");
+            None
+        }
+    };
     let default_ref = git::default_branch_ref(repo)
         .map_err(|err| format!("cannot resolve the default branch: {err}"))?;
     // The branching point guards the self-comparison — a branch sitting
@@ -593,7 +691,13 @@ fn branch_inputs(
     // branch out over the user's workspace.
     let worktree = ensure_worktree(repo, branch, live)?;
     let description = branch_description(branch, &default_ref, &merge_base);
-    Ok((raw, display_patch, worktree, description))
+    Ok(ReviewInputs {
+        raw,
+        display_patch,
+        repo: worktree,
+        description,
+        fingerprint,
+    })
 }
 
 /// The breadcrumb for a branch review: `branch → base @ merge-base`,
@@ -621,7 +725,13 @@ fn review_with_session(
     live: &mut LiveWorktrees,
     progress: fmpsc::UnboundedSender<SplitEvent>,
 ) -> Result<(ReviewResult, SplitSession), String> {
-    let (raw, display_patch, splitter_repo, description) = match target {
+    let ReviewInputs {
+        raw,
+        display_patch,
+        repo: splitter_repo,
+        description,
+        fingerprint,
+    } = match target {
         ReviewTarget::WorkingTree => working_tree_inputs(runtime, repo)?,
         ReviewTarget::Branch { branch } => branch_inputs(runtime, repo, branch, live)?,
     };
@@ -664,6 +774,7 @@ fn review_with_session(
             iteration,
             chunk_display,
             description,
+            fingerprint,
         },
         splitter,
     ))
@@ -784,13 +895,49 @@ mod tests {
         // An uncommitted change for the diff to carry.
         std::fs::write(repo.join("loose.txt"), "wip\n").expect("write");
 
-        let (raw, _display, splitter_repo, description) =
-            working_tree_inputs(&runtime(), repo).expect("inputs");
+        let inputs = working_tree_inputs(&runtime(), repo).expect("inputs");
 
-        assert!(raw.contains("+wip"), "the tree rides in: {raw}");
-        assert_eq!(splitter_repo, repo, "the main workspace, not a worktree");
-        assert_eq!(description.source, "uncommitted changes");
-        assert_eq!(description.comparison.as_deref(), Some("main"));
+        assert!(inputs.raw.contains("+wip"), "the tree rides in");
+        assert_eq!(inputs.repo, repo, "the main workspace, not a worktree");
+        assert_eq!(inputs.description.source, "uncommitted changes");
+        assert_eq!(inputs.description.comparison.as_deref(), Some("main"));
+        // The fingerprint baselines on the tree as it stands (§ watcher).
+        assert_eq!(
+            inputs.fingerprint.as_deref(),
+            Some(git::working_tree_fingerprint(repo).expect("fingerprint").as_str())
+        );
+    }
+
+    #[test]
+    fn the_branch_fingerprint_tracks_the_tip() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        // Give `feature` a commit of its own.
+        raw_checkout(repo, "feature");
+        std::fs::write(repo.join("feature.txt"), "mine\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "feature work"]);
+        raw_checkout(repo, "main");
+
+        let mut live: LiveWorktrees = Vec::new();
+        let inputs = branch_inputs(&runtime(), repo, "feature", &mut live).expect("inputs");
+        let tip = git::rev_parse_commit(repo, "feature")
+            .expect("git runs")
+            .expect("the tip");
+        assert_eq!(inputs.fingerprint.as_deref(), Some(tip.as_str()));
+
+        // The branch gains a commit outside the app: the next review's
+        // fingerprint moves with the tip — the watcher's signal (§ watcher).
+        raw_checkout(repo, "feature");
+        std::fs::write(repo.join("more.txt"), "more\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "more work"]);
+        raw_checkout(repo, "main");
+
+        let moved = branch_inputs(&runtime(), repo, "feature", &mut live).expect("inputs");
+        assert_ne!(moved.fingerprint, inputs.fingerprint);
+
+        clear_worktrees(&mut live);
     }
 
     #[test]
@@ -805,19 +952,18 @@ mod tests {
         raw_checkout(repo, "main");
 
         let mut live: LiveWorktrees = Vec::new();
-        let (raw, _display, splitter_repo, description) =
-            branch_inputs(&runtime(), repo, "feature", &mut live).expect("inputs");
+        let inputs = branch_inputs(&runtime(), repo, "feature", &mut live).expect("inputs");
 
-        assert!(raw.contains("feature.txt"), "{raw}");
-        assert!(splitter_repo.is_dir());
+        assert!(inputs.raw.contains("feature.txt"));
+        assert!(inputs.repo.is_dir());
         assert_eq!(
-            splitter_repo.parent(),
+            inputs.repo.parent(),
             Some(std::env::temp_dir().as_path()),
             "the worktree lives under the temp dir"
         );
         assert_eq!(live.len(), 1);
-        assert_eq!(description.source, "feature");
-        let comparison = description.comparison.expect("a comparison");
+        assert_eq!(inputs.description.source, "feature");
+        let comparison = inputs.description.comparison.expect("a comparison");
         assert!(comparison.starts_with("main @ "), "{comparison}");
 
         clear_worktrees(&mut live);
@@ -860,14 +1006,18 @@ mod tests {
         // local default branch, and the breadcrumb names it by its
         // short name.
         let mut live: LiveWorktrees = Vec::new();
-        let (raw, _display, splitter_repo, description) =
-            branch_inputs(&runtime(), repo, "origin/topic", &mut live).expect("inputs");
+        let inputs = branch_inputs(&runtime(), repo, "origin/topic", &mut live).expect("inputs");
 
-        assert!(raw.contains("topic.txt"), "{raw}");
-        assert!(splitter_repo.is_dir());
-        assert_eq!(description.source, "origin/topic");
-        let comparison = description.comparison.expect("a comparison");
+        assert!(inputs.raw.contains("topic.txt"));
+        assert!(inputs.repo.is_dir());
+        assert_eq!(inputs.description.source, "origin/topic");
+        let comparison = inputs.description.comparison.expect("a comparison");
         assert!(comparison.starts_with("main @ "), "{comparison}");
+        // The fingerprint reads the remote ref's tip like any branch (§ watcher).
+        let tip = git::rev_parse_commit(repo, "origin/topic")
+            .expect("git runs")
+            .expect("the tip");
+        assert_eq!(inputs.fingerprint.as_deref(), Some(tip.as_str()));
 
         clear_worktrees(&mut live);
     }
