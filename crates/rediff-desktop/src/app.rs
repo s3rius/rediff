@@ -211,6 +211,18 @@ impl RediffApp {
         self.notifications.push_back(ui::notify::error(message));
     }
 
+    /// Queue an informational notification — plain and auto-dismissing,
+    /// unlike `notify`'s sticky error (§6.7).
+    pub fn notify_info(&mut self, message: impl Into<String>) {
+        self.notifications.push_back(ui::notify::info(message));
+    }
+
+    /// Queue a success notification — the same auto-dismissing shape as
+    /// `notify_info` (§6.7).
+    pub fn notify_success(&mut self, message: impl Into<String>) {
+        self.notifications.push_back(ui::notify::success(message));
+    }
+
     // ------------------------------------------------------------------
     // Navigation (§5.1)
     // ------------------------------------------------------------------
@@ -533,6 +545,27 @@ pub fn toast(
     entity::with_weak(weak, cx, |app, _| app.notify(message));
 }
 
+/// Queue an info toast — the auto-dismissing sibling of `toast`, for
+/// hints that should not pile up on screen.
+pub fn toast_info(
+    weak: Option<&WeakEntity<RediffApp>>,
+    message: impl Into<String>,
+    cx: &mut impl AppContext,
+) {
+    let message = message.into();
+    entity::with_weak(weak, cx, |app, _| app.notify_info(message));
+}
+
+/// Queue a success toast — for confirmations like "N comments copied".
+pub fn toast_success(
+    weak: Option<&WeakEntity<RediffApp>>,
+    message: impl Into<String>,
+    cx: &mut impl AppContext,
+) {
+    let message = message.into();
+    entity::with_weak(weak, cx, |app, _| app.notify_success(message));
+}
+
 /// Apply a registered theme by name: swap it into its mode's slot and
 /// switch mode — the registry lookup and the swap are the whole mechanism.
 fn apply_theme(name: &str, cx: &mut gpui_kit::App) {
@@ -583,9 +616,9 @@ impl Render for RediffApp {
         // The sidebar rides beside the content; the diff viewer and the
         // startup gate hide it (see `sidebar_page`).
         let project_open = self.current_project.is_some();
-        let sidebar = self.sidebar_page(cx).map(|page| {
-            ui::sidebar::render(self.weak.as_ref(), page, project_open, cx)
-        });
+        let sidebar = self
+            .sidebar_page(cx)
+            .map(|page| ui::sidebar::render(self.weak.as_ref(), page, project_open, cx));
 
         div()
             .size_full()

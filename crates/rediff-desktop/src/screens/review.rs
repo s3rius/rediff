@@ -7,24 +7,34 @@
 //! pushes it; the page pops itself on its back button and picks the diff
 //! mode up from Settings while covered.
 
-use std::{collections::HashSet, path::PathBuf, time::Duration};
+use std::{collections::HashSet, fmt::Write as _, path::PathBuf, time::Duration};
 
 use futures::StreamExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, Subscription, WeakEntity,
+    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, Subscription, WeakEntity,
+    Window,
     base::{NavMotion, NavStackState},
     component::{
         IndexPath,
-        diff::{DiffFile, DiffMode, DiffState},
-        input::InputState,
+        diff::{DiffFile, DiffMode, DiffSide, DiffState},
+        input::{InputState, TextareaState},
         list::{ListEvent, ListState},
     },
 };
 use rediff_core::{DiffChunk, Iteration, RediffConfig, SplitEvent};
 
+// The page's own action (§6.4): the composer's save key. The binding is
+// registered with the page and handled on the composer itself — local to
+// the comment, not at the app's root.
+mod actions {
+    #![allow(clippy::derive_partial_eq_without_eq)]
+    gpui_kit::actions!(review, [SaveComment]);
+}
+pub use actions::SaveComment;
+
 use crate::{
     app::RediffApp,
-    chunk_display, entity,
+    chunk_display, comments, entity,
     screens::project::ProjectScreen,
     settings::{DiffModePref, TestsFilter},
     views::review_view::{ChunkListDelegate, FileListDelegate, FileRow},
@@ -40,6 +50,73 @@ const DIFF_CONTEXT_LINES: usize = 3;
 /// How long the copy control's "Copied" bubble stays up (§6.4): two
 /// seconds — long enough to read, short enough to clear itself.
 const COPIED_FEEDBACK: Duration = Duration::from_secs(2);
+
+/// A reviewer's comment on one diff range (§6.4): the file path, the
+/// side, the one-based source lines it covers (inclusive — a single
+/// line is a range of one), and the text. The card and the composer
+/// ride the range's last line — [`DiffAnnotation::line`] takes one
+/// position, so the range's end anchors it — and the copy control
+/// lists every range. The store spans every chunk of the split: a
+/// comment shows in whichever chunk's view carries its lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffComment {
+    pub path: String,
+    pub side: DiffSide,
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+/// The inline composer's draft (§6.4): the range being commented and
+/// the box that collects the text. The composer rides the annotation
+/// beneath the range's last line — a comment is written where it sits,
+/// never in a popup.
+pub struct DraftComment {
+    pub path: String,
+    pub side: DiffSide,
+    pub start: usize,
+    pub end: usize,
+    pub input: Entity<TextareaState>,
+}
+
+/// A side's name as the clipboard and annotation ids spell it.
+pub const fn side_name(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Original => "original",
+        DiffSide::Modified => "modified",
+    }
+}
+
+/// Every comment as clipboard text with its position (§6.4): the path,
+/// line and side on one line, the comment's lines under it, a blank
+/// line between comments.
+fn comments_clipboard(comments: &[DiffComment]) -> String {
+    let mut out = String::new();
+    for comment in comments {
+        let position = if comment.start == comment.end {
+            format!(
+                "{}:{} ({})",
+                comment.path,
+                comment.start,
+                side_name(comment.side)
+            )
+        } else {
+            format!(
+                "{}:{}-{} ({})",
+                comment.path,
+                comment.start,
+                comment.end,
+                side_name(comment.side)
+            )
+        };
+        let _ = writeln!(out, "{position}");
+        for line in comment.text.lines() {
+            let _ = writeln!(out, "{line}");
+        }
+        out.push('\n');
+    }
+    out
+}
 
 /// The Review screen's state. Four independent flags each carry a single
 /// bit of page state (`loading`, `outdated`, and the two pane-collapse
@@ -109,6 +186,20 @@ pub struct ReviewScreen {
     repo: Option<PathBuf>,
     config: Option<RediffConfig>,
     pub diff_state: Entity<DiffState>,
+    /// The review's comments (§6.4): one per diff position, spanning
+    /// every chunk of the split — and every change lands on disk in the
+    /// review's comments file ([`comment_path`](Self::comment_path)), so
+    /// closing the app keeps them and reopening the same review reads
+    /// them back.
+    pub comments: Vec<DiffComment>,
+    /// The file the comments ride (§6.4): derived from the repo and the
+    /// target when the review starts, written on every change. `None`
+    /// while the identity is unknown or the platform has no data
+    /// directory — comments then live in memory alone.
+    comment_path: Option<PathBuf>,
+    /// The open inline composer (§6.4): at most one position being
+    /// commented; the view draws its box beneath that line.
+    pub draft: Option<DraftComment>,
     pub chunks_list: Option<Entity<ListState<ChunkListDelegate>>>,
     pub files_list: Option<Entity<ListState<FileListDelegate>>>,
     /// The files pane starts collapsed; its toggle opens it.
@@ -137,6 +228,12 @@ impl ReviewScreen {
         // The diff state lives for the whole review session: one retained
         // entity, `set_files` on every chunk change (§4.4).
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx).with_mode(diff_mode));
+        // The composer's save key belongs to this page: the binding only
+        // fires while the comment box holds the focus (§6.4).
+        cx.bind_keys([
+            gpui_kit::KeyBinding::new("ctrl-enter", SaveComment, Some("CommentComposer")),
+            gpui_kit::KeyBinding::new("cmd-enter", SaveComment, Some("CommentComposer")),
+        ]);
         // The watcher rides the page from birth: it wakes, finds the page
         // not on top yet (the push comes right after), and starts asking
         // once the result gives it a baseline (§ watcher).
@@ -164,6 +261,9 @@ impl ReviewScreen {
             repo: None,
             config: None,
             diff_state,
+            comments: Vec::new(),
+            comment_path: None,
+            draft: None,
             chunks_list: None,
             files_list: None,
             files_collapsed: true,
@@ -310,6 +410,10 @@ impl ReviewScreen {
         // keep what the job took.
         self.repo = Some(repo.clone());
         self.config = Some(config.clone());
+        // The stored comments of this review, read back once its
+        // identity is known (§6.4). The page still shows the spinner —
+        // the comments ride the first render of the diff.
+        self.load_stored_comments();
         // The split reports its progress through a channel the worker
         // holds for the duration of the dispatch; the drain below feeds
         // the loading line with it (§ progress).
@@ -902,6 +1006,167 @@ impl ReviewScreen {
     pub fn dynamic_diff_mode(&self, cx: &gpui_kit::App) -> DiffMode {
         resolve_diff_style(DiffModePref::Dynamic, self.diff_state.read(cx).files())
     }
+
+    /// The comment covering a diff range, if any (§6.4): the composer
+    /// pre-fills from it, and the card renders its text.
+    pub fn comment_at(
+        &self,
+        path: &str,
+        side: DiffSide,
+        start: usize,
+        end: usize,
+    ) -> Option<&DiffComment> {
+        self.comments.iter().find(|comment| {
+            comment.path == path
+                && comment.side == side
+                && comment.start == start
+                && comment.end == end
+        })
+    }
+
+    /// Save the comment over a diff range (§6.4): the store's entry for
+    /// it is replaced, a new one pushed; an empty text removes it. The
+    /// store spans every chunk of the split — switching chunks keeps it,
+    /// and each chunk's view renders the comments its lines carry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_comment(
+        &mut self,
+        path: String,
+        side: DiffSide,
+        start: usize,
+        end: usize,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let text = text.trim().to_owned();
+        let same = |comment: &DiffComment| {
+            comment.path == path
+                && comment.side == side
+                && comment.start == start
+                && comment.end == end
+        };
+        match self.comments.iter().position(same) {
+            Some(ix) if text.is_empty() => {
+                self.comments.remove(ix);
+            }
+            Some(ix) => self.comments[ix].text = text,
+            None if !text.is_empty() => {
+                self.comments.push(DiffComment {
+                    path,
+                    side,
+                    start,
+                    end,
+                    text,
+                });
+            }
+            None => {}
+        }
+        // Every change lands on disk right away (§6.4): closing the app
+        // keeps the comments.
+        self.persist_comments(cx);
+        cx.notify();
+    }
+
+    /// Read the review's stored comments back (§6.4): the file derives
+    /// from the repo and the target, so reopening the same review reads
+    /// the same comments. A re-dispatch of the same review keeps what
+    /// is on screen — between loads the in-memory store is
+    /// authoritative.
+    fn load_stored_comments(&mut self) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let Some(path) = comments::file_for(&repo, &self.target) else {
+            return;
+        };
+        if self.comment_path.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        self.comment_path = Some(path);
+        self.read_stored_comments();
+    }
+
+    /// Read the file at the screen's comment path into the store.
+    fn read_stored_comments(&mut self) {
+        let Some(path) = self.comment_path.clone() else {
+            return;
+        };
+        self.comments = comments::load(&path);
+    }
+
+    /// Write the store to its file (§6.4). A failed write is surfaced:
+    /// losing a comment silently is the one outcome this store exists
+    /// to prevent. With no path — an unknown identity or no data
+    /// directory — comments live in memory alone and nothing warns.
+    fn persist_comments(&self, cx: &mut Context<Self>) {
+        let Some(path) = self.comment_path.as_ref() else {
+            return;
+        };
+        if !comments::save(path, &self.comments) {
+            crate::app::toast(
+                self.weak.as_ref(),
+                "could not write the comments file — the comments will not survive closing the app",
+                cx,
+            );
+        }
+    }
+
+    /// Every comment as clipboard text with its position (§6.4).
+    pub fn all_comments_clipboard(&self) -> String {
+        comments_clipboard(&self.comments)
+    }
+
+    /// Open the inline composer over a diff range (§6.4): the view draws
+    /// its box beneath the range's last line. An existing comment over
+    /// the same range pre-fills the box — editing is the composer again,
+    /// never a popup. A draft standing elsewhere is replaced.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_comment(
+        &mut self,
+        path: String,
+        side: DiffSide,
+        start: usize,
+        end: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self
+            .comment_at(&path, side, start, end)
+            .map_or_default(|comment| comment.text.clone());
+        let input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("What should change here?"));
+        if !existing.is_empty() {
+            input.update(cx, |state, cx| {
+                state.set_value(existing.as_str(), window, cx);
+            });
+        }
+        input.focus_handle(cx).focus(window, cx);
+        self.draft = Some(DraftComment {
+            path,
+            side,
+            start,
+            end,
+            input,
+        });
+        cx.notify();
+    }
+
+    /// Save the draft (§6.4): the box's text replaces the store's entry
+    /// for the range; an empty text discards the comment. The composer
+    /// closes either way.
+    pub fn save_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
+        let text = draft.input.read(cx).value().to_string();
+        self.save_comment(draft.path, draft.side, draft.start, draft.end, &text, cx);
+    }
+
+    /// Discard the open composer without saving (§6.4).
+    pub fn cancel_draft(&mut self, cx: &mut Context<Self>) {
+        self.draft = None;
+        cx.notify();
+    }
 }
 
 impl gpui_kit::Render for ReviewScreen {
@@ -1053,5 +1318,271 @@ mod tests {
             resolve_diff_style(DiffModePref::Unified, &mixed),
             DiffMode::Unified
         );
+    }
+
+    #[test]
+    fn comments_carry_their_positions_to_the_clipboard() {
+        let comments = vec![
+            DiffComment {
+                path: "a.py".to_owned(),
+                side: DiffSide::Modified,
+                start: 10,
+                end: 12,
+                text: "keep tests together\nwith their prod change".to_owned(),
+            },
+            DiffComment {
+                path: "b.py".to_owned(),
+                side: DiffSide::Original,
+                start: 3,
+                end: 3,
+                text: "use the shared client".to_owned(),
+            },
+        ];
+        // A range reads as `start-end`, a single line as just its line.
+        assert_eq!(
+            comments_clipboard(&comments),
+            "a.py:10-12 (modified)\n\
+             keep tests together\n\
+             with their prod change\n\
+             \n\
+             b.py:3 (original)\n\
+             use the shared client\n\
+             \n"
+        );
+    }
+
+    // The comment feature's end-to-end tests. They drive the real
+    // screen — `install_chunk`, `select_chunk`, the store, the render —
+    // over the worker's real synthesis pipeline: the creation path, the
+    // round trip between chunks, and the close-and-reopen the store
+    // exists for.
+
+    /// Park the executor and draw the window a few times: layout settles
+    /// over frames, and an annotation's card only exists once its row
+    /// has been measured and drawn.
+    fn settle(cx: &mut gpui_kit::VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        }
+    }
+
+    /// A review screen on a window with `chunks` landed: every chunk's
+    /// diff synthesized over `display` into its display files, the first
+    /// chunk installed — what the review outcome produces, minus the
+    /// dispatch. Everything downstream is real: `install_chunk`,
+    /// `select_chunk`, the store, the render.
+    fn review_over<'a>(
+        cx: &'a mut gpui_kit::TestAppContext,
+        mode: DiffMode,
+        display: &str,
+        chunks: &[String],
+    ) -> (Entity<ReviewScreen>, &'a mut gpui_kit::VisualTestContext) {
+        let worker = worker::spawn();
+        let stack = cx.new(|_| NavStackState::new());
+        let (screen, cx) = cx.add_window_view({
+            move |window, cx| {
+                ReviewScreen::new(
+                    None,
+                    stack.clone(),
+                    window.window_handle(),
+                    worker.clone(),
+                    ReviewTarget::WorkingTree,
+                    mode,
+                    cx,
+                )
+            }
+        });
+        // The screen's own weak handle, set right after construction like
+        // the picker does — every UI handler reaches the screen through it.
+        let weak_self = screen.downgrade();
+        screen.update(cx, |screen, _| screen.set_weak_self(weak_self));
+        screen.update(cx, |screen, cx| {
+            screen.loading = false;
+            screen.iteration = Some(Iteration {
+                comment: None,
+                stack: chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, diff)| DiffChunk {
+                        title: format!("chunk {ix}"),
+                        diff: diff.clone(),
+                        hunk_ids: vec![0],
+                        test_hunks: Vec::new(),
+                    })
+                    .collect(),
+            });
+            screen.chunk_display = chunks
+                .iter()
+                .map(|diff| ChunkDisplay {
+                    with: DiffFile::parse(&chunk_display::synthesize(display, diff))
+                        .expect("the synthesized view parses"),
+                    without: Vec::new(),
+                    only: Vec::new(),
+                })
+                .collect();
+            screen.install_chunk(cx);
+        });
+        settle(cx);
+        (screen, cx)
+    }
+
+    /// The baseline: one file, a replacement hunk per chunk, unified.
+    /// The comment renders in its own chunk, folds away in the other
+    /// one — and stands again once the reviewer comes back.
+    #[gpui_kit::test]
+    fn a_saved_comment_survives_a_chunk_round_trip(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("comment-card").is_some(),
+            "the saved comment renders under its line in its own chunk"
+        );
+        // Away to the other chunk: the comment's line folds there with
+        // everything outside this chunk's hunks — the card must be gone.
+        screen.update(cx, |screen, cx| screen.select_chunk(1, cx));
+        settle(cx);
+        let installed = cx.update(|_window, cx| screen.read(cx).last_installed_chunk);
+        assert_eq!(installed, 1, "the trip to chunk B installed");
+        assert!(
+            cx.debug_bounds("comment-card").is_none(),
+            "the comment folds away in the chunk that does not show its line"
+        );
+        // And back — the comment stands again under its line.
+        screen.update(cx, |screen, cx| screen.select_chunk(0, cx));
+        settle(cx);
+        let installed = cx.update(|_window, cx| screen.read(cx).last_installed_chunk);
+        assert_eq!(installed, 0, "the trip back installed chunk A");
+        assert!(
+            cx.debug_bounds("comment-card").is_some(),
+            "the comment survives the round trip between chunks"
+        );
+    }
+
+    /// The creation path end to end: the composer opens over the line,
+    /// the reviewer types with real key events, Ctrl+Enter saves — the
+    /// text must reach the store through the binding, the composer must
+    /// close, and the card must render in its place.
+    #[gpui_kit::test]
+    fn typed_text_reaches_the_store_through_the_composer(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        // The reviewer points at the changed line: the composer opens
+        // where the add button would have opened it.
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.start_comment("f.txt".to_owned(), DiffSide::Modified, 10, 10, window, cx);
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("comment-composer").is_some(),
+            "the composer renders beneath the line"
+        );
+        // Real typing: the keystrokes must land in the box.
+        cx.simulate_input("check this");
+        let typed = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .draft
+                .as_ref()
+                .map(|draft| draft.input.read(cx).value().to_string())
+        });
+        assert_eq!(
+            typed.as_deref(),
+            Some("check this"),
+            "the keystrokes reach the box"
+        );
+        // Ctrl+Enter saves — the page's binding, the composer's handler,
+        // the store.
+        cx.simulate_keystrokes("ctrl-enter");
+        settle(cx);
+        let stored = cx.update(|_window, cx| screen.read(cx).comments.clone());
+        assert_eq!(stored.len(), 1, "Ctrl+Enter saved the comment");
+        assert_eq!(
+            stored[0].text, "check this",
+            "the saved text is the typed text"
+        );
+        assert_eq!(stored[0].start, 10);
+        assert_eq!(stored[0].end, 10);
+        let draft_gone = cx.update(|_window, cx| screen.read(cx).draft.is_none());
+        assert!(draft_gone, "the composer closed after the save");
+        assert!(
+            cx.debug_bounds("comment-card").is_some(),
+            "the card renders in place of the composer"
+        );
+    }
+
+    /// The reviewer's exact complaint as a test: write a comment, close
+    /// the app, reopen the same review — the comment must be back. The
+    /// comments file is injected so the test never touches the
+    /// machine's real data directory; the file's derivation is tested
+    /// in `comments`.
+    #[gpui_kit::test]
+    fn a_comment_survives_closing_and_reopening_the_review(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("comments.json");
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+
+        // The first session: the comment is saved — and it lands on disk.
+        let (screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            &[first.clone(), second.clone()],
+        );
+        screen.update(cx, |screen, _| screen.comment_path = Some(file.clone()));
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+        });
+        let written = cx.update(|_window, _cx| {
+            std::fs::read_to_string(&file).expect("the save wrote the file")
+        });
+        assert!(
+            written.contains("check this"),
+            "the comment is on disk: {written}"
+        );
+
+        // The second session: a fresh screen over the same file reads
+        // the store back.
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        screen.update(cx, |screen, _| screen.comment_path = Some(file));
+        screen.update(cx, |screen, _| screen.read_stored_comments());
+        let loaded = cx.update(|_window, cx| screen.read(cx).comments.clone());
+        assert_eq!(loaded.len(), 1, "the reopened review carries the comment");
+        assert_eq!(loaded[0].path, "f.txt");
+        assert_eq!(loaded[0].side, DiffSide::Modified);
+        assert_eq!(loaded[0].start, 10);
+        assert_eq!(loaded[0].end, 10);
+        assert_eq!(loaded[0].text, "check this");
     }
 }

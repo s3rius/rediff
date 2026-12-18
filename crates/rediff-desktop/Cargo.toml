@@ -17,6 +17,9 @@ gpui-kit = "1.0.0"
 gpui-component = { version = "1.0.0", features = ["tree-sitter-languages"] }
 # App-owned data (recent projects, UI settings) under dirs::cache_dir().
 dirs = "6"
+# Atomic writes of the comments file (§6.4): a temp file renamed over
+# the target, so an interrupted write never leaves a truncated file.
+tempfile.workspace = true
 # Cross-thread channel plumbing: the review worker replies through
 # futures oneshots awaited by GPUI tasks (the same shape as
 # App::prompt_for_paths).
@@ -32,4 +35,6 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+# The headless test context behind #[gpui_kit::test]: gated behind the
+# test-support feature, enabled for test builds like the component's.
+gpui = { version = "0.3.0", features = ["test-support"] }

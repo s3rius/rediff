@@ -47,15 +47,12 @@ pub fn render(screen: &SettingsScreen, cx: &Context<SettingsScreen>) -> impl Int
         .p_4()
         .gap_4()
         .child(
-            h_flex()
-                .flex_none()
-                .items_center()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child("Settings"),
-                ),
+            h_flex().flex_none().items_center().child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child("Settings"),
+            ),
         )
         // Three pages: the search box would match a handful of settings —
         // leave it out (the component's own guidance for small sets).

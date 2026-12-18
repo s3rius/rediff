@@ -268,16 +268,18 @@ pub fn filter_hunks(diff: &str, hunk_ids: &[usize], keep: impl Fn(usize) -> bool
     out
 }
 
+/// The patch fixtures, shared crate-wide: the whole-file display patch
+/// and the per-chunk patches synthesized over it. The review screen's
+/// round-trip repro installs these through the real pipeline.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui_kit::component::diff::DiffFile;
+pub mod fixtures {
+    use std::fmt::Write as _;
 
     /// A 200-line file, changed twice: line 10 becomes TEN (the hunk
     /// chunk A holds), line 100 becomes HUNDRED (the hunk chunk B
     /// holds). The display patch carries the whole file with both
     /// changes marked.
-    fn display_patch() -> String {
+    pub fn display_patch() -> String {
         let mut patch = String::from(
             "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,200 +1,200 @@\n",
         );
@@ -295,7 +297,7 @@ mod tests {
 
     /// A chunk diff carrying one hunk around `changed`, seven lines of
     /// context each side — the shape the review fetch produces.
-    fn chunk_patch(changed: usize, marker: &str) -> String {
+    pub fn chunk_patch(changed: usize, marker: &str) -> String {
         let start = changed - 7;
         let header = format!(
             "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -{start},15 +{start},15 @@\n"
@@ -311,6 +313,13 @@ mod tests {
         }
         patch
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk_display::fixtures::{chunk_patch, display_patch};
+    use gpui_kit::component::diff::DiffFile;
 
     fn texts(file: &DiffFile) -> Vec<String> {
         file.source_lines()

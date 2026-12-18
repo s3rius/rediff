@@ -8,6 +8,7 @@
 
 mod app;
 mod chunk_display;
+mod comments;
 mod config;
 mod entity;
 mod git;
@@ -65,7 +66,8 @@ fn main() {
             // §6.8: the basic keyboard set. Arrows/Enter inside the lists
             // are bound by the list component itself; `/` focuses the
             // branch search (only meaningful on the Project screen — the
-            // handler checks), and Ctrl/Cmd+Q quits.
+            // handler checks), and Ctrl/Cmd+Q quits. The comment
+            // composer's save key is bound by the review page (§6.4).
             cx.bind_keys([
                 gpui_kit::KeyBinding::new("ctrl-q", app::Quit, None),
                 gpui_kit::KeyBinding::new("cmd-q", app::Quit, None),

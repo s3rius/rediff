@@ -7,7 +7,7 @@
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use gpui_kit::{
-    ClipboardItem, Context, Entity, Focusable as _, WeakEntity, Window,
+    ClipboardItem, Context, Entity, Focusable as _, MouseButton, WeakEntity, Window,
     component::{
         ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, WindowExt as _,
         button::Button,
@@ -15,10 +15,13 @@ use gpui_kit::{
         dialog::DialogButtonProps,
         dialog::DialogFooter,
         dialog::DialogId,
-        diff::{Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffState},
+        diff::{
+            Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffLinePosition,
+            DiffLineRange, DiffSide, DiffState,
+        },
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
-        input::{Input, InputState},
+        input::{Input, InputState, Textarea, TextareaState},
         list::{List, ListDelegate, ListItem, ListState},
         spinner::Spinner,
         v_flex,
@@ -30,7 +33,7 @@ use gpui_kit::{
 
 use crate::{
     entity,
-    screens::review::ReviewScreen,
+    screens::review::{DiffComment, ReviewScreen, SaveComment, side_name},
     settings::{DiffModePref, TestsFilter},
     ui::menu::options_menu,
     worker::{ReviewDescription, ReviewTarget},
@@ -45,11 +48,7 @@ fn split_status_line(event: Option<&SplitEvent>) -> Option<String> {
     match event {
         None => None,
         Some(SplitEvent::Stage(stage)) => Some(stage.label().to_owned()),
-        Some(SplitEvent::Item {
-            stage,
-            done,
-            total,
-        }) => Some(match stage {
+        Some(SplitEvent::Item { stage, done, total }) => Some(match stage {
             SplitStage::Analyzing => format!("Analyzing files {done}/{total}"),
             other => format!("{} {done}/{total}", other.label()),
         }),
@@ -331,7 +330,12 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
 
     // The detail cards and their annotations (§6.4): snapshotted once,
     // owned by the render below.
-    let (details, annotations) = detail_cards(screen, cx);
+    let (details, mut annotations) = detail_cards(screen, cx);
+    // The session's comments ride the diff as line annotations (§6.4),
+    // and the open composer's position and box travel with them.
+    let (comments, comment_annotations) = comment_snapshot(screen);
+    annotations.extend(comment_annotations);
+    let (draft_at, draft_input) = draft_snapshot(screen);
 
     v_flex()
         .size_full()
@@ -387,6 +391,9 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
                     details,
                     revealed,
                     copied,
+                    comments,
+                    draft_at,
+                    draft_input,
                     weak_review.clone(),
                     split_line.as_deref(),
                 ))
@@ -438,6 +445,80 @@ fn detail_cards(
         .map(|path| DiffAnnotation::file(path.clone(), path.clone()))
         .collect();
     (details, annotations)
+}
+
+/// The comment store's lookup shape (§6.4): diff position → text.
+/// A comment range's position (§6.4): path, side and the covered lines.
+type DraftAt = (String, DiffSide, usize, usize);
+
+/// The open composer's position and box (§6.4): the render callback
+/// draws the box at its position and nowhere else.
+fn draft_snapshot(screen: &ReviewScreen) -> (Option<DraftAt>, Option<Entity<TextareaState>>) {
+    (
+        screen
+            .draft
+            .as_ref()
+            .map(|draft| (draft.path.clone(), draft.side, draft.start, draft.end)),
+        screen.draft.as_ref().map(|draft| draft.input.clone()),
+    )
+}
+
+/// A comment's annotation id (§6.4): it names the whole range so the
+/// Diff's ids stay unique — and it is the comment's identity everywhere
+/// downstream: the card and the composer find their comment by this id,
+/// never by the shared anchor line alone.
+fn comment_id(path: &str, side: DiffSide, start: usize, end: usize) -> String {
+    format!("comment-{}-{}-{start}-{end}", path, side_name(side))
+}
+
+/// One comment's line annotation (§6.4): the id names the whole range,
+/// and the position anchors at the range's last line — the card and the
+/// composer ride beneath it.
+fn comment_annotation(path: &str, side: DiffSide, start: usize, end: usize) -> DiffAnnotation {
+    DiffAnnotation::line(
+        comment_id(path, side, start, end),
+        DiffLinePosition::new(path, side, end),
+    )
+}
+
+/// The session's comments as the Diff consumes them (§6.4): the store
+/// snapshot the cards read their text and controls from, and one line
+/// annotation per comment — every comment is supplied, and the ones
+/// whose lines the installed view carries render beneath their line, so
+/// the chunks that show the file share them.
+fn comment_snapshot(screen: &ReviewScreen) -> (Rc<Vec<DiffComment>>, Vec<DiffAnnotation>) {
+    // The draft's range owns its annotation while it stands — the
+    // composer replaces the card there.
+    let draft = screen.draft.as_ref();
+    let under_draft = |comment: &DiffComment| {
+        draft.is_some_and(|draft| {
+            draft.path == comment.path
+                && draft.side == comment.side
+                && draft.start == comment.start
+                && draft.end == comment.end
+        })
+    };
+    let comments: Rc<Vec<DiffComment>> = Rc::new(
+        screen
+            .comments
+            .iter()
+            .filter(|comment| !under_draft(comment))
+            .cloned()
+            .collect(),
+    );
+    let mut annotations = comments
+        .iter()
+        .map(|comment| comment_annotation(&comment.path, comment.side, comment.start, comment.end))
+        .collect::<Vec<_>>();
+    if let Some(draft) = draft {
+        annotations.push(comment_annotation(
+            &draft.path,
+            draft.side,
+            draft.start,
+            draft.end,
+        ));
+    }
+    (comments, annotations)
 }
 
 /// The name the review goes by before its result names it (§6.4): the
@@ -506,11 +587,9 @@ fn header(
                 .child(reviewing_title(target, description)),
         )
         .when_some(weak_review, |this, weak| {
-            this.child(
-                div()
-                    .ml_auto()
-                    .child(options_menu(weak, tests_filter, view_mode, wrap)),
-            )
+            // The copy-all control rides beside the Options menu (§6.4).
+            this.child(div().ml_auto().child(copy_comments_button(Some(weak))))
+                .child(div().child(options_menu(weak, tests_filter, view_mode, wrap)))
         })
         .into_any_element()
 }
@@ -762,6 +841,9 @@ fn center_pane(
     details: Rc<HashMap<String, FileDetails>>,
     revealed: Option<String>,
     copied: Option<String>,
+    comments: Rc<Vec<DiffComment>>,
+    draft_at: Option<DraftAt>,
+    draft_input: Option<Entity<TextareaState>>,
     weak_review: Option<WeakEntity<ReviewScreen>>,
     split_line: Option<&str>,
 ) -> gpui_kit::AnyElement {
@@ -832,6 +914,8 @@ fn center_pane(
     // The copy control's handler reaches the screen through its own
     // owned weak handle, like the header's other controls.
     let weak_copy = weak_review.clone();
+    // The comment cards' edit control reopens the dialog (§6.4).
+    let weak_comment = weak_review.clone();
     pane.child(
         Diff::new(diff_state)
             .w_full()
@@ -841,14 +925,28 @@ fn center_pane(
             .soft_wrap(wrap)
             .change_indicator(DiffChangeIndicator::Signs)
             .annotations(annotations)
+            // The add button beside the hovered or selected lines starts
+            // a comment (§6.4).
+            .on_add_annotation(add_comment_handler(weak_review.clone()))
             // The copy control rides the slot immediately after the path,
             // so it sits next to the file name in both the header and the
             // pinned copy.
             .render_header_title_suffix(move |file, _, cx| {
                 copy_path_button(file, copied.as_deref(), weak_copy.as_ref(), cx)
             })
+            // File annotations render their detail card; comment
+            // annotations render their card — or the open composer's
+            // box — beneath the line (§6.4).
             .render_annotation(move |annotation, _, cx| {
-                render_file_details(annotation, &details_card, cx)
+                render_annotation_content(
+                    annotation,
+                    &details_card,
+                    &comments,
+                    draft_at.as_ref(),
+                    draft_input.as_ref(),
+                    weak_comment.as_ref(),
+                    cx,
+                )
             })
             .render_header_suffix(move |file, _, _| {
                 header_actions(
@@ -1045,6 +1143,195 @@ fn back_to_diff(path: &str, weak: Option<&WeakEntity<ReviewScreen>>) -> Button {
         })
 }
 
+/// The comment's coordinates from a selection range (§6.4): a range on
+/// one side stands as it is; a range spanning both sides — a drag that
+/// crossed the change — comments the line the gesture ended on. The end
+/// rides on `end_side` while the anchor side's start means nothing on
+/// that side, so a spanning range covers that one line: the cursor's.
+fn comment_range(range: &DiffLineRange) -> (DiffSide, usize, usize) {
+    let side = range.end_side();
+    if range.side() == side {
+        (side, range.start(), range.end())
+    } else {
+        (side, range.end(), range.end())
+    }
+}
+
+/// The add button's handler (§6.4): open the inline composer at the
+/// range the reviewer pointed at — the selection when the line is part
+/// of it, the line alone otherwise. The box rides beneath that line.
+fn add_comment_handler(
+    weak: Option<WeakEntity<ReviewScreen>>,
+) -> impl Fn(&DiffLineRange, &mut Window, &mut gpui_kit::App) + 'static {
+    move |range: &DiffLineRange, window, cx| {
+        let (side, start, end) = comment_range(range);
+        entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+            screen.start_comment(range.path().to_string(), side, start, end, window, cx);
+        });
+    }
+}
+
+/// The render callback's dispatch (§6.4): file annotations carry the
+/// detail card; line annotations carry the open composer's box at the
+/// draft's own annotation and the saved comment's card at the comment
+/// its id names — the id carries the whole range, so two comments
+/// ending on one line never cross wires.
+fn render_annotation_content(
+    annotation: &DiffAnnotation,
+    details: &HashMap<String, FileDetails>,
+    comments: &Rc<Vec<DiffComment>>,
+    draft_at: Option<&DraftAt>,
+    draft_input: Option<&Entity<TextareaState>>,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    annotation.position().map_or_else(
+        || render_file_details(annotation, details, cx),
+        |_| {
+            let id = annotation.id().to_string();
+            let draft_here = draft_at.is_some_and(|(path, side, start, end)| {
+                id == comment_id(path, *side, *start, *end)
+            });
+            draft_input.as_ref().filter(|_| draft_here).map_or_else(
+                || render_comment_card(&id, comments, weak),
+                |input| render_comment_composer(input, weak),
+            )
+        },
+    )
+}
+
+/// The inline composer beneath the line being commented (§6.4): the
+/// rich box plus its controls — a comment is written where it sits,
+/// never in a popup. Save writes the store, Cancel discards the draft.
+fn render_comment_composer(
+    input: &Entity<TextareaState>,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+) -> gpui_kit::AnyElement {
+    let weak_save = weak.cloned();
+    let weak_cancel = weak.cloned();
+    let weak_action = weak.cloned();
+    let cancel = Button::new("comment-cancel")
+        .ghost()
+        .small()
+        .label("Cancel")
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak_cancel.as_ref(), cx, ReviewScreen::cancel_draft);
+        });
+    let save = Button::new("comment-save")
+        .small()
+        .label("Save")
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak_save.as_ref(), cx, ReviewScreen::save_draft);
+        });
+    v_flex()
+        .debug_selector(|| "comment-composer".to_owned())
+        .gap_1()
+        .py_1()
+        // The box's context carries the Ctrl+Enter save binding (§6.4),
+        // and the binding's handler lives here — local to the comment,
+        // not at the app's root.
+        .key_context("CommentComposer")
+        .on_action(move |_: &SaveComment, _window, cx| {
+            entity::with_weak(weak_action.as_ref(), cx, ReviewScreen::save_draft);
+        })
+        // A press inside the box must not start a line selection — the
+        // controls own their presses.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(Textarea::new(input).w_full().h(rems(4.)))
+        .child(h_flex().gap_1().justify_end().child(cancel).child(save))
+        .into_any_element()
+}
+
+/// The comment card beneath an annotated line (§6.4): the comment's
+/// text with the edit and delete controls — controls inside annotation
+/// content own their actions.
+fn render_comment_card(
+    annotation_id: &str,
+    comments: &Rc<Vec<DiffComment>>,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+) -> gpui_kit::AnyElement {
+    // The annotation's id names the comment's whole range — the card
+    // reads the comment standing behind that id, never a neighbour
+    // ending on the same line.
+    let Some(comment) = comments.iter().find(|comment| {
+        annotation_id == comment_id(&comment.path, comment.side, comment.start, comment.end)
+    }) else {
+        // The comment left the store between the render and this card.
+        return div().into_any_element();
+    };
+    let path = comment.path.clone();
+    let (side, start, end) = (comment.side, comment.start, comment.end);
+    let text = comment.text.clone();
+    let weak_edit = weak.cloned();
+    let path_edit = path.clone();
+    // Labeled, not iconed: the embedded icon bundle carries neither a
+    // pen nor a trash can, and an unembedded icon renders as an empty,
+    // invisible button.
+    let edit = Button::new(format!("comment-edit-{path}-{start}-{end}"))
+        .ghost()
+        .xsmall()
+        .label("Edit")
+        .tooltip("Edit the comment")
+        .on_click(move |_, window, cx| {
+            entity::with_weak(weak_edit.as_ref(), cx, |screen, cx| {
+                screen.start_comment(path_edit.clone(), side, start, end, window, cx);
+            });
+        });
+    let weak_delete = weak.cloned();
+    let path_delete = path.clone();
+    let delete = Button::new(format!("comment-delete-{path}-{start}-{end}"))
+        .ghost()
+        .xsmall()
+        .label("Delete")
+        .tooltip("Delete the comment")
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak_delete.as_ref(), cx, |screen, cx| {
+                screen.save_comment(path_delete.clone(), side, start, end, "", cx);
+            });
+        });
+    h_flex()
+        .debug_selector(|| "comment-card".to_owned())
+        .items_start()
+        .gap_2()
+        // A press here must not start a line selection — the controls
+        // own their presses.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(div().flex_1().min_w_0().text_sm().child(text))
+        .child(edit)
+        .child(delete)
+        .into_any_element()
+}
+
+/// The header's copy-all control (§6.4): every comment of the split to
+/// the clipboard, each with its position — path, line and side over the
+/// comment's lines.
+fn copy_comments_button(weak: Option<&WeakEntity<ReviewScreen>>) -> Button {
+    let weak = weak.cloned();
+    Button::new("copy-comments")
+        .ghost()
+        .small()
+        .label("Copy comments")
+        .tooltip("Copy all comments with their positions")
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                if screen.comments.is_empty() {
+                    // A hint, not a failure: the plain toast that fades.
+                    crate::app::toast_info(screen.weak.as_ref(), "No comments yet", cx);
+                    return;
+                }
+                let count = screen.comments.len();
+                cx.write_to_clipboard(ClipboardItem::new_string(screen.all_comments_clipboard()));
+                let message = if count == 1 {
+                    "1 comment copied".to_owned()
+                } else {
+                    format!("{count} comments copied")
+                };
+                // A confirmation, not a failure: the plain toast that fades.
+                crate::app::toast_success(screen.weak.as_ref(), message, cx);
+            });
+        })
+}
+
 /// The detail card below a file's header (§6.4): the facts the parsed
 /// patch carries that the default header does not show. Supplied to the
 /// Diff as a file annotation — the snapshot lookup is by the annotation's
@@ -1191,5 +1478,42 @@ mod tests {
             "diff --git a/img.png b/img.png\n\
              Binary files a/img.png and b/img.png differ\n"
         )));
+    }
+
+    #[test]
+    fn a_selection_spanning_both_sides_comments_the_line_it_ended_on() {
+        // A one-side range stands as it is.
+        let one_side = DiffLineRange::new("f.txt", DiffSide::Modified, 8, 12);
+        assert_eq!(comment_range(&one_side), (DiffSide::Modified, 8, 12));
+        // A single-line hover range.
+        let single = DiffLineRange::new("f.txt", DiffSide::Original, 10, 10);
+        assert_eq!(comment_range(&single), (DiffSide::Original, 10, 10));
+        // The shape `range_between` gives a drag from an original-side
+        // line to a modified-side one: the end rides on the cursor's
+        // side, and the anchor's start means nothing there — the
+        // comment covers the cursor's line.
+        let across = DiffLineRange::new("f.txt", DiffSide::Original, 10, 12)
+            .with_end_side(DiffSide::Modified);
+        assert_eq!(comment_range(&across), (DiffSide::Modified, 12, 12));
+        // Symmetric: a drag ending on the original side comments that line.
+        let back = DiffLineRange::new("f.txt", DiffSide::Modified, 12, 10)
+            .with_end_side(DiffSide::Original);
+        assert_eq!(comment_range(&back), (DiffSide::Original, 10, 10));
+    }
+
+    #[test]
+    fn the_annotation_id_is_the_comments_identity() {
+        // The id spells the whole range...
+        assert_eq!(
+            comment_id("f.txt", DiffSide::Modified, 8, 10),
+            "comment-f.txt-modified-8-10"
+        );
+        // ...and the annotation's id round-trips through it exactly, so
+        // the card's by-id lookup matches the annotation that rendered.
+        let annotation = comment_annotation("f.txt", DiffSide::Modified, 8, 10);
+        assert_eq!(
+            annotation.id().to_string(),
+            comment_id("f.txt", DiffSide::Modified, 8, 10)
+        );
     }
 }

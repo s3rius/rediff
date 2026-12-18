@@ -1,6 +1,6 @@
-//! Unified error notifications (§6.7): every failure surfaces as a
-//! dismissible, copyable toast — no modals, and the app never navigates
-//! away because of an error.
+//! Unified notifications (§6.7): every failure surfaces as a dismissible,
+//! copyable, sticky toast; hints and confirmations as plain auto-dismissing
+//! ones — no modals, and the app never navigates away because of an error.
 
 use gpui_kit::{
     ClipboardItem,
@@ -10,6 +10,19 @@ use gpui_kit::{
         notification::Notification,
     },
 };
+
+/// A plain info toast: no actions, so it auto-dismisses — the right
+/// shape for a hint. The error builder below stays sticky on purpose;
+/// hints should not pile up.
+pub fn info(message: impl Into<String>) -> Notification {
+    Notification::info(message.into())
+}
+
+/// A plain success toast: the same auto-dismissing shape as `info`,
+/// for confirmations like "N comments copied".
+pub fn success(message: impl Into<String>) -> Notification {
+    Notification::success(message.into())
+}
 
 /// An error notification carrying a **Copy** action: the full text goes to
 /// the clipboard, and the toast stays until dismissed (setting an action
