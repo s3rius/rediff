@@ -11,6 +11,7 @@ use rediff_core::{RediffConfig, SplitEvent};
 
 use crate::{
     app::Toast,
+    autodownload::Notice,
     settings::DiffModePref,
     worker::{self, Outcome},
 };
@@ -33,6 +34,7 @@ impl ReviewScreen {
         // the first render of the diff.
         self.load_stored_comments();
         let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
+        let (notices_tx, notices_rx) = futures::channel::mpsc::unbounded();
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::Review {
             repo,
@@ -40,10 +42,11 @@ impl ReviewScreen {
             config,
             reply: tx,
             progress: progress_tx,
+            notices: notices_tx,
         }) {
             return false;
         }
-        self.begin_dispatch(generation, rx, progress_rx, cx);
+        self.begin_dispatch(generation, rx, progress_rx, notices_rx, cx);
         true
     }
 
@@ -73,6 +76,7 @@ impl ReviewScreen {
         };
         let generation = self.generation;
         let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
+        let (notices_tx, notices_rx) = futures::channel::mpsc::unbounded();
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::Regenerate {
             repo,
@@ -81,6 +85,7 @@ impl ReviewScreen {
             comment,
             reply: tx,
             progress: progress_tx,
+            notices: notices_tx,
         }) {
             crate::app::toast(
                 self.weak.as_ref(),
@@ -90,7 +95,7 @@ impl ReviewScreen {
             );
             return;
         }
-        self.begin_dispatch(generation, rx, progress_rx, cx);
+        self.begin_dispatch(generation, rx, progress_rx, notices_rx, cx);
     }
 
     /// The repo + config a re-dispatch needs, or `None` with the reason
@@ -159,12 +164,14 @@ impl ReviewScreen {
 
     /// A dispatch is on its way: the spinner takes the page and the
     /// failure pane clears, the progress drain feeds the loading line,
-    /// and the outcome lands through the generation guard.
+    /// the notice drain toasts the auto-download's installs, and the
+    /// outcome lands through the generation guard.
     fn begin_dispatch(
         &mut self,
         generation: u64,
         rx: futures::channel::oneshot::Receiver<Outcome>,
         progress: futures::channel::mpsc::UnboundedReceiver<SplitEvent>,
+        notices: futures::channel::mpsc::UnboundedReceiver<Notice>,
         cx: &mut Context<Self>,
     ) {
         self.loading = true;
@@ -172,6 +179,7 @@ impl ReviewScreen {
         self.last_event = None;
         cx.notify();
         Self::drain_progress(progress, generation, cx);
+        Self::drain_notices(notices, cx);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
             if let Some(screen) = this.upgrade() {
@@ -209,6 +217,34 @@ impl ReviewScreen {
                 if !live {
                     break;
                 }
+            }
+        })
+        .detach();
+    }
+
+    /// Drain a dispatch's notice channel into toasts: the language-
+    /// server auto-download reports its install failures (and anything
+    /// else the worker must say) here — errors stick with the Copy
+    /// action, infos fade. No generation guard: a superseded job's
+    /// sender drops with the job, ending its drain on its own, and a
+    /// toast is transient by nature.
+    fn drain_notices(
+        mut notices: futures::channel::mpsc::UnboundedReceiver<Notice>,
+        cx: &Context<Self>,
+    ) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Some(notice) = notices.next().await {
+                let Some(screen) = this.upgrade() else {
+                    break;
+                };
+                let (toast, message) = if notice.is_error() {
+                    (Toast::Error, notice.message())
+                } else {
+                    (Toast::Info, notice.message())
+                };
+                screen.update(cx, |screen, cx| {
+                    crate::app::toast(screen.weak.as_ref(), toast, message, cx);
+                });
             }
         })
         .detach();

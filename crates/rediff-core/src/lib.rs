@@ -22,7 +22,7 @@ mod testutil;
 
 pub use analysis::{Analysis, Candidate, HunkRef, Link, TouchedSymbol};
 pub use cache::DiskCache;
-pub use config::{ApiType, Reasoning, RediffConfig};
+pub use config::{ApiType, LspConfig, Reasoning, RediffConfig};
 pub use error::RediffError;
 pub use git::{fetch_branch_diff, fetch_diff, fetch_diff_with_context, repo_root};
 pub use llm::rig::RigClient;

@@ -7,6 +7,7 @@
 //! Settings until it validates.
 
 mod app;
+mod autodownload;
 mod chunk_display;
 mod comments;
 mod config;

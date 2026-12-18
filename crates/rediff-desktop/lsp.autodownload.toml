@@ -1,0 +1,289 @@
+# The desktop's language-server auto-download registry — embedded in the
+# app (`include_str!` in `src/autoddownload.rs`), not user-editable: every
+# version below ships tested with this release of rediff.
+#
+# Two kinds of entries, one table each:
+#
+# - `[[lsp_autodownload.bin]]` — a prebuilt release binary: `name`, the
+#   pinned `version`, and `links`, one download URL per platform.
+# - `[[lsp_autodownload.npm]]` — an npm package: `name`, `package`, and
+#   the exact `version` to install.
+#
+# An entry's `name` is the binary it provides — it must match the
+# `cmd[0]` of an `[[lsp]]` entry in `config.default.toml`, which is how
+# a diff's filetypes turn into "this server is needed". (For npm entries
+# the package often goes by a different name than the binary: the
+# `pyright` package provides `pyright-langserver`, `perlnavigator-server`
+# provides `perlnavigator` — `name` is always the binary.) When a
+# review's diff touches a filetype whose server is missing (not on PATH,
+# not yet installed here), the desktop installs the entry and rewrites
+# that entry's `cmd` to point at the managed copy; servers the user
+# installed themselves are left alone.
+#
+# `links` keys are `{platform}-{architecture}` over the platform and
+# arch names the OS itself reports — `linux`, `macos`, `windows` ×
+# `x86_64`, `aarch64` — and every key must be one of those six: a typo
+# is a registry error, not a silently dead platform. A platform with no
+# key has no build upstream; the entry is skipped with a warning instead
+# of downloading.
+#
+# Link URLs carry one placeholder: `{version}`, substituted with the
+# entry's own `version` — the tag path and the asset name usually want
+# the same string, and a version bump is then a one-field edit. Any
+# other braces in a link are a registry error. The literal `v` in tags
+# like `v0.20.2` is written around the placeholder, as they are below.
+#
+# Binary fields beyond `links`:
+#
+# - `path`    — the exact member path inside the archive to extract.
+#               Without it, the first member whose file name (minus
+#               `.exe`) matches `name` wins.
+# - `layout`  — `binary` (default) extracts the single member to
+#               `lsp/bin/<name>`; `tree` extracts the whole archive
+#               under `lsp/tree/<name>/` for servers that need their
+#               payload beside them (lua-language-server runs its
+#               `main.lua` from the extracted tree).
+# - `bin`     — tree layout: the executable's path inside the tree.
+#
+# Archives are detected from the URL's suffix: `.zip`, `.tar.gz`/`.tgz`,
+# `.tar.xz` (unix only), `.gz` (a single compressed file — the binary
+# itself), anything else is a raw binary.
+#
+# npm entries install with `npm install --prefix <cache>/rediff-
+# desktop/lsp/npm` and spawn as `node <the package's bin entry>`; when
+# npm (and with it Node.js) is not on PATH the entry is skipped and the
+# user is notified instead.
+
+# Rust.
+[[lsp_autodownload.bin]]
+name = "rust-analyzer"
+version = "2026-12-14"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/rust-lang/rust-analyzer/releases/download/{version}/rust-analyzer-x86_64-unknown-linux-gnu.gz"
+"linux-aarch64" = "https://github.com/rust-lang/rust-analyzer/releases/download/{version}/rust-analyzer-aarch64-unknown-linux-gnu.gz"
+"macos-x86_64" = "https://github.com/rust-lang/rust-analyzer/releases/download/{version}/rust-analyzer-x86_64-apple-darwin.gz"
+"macos-aarch64" = "https://github.com/rust-lang/rust-analyzer/releases/download/{version}/rust-analyzer-aarch64-apple-darwin.gz"
+"windows-x86_64" = "https://github.com/rust-lang/rust-analyzer/releases/download/{version}/rust-analyzer-x86_64-pc-windows-msvc.zip"
+"windows-aarch64" = "https://github.com/rust-lang/rust-analyzer/releases/download/{version}/rust-analyzer-aarch64-pc-windows-msvc.zip"
+
+# C, C++, CUDA, Objective-C. The zip carries `clangd_<version>/bin/clangd`
+# beside its header tree — only the binary is extracted; clangd degrades
+# gracefully without the bundled headers. The mac zip is universal;
+# linux and windows ship x86_64 only, so those keys are absent.
+[[lsp_autodownload.bin]]
+name = "clangd"
+version = "23.1.0"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/clangd/clangd/releases/download/{version}/clangd-linux-{version}.zip"
+"macos-x86_64" = "https://github.com/clangd/clangd/releases/download/{version}/clangd-mac-{version}.zip"
+"macos-aarch64" = "https://github.com/clangd/clangd/releases/download/{version}/clangd-mac-{version}.zip"
+"windows-x86_64" = "https://github.com/clangd/clangd/releases/download/{version}/clangd-windows-{version}.zip"
+
+# C#. The release is a whole .NET publish tree — the `OmniSharp`
+# apphost needs its payload beside it — so the tree is extracted whole
+# and the launcher runs from inside it. The executable is `OmniSharp`
+# on unix and `OmniSharp.exe` on windows, which the resolver appends.
+# Framework-dependent: it needs a .NET runtime on the machine (the
+# C# reviews it serves almost always carry the SDK anyway).
+[[lsp_autodownload.bin]]
+name = "omnisharp"
+version = "2.0.0"
+layout = "tree"
+bin = "OmniSharp"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/OmniSharp/omnisharp-roslyn/releases/download/v{version}/omnisharp-linux-x64.tar.gz"
+"linux-aarch64" = "https://github.com/OmniSharp/omnisharp-roslyn/releases/download/v{version}/omnisharp-linux-arm64.tar.gz"
+"macos-x86_64" = "https://github.com/OmniSharp/omnisharp-roslyn/releases/download/v{version}/omnisharp-osx-x64.tar.gz"
+"macos-aarch64" = "https://github.com/OmniSharp/omnisharp-roslyn/releases/download/v{version}/omnisharp-osx-arm64.tar.gz"
+"windows-x86_64" = "https://github.com/OmniSharp/omnisharp-roslyn/releases/download/v{version}/omnisharp-win-x64.zip"
+"windows-aarch64" = "https://github.com/OmniSharp/omnisharp-roslyn/releases/download/v{version}/omnisharp-win-arm64.zip"
+
+# Zig.
+[[lsp_autodownload.bin]]
+name = "zls"
+version = "0.17.1"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/zigtools/zls/releases/download/{version}/zls-x86_64-linux.tar.xz"
+"linux-aarch64" = "https://github.com/zigtools/zls/releases/download/{version}/zls-aarch64-linux.tar.xz"
+"macos-x86_64" = "https://github.com/zigtools/zls/releases/download/{version}/zls-x86_64-macos.tar.xz"
+"macos-aarch64" = "https://github.com/zigtools/zls/releases/download/{version}/zls-aarch64-macos.tar.xz"
+"windows-x86_64" = "https://github.com/zigtools/zls/releases/download/{version}/zls-x86_64-windows.zip"
+"windows-aarch64" = "https://github.com/zigtools/zls/releases/download/{version}/zls-aarch64-windows.zip"
+
+# Lua. The release ships the whole runtime — `bin/lua-language-server`
+# needs its `main.lua`, locales and meta beside it — so the tree is
+# extracted whole and the launcher runs from inside it. No
+# windows-aarch64 build exists.
+[[lsp_autodownload.bin]]
+name = "lua-language-server"
+version = "3.19.4"
+layout = "tree"
+bin = "bin/lua-language-server"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/LuaLS/lua-language-server/releases/download/{version}/lua-language-server-{version}-linux-x64.tar.gz"
+"linux-aarch64" = "https://github.com/LuaLS/lua-language-server/releases/download/{version}/lua-language-server-{version}-linux-arm64.tar.gz"
+"macos-x86_64" = "https://github.com/LuaLS/lua-language-server/releases/download/{version}/lua-language-server-{version}-darwin-x64.tar.gz"
+"macos-aarch64" = "https://github.com/LuaLS/lua-language-server/releases/download/{version}/lua-language-server-{version}-darwin-arm64.tar.gz"
+"windows-x86_64" = "https://github.com/LuaLS/lua-language-server/releases/download/{version}/lua-language-server-{version}-win32-x64.zip"
+
+# Clojure, Babashka. No windows-aarch64 build exists.
+[[lsp_autodownload.bin]]
+name = "clojure-lsp"
+version = "2026.10.15-11.42.38"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/clojure-lsp/clojure-lsp/releases/download/{version}/clojure-lsp-native-linux-amd64.zip"
+"linux-aarch64" = "https://github.com/clojure-lsp/clojure-lsp/releases/download/{version}/clojure-lsp-native-linux-aarch64.zip"
+"macos-x86_64" = "https://github.com/clojure-lsp/clojure-lsp/releases/download/{version}/clojure-lsp-native-macos-amd64.zip"
+"macos-aarch64" = "https://github.com/clojure-lsp/clojure-lsp/releases/download/{version}/clojure-lsp-native-macos-aarch64.zip"
+"windows-x86_64" = "https://github.com/clojure-lsp/clojure-lsp/releases/download/{version}/clojure-lsp-native-windows-amd64.zip"
+
+# OpenTofu — Terraform itself ships no binary assets in its releases, so
+# `.tf` diffs stay mechanical unless the config hands them here. The
+# asset names carry no version (the tag does).
+[[lsp_autodownload.bin]]
+name = "tofu-ls"
+version = "0.5.3"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/opentofu/tofu-ls/releases/download/v{version}/tofu-ls_Linux_x86_64.tar.gz"
+"linux-aarch64" = "https://github.com/opentofu/tofu-ls/releases/download/v{version}/tofu-ls_Linux_arm64.tar.gz"
+"macos-x86_64" = "https://github.com/opentofu/tofu-ls/releases/download/v{version}/tofu-ls_Darwin_x86_64.tar.gz"
+"macos-aarch64" = "https://github.com/opentofu/tofu-ls/releases/download/v{version}/tofu-ls_Darwin_arm64.tar.gz"
+"windows-x86_64" = "https://github.com/opentofu/tofu-ls/releases/download/v{version}/tofu-ls_Windows_x86_64.tar.gz"
+"windows-aarch64" = "https://github.com/opentofu/tofu-ls/releases/download/v{version}/tofu-ls_Windows_arm64.tar.gz"
+
+# Dockerfiles, compose, bake. Raw binaries, no archive; the tag and the
+# asset name both carry the `v`-prefixed version.
+[[lsp_autodownload.bin]]
+name = "docker-language-server"
+version = "0.20.2"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/docker/docker-language-server/releases/download/v{version}/docker-language-server-linux-amd64-v{version}"
+"linux-aarch64" = "https://github.com/docker/docker-language-server/releases/download/v{version}/docker-language-server-linux-arm64-v{version}"
+"macos-x86_64" = "https://github.com/docker/docker-language-server/releases/download/v{version}/docker-language-server-darwin-amd64-v{version}"
+"macos-aarch64" = "https://github.com/docker/docker-language-server/releases/download/v{version}/docker-language-server-darwin-arm64-v{version}"
+"windows-x86_64" = "https://github.com/docker/docker-language-server/releases/download/v{version}/docker-language-server-windows-amd64-v{version}.exe"
+"windows-aarch64" = "https://github.com/docker/docker-language-server/releases/download/v{version}/docker-language-server-windows-arm64-v{version}.exe"
+
+# LaTeX.
+[[lsp_autodownload.bin]]
+name = "texlab"
+version = "5.26.0"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/latex-lsp/texlab/releases/download/v{version}/texlab-x86_64-linux.tar.gz"
+"linux-aarch64" = "https://github.com/latex-lsp/texlab/releases/download/v{version}/texlab-aarch64-linux.tar.gz"
+"macos-x86_64" = "https://github.com/latex-lsp/texlab/releases/download/v{version}/texlab-x86_64-macos.tar.gz"
+"macos-aarch64" = "https://github.com/latex-lsp/texlab/releases/download/v{version}/texlab-aarch64-macos.tar.gz"
+"windows-x86_64" = "https://github.com/latex-lsp/texlab/releases/download/v{version}/texlab-x86_64-windows.zip"
+"windows-aarch64" = "https://github.com/latex-lsp/texlab/releases/download/v{version}/texlab-aarch64-windows.zip"
+
+# TOML. The windows assets are zips; unix ones single-file gzips.
+[[lsp_autodownload.bin]]
+name = "taplo"
+version = "0.10.0"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-linux-x86_64.gz"
+"linux-aarch64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-linux-aarch64.gz"
+"macos-x86_64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-darwin-x86_64.gz"
+"macos-aarch64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-darwin-aarch64.gz"
+"windows-x86_64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-windows-x86_64.zip"
+"windows-aarch64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-windows-aarch64.zip"
+
+# Ada. No windows-aarch64 build exists.
+[[lsp_autodownload.bin]]
+name = "ada_language_server"
+version = "2027.0.202610121"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/AdaCore/ada_language_server/releases/download/{version}/als-{version}-linux-x64.tar.gz"
+"linux-aarch64" = "https://github.com/AdaCore/ada_language_server/releases/download/{version}/als-{version}-linux-arm64.tar.gz"
+"macos-x86_64" = "https://github.com/AdaCore/ada_language_server/releases/download/{version}/als-{version}-darwin-x64.tar.gz"
+"macos-aarch64" = "https://github.com/AdaCore/ada_language_server/releases/download/{version}/als-{version}-darwin-arm64.tar.gz"
+"windows-x86_64" = "https://github.com/AdaCore/ada_language_server/releases/download/{version}/als-{version}-win32-x64.tar.gz"
+
+# Assembly. Builds cover the two macos arches and linux x86_64 only.
+[[lsp_autodownload.bin]]
+name = "asm-lsp"
+version = "0.10.1"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/bergercookie/asm-lsp/releases/download/v{version}/asm-lsp-x86_64-unknown-linux-gnu.tar.gz"
+"macos-x86_64" = "https://github.com/bergercookie/asm-lsp/releases/download/v{version}/asm-lsp-x86_64-apple-darwin.tar.gz"
+"macos-aarch64" = "https://github.com/bergercookie/asm-lsp/releases/download/v{version}/asm-lsp-aarch64-apple-darwin.tar.gz"
+
+# Protocol Buffers. No windows-aarch64 build exists.
+[[lsp_autodownload.bin]]
+name = "protols"
+version = "0.14.1"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/coder3101/protols/releases/download/{version}/protols-x86_64-unknown-linux-gnu.tar.gz"
+"linux-aarch64" = "https://github.com/coder3101/protols/releases/download/{version}/protols-aarch64-unknown-linux-gnu.tar.gz"
+"macos-x86_64" = "https://github.com/coder3101/protols/releases/download/{version}/protols-x86_64-apple-darwin.tar.gz"
+"macos-aarch64" = "https://github.com/coder3101/protols/releases/download/{version}/protols-aarch64-apple-darwin.tar.gz"
+"windows-x86_64" = "https://github.com/coder3101/protols/releases/download/{version}/protols-x86_64-pc-windows-msvc.zip"
+
+# --- npm -----------------------------------------------------------------
+# Every entry below installs through the system npm into the app's own
+# tree and spawns as `node <the package's bin entry>`; Node.js on PATH is
+# the requirement, and its absence is notified, not guessed at.
+
+# Python.
+[[lsp_autodownload.npm]]
+name = "pyright-langserver"
+package = "pyright"
+version = "1.1.414"
+
+# JavaScript, JSX, TypeScript, TSX.
+[[lsp_autodownload.npm]]
+name = "typescript-language-server"
+package = "typescript-language-server"
+version = "6.1.0"
+
+# Bash and friends.
+[[lsp_autodownload.npm]]
+name = "bash-language-server"
+package = "bash-language-server"
+version = "5.8.1"
+
+# JSON, CSS, HTML — one package, three binaries.
+[[lsp_autodownload.npm]]
+name = "vscode-json-language-server"
+package = "vscode-langservers-extracted"
+version = "4.10.0"
+
+[[lsp_autodownload.npm]]
+name = "vscode-css-language-server"
+package = "vscode-langservers-extracted"
+version = "4.10.0"
+
+[[lsp_autodownload.npm]]
+name = "vscode-html-language-server"
+package = "vscode-langservers-extracted"
+version = "4.10.0"
+
+# YAML.
+[[lsp_autodownload.npm]]
+name = "yaml-language-server"
+package = "yaml-language-server"
+version = "2.0.0"
+
+# SQL.
+[[lsp_autodownload.npm]]
+name = "sql-language-server"
+package = "sql-language-server"
+version = "1.7.1"
+
+# Solidity.
+[[lsp_autodownload.npm]]
+name = "vscode-solidity-server"
+package = "vscode-solidity-server"
+version = "0.0.187"
+
+# Perl — the package is named `-server`, the binary it provides is not.
+[[lsp_autodownload.npm]]
+name = "perlnavigator"
+package = "perlnavigator-server"
+version = "0.8.20"
+
+# Elm — scoped package, unscoped binary.
+[[lsp_autodownload.npm]]
+name = "elm-language-server"
+package = "@elm-tooling/elm-language-server"
+version = "2.10.0"
