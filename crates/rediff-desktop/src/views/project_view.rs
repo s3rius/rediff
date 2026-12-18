@@ -595,10 +595,7 @@ mod tests {
         // An unchanged answer leaves the picker exactly as it was.
         let before = (picker.filtered.clone(), picker.branches.len());
         picker.update_info(&info);
-        assert_eq!(
-            (picker.filtered.clone(), picker.branches.len()),
-            before
-        );
+        assert_eq!((picker.filtered.clone(), picker.branches.len()), before);
     }
 
     #[test]

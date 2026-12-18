@@ -118,7 +118,8 @@ struct Prepared {
 ///
 /// Lifecycle: [`new`](Splitter::new) then [`split`](Splitter::split) — the
 /// store's answer decides whether the pipeline runs at all or a cached
-/// history is rebuilt from it. After that, every
+/// history is rebuilt from it; [`split_fresh_with`](Self::split_fresh_with)
+/// runs the pipeline regardless of the store. After that, every
 /// [`comment`](Splitter::comment) is one more iteration: it truncates the
 /// history to the iteration the comment bases on (everything newer was
 /// built on the abandoned path), asks the LLM with the conversation
@@ -198,7 +199,39 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
             return Ok(latest);
         }
         tracing::info!("cache miss — running the split");
+        self.run_pipeline(raw_diff, key, observer).await
+    }
 
+    /// The session's split computed fresh: the store is bypassed
+    /// entirely — the pipeline runs even when a history for this very
+    /// diff sits in the cache — and the fresh history replaces whatever
+    /// the store held under the key.
+    ///
+    /// An explicit "run the split again" is what this is for: serving
+    /// the cached grouping back would answer the click with no change at
+    /// all. Reopening a review wants the shortcut
+    /// ([`split_with`](Self::split_with)); a deliberate re-split wants
+    /// the pipeline — the progress events show it running.
+    pub async fn split_fresh_with(
+        &mut self,
+        raw_diff: &str,
+        observer: Arc<dyn SplitObserver>,
+    ) -> Result<Iteration, RediffError> {
+        let key = session_key(raw_diff, &self.config);
+        tracing::info!("running the split fresh — the store is bypassed");
+        self.run_pipeline(raw_diff, key, observer).await
+    }
+
+    /// The pipeline both split entry points share: gate → parse → routing
+    /// → LSP components → per-hunk summaries → the conversation's opening
+    /// turn → validate & finalize. The fresh history becomes the
+    /// session's and replaces whatever the store held under the key.
+    async fn run_pipeline(
+        &mut self,
+        raw_diff: &str,
+        key: String,
+        observer: Arc<dyn SplitObserver>,
+    ) -> Result<Iteration, RediffError> {
         let started = Instant::now();
         gate::check_token_gate(self.config.diffs.max_tokens, raw_diff)?;
         let parsed = parse::parse_diff(raw_diff)?;
@@ -262,7 +295,7 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
         let prepared = Prepared {
             // The key rides into the prepared state: every later history
             // is stored under it.
-            key: key.clone(),
+            key,
             parsed,
             routes,
             analysis,
@@ -797,6 +830,61 @@ mod tests {
             matches!(events.first(), Some(SplitEvent::Note(note)) if note.contains("cache")),
             "the cache hit must name itself first: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_split_ignores_the_store_and_replaces_its_history() {
+        let dir = repo_with_commit();
+        let raw = candidate_diff(dir.path()).await;
+        let store = MemoryStore::default();
+
+        // The first split stores its history.
+        let (llm, log) = MockLlm::new(vec![Ok(single_chunk())]);
+        Splitter::new(
+            txt_lsp_config(),
+            dir.path().to_path_buf(),
+            llm,
+            store.clone(),
+        )
+        .split_with(&raw, Arc::new(Recorder::default()))
+        .await
+        .expect("the first split stores its history");
+        assert_eq!(log.calls().len(), 1);
+
+        // A fresh split over the very same diff: the store holds a history
+        // for it, but the pipeline runs anyway — the LLM is asked again.
+        // A cache answer would leave this mock untouched.
+        let fresh_chunking = LlmChunking {
+            chunks: vec![LlmChunk {
+                hunks: vec![0],
+                test_hunks: vec![],
+                title: "Fresh take".to_owned(),
+            }],
+        };
+        let (llm, log) = MockLlm::new(vec![Ok(fresh_chunking)]);
+        Splitter::new(
+            txt_lsp_config(),
+            dir.path().to_path_buf(),
+            llm,
+            store.clone(),
+        )
+        .split_fresh_with(&raw, Arc::new(Recorder::default()))
+        .await
+        .expect("the fresh split runs");
+        assert_eq!(
+            log.calls().len(),
+            1,
+            "the pipeline must run despite the cached history"
+        );
+
+        // The fresh history replaced the stored one: reopening the review
+        // serves it from the cache — `UnusedLlm` panics if anything asks
+        // the LLM again.
+        let reopened = Splitter::new(txt_lsp_config(), dir.path().to_path_buf(), UnusedLlm, store)
+            .split_with(&raw, Arc::new(Recorder::default()))
+            .await
+            .expect("the fresh history resumes");
+        assert_eq!(reopened.stack[0].title, "Fresh take");
     }
 
     #[tokio::test(start_paused = true)]

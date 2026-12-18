@@ -503,9 +503,11 @@ impl SplitObserver for MpscObserver {
     }
 }
 
-/// The review flow (§5.3) for a target, then split. Any failure comes
-/// back as a message. The user's workspace is never touched: a branch
-/// review writes nothing outside its temp-directory worktree, and the
+/// The review flow (§5.3) for a target, then split. The split stays
+/// cache-friendly: reopening the same diff resumes the stored history
+/// instead of re-running the pipeline. Any failure comes back as a
+/// message. The user's workspace is never touched: a branch review
+/// writes nothing outside its temp-directory worktree, and the
 /// working-tree review only reads the tree as it stands.
 fn review(
     runtime: &tokio::runtime::Runtime,
@@ -515,18 +517,25 @@ fn review(
     live: &mut LiveWorktrees,
     progress: fmpsc::UnboundedSender<SplitEvent>,
 ) -> Result<ReviewResult, String> {
-    let (result, _session) = review_with_session(runtime, repo, target, config, live, progress)?;
+    let (result, _session) =
+        review_with_session(runtime, repo, target, config, live, progress, false)?;
     Ok(result)
 }
 
 /// Re-run the review flow and re-group the hunks (§6.4): with a comment,
 /// the comment bases on the newest iteration — the one the screen shows
 /// — joins the conversation, and the LLM corrects its own grouping; the
-/// fresh iteration replaces the one on screen. Without a comment the
-/// split re-runs as-is; the store makes an unchanged diff cheap and
-/// stable. The re-run is the full flow: whatever moved since the last
-/// review splits fresh — a tree that changed, commits a branch gained —
-/// and the session's worktree is reused.
+/// fresh iteration replaces the one on screen. The commented path
+/// resumes the cached session: its history seeds the conversation, and
+/// the LLM pass runs on it either way.
+///
+/// Without a comment the split runs fresh — the store is bypassed. The
+/// cache would answer an unchanged diff with the very grouping already
+/// on screen, and the re-split click would do nothing visible; the
+/// reviewer asked for the split to run again. The re-run is the full
+/// flow: whatever moved since the last review splits fresh — a tree that
+/// changed, commits a branch gained — and the session's worktree is
+/// reused.
 fn regenerate(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
@@ -536,7 +545,15 @@ fn regenerate(
     live: &mut LiveWorktrees,
     progress: fmpsc::UnboundedSender<SplitEvent>,
 ) -> Result<ReviewResult, String> {
-    let (mut result, mut session) = review_with_session(runtime, repo, target, config, live, progress.clone())?;
+    let (mut result, mut session) = review_with_session(
+        runtime,
+        repo,
+        target,
+        config,
+        live,
+        progress.clone(),
+        comment.is_none(),
+    )?;
     if let Some(comment) = comment {
         // The comment bases on the iteration on screen — the newest one
         // the session holds.
@@ -716,7 +733,9 @@ fn branch_description(branch: &str, default_ref: &str, merge_base: &str) -> Revi
 /// The review flow itself, keeping the split session alive: [`review`]
 /// drops it; [`regenerate`] comments on it. The target picks the input
 /// fetch — the working tree or the branch's worktree — and hands the
-/// shared tail its repo path and breadcrumb.
+/// shared tail its repo path and breadcrumb. `fresh` runs the pipeline
+/// regardless of the store: a deliberate re-split wants the split to run,
+/// a reopen wants the cache's shortcut.
 fn review_with_session(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
@@ -724,6 +743,7 @@ fn review_with_session(
     config: &rediff_core::RediffConfig,
     live: &mut LiveWorktrees,
     progress: fmpsc::UnboundedSender<SplitEvent>,
+    fresh: bool,
 ) -> Result<(ReviewResult, SplitSession), String> {
     let ReviewInputs {
         raw,
@@ -739,9 +759,18 @@ fn review_with_session(
     let client = RigClient::new(&config.llm);
     let mut splitter = Splitter::new(config.clone(), splitter_repo, client, DiskCache);
     let observer: Arc<dyn SplitObserver> = Arc::new(MpscObserver(progress));
-    let iteration = runtime
-        .block_on(splitter.split_with(&raw, observer))
-        .map_err(|err| err.to_string())?;
+    // Each branch blocks the worker thread and answers with the session's
+    // newest iteration; the two futures have their own types, so the
+    // choice is made before the blocking call.
+    let iteration = if fresh {
+        runtime
+            .block_on(splitter.split_fresh_with(&raw, observer))
+            .map_err(|err| err.to_string())?
+    } else {
+        runtime
+            .block_on(splitter.split_with(&raw, observer))
+            .map_err(|err| err.to_string())?
+    };
 
     // Each chunk's display files (§6.4): its files carrying their whole
     // file with only the marked hunks — one set per Tests filter state,
@@ -902,10 +931,8 @@ mod tests {
         assert_eq!(inputs.description.source, "uncommitted changes");
         assert_eq!(inputs.description.comparison.as_deref(), Some("main"));
         // The fingerprint baselines on the tree as it stands (§ watcher).
-        assert_eq!(
-            inputs.fingerprint.as_deref(),
-            Some(git::working_tree_fingerprint(repo).expect("fingerprint").as_str())
-        );
+        let expected = git::working_tree_fingerprint(repo).expect("fingerprint");
+        assert_eq!(inputs.fingerprint.as_deref(), Some(expected.as_str()));
     }
 
     #[test]

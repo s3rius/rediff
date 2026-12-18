@@ -224,7 +224,9 @@ pub fn rev_parse_commit(
         .output()
         .map_err(|err| GitError::new(format!("cannot run git: {err}")))?;
     match output.status.code() {
-        Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())),
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        )),
         // `--quiet`: a ref that does not exist exits 1 without a word.
         Some(1) => Ok(None),
         _ => {
@@ -664,7 +666,10 @@ mod tests {
         assert_eq!(sha.len(), 40, "a sha1: {sha}");
         assert_eq!(Some(sha), git(repo, &["rev-parse", "main"]).ok());
         // A branch that never existed: `None`, not an error.
-        assert_eq!(rev_parse_commit(repo, "no-such-branch").expect("git runs"), None);
+        assert_eq!(
+            rev_parse_commit(repo, "no-such-branch").expect("git runs"),
+            None
+        );
         // A branch deleted under the watcher's feet vanishes the same way.
         run_git(repo, &["branch", "-D", "feature"]);
         assert_eq!(rev_parse_commit(repo, "feature").expect("git runs"), None);
@@ -676,10 +681,7 @@ mod tests {
         let repo = dir.path();
         let stable = working_tree_fingerprint(repo).expect("fingerprint");
         // The same state hashes the same.
-        assert_eq!(
-            working_tree_fingerprint(repo).expect("fingerprint"),
-            stable
-        );
+        assert_eq!(working_tree_fingerprint(repo).expect("fingerprint"), stable);
         // An untracked file moves it…
         std::fs::write(repo.join("loose.txt"), "wip\n").expect("write");
         let dirty = working_tree_fingerprint(repo).expect("fingerprint");
