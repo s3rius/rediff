@@ -1,8 +1,10 @@
 //! The root view (§5.1): navigation is a gpui-base [`NavStack`] of
 //! self-rendering pages — the root owns the stack and mediates every
 //! transition; the screens (`screens/`) own their state and behavior.
-//! Also here: the shared config and the startup gate, the notification
-//! hub, the theme policy, and the window chrome.
+//! The window's chrome is a vertical sidebar on the left — projects list,
+//! current project, Settings — rendered on every page but the diff
+//! viewer, which takes the whole window. Also here: the shared config and
+//! the startup gate, the notification hub, and the theme policy.
 
 use std::{collections::VecDeque, path::PathBuf};
 
@@ -21,7 +23,10 @@ use rediff_core::RediffConfig;
 
 use crate::{
     config, entity,
-    screens::{project::ProjectScreen, recent::RecentScreen, settings::SettingsScreen},
+    screens::{
+        project::ProjectScreen, recent::RecentScreen, review::ReviewScreen,
+        settings::SettingsScreen,
+    },
     ui,
     worker::{self, Outcome, WorkerHandle},
 };
@@ -68,10 +73,16 @@ pub struct RediffApp {
 
     // Pages that outlive their place on the stack: recents and settings
     // are built once and kept (the settings form preserves unsaved edits);
-    // project and review pages are created per use and the stack owns
-    // them from then on.
+    // the project page is created per open and the root keeps it beyond
+    // the stack's ownership, so the sidebar's current-project item can
+    // navigate back to it even after the projects list replaced it on the
+    // stack; review pages are created per use and the stack owns them.
     recent: Entity<RecentScreen>,
     pub(crate) settings: Entity<SettingsScreen>,
+    /// The open project's page, kept alive by the root: the sidebar's
+    /// current-project item navigates back to it. `None` until a project
+    /// opens (§6.1).
+    current_project: Option<Entity<ProjectScreen>>,
 
     worker: WorkerHandle,
     /// Stamps every open job; results for superseded generations are
@@ -105,7 +116,7 @@ impl RediffApp {
         let recent = cx.new(|_cx| RecentScreen::new());
         let recent_weak_self = recent.downgrade();
         recent.update(cx, |recent, _| recent.set_weak_self(recent_weak_self));
-        let settings = cx.new(|cx| SettingsScreen::new(&config, None, stack.clone(), window, cx));
+        let settings = cx.new(|cx| SettingsScreen::new(&config, None, window, cx));
         let settings_weak_self = settings.downgrade();
         settings.update(cx, |settings, _| settings.set_weak_self(settings_weak_self));
 
@@ -123,6 +134,7 @@ impl RediffApp {
             folder_arg,
             recent,
             settings,
+            current_project: None,
             worker,
             generation: 0,
             notifications: VecDeque::new(),
@@ -203,7 +215,7 @@ impl RediffApp {
     // Navigation (§5.1)
     // ------------------------------------------------------------------
 
-    /// Menu → Settings (§6.5): push the settings page over whatever is
+    /// Sidebar → Settings: push the settings page over whatever is
     /// current; back pops to it. The page is persistent — its form keeps
     /// unsaved edits — so pushing it twice would stack duplicates.
     pub fn goto_settings(&mut self, cx: &mut Context<Self>) {
@@ -218,18 +230,73 @@ impl RediffApp {
         cx.notify();
     }
 
+    /// Sidebar → Projects: the initial page with the project list. The
+    /// stack resets to it — the list is the root of navigation from here
+    /// on. The page is persistent, so it is kept and re-pushed, never
+    /// rebuilt.
+    pub fn goto_projects(&mut self, cx: &mut Context<Self>) {
+        if self.current_page::<RecentScreen>(cx).is_some() {
+            return;
+        }
+        let recent = self.recent.clone();
+        let stack = self.stack.clone();
+        stack.update(cx, |stack, cx| {
+            stack.clear(cx);
+            stack.push(recent, NavMotion::Immediate, cx);
+        });
+        cx.notify();
+    }
+
+    /// Sidebar → the current project: back to the open project's branch
+    /// picker. A no-op while no project is open (the sidebar item is
+    /// disabled then) or the picker is already on top.
+    pub fn goto_project(&mut self, cx: &mut Context<Self>) {
+        if self.current_page::<ProjectScreen>(cx).is_some() {
+            return;
+        }
+        let Some(project) = self.current_project.clone() else {
+            return;
+        };
+        let stack = self.stack.clone();
+        stack.update(cx, |stack, cx| {
+            stack.clear(cx);
+            stack.push(project, NavMotion::Immediate, cx);
+        });
+        cx.notify();
+    }
+
     /// The current page as a given screen type, if that is what is on top.
     fn current_page<T: 'static>(&self, cx: &App) -> Option<Entity<T>> {
         self.stack.read(cx).current().cloned()?.downcast::<T>().ok()
+    }
+
+    /// Which page the sidebar highlights — or `None` when the sidebar is
+    /// hidden entirely: the diff viewer takes the whole window, and the
+    /// startup gate holds the app on Settings with nowhere to navigate to.
+    fn sidebar_page(&self, cx: &App) -> Option<ui::sidebar::SidebarPage> {
+        use ui::sidebar::SidebarPage;
+        if self.gate_blocking || self.current_page::<ReviewScreen>(cx).is_some() {
+            return None;
+        }
+        if self.current_page::<RecentScreen>(cx).is_some() {
+            return Some(SidebarPage::Projects);
+        }
+        if self.current_page::<ProjectScreen>(cx).is_some() {
+            return Some(SidebarPage::Project);
+        }
+        if self.current_page::<SettingsScreen>(cx).is_some() {
+            return Some(SidebarPage::Settings);
+        }
+        None
     }
 
     // ------------------------------------------------------------------
     // Opening projects (§6.1, §6.2)
     // ------------------------------------------------------------------
 
-    /// Menu → Open… / the Recent view's button: the directory picker.
-    /// Takes a weak handle (the picker fires from plain click handlers);
-    /// spawning needs only an immutable app context.
+    /// The Recent view's Open button: the directory picker. Takes a weak
+    /// handle (the picker fires from plain click handlers); spawning needs
+    /// only an immutable app context.
     pub fn open_folder_dialog(weak: &WeakEntity<Self>, cx: &App) {
         let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: false,
@@ -345,6 +412,10 @@ impl RediffApp {
         };
         let weak_self = project.downgrade();
         project.update(cx, |project, cx| project.set_weak_self(weak_self, cx));
+        // The root keeps the page beyond the stack: the sidebar's
+        // current-project item navigates back to it even after the
+        // projects list replaced it on the stack.
+        self.current_project = Some(project.clone());
         let stack = self.stack.clone();
         stack.update(cx, |stack, cx| {
             stack.clear(cx);
@@ -509,6 +580,13 @@ impl Render for RediffApp {
         let opening_name = self.opening.as_deref().map(entity::display_name);
         let stack = self.stack.clone();
 
+        // The sidebar rides beside the content; the diff viewer and the
+        // startup gate hide it (see `sidebar_page`).
+        let project_open = self.current_project.is_some();
+        let sidebar = self.sidebar_page(cx).map(|page| {
+            ui::sidebar::render(self.weak.as_ref(), page, project_open, cx)
+        });
+
         div()
             .size_full()
             // The theme's background paints the whole window — without it
@@ -527,31 +605,32 @@ impl Render for RediffApp {
                 }
             }))
             .child(
-                v_flex()
+                h_flex()
                     .size_full()
-                    // The three-dot menu lives top-left on every screen.
+                    .when_some(sidebar, gpui_kit::ParentElement::child)
                     .child(
-                        h_flex()
-                            .px_2()
-                            .py_1()
-                            .flex_none()
-                            .when_some(self.weak.clone(), |this, weak| {
-                                this.child(ui::menu::menu_button(&weak))
+                        // The content column fills the row beside the
+                        // sidebar — `h_flex` centers its children on the
+                        // cross axis, so the height is explicit.
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .when(self.opening.is_some(), |this| {
+                                this.child(loading_pane(opening_name, cx))
+                            })
+                            .when(self.opening.is_none(), |this| {
+                                // No transition configured: pages switch
+                                // on the spot, exactly as the hand-rolled
+                                // enum used to.
+                                this.child(
+                                    NavStack::new(&stack)
+                                        .size_full()
+                                        .overflow_hidden()
+                                        .item(|page, _, _| page.into_any_element()),
+                                )
                             }),
-                    )
-                    .when(self.opening.is_some(), |this| {
-                        this.child(loading_pane(opening_name, cx))
-                    })
-                    .when(self.opening.is_none(), |this| {
-                        // No transition configured: pages switch on the
-                        // spot, exactly as the hand-rolled enum used to.
-                        this.child(
-                            NavStack::new(&stack)
-                                .size_full()
-                                .overflow_hidden()
-                                .item(|page, _, _| page.into_any_element()),
-                        )
-                    }),
+                    ),
             )
     }
 }

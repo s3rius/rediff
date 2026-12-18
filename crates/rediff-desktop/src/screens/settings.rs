@@ -5,9 +5,7 @@
 //! re-check, and the toasts.
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, WeakEntity, Window,
-    base::{NavMotion, NavStackState},
-    component::input::InputState,
+    AppContext as _, Context, Entity, WeakEntity, Window, component::input::InputState,
 };
 use secrecy::ExposeSecret as _;
 
@@ -57,14 +55,11 @@ const fn reasoning_str(config: &rediff_core::RediffConfig) -> &'static str {
 
 pub struct SettingsScreen {
     /// Set by the root right after construction; the config save and the
-    /// back button travel through it.
+    /// toasts travel through it.
     pub(crate) weak: Option<WeakEntity<RediffApp>>,
     /// The screen's own handle, set right after construction — the view's
     /// field closures reach the screen's state through it.
     pub(crate) weak_self: Option<WeakEntity<Self>>,
-    /// The navigation stack, shared with the root — the back button pops
-    /// it directly.
-    stack: Entity<NavStackState>,
     /// The LLM form's pending values: Save persists them (§6.6).
     pub(crate) llm_form: LlmForm,
     /// The API-key input — its own entity because the settings component's
@@ -79,7 +74,6 @@ impl SettingsScreen {
     pub fn new(
         config: &rediff_core::RediffConfig,
         weak: Option<WeakEntity<RediffApp>>,
-        stack: Entity<NavStackState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -93,22 +87,10 @@ impl SettingsScreen {
         Self {
             weak,
             weak_self: None,
-            stack,
             llm_form,
             api_key,
             ui,
         }
-    }
-
-    /// The header's back button: pop to the page Settings was opened
-    /// from. While the gate is blocking, the button is not rendered at
-    /// all, so there is nothing to guard.
-    pub fn go_back(&mut self, cx: &mut Context<Self>) {
-        let stack = self.stack.clone();
-        stack.update(cx, |stack, cx| {
-            stack.pop(NavMotion::Immediate, cx);
-        });
-        cx.notify();
     }
 
     /// The root's handle, propagated when the root sets its own.

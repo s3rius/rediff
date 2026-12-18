@@ -1,14 +1,13 @@
-//! The Settings view (§6.6): the settings component's page — two pages,
-//! LLM configuration and UI settings, each a set of groups of items. The
-//! LLM form holds its values until Save; the UI settings apply as they
-//! change.
+//! The Settings view (§6.6): the settings component's page — three pages,
+//! LLM configuration, UI settings and About, each a set of groups of
+//! items. The LLM form holds its values until Save; the UI settings apply
+//! as they change.
 
 use gpui_kit::{
     Context, Entity, SharedString, WeakEntity,
     component::{
         ActiveTheme as _, IconName, Sizable as _,
         button::Button,
-        button::ButtonVariants as _,
         h_flex,
         input::{Input, InputState},
         setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings},
@@ -27,12 +26,10 @@ use crate::{
 };
 
 pub fn render(screen: &SettingsScreen, cx: &Context<SettingsScreen>) -> impl IntoElement {
-    let weak_self = screen.weak_self.clone();
-    // The gate state and the config path live with the root; snapshot the
-    // pieces this view needs as owned values.
-    // The root handle is always set before the first render; the fallback
-    // keeps the back button hidden rather than panic.
-    let (config_path, gate, gate_status) = entity::read_weak(screen.weak.as_ref(), cx, |root| {
+    // The config path and the gate status live with the root; snapshot the
+    // pieces this view needs as owned values. The root handle is always set
+    // before the first render; the fallback stands in rather than panic.
+    let (config_path, gate_status) = entity::read_weak(screen.weak.as_ref(), cx, |root| {
         let gate_status = if root.gate_missing.is_empty() {
             "The LLM is configured — the gate is open.".to_owned()
         } else {
@@ -41,13 +38,9 @@ pub fn render(screen: &SettingsScreen, cx: &Context<SettingsScreen>) -> impl Int
                 root.gate_missing.join(", ")
             )
         };
-        (
-            root.config_path.to_string_lossy().to_string(),
-            root.gate_blocking,
-            gate_status,
-        )
+        (root.config_path.to_string_lossy().to_string(), gate_status)
     })
-    .unwrap_or_else(|| (String::new(), true, String::new()));
+    .unwrap_or_else(|| (String::new(), String::new()));
 
     v_flex()
         .size_full()
@@ -56,27 +49,7 @@ pub fn render(screen: &SettingsScreen, cx: &Context<SettingsScreen>) -> impl Int
         .child(
             h_flex()
                 .flex_none()
-                .gap_2()
                 .items_center()
-                .when(!gate, |this| {
-                    this.child(
-                        Button::new("settings-back")
-                            .ghost()
-                            .small()
-                            .icon(IconName::ArrowLeft)
-                            .tooltip("Back")
-                            .on_click({
-                                let weak_self = weak_self.clone();
-                                move |_, _, cx| {
-                                    entity::with_weak(
-                                        weak_self.as_ref(),
-                                        cx,
-                                        SettingsScreen::go_back,
-                                    );
-                                }
-                            }),
-                    )
-                })
                 .child(
                     div()
                         .text_lg()
@@ -84,7 +57,7 @@ pub fn render(screen: &SettingsScreen, cx: &Context<SettingsScreen>) -> impl Int
                         .child("Settings"),
                 ),
         )
-        // Two pages: the search box would match a handful of settings —
+        // Three pages: the search box would match a handful of settings —
         // leave it out (the component's own guidance for small sets).
         .child(
             div().flex_1().min_h_0().child(
@@ -99,6 +72,7 @@ pub fn render(screen: &SettingsScreen, cx: &Context<SettingsScreen>) -> impl Int
                             cx,
                         ),
                         ui_page(screen.weak_self.as_ref(), cx),
+                        about_page(cx),
                     ]),
             ),
         )
@@ -211,6 +185,27 @@ fn ui_page(
                     .description("Highlight code in the diff viewer."),
             ]),
         ])
+}
+
+/// The About page (§3 #17): the app's identity — moved here from the top
+/// menu's old About dialog. The tagline rides the page description; the
+/// version is the one item the group carries.
+fn about_page(cx: &Context<SettingsScreen>) -> SettingPage {
+    let muted = cx.theme().muted_foreground;
+    SettingPage::new("About")
+        .icon(IconName::Info)
+        .description(
+            "Code review, chunk by chunk — diffs split into LLM-grouped, readable reviews.",
+        )
+        .groups(vec![SettingGroup::new().item(SettingItem::new(
+            "Version",
+            SettingField::render(move |_options, _window, _cx| {
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(env!("CARGO_PKG_VERSION"))
+            }),
+        ))])
 }
 
 // ----------------------------------------------------------------------

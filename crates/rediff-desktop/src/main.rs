@@ -18,11 +18,37 @@ mod ui;
 mod views;
 mod worker;
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 use gpui_kit::{
-    AppContext as _, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    AppContext as _, AssetSource, SharedString, TaskExt as _, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
 };
+
+// The default component bundle carries every icon the components reach
+// for; the sidebar's projects-list item wants the catalog's List icon,
+// which the bundle does not include. `with_assets` takes a single source,
+// so the two compose here: the bundle answers first, the extra second.
+gpui_kit::assets::icon_assets!(CatalogIcons, [List]);
+
+/// The app's asset source: the default icon bundle plus the catalog icons
+/// the app reaches for beyond it.
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        match gpui_kit::assets::Assets::get(path) {
+            Some(file) => Ok(Some(file.data)),
+            None => CatalogIcons.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut paths = AssetSource::list(&gpui_kit::assets::Assets, path)?;
+        paths.extend(CatalogIcons.list(path)?);
+        Ok(paths)
+    }
+}
 
 fn main() {
     // The optional folder argument (§6.1). Everything past the first is
@@ -32,7 +58,7 @@ fn main() {
     gpui_kit::application()
         // Assets are mandatory: without them the component icons render
         // blank (§4.3).
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
 

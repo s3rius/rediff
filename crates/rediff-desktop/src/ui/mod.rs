@@ -1,6 +1,6 @@
-//! Shared UI pieces: the three-dot menu, the About dialog, and the
-//! notification helpers.
+//! Shared UI pieces: the navigation sidebar, the review page's Options
+//! menu, and the notification helpers.
 
-pub mod about;
 pub mod menu;
 pub mod notify;
+pub mod sidebar;
