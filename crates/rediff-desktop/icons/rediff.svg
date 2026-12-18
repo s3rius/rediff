@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  rediff desktop app icon — source of truth.
+
+  Rendered into the PNG set (icons/hicolor/…) and rediff.ico by hand; the
+  macOS job rebuilds icon.icns from icons/rediff-1024.png with sips+iconutil
+  at bundle time. Edit the SVG, then re-render:
+
+    for s in 16 24 32 48 64 128 256 512 1024; do
+      rsvg-convert -w $s -h $s rediff.svg -o rediff-$s.png
+    done
+    magick rediff-16.png rediff-24.png rediff-32.png rediff-48.png \
+      rediff-64.png rediff-128.png rediff-256.png rediff.ico
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3044"/>
+      <stop offset="1" stop-color="#181c29"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Tile -->
+  <rect x="48" y="48" width="928" height="928" rx="224" fill="url(#bg)"/>
+  <rect x="56" y="56" width="912" height="912" rx="216" fill="none"
+        stroke="#3e4560" stroke-width="10"/>
+
+  <!-- Context line (muted) -->
+  <rect x="432" y="296" width="224" height="80" rx="40" fill="#5d6579"/>
+
+  <!-- Addition: green + line -->
+  <rect x="306" y="478" width="28" height="68" rx="14" fill="#3fb950"/>
+  <rect x="286" y="498" width="68" height="28" rx="14" fill="#3fb950"/>
+  <rect x="432" y="472" width="352" height="80" rx="40" fill="#3fb950"/>
+
+  <!-- Deletion: red - line -->
+  <rect x="286" y="674" width="68" height="28" rx="14" fill="#f85149"/>
+  <rect x="432" y="648" width="288" height="80" rx="40" fill="#f85149"/>
+</svg>

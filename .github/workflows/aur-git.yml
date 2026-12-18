@@ -1,0 +1,54 @@
+name: aur-git
+
+# The -git package tracks HEAD, not releases, so this has nothing to do
+# with release.yml. Every push to master regenerates the .SRCINFO — whose
+# pkgver output moves with HEAD — and pushes both files to the AUR, so
+# the AUR copy never lags the repo. Needs the AUR account's SSH private
+# key as the AUR_SSH_KEY secret, same as release.yml's aur-sync job.
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    name: Publish -git PKGBUILD to the AUR
+    runs-on: ubuntu-latest
+    steps:
+      # Full history: the commit count in the version must be the real one.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # The version IS the commit identity; the publish step's
+      # makepkg --printsrcinfo never evaluates pkgver(), so it has to be
+      # a static, stamped line in the PKGBUILD.
+      - name: Compute the pkgver
+        run: echo "PKGVER=r$(git rev-list --count HEAD).g$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Stamp pkgver
+        uses: heyhusen/archlinux-package-action@3f7aaada28c782497bfe02d6d6ea365b25fdea12 # v3.0.1
+        with:
+          path: crates/rediff-desktop/packaging/aur/rediff-desktop-git
+          pkgver: ${{ env.PKGVER }}
+          flags: ''
+          namcap: false
+          archlinux_keyring: false
+
+      # Clones the AUR repo, drops in the stamped PKGBUILD, regenerates
+      # .SRCINFO, and commits + pushes whatever changed.
+      - name: Publish to the AUR
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
+        with:
+          pkgname: rediff-desktop-git
+          pkgbuild: crates/rediff-desktop/packaging/aur/rediff-desktop-git/PKGBUILD
+          commit_username: rediff release bot
+          commit_email: rediff-release-bot@users.noreply.github.com
+          ssh_private_key: ${{ secrets.AUR_SSH_KEY }}
+          commit_message: update PKGBUILD and .SRCINFO

@@ -6,6 +6,10 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[build-dependencies]
+# Embeds icon/version/manifest into the Windows exe; a no-op elsewhere.
+embed-resource = "3.0"
+
 [dependencies]
 rediff-core = { path = "../rediff-core" }
 # The single UI entry point: re-exports gpui, gpui_platform, gpui-base,

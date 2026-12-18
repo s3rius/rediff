@@ -360,7 +360,9 @@ fn about_page(cx: &Context<SettingsScreen>) -> SettingPage {
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child(env!("CARGO_PKG_VERSION"))
+                    // build.rs emits REDIFF_VERSION: the release tag in CI,
+                    // the workspace version for plain builds.
+                    .child(env!("REDIFF_VERSION"))
             }),
         ))])
 }

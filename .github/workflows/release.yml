@@ -1,0 +1,243 @@
+name: release
+
+# Attaches the desktop artifacts to a GitHub Release as soon as that
+# release is published. github.ref_name is the release's tag, which is
+# the version verbatim.
+on:
+  release:
+    types: [released]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS (${{ matrix.target }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Keeps the two matrix legs from sharing one cache entry.
+          key: ${{ matrix.target }}
+
+      # REDIFF_VERSION carries the release tag into the build: build.rs
+      # reads it (falling back to the workspace version) and stamps it
+      # into the Windows VERSIONINFO and, through rustc-env, the About
+      # page. The manifest keeps its dev version, so the lockfile never
+      # drifts.
+      - name: Build
+        env:
+          REDIFF_VERSION: ${{ github.ref_name }}
+        run: cargo build --release --locked -p rediff-desktop --target ${{ matrix.target }}
+
+      - name: Bundle and zip the .app
+        run: |
+          bash crates/rediff-desktop/packaging/macos/make_app_bundle.sh \
+            "target/${{ matrix.target }}/release/rediff-desktop" \
+            "${{ github.ref_name }}" \
+            "${{ matrix.arch }}" \
+            dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rediff-desktop-${{ github.ref_name }}-${{ matrix.target }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # REDIFF_VERSION carries the release tag into the build: build.rs
+      # reads it (falling back to the workspace version) and stamps it
+      # into the Windows VERSIONINFO and, through rustc-env, the About
+      # page. The manifest keeps its dev version, so the lockfile never
+      # drifts.
+      - name: Build
+        env:
+          REDIFF_VERSION: ${{ github.ref_name }}
+        run: cargo build --release --locked -p rediff-desktop
+
+      - name: Zip the exe
+        uses: TheDoctor0/zip-release@b57d897cb5d60cb78b51a507f63fa184cfe35554 # 0.7.6
+        with:
+          type: 'zip'
+          directory: 'target/release'
+          path: 'rediff-desktop.exe'
+          filename: '../../rediff-desktop-${{ github.ref_name }}-x86_64-windows.zip'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rediff-desktop-${{ github.ref_name }}-x86_64-windows
+          path: rediff-desktop-${{ github.ref_name }}-x86_64-windows.zip
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    env:
+      # The runners have no FUSE, so the linuxdeploy AppImages run
+      # unpacked instead of being mounted.
+      APPIMAGE_EXTRACT_AND_RUN: 1
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Build-time system libraries for the gpui stack:
+      #   fontconfig           zed-font-kit's Linux font source probes
+      #                        fontconfig.pc in its build script; the
+      #                        image doesn't ship it, and the missing
+      #                        file is what broke the Linux build.
+      #                        Nothing links it — the shipped binary
+      #                        carries no fontconfig reference.
+      #   libxkbcommon[-x11]   the xkbcommon crate declares direct
+      #                        #[link]s, so the final link resolves
+      #                        against their .so symlinks, which only
+      #                        the -dev packages ship.
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      # REDIFF_VERSION carries the release tag into the build: build.rs
+      # reads it (falling back to the workspace version) and stamps it
+      # into the Windows VERSIONINFO and, through rustc-env, the About
+      # page. The manifest keeps its dev version, so the lockfile never
+      # drifts.
+      - name: Build
+        env:
+          REDIFF_VERSION: ${{ github.ref_name }}
+        run: cargo build --release --locked -p rediff-desktop
+
+      # The AppDir layout linuxdeploy and appimagetool expect: the FHS
+      # tree — which doubles as the tarball the AUR -bin package
+      # repackages — plus the root-level desktop file and icon that
+      # appimagetool looks for.
+      - name: Stage the AppDir
+        run: |
+          crate=crates/rediff-desktop
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons \
+            AppDir/usr/share/licenses/rediff
+          cp target/release/rediff-desktop AppDir/usr/bin/
+          cp "$crate/packaging/linux/rediff.desktop" AppDir/usr/share/applications/
+          cp -a "$crate/icons/hicolor" AppDir/usr/share/icons/
+          cp LICENSE AppDir/usr/share/licenses/rediff/LICENSE
+          cp AppDir/usr/share/applications/rediff.desktop AppDir/
+          cp "$crate/icons/rediff.svg" AppDir/
+
+      - name: Create the FHS tarball
+        uses: TheDoctor0/zip-release@b57d897cb5d60cb78b51a507f63fa184cfe35554 # 0.7.6
+        with:
+          type: tar
+          directory: AppDir
+          path: usr
+          filename: ../rediff-desktop-${{ github.ref_name }}-x86_64.tar.gz
+
+      - name: Install linuxdeploy
+        id: linuxdeploy
+        uses: miurahr/install-linuxdeploy-action@4e0e2563942963739823dc5b9ea3bb11a8063182 # v1.8.0
+        with:
+          plugins: appimage
+
+      # The X stack is deliberately not bundled: linuxdeploy blacklists
+      # libxcb anyway, and the rest of the closure (libxkbcommon, libXau,
+      # libXdmcp) is present on every desktop with X11 or XWayland — a
+      # partial bundle would only be false comfort.
+      - name: Build the AppImage
+        env:
+          LDAI_OUTPUT: rediff-desktop-${{ github.ref_name }}-x86_64.AppImage
+        run: |
+          ${{ steps.linuxdeploy.outputs.linuxdeploy }} --appdir AppDir --output appimage \
+            --exclude-library='libxcb*' --exclude-library='libxkbcommon*' \
+            --exclude-library='libXau*' --exclude-library='libXdmcp*'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rediff-desktop-${{ github.ref_name }}-x86_64-linux
+          path: |
+            rediff-desktop-${{ github.ref_name }}-x86_64.AppImage
+            rediff-desktop-${{ github.ref_name }}-x86_64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: [macos, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          # The release already exists (it triggered this run); attach to
+          # it without touching its body.
+          tag_name: ${{ github.ref_name }}
+          files: dist/*
+          fail_on_unmatched_files: true
+
+  # Publishes the -bin PKGBUILD to the AUR right after a release: the
+  # tarball digest only exists now, and it belongs in the AUR repo rather
+  # than this one.
+  aur-sync:
+    name: Publish -bin PKGBUILD to the AUR
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Bump pkgver to the tag in the in-repo PKGBUILD; flags: '' keeps
+      # the action from running makepkg on it.
+      - name: Bump pkgver
+        uses: heyhusen/archlinux-package-action@3f7aaada28c782497bfe02d6d6ea365b25fdea12 # v3.0.1
+        with:
+          path: crates/rediff-desktop/packaging/aur/rediff-desktop-bin
+          pkgver: ${{ github.ref_name }}
+          flags: ''
+          namcap: false
+          archlinux_keyring: false
+
+      # Clones the AUR repo, drops in the bumped PKGBUILD, recomputes the
+      # tarball checksum from the published release, regenerates .SRCINFO,
+      # and commits + pushes whatever changed.
+      - name: Publish to the AUR
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
+        with:
+          pkgname: rediff-desktop-bin
+          pkgbuild: crates/rediff-desktop/packaging/aur/rediff-desktop-bin/PKGBUILD
+          updpkgsums: true
+          commit_username: rediff release bot
+          commit_email: rediff-release-bot@users.noreply.github.com
+          ssh_private_key: ${{ secrets.AUR_SSH_KEY }}
+          commit_message: ${{ github.ref_name }}

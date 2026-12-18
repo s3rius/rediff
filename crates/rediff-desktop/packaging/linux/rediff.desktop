@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=rediff
+Comment=Review and refine AI-assisted code changes in git repositories
+Exec=rediff-desktop
+Icon=rediff
+Terminal=false
+Categories=Development;
+Keywords=git;diff;review;llm;

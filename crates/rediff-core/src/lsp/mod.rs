@@ -9,6 +9,9 @@ mod server;
 
 pub use server::LspServer;
 
+// Only the unix branch below constructs one; the not(unix) branch goes
+// through String.
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
