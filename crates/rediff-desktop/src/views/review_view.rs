@@ -7,7 +7,7 @@
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use gpui_kit::{
-    Context, Entity, Focusable as _, WeakEntity, Window,
+    ClipboardItem, Context, Entity, Focusable as _, WeakEntity, Window,
     component::{
         ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, WindowExt as _,
         button::Button,
@@ -319,6 +319,9 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
     // While a file's contents are revealed they replace the chunk diff in
     // the retained state, and the header's actions switch to the way back.
     let revealed = screen.revealed_file.clone();
+    // The copy control's "Copied" tooltip (§6.4): the file flagged as
+    // copied reads it until the screen's timer clears the flag.
+    let copied = screen.copied_file.clone();
     // The loading line the split's progress reports (§ progress): the
     // header and the center pane read the same one.
     let split_line = split_status_line(screen.last_event.as_ref());
@@ -383,6 +386,7 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
                     annotations,
                     details,
                     revealed,
+                    copied,
                     weak_review.clone(),
                     split_line.as_deref(),
                 ))
@@ -757,6 +761,7 @@ fn center_pane(
     annotations: Vec<DiffAnnotation>,
     details: Rc<HashMap<String, FileDetails>>,
     revealed: Option<String>,
+    copied: Option<String>,
     weak_review: Option<WeakEntity<ReviewScreen>>,
     split_line: Option<&str>,
 ) -> gpui_kit::AnyElement {
@@ -824,6 +829,9 @@ fn center_pane(
     // reachable while a long file scrolls.
     let details_card = details.clone();
     let details_toggle = details;
+    // The copy control's handler reaches the screen through its own
+    // owned weak handle, like the header's other controls.
+    let weak_copy = weak_review.clone();
     pane.child(
         Diff::new(diff_state)
             .w_full()
@@ -833,6 +841,12 @@ fn center_pane(
             .soft_wrap(wrap)
             .change_indicator(DiffChangeIndicator::Signs)
             .annotations(annotations)
+            // The copy control rides the slot immediately after the path,
+            // so it sits next to the file name in both the header and the
+            // pinned copy.
+            .render_header_title_suffix(move |file, _, cx| {
+                copy_path_button(file, copied.as_deref(), weak_copy.as_ref(), cx)
+            })
             .render_annotation(move |annotation, _, cx| {
                 render_file_details(annotation, &details_card, cx)
             })
@@ -893,6 +907,65 @@ fn header_actions(
         actions = actions.child(view_file_contents(path.as_str(), weak));
     }
     actions.into_any_element()
+}
+
+/// The copy control next to a file header's path (§6.4): the file's path
+/// on the clipboard. A click writes it and — while the screen's copy
+/// flag stands — a "Copied" bubble in the tooltip's own styling rides
+/// beside the button; the flag clears itself after a moment. The
+/// resting hint stays the hover tooltip: a press dismisses that until
+/// the pointer leaves the button, so the click's feedback cannot be
+/// the tooltip itself. The header renders per file — and again in the
+/// pinned copy — so the handler owns the text it copies, one click at
+/// a time.
+fn copy_path_button(
+    file: &DiffFile,
+    copied: Option<&str>,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let path = file.path().to_string();
+    // The comparison rides before the handler takes the path.
+    let is_copied = copied == Some(path.as_str());
+    let weak = weak.cloned();
+    let button = Button::new(format!("copy-path-{path}"))
+        .ghost()
+        .xsmall()
+        .icon(IconName::Copy)
+        .tooltip("Copy path")
+        .accessibility_label(format!("Copy the path {path}"))
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+            entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                screen.mark_copied(path.clone(), cx);
+            });
+        });
+    if !is_copied {
+        return button.into_any_element();
+    }
+    h_flex()
+        .gap_1()
+        .child(button)
+        .child(copied_bubble(cx))
+        .into_any_element()
+}
+
+/// The "Copied" confirmation (§6.4): the tooltip's own styling —
+/// popover wash, border, radius — shrunk to the word. It rides beside
+/// the copy button while the screen's copy flag stands.
+fn copied_bubble(cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    div()
+        .flex_shrink_0()
+        .bg(cx.theme().popover)
+        .text_color(cx.theme().popover_foreground)
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(cx.theme().radius)
+        .py_0p5()
+        .px_2()
+        .text_xs()
+        .child("Copied")
+        .into_any_element()
 }
 
 /// Whether a file can be revealed unfolded: textual (a binary file has

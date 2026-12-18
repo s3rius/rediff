@@ -7,7 +7,7 @@
 //! pushes it; the page pops itself on its back button and picks the diff
 //! mode up from Settings while covered.
 
-use std::{collections::HashSet, path::PathBuf};
+use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 use futures::StreamExt as _;
 use gpui_kit::{
@@ -36,6 +36,10 @@ use crate::{
 /// step twenty lines at a time through the display patch's whole-file
 /// context. The reveal clears folding; installing a chunk restores this.
 const DIFF_CONTEXT_LINES: usize = 3;
+
+/// How long the copy control's "Copied" bubble stays up (§6.4): two
+/// seconds — long enough to read, short enough to clear itself.
+const COPIED_FEEDBACK: Duration = Duration::from_secs(2);
 
 /// The Review screen's state. Four independent flags each carry a single
 /// bit of page state (`loading`, `outdated`, and the two pane-collapse
@@ -94,6 +98,10 @@ pub struct ReviewScreen {
     /// The file whose whole contents currently replace the chunk diff
     /// (§6.4), unfolded; `None` while the folded diff shows.
     pub revealed_file: Option<String>,
+    /// The file whose copy control is showing the "Copied" bubble (§6.4):
+    /// the control's click sets it, a timer clears it — a newer copy
+    /// supersedes it.
+    pub copied_file: Option<String>,
     /// What a re-generation re-dispatches with (§6.4): the repo root and
     /// config `start` ran the review with — kept because the re-generate
     /// control re-runs the same flow, possibly steered by a comment.
@@ -151,6 +159,7 @@ impl ReviewScreen {
             outdated: false,
             chunk_display: Vec::new(),
             revealed_file: None,
+            copied_file: None,
             repo: None,
             config: None,
             diff_state,
@@ -702,6 +711,29 @@ impl ReviewScreen {
             self.expanded_files.insert(path.to_owned());
         }
         cx.notify();
+    }
+
+    /// A click on a file header's copy control (§6.4): the clipboard
+    /// already carries the path; flag the file so its "Copied" bubble
+    /// rides the control for [`COPIED_FEEDBACK`], then let the flag
+    /// clear itself. A newer copy supersedes the flag — the comparison
+    /// keeps an older timer from wiping fresh feedback.
+    pub fn mark_copied(&mut self, path: String, cx: &mut Context<Self>) {
+        self.copied_file = Some(path.clone());
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor().timer(COPIED_FEEDBACK).await;
+            let Some(screen) = this.upgrade() else {
+                return;
+            };
+            screen.update(cx, |screen, cx| {
+                if screen.copied_file.as_deref() == Some(path.as_str()) {
+                    screen.copied_file = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Reveal a file unfolded, in place of the folded diff (§6.4): the
