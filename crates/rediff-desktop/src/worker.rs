@@ -812,19 +812,27 @@ mod tests {
         run_git(origin_repo, &["add", "-A"]);
         run_git(origin_repo, &["commit", "-qm", "topic work"]);
 
-        // A fresh clone: the remote refs in place, the origin's HEAD
-        // (`topic`) checked out — no local `main` to be had.
+        // A fresh clone with `main` checked out: the remote refs in
+        // place, no local twin for `topic` — the state in which the
+        // picker would offer `origin/topic` for review.
         let work = tempfile::tempdir().expect("tempdir");
         let repo = work.path();
         run_git(
             repo,
-            &["clone", "-q", origin_repo.to_str().expect("utf8 path"), "."],
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "main",
+                origin_repo.to_str().expect("utf8 path"),
+                ".",
+            ],
         );
 
         // A remote ref flows through the whole branch path unchanged:
         // the worktree materializes its tip, the diff runs against the
-        // default branch (here `origin/main`, the only main around),
-        // and the breadcrumb names it by its short name.
+        // local default branch, and the breadcrumb names it by its
+        // short name.
         let mut live: LiveWorktrees = Vec::new();
         let (raw, _display, splitter_repo, description) =
             branch_inputs(&runtime(), repo, "origin/topic", &mut live).expect("inputs");

@@ -79,11 +79,26 @@ pub fn list_branches(repo: &std::path::Path) -> Result<Vec<String>, GitError> {
     list_refs(repo, "refs/heads")
 }
 
-/// The remote-tracking branches: `origin/feature-x` display names, most
-/// recent commit first (§6.3). They reflect the last fetch — the app
-/// never fetches on the user's behalf.
+/// The remote-tracking branches a local branch does **not** mirror:
+/// `origin/feature-x` hides while local `feature-x` exists, so the
+/// picker never shows the same branch twice — what's left are the refs
+/// without a local twin (pushed from another machine, say). They
+/// reflect the last fetch — the app never fetches on the user's behalf.
 pub fn list_remote_branches(repo: &std::path::Path) -> Result<Vec<String>, GitError> {
-    list_refs(repo, "refs/remotes")
+    let mirrored = list_branches(repo)?;
+    Ok(list_refs(repo, "refs/remotes")?
+        .into_iter()
+        .filter(|name| !has_local_twin(name, &mirrored))
+        .collect())
+}
+
+/// Whether `origin/feature-x` has a local twin: a remote name is
+/// `<remote>/<branch>`, so everything past the first slash is the
+/// branch name — `feature/x` included.
+fn has_local_twin(remote_name: &str, local: &[String]) -> bool {
+    remote_name
+        .split_once('/')
+        .is_some_and(|(_, branch)| local.iter().any(|name| name == branch))
 }
 
 /// List the refs under `namespace` as short names, most recent commit
@@ -448,36 +463,41 @@ mod tests {
     }
 
     #[test]
-    fn remote_branches_list_by_date_without_symbolic_refs() {
-        // An origin repository: `main` from January, `topic` branched
-        // with a June commit.
+    fn remote_branches_hide_local_twins_and_skip_symbolic_refs() {
+        // An origin repository: `main` from January, `hotfix` from
+        // March, `topic` from June.
         let origin = tempfile::tempdir().expect("tempdir");
         let origin_repo = origin.path();
         run_git(origin_repo, &["init", "--initial-branch=main", "."]);
         std::fs::write(origin_repo.join("a.txt"), "a\n").expect("write");
         run_git(origin_repo, &["add", "-A"]);
         commit_at(origin_repo, "2024-01-01T00:00:00", "origin main");
+        run_git(origin_repo, &["checkout", "-qb", "hotfix"]);
+        std::fs::write(origin_repo.join("h.txt"), "h\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        commit_at(origin_repo, "2024-03-01T00:00:00", "origin hotfix");
         run_git(origin_repo, &["checkout", "-qb", "topic"]);
         std::fs::write(origin_repo.join("t.txt"), "t\n").expect("write");
         run_git(origin_repo, &["add", "-A"]);
         commit_at(origin_repo, "2024-06-01T00:00:00", "origin topic");
 
-        // A fresh clone carries the remote-tracking refs — including the
-        // `origin/HEAD` symbolic ref, which is a pointer, not a branch.
+        // A fresh clone checks out the origin's HEAD (`topic`) — the
+        // only local branch — and carries the remote refs, including
+        // the `origin/HEAD` symbolic ref.
         let work = tempfile::tempdir().expect("tempdir");
         run_git(
             work.path(),
             &["clone", "-q", origin_repo.to_str().expect("utf8 path"), "."],
         );
 
-        // Date order — `topic`'s June commit leads — and no symbolic refs.
+        // `origin/topic` hides behind the local `topic`; `origin/HEAD`
+        // is a pointer, not a branch. What remains is date-sorted:
+        // March before January.
         assert_eq!(
             list_remote_branches(work.path()).expect("list"),
-            vec!["origin/topic".to_owned(), "origin/main".to_owned()]
+            vec!["origin/hotfix".to_owned(), "origin/main".to_owned()]
         );
-        // The clone checks out the origin's HEAD (`topic`); remote refs
-        // stay in their own namespace — the local listing never carries
-        // them.
+        // The local listing is unaffected: the clone's own branch only.
         assert_eq!(
             list_branches(work.path()).expect("list"),
             vec!["topic".to_owned()]

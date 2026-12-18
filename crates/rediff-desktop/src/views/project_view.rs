@@ -1,8 +1,8 @@
 //! The Project view (§6.3): search input on top, the picker list below —
 //! the uncommitted-changes row when the tree is dirty, then the local
 //! branches (most recent commit first) with the base each one compares
-//! against, then the remote-tracking refs. Filtering is instant as the
-//! search updates.
+//! against, then the remote-tracking refs without a local twin.
+//! Filtering is instant as the search updates.
 
 use gpui_kit::{
     Context, FontWeight, Task, WeakEntity, Window,
@@ -53,9 +53,9 @@ pub struct PickerDelegate {
     /// The checked-out branch, for the row's `on main` label.
     current: Option<String>,
     branches: Vec<BranchRow>,
-    /// Remote-tracking refs: never the checkout and never the disabled
-    /// default row — a mirror can legitimately differ from the local
-    /// base, and an identical one simply reviews empty.
+    /// Remote-tracking refs without a local twin (the listing hides
+    /// the mirrors): never the checkout, never disabled — reviewing
+    /// one is always meaningful.
     remote_branches: Vec<BranchRow>,
     /// Indices into each section surviving the current query. Section
     /// 0 holds its single row's index while it shows.
@@ -454,27 +454,28 @@ mod tests {
 
     #[test]
     fn the_remote_section_reviews_like_any_branch() {
+        // The listing already hides refs with a local twin; what
+        // reaches the picker reviews like any branch — no tag, never
+        // disabled.
         let picker = delegate(
             &["main", "feature"],
             Some("main"),
             Some("main"),
             None,
-            &["origin/feature", "origin/main"],
+            &["origin/hotfix", "origin/experimental"],
         );
         // The worker's order stands: rows render as given.
         assert_eq!(picker.filtered[2], vec![0, 1]);
         assert_eq!(
             picker.target_at(2, 0),
             Some(ReviewTarget::Branch {
-                branch: "origin/feature".to_owned()
+                branch: "origin/hotfix".to_owned()
             })
         );
-        // Even the remote twin of the default branch stays reviewable:
-        // someone may have pushed to it since the last fetch.
         assert_eq!(
             picker.target_at(2, 1),
             Some(ReviewTarget::Branch {
-                branch: "origin/main".to_owned()
+                branch: "origin/experimental".to_owned()
             })
         );
     }
