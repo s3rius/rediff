@@ -1,7 +1,7 @@
-//! The Project screen's entity (§6.3): the opened folder, its branch list
-//! and search input, the refresh flow when the view is re-entered, and
-//! starting a review — a row click or Enter pushes the review page over
-//! this one.
+//! The Project screen's entity (§6.3): the opened folder, its picker
+//! list and search input, the refresh flow when the view is re-entered,
+//! and starting a review — a row click or Enter pushes the review page
+//! over this one.
 
 use std::path::PathBuf;
 
@@ -21,8 +21,8 @@ use crate::{
     entity,
     screens::review::ReviewScreen,
     settings::DiffModePref,
-    views::project_view::BranchListDelegate,
-    worker::{self, Outcome, WorkerHandle},
+    views::project_view::PickerDelegate,
+    worker::{self, Outcome, ReviewTarget, WorkerHandle},
 };
 
 pub struct ProjectScreen {
@@ -38,7 +38,7 @@ pub struct ProjectScreen {
     pub(crate) folder: PathBuf,
     pub(crate) repo_root: PathBuf,
     pub(crate) search: Entity<InputState>,
-    pub(crate) list: Entity<ListState<BranchListDelegate>>,
+    pub(crate) list: Entity<ListState<PickerDelegate>>,
     /// Kept alive for the screen's lifetime — dropping a subscription
     /// detaches the event wiring. Replaced wholesale on every refresh.
     subs: Vec<Subscription>,
@@ -54,9 +54,7 @@ impl ProjectScreen {
         weak: Option<WeakEntity<RediffApp>>,
         stack: Entity<NavStackState>,
         folder: PathBuf,
-        repo_root: PathBuf,
-        branches: &[String],
-        current: Option<&str>,
+        info: &worker::ProjectInfo,
         window_handle: AnyWindowHandle,
         worker: WorkerHandle,
         window: &mut Window,
@@ -64,12 +62,12 @@ impl ProjectScreen {
     ) -> Self {
         // The delegate's handle to the screen is attached by `set_weak_self`
         // right after construction — the list exists before the screen.
-        let delegate = BranchListDelegate::new(None, branches, current);
+        let delegate = PickerDelegate::new(None, info);
         // The search input and the list need the window at hand — the same
         // construction `apply_info` repeats after a refresh.
         let search = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
-            input.set_placeholder("Search branches…", window, cx);
+            input.set_placeholder("Search…", window, cx);
             input
         });
         let list = cx.new(|cx| ListState::new(delegate, window, cx));
@@ -79,7 +77,7 @@ impl ProjectScreen {
             weak_self: None,
             stack,
             folder,
-            repo_root,
+            repo_root: info.repo_root.clone(),
             search,
             list,
             subs,
@@ -98,10 +96,10 @@ impl ProjectScreen {
             .update(cx, |list, _| list.delegate_mut().set_weak(weak));
     }
 
-    /// A branch row was clicked (or Enter pressed): push a fresh review
-    /// page over the branch list and start the session (§5.2, §5.4). The
-    /// page pops itself on its back button.
-    pub fn open_review(&self, branch: &str, cx: &mut Context<Self>) {
+    /// A picker row was clicked (or Enter pressed): push a fresh review
+    /// page over the picker and start the session (§5.2, §5.4). The page
+    /// pops itself on its back button.
+    pub fn open_review(&self, target: ReviewTarget, cx: &mut Context<Self>) {
         let stack = self.stack.clone();
         // One physical click reaches us twice (row on_click + the list's
         // Confirm); the second would stack a redundant page.
@@ -110,7 +108,7 @@ impl ProjectScreen {
             .current()
             .cloned()
             .and_then(|view| view.downcast::<ReviewScreen>().ok())
-            .is_some_and(|review| review.update(cx, |r, _| r.loading && r.branch == branch));
+            .is_some_and(|review| review.update(cx, |r, _| r.loading && r.target == target));
         if already {
             return;
         }
@@ -129,7 +127,7 @@ impl ProjectScreen {
                 stack.clone(),
                 self.window_handle,
                 self.worker.clone(),
-                branch.to_owned(),
+                target,
                 mode,
                 cx,
             )
@@ -157,12 +155,12 @@ impl ProjectScreen {
     }
 
     /// Search + list event wiring. Every search change re-filters the
-    /// branch list instantly (§6.3); Enter confirms the selected branch —
+    /// picker list instantly (§6.3); Enter confirms the selected row —
     /// clicks are handled by the rows themselves.
     fn wire(
         cx: &mut Context<Self>,
         search: &Entity<InputState>,
-        list: &Entity<ListState<BranchListDelegate>>,
+        list: &Entity<ListState<PickerDelegate>>,
     ) -> Vec<Subscription> {
         let search_sub = cx.subscribe(search, |screen, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -171,9 +169,9 @@ impl ProjectScreen {
         });
         let list_sub = cx.subscribe(list, |screen, _list, ev: &ListEvent, cx| {
             if let ListEvent::Confirm(ix) = ev
-                && let Some(branch) = screen.branch_at(ix.row, cx)
+                && let Some(target) = screen.target_at(ix.section, ix.row, cx)
             {
-                screen.open_review(&branch, cx);
+                screen.open_review(target, cx);
             }
         });
         vec![search_sub, list_sub]
@@ -228,13 +226,11 @@ impl ProjectScreen {
     /// the refresh.
     fn apply_info(&mut self, info: &worker::ProjectInfo, cx: &mut Context<Self>) {
         let weak = self.weak_self.clone();
-        let branches = info.branches.clone();
-        let current = info.current.clone();
         let created = self.window_handle.update(cx, move |_view, window, cx| {
-            let delegate = BranchListDelegate::new(weak, &branches, current.as_deref());
+            let delegate = PickerDelegate::new(weak, info);
             let search = cx.new(|cx| {
                 let mut input = InputState::new(window, cx);
-                input.set_placeholder("Search branches…", window, cx);
+                input.set_placeholder("Search…", window, cx);
                 input
             });
             let list = cx.new(|cx| ListState::new(delegate, window, cx));
@@ -260,9 +256,15 @@ impl ProjectScreen {
         });
     }
 
-    /// The branch name at filtered row `row`, if any.
-    pub(crate) fn branch_at(&self, row: usize, cx: &gpui_kit::App) -> Option<String> {
-        self.list.read(cx).delegate().branch_at(row)
+    /// The review target at filtered row `row` of section `section`, if
+    /// any (§6.3).
+    pub(crate) fn target_at(
+        &self,
+        section: usize,
+        row: usize,
+        cx: &gpui_kit::App,
+    ) -> Option<ReviewTarget> {
+        self.list.read(cx).delegate().target_at(section, row)
     }
 }
 

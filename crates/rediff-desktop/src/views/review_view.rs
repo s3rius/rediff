@@ -33,6 +33,7 @@ use crate::{
     screens::review::ReviewScreen,
     settings::{DiffModePref, TestsFilter},
     ui::menu::options_menu,
+    worker::{ReviewDescription, ReviewTarget},
 };
 
 /// One file row of the current chunk.
@@ -284,7 +285,8 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
 
     // Snapshot everything the panes need: the panes take owned data so no
     // borrow of the screen outlives the header that reads it.
-    let branch = screen.branch.clone();
+    let target = screen.target.clone();
+    let description = screen.description.clone();
     let loading = screen.loading;
     let files_collapsed = screen.files_collapsed;
     let chunks_collapsed = screen.chunks_collapsed;
@@ -298,7 +300,7 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
     let revealed = screen.revealed_file.clone();
     // The chunks pane's footer: the re-generate control at the end of
     // the chunk list.
-    let chunks_footer = regenerate_footer(weak_review.as_ref(), cx);
+    let chunks_footer = regenerate_footer(weak_review.as_ref(), &target, cx);
 
     // The detail cards and their annotations (§6.4): snapshotted once,
     // owned by the render below.
@@ -307,7 +309,8 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
     v_flex()
         .size_full()
         .child(header(
-            &branch,
+            &target,
+            description.as_ref(),
             loading,
             cx,
             weak_review.as_ref(),
@@ -337,7 +340,7 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
                 ))
                 .child(center_pane(
                     loading,
-                    &branch,
+                    &target,
                     chunk_count,
                     visible_count,
                     &diff_state,
@@ -397,11 +400,41 @@ fn detail_cards(
     (details, annotations)
 }
 
-/// The header row: back to the branch list + what is being reviewed, with
+/// The name the review goes by before its result names it (§6.4): the
+/// branch, or the working tree.
+fn source_label(target: &ReviewTarget) -> String {
+    match target {
+        ReviewTarget::Branch { branch } => branch.clone(),
+        ReviewTarget::WorkingTree => "uncommitted changes".to_owned(),
+    }
+}
+
+/// The header's "Reviewing …" title (§6.4): the source alone while the
+/// review runs, the full breadcrumb — source against its comparison —
+/// once the result names it.
+fn reviewing_title(target: &ReviewTarget, description: Option<&ReviewDescription>) -> String {
+    let (source, comparison) = description.map_or_else(
+        || (source_label(target), None),
+        |description| (description.source.clone(), description.comparison.clone()),
+    );
+    match comparison {
+        // A branch review weighs against its base: `feature → main @ 4a2f1c9`.
+        Some(comparison) if matches!(target, ReviewTarget::Branch { .. }) => {
+            format!("Reviewing {source} → {comparison}")
+        }
+        // The working tree sits on a branch: `uncommitted changes on main`.
+        Some(comparison) => format!("Reviewing {source} on {comparison}"),
+        None => format!("Reviewing {source}"),
+    }
+}
+
+/// The header row: back to the picker + what is being reviewed, with
 /// the Options menu right-aligned — directly above the review stack
 /// sidebar.
+#[allow(clippy::too_many_arguments)]
 fn header(
-    branch: &str,
+    target: &ReviewTarget,
+    description: Option<&ReviewDescription>,
     loading: bool,
     cx: &Context<ReviewScreen>,
     weak_review: Option<&WeakEntity<ReviewScreen>>,
@@ -421,7 +454,7 @@ fn header(
                 .ghost()
                 .small()
                 .icon(IconName::ArrowLeft)
-                .tooltip("Back to branches")
+                .tooltip("Back to picker")
                 .on_click({
                     // The handler outlives the render — own the handle.
                     let weak_review = weak_review.cloned();
@@ -433,7 +466,7 @@ fn header(
         .child(
             div()
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .child(format!("Reviewing {branch}")),
+                .child(reviewing_title(target, description)),
         )
         .when(loading, |this| {
             this.child(Spinner::new().small())
@@ -512,13 +545,15 @@ fn side_pane<D: ListDelegate>(
 }
 
 /// The chunks pane's footer (§6.4): the re-generate control at the end
-/// of the chunk list — the split runs again over the branch's changes,
+/// of the chunk list — the split runs again over the reviewed changes,
 /// steered by an optional comment the dialog collects.
 fn regenerate_footer(
     weak: Option<&WeakEntity<ReviewScreen>>,
+    target: &ReviewTarget,
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     let weak = weak.cloned();
+    let target = target.clone();
     let button = Button::new("regenerate-split")
         .ghost()
         .small()
@@ -527,7 +562,7 @@ fn regenerate_footer(
         .label("Regenerate split")
         .tooltip("Run the split again; an optional comment steers the regrouping")
         .on_click(move |_, window, cx| {
-            open_regen_dialog(weak.as_ref(), window, cx);
+            open_regen_dialog(weak.as_ref(), &target, window, cx);
         });
     div()
         .flex_none()
@@ -549,12 +584,18 @@ fn regenerate_footer(
 /// which runs the same submit.
 fn open_regen_dialog(
     weak: Option<&WeakEntity<ReviewScreen>>,
+    target: &ReviewTarget,
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
     let input = cx.new(|cx| {
         InputState::new(window, cx).placeholder("e.g. keep tests with their prod change")
     });
+    // The dialog's wording follows what is being re-split (§6.4).
+    let changes = match target {
+        ReviewTarget::Branch { .. } => "The split runs again over this branch's changes.",
+        ReviewTarget::WorkingTree => "The split runs again over your uncommitted changes.",
+    };
     let weak = weak.cloned();
     // The dialog's id arrives with `open_dialog`'s return; the buttons
     // close through it once the user can click them.
@@ -597,10 +638,9 @@ fn open_regen_dialog(
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "The split runs again over this branch's changes. \
-                         An optional comment tells the model how to regroup.",
-                    ),
+                    .child(format!(
+                        "{changes} An optional comment tells the model how to regroup."
+                    )),
             )
             .child(Input::new(&input).w_full())
             .button_props(DialogButtonProps::default().on_ok(move |_, _, cx| {
@@ -624,7 +664,7 @@ fn open_regen_dialog(
 #[allow(clippy::too_many_arguments)]
 fn center_pane(
     loading: bool,
-    branch: &str,
+    target: &ReviewTarget,
     chunk_count: usize,
     visible_count: usize,
     diff_state: &Entity<DiffState>,
@@ -649,7 +689,7 @@ fn center_pane(
                     .child(
                         div()
                             .text_color(muted)
-                            .child(format!("Splitting {branch}…")),
+                            .child(format!("Splitting {}…", source_label(target))),
                     ),
             )
             .into_any_element();
@@ -662,10 +702,14 @@ fn center_pane(
                     Empty::new().header(
                         EmptyHeader::new()
                             .title(EmptyTitle::new().child("No changes to review"))
-                            .description(
-                                EmptyDescription::new()
-                                    .child("This branch has no diff against its branching point."),
-                            ),
+                            .description(EmptyDescription::new().child(match target {
+                                ReviewTarget::Branch { .. } => {
+                                    "This branch has no diff against its branching point."
+                                }
+                                ReviewTarget::WorkingTree => {
+                                    "There are no uncommitted changes to review."
+                                }
+                            })),
                     ),
                 ),
             )

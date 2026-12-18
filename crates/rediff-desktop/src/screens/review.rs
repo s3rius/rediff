@@ -1,9 +1,9 @@
 //! The Review screen's entity (§5.2, §6.4): one review session — the
-//! branch, its split iteration, the selection, the two sidebars, and the
-//! retained diff state. The screen owns the whole session: dispatch,
-//! outcome, chunk switching, list rebuilding. The Project screen creates
-//! it and pushes it; the page pops itself on its back button and picks
-//! the diff mode up from Settings while covered.
+//! review target, its split iteration, the selection, the two sidebars,
+//! and the retained diff state. The screen owns the whole session:
+//! dispatch, outcome, chunk switching, list rebuilding. The Project
+//! screen creates it and pushes it; the page pops itself on its back
+//! button and picks the diff mode up from Settings while covered.
 
 use std::{collections::HashSet, path::PathBuf};
 
@@ -25,7 +25,7 @@ use crate::{
     screens::project::ProjectScreen,
     settings::TestsFilter,
     views::review_view::{ChunkListDelegate, FileListDelegate, FileRow},
-    worker::{self, ChunkDisplay, Outcome, WorkerHandle},
+    worker::{self, ChunkDisplay, Outcome, ReviewDescription, ReviewTarget, WorkerHandle},
 };
 
 /// The viewer's context setting while a chunk's diff shows (§6.4):
@@ -51,7 +51,11 @@ pub struct ReviewScreen {
     /// Settings screen's setting while the page is covered.
     diff_mode: gpui_kit::component::diff::DiffMode,
 
-    pub branch: String,
+    /// What this session reviews (§5.3): the working tree or a branch.
+    pub target: ReviewTarget,
+    /// The header breadcrumb the worker named (§6.4); `None` while the
+    /// review runs.
+    pub description: Option<ReviewDescription>,
     pub loading: bool,
     pub iteration: Option<Iteration>,
     pub selected_chunk: usize,
@@ -96,7 +100,7 @@ impl ReviewScreen {
         stack: Entity<NavStackState>,
         window_handle: AnyWindowHandle,
         worker: WorkerHandle,
-        branch: String,
+        target: ReviewTarget,
         diff_mode: gpui_kit::component::diff::DiffMode,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -111,7 +115,8 @@ impl ReviewScreen {
             worker,
             generation: 0,
             diff_mode,
-            branch,
+            target,
+            description: None,
             loading: true,
             iteration: None,
             selected_chunk: 0,
@@ -137,10 +142,10 @@ impl ReviewScreen {
         self.weak_self = Some(weak);
     }
 
-    /// The header's back button (§5.2): pop to the branch list. The
-    /// session's worktree goes with it — the review is over. The page
-    /// underneath refreshes: the tree may have moved outside the app
-    /// while this page was covered.
+    /// The header's back button (§5.2): pop to the picker. The session's
+    /// worktree goes with it — the review is over. The page underneath
+    /// refreshes: the tree may have moved outside the app while this
+    /// page was covered.
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
         // Fire-and-forget: cleanup is best-effort, and a removal the
         // worker misses prunes at the next project open.
@@ -176,7 +181,7 @@ impl ReviewScreen {
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::Review {
             repo,
-            branch: self.branch.clone(),
+            target: self.target.clone(),
             config,
             generation,
             reply: tx,
@@ -210,9 +215,11 @@ impl ReviewScreen {
             Some(Outcome::Review(Ok(result))) => {
                 // The display files ride back with the iteration (§6.4):
                 // per-chunk whole-file versions, one set per Tests
-                // filter state, ready for the viewer.
+                // filter state, ready for the viewer. The worker also
+                // named the breadcrumb the header shows.
                 self.chunk_display = result.chunk_display;
                 self.iteration = Some(result.iteration);
+                self.description = Some(result.description);
                 // The selection lands on the first chunk the Tests filter
                 // shows — chunk 0 may be filtered out.
                 let visible = self.visible_chunk_indices(cx);
@@ -608,7 +615,7 @@ impl ReviewScreen {
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::Regenerate {
             repo,
-            branch: self.branch.clone(),
+            target: self.target.clone(),
             config,
             comment,
             generation,

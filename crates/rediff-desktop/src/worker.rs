@@ -19,7 +19,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use futures::channel::oneshot;
 use gpui_kit::component::diff::DiffFile;
-use rediff_core::{DiskCache, Iteration, RigClient, Splitter, fetch_branch_diff, repo_root};
+use rediff_core::{
+    DiskCache, Iteration, RigClient, Splitter, fetch_branch_diff, fetch_diff_with_context,
+    repo_root,
+};
 
 use crate::git;
 
@@ -41,10 +44,40 @@ const REVIEW_DISPLAY_CONTEXT: usize = 1_000_000;
 /// What the UI learns about a project once its git state is known.
 pub struct ProjectInfo {
     pub repo_root: PathBuf,
-    /// Local branches, sorted alphabetically.
+    /// Local branches, most recent commit first (§6.3).
     pub branches: Vec<String>,
     /// The checked-out branch, `None` on a detached HEAD.
     pub current: Option<String>,
+    /// The resolved default branch as a display name (`main`) — what
+    /// every branch review compares against. `None` when the heuristic
+    /// finds nothing: branch rows then carry no `→ base` label.
+    pub default_branch: Option<String>,
+    /// The working tree's uncommitted state, `None` when it is clean —
+    /// the picker hides the uncommitted row then.
+    pub working_tree: Option<git::WorkingTreeStats>,
+}
+
+/// What a review session reviews (§5.3). A `PullRequest` variant slots
+/// in when the GitHub integration lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewTarget {
+    /// The main workspace's uncommitted changes — staged + unstaged vs
+    /// HEAD plus untracked synthesis. No worktree: the tree itself is
+    /// what gets reviewed.
+    WorkingTree,
+    /// A branch's committed diff against the default branch, materialized
+    /// in a temporary detached worktree.
+    Branch { branch: String },
+}
+
+/// What the review header names (§6.4): `source` is what is reviewed —
+/// a branch, or the working tree — and `comparison` what it is weighed
+/// against when there is one: `main @ 4a2f1c9` for a branch review, the
+/// branch the tree sits on for a working-tree review.
+#[derive(Debug, Clone)]
+pub struct ReviewDescription {
+    pub source: String,
+    pub comparison: Option<String>,
 }
 
 /// A unit of work for the worker thread. Every job carries the UI's
@@ -63,22 +96,24 @@ pub enum Job {
         generation: u64,
         reply: oneshot::Sender<Outcome>,
     },
-    /// The full review flow (§5.3): default branch → merge-base guard →
-    /// committed diff (ref-vs-ref) → display diff → temp worktree → split.
+    /// The full review flow (§5.3) for a target: a branch resolves the
+    /// default branch, guards the merge-base, fetches the committed diff
+    /// (ref-vs-ref), materializes the worktree, and splits; the working
+    /// tree diffs against HEAD with synthesis and splits in place.
     Review {
         repo: PathBuf,
-        branch: String,
+        target: ReviewTarget,
         config: rediff_core::RediffConfig,
         generation: u64,
         reply: oneshot::Sender<Outcome>,
     },
-    /// Re-run the review flow for `branch` and re-group the hunks, steered
-    /// by an optional reviewer comment (§6.4): the comment bases on the
-    /// newest iteration and joins the conversation the model corrects
-    /// itself with. Replies exactly like a Review.
+    /// Re-run the review flow for `target` and re-group the hunks,
+    /// steered by an optional reviewer comment (§6.4): the comment bases
+    /// on the newest iteration and joins the conversation the model
+    /// corrects itself with. Replies exactly like a Review.
     Regenerate {
         repo: PathBuf,
-        branch: String,
+        target: ReviewTarget,
         config: rediff_core::RediffConfig,
         /// The reviewer's comment; `None` re-runs the split as-is.
         comment: Option<String>,
@@ -121,6 +156,8 @@ pub struct ReviewResult {
     /// set per Tests filter state. An empty set (a failed synthesis)
     /// falls back to the chunk's own parsed diff in the UI.
     pub chunk_display: Vec<ChunkDisplay>,
+    /// The header breadcrumb for this review (§6.4).
+    pub description: ReviewDescription,
 }
 
 /// A chunk's display files (§6.4), one set per Tests filter state: its
@@ -217,7 +254,7 @@ fn run(rx: &Receiver<Job>) {
             }
             Job::Review {
                 repo,
-                branch,
+                target,
                 config,
                 reply,
                 ..
@@ -229,14 +266,14 @@ fn run(rx: &Receiver<Job>) {
                 let _ = reply.send(Outcome::Review(review(
                     &runtime,
                     &repo,
-                    &branch,
+                    &target,
                     &config,
                     &mut live_worktrees,
                 )));
             }
             Job::Regenerate {
                 repo,
-                branch,
+                target,
                 config,
                 comment,
                 reply,
@@ -245,7 +282,7 @@ fn run(rx: &Receiver<Job>) {
                 let _ = reply.send(Outcome::Review(regenerate(
                     &runtime,
                     &repo,
-                    &branch,
+                    &target,
                     &config,
                     comment,
                     &mut live_worktrees,
@@ -324,9 +361,10 @@ fn execute_open(runtime: &tokio::runtime::Runtime, folder: &std::path::Path) -> 
     }
 }
 
-/// Branch list + current marker for an already-resolved repo root. An
-/// empty list is a failure (§6.7 "no branches"): the app stays put and
-/// notifies rather than rendering an empty Project view.
+/// Branch list + current marker + working-tree state for an
+/// already-resolved repo root. An empty branch list is a failure
+/// (§6.7 "no branches"): the app stays put and notifies rather than
+/// rendering an empty Project view.
 fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
     let branches = git::list_branches(repo).map_err(|err| err.to_string())?;
     if branches.is_empty() {
@@ -335,29 +373,51 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
             repo.display()
         ));
     }
+    // The default branch and the working-tree stats are labels and
+    // badges: when either read fails, the picker degrades (no `→ base`
+    // label, no uncommitted row) rather than refusing to open — the
+    // review flow itself still fails loudly when it needs them.
+    let default_branch = match git::default_branch_ref(repo) {
+        Ok(reference) => Some(git::short_ref(&reference).to_owned()),
+        Err(err) => {
+            tracing::warn!(
+                "cannot resolve the default branch of `{}`: {err}",
+                repo.display()
+            );
+            None
+        }
+    };
+    let working_tree = match git::working_tree_stats(repo) {
+        Ok(stats) => stats,
+        Err(err) => {
+            tracing::warn!(
+                "cannot read the working tree of `{}`: {err}",
+                repo.display()
+            );
+            None
+        }
+    };
     Ok(ProjectInfo {
         repo_root: repo.to_path_buf(),
-        current: git::current_branch(repo),
         branches,
+        current: git::current_branch(repo),
+        default_branch,
+        working_tree,
     })
 }
 
-/// The review flow (§5.3), sequentially: resolve the default branch `D`,
-/// guard the comparison against the branch sitting on `D` itself, fetch
-/// the committed diff (ref-vs-ref) and the display diff (the same range
-/// with whole-file context, §6.4), materialize the branch in a temporary
-/// detached worktree, and split against it. Any failure comes back as a
-/// message; the user's workspace is never touched — the review writes
-/// nothing outside the temp directory, and the worktree goes with the
-/// session.
+/// The review flow (§5.3) for a target, then split. Any failure comes
+/// back as a message. The user's workspace is never touched: a branch
+/// review writes nothing outside its temp-directory worktree, and the
+/// working-tree review only reads the tree as it stands.
 fn review(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
-    branch: &str,
+    target: &ReviewTarget,
     config: &rediff_core::RediffConfig,
     live: &mut LiveWorktrees,
 ) -> Result<ReviewResult, String> {
-    let (result, _session) = review_with_session(runtime, repo, branch, config, live)?;
+    let (result, _session) = review_with_session(runtime, repo, target, config, live)?;
     Ok(result)
 }
 
@@ -366,17 +426,18 @@ fn review(
 /// — joins the conversation, and the LLM corrects its own grouping; the
 /// fresh iteration replaces the one on screen. Without a comment the
 /// split re-runs as-is; the store makes an unchanged diff cheap and
-/// stable. The re-run is the full flow: commits the branch gained since
-/// the last review split fresh, and the session's worktree is reused.
+/// stable. The re-run is the full flow: whatever moved since the last
+/// review splits fresh — a tree that changed, commits a branch gained —
+/// and the session's worktree is reused.
 fn regenerate(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
-    branch: &str,
+    target: &ReviewTarget,
     config: &rediff_core::RediffConfig,
     comment: Option<String>,
     live: &mut LiveWorktrees,
 ) -> Result<ReviewResult, String> {
-    let (mut result, mut session) = review_with_session(runtime, repo, branch, config, live)?;
+    let (mut result, mut session) = review_with_session(runtime, repo, target, config, live)?;
     if let Some(comment) = comment {
         // The comment bases on the iteration on screen — the newest one
         // the session holds.
@@ -392,22 +453,69 @@ fn regenerate(
 /// client, the results store, and the iteration history it accumulates.
 type SplitSession = Splitter<RigClient, DiskCache>;
 
-/// The review flow itself, keeping the split session alive: [`review`]
-/// drops it; [`regenerate`] comments on it.
-fn review_with_session(
+/// What a review brings to the split, whatever the target: the raw
+/// diff, the display patch (§6.4), the repo path the Splitter roots at —
+/// the main workspace or the temp worktree — and the header breadcrumb.
+type ReviewInputs = (String, String, PathBuf, ReviewDescription);
+
+/// The working tree's review inputs (§5.3): the tree against HEAD —
+/// staged + unstaged plus the untracked synthesis, exactly what the
+/// picker's uncommitted row promises — with the main workspace as the
+/// splitter's repo. No worktree: the tree itself is what gets reviewed.
+fn working_tree_inputs(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+) -> Result<ReviewInputs, String> {
+    // The key is computed from the raw diff inside the splitter, so the
+    // fetch runs even on a cache hit — the same trade the CLI makes. The
+    // context is widened (REVIEW_DIFF_CONTEXT): the viewer folds unchanged
+    // lines behind its disclosure buttons, and they need lines to fold.
+    let raw = runtime
+        .block_on(fetch_diff_with_context(repo, "HEAD", REVIEW_DIFF_CONTEXT))
+        .map_err(|err| err.to_string())?;
+    // The display patch (§6.4): the same diff with whole-file context.
+    // It stays raw text until the split: each chunk's view of it is
+    // synthesized per file afterwards. A failure here is not fatal: the
+    // chunks' own diffs stand in, with the narrower context they carry.
+    let display_patch = match runtime.block_on(fetch_diff_with_context(
+        repo,
+        "HEAD",
+        REVIEW_DISPLAY_CONTEXT,
+    )) {
+        Ok(patch) => patch,
+        Err(err) => {
+            tracing::warn!("the display diff could not be fetched: {err}");
+            String::new()
+        }
+    };
+    // The breadcrumb names the branch the tree sits on; a detached HEAD
+    // simply has none.
+    let description = ReviewDescription {
+        source: "uncommitted changes".to_owned(),
+        comparison: git::current_branch(repo),
+    };
+    Ok((raw, display_patch, repo.to_path_buf(), description))
+}
+
+/// A branch's review inputs (§5.3): resolve the default branch `D`,
+/// guard the comparison against the branch sitting on `D` itself, fetch
+/// the committed diff (ref-vs-ref) and the display patch (the same
+/// range with whole-file context, §6.4), and materialize the branch in
+/// a temporary detached worktree — created only once the diff is in
+/// hand, so a review that fails before this point leaves nothing behind.
+fn branch_inputs(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
     branch: &str,
-    config: &rediff_core::RediffConfig,
     live: &mut LiveWorktrees,
-) -> Result<(ReviewResult, SplitSession), String> {
+) -> Result<ReviewInputs, String> {
     let default_ref = git::default_branch_ref(repo)
         .map_err(|err| format!("cannot resolve the default branch: {err}"))?;
     // The branching point guards the self-comparison — a branch sitting
     // on the default branch has no committed diff against itself — and
-    // names the comparison in the error. The diff itself is the
-    // three-dot range; git resolves the merge-base on its own.
-    git::merge_base(repo, branch, &default_ref).map_err(|err| {
+    // feeds the breadcrumb. The diff itself is the three-dot range; git
+    // resolves the merge-base on its own.
+    let merge_base = git::merge_base(repo, branch, &default_ref).map_err(|err| {
         format!("cannot find the branching point between `{branch}` and `{default_ref}`: {err}")
     })?;
 
@@ -425,10 +533,9 @@ fn review_with_session(
         .map_err(|err| err.to_string())?;
 
     // The display patch (§6.4): the same committed diff — same range,
-    // same hardened fetch — with whole-file context. It stays raw text
-    // until the split: each chunk's view of it is synthesized per file
-    // afterwards. A failure here is not fatal: the chunks' own diffs
-    // stand in, with the narrower context they carry.
+    // same hardened fetch — with whole-file context. A failure here is
+    // not fatal: the chunks' own diffs stand in, with the narrower
+    // context they carry.
     let display_patch = match runtime.block_on(fetch_branch_diff(
         repo,
         &default_ref,
@@ -442,16 +549,46 @@ fn review_with_session(
         }
     };
 
-    // The worktree (§5.3): the branch's tip materialized under the temp
+    // The worktree: the branch's tip materialized under the temp
     // directory, so routing and the LSP servers resolve symbols against
     // exactly the content the diff describes — without checking the
-    // branch out over the user's workspace. Created only once the diff
-    // is in hand: a review that fails before this point leaves nothing
-    // behind.
+    // branch out over the user's workspace.
     let worktree = ensure_worktree(repo, branch, live)?;
+    let description = branch_description(branch, &default_ref, &merge_base);
+    Ok((raw, display_patch, worktree, description))
+}
+
+/// The breadcrumb for a branch review: `branch → base @ merge-base`,
+/// the SHA abbreviated the way git abbreviates them by default.
+fn branch_description(branch: &str, default_ref: &str, merge_base: &str) -> ReviewDescription {
+    ReviewDescription {
+        source: branch.to_owned(),
+        comparison: Some(format!(
+            "{} @ {}",
+            git::short_ref(default_ref),
+            &merge_base[..merge_base.len().min(7)],
+        )),
+    }
+}
+
+/// The review flow itself, keeping the split session alive: [`review`]
+/// drops it; [`regenerate`] comments on it. The target picks the input
+/// fetch — the working tree or the branch's worktree — and hands the
+/// shared tail its repo path and breadcrumb.
+fn review_with_session(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    target: &ReviewTarget,
+    config: &rediff_core::RediffConfig,
+    live: &mut LiveWorktrees,
+) -> Result<(ReviewResult, SplitSession), String> {
+    let (raw, display_patch, splitter_repo, description) = match target {
+        ReviewTarget::WorkingTree => working_tree_inputs(runtime, repo)?,
+        ReviewTarget::Branch { branch } => branch_inputs(runtime, repo, branch, live)?,
+    };
 
     let client = RigClient::new(&config.llm);
-    let mut splitter = Splitter::new(config.clone(), worktree, client, DiskCache);
+    let mut splitter = Splitter::new(config.clone(), splitter_repo, client, DiskCache);
     let iteration = runtime
         .block_on(splitter.split(&raw))
         .map_err(|err| err.to_string())?;
@@ -486,6 +623,7 @@ fn review_with_session(
         ReviewResult {
             iteration,
             chunk_display,
+            description,
         },
         splitter,
     ))
@@ -513,31 +651,52 @@ fn display_files(display_patch: &str, chunk_text: &str) -> Vec<DiffFile> {
 mod tests {
     use super::*;
 
-    /// A throwaway repository with a `feature` branch off `main`.
+    /// A git invocation for test setup: identity env set, and the
+    /// machine's global/system gitconfig kept out (it can inject e.g.
+    /// `commit.gpgsign`), failure panics with git's stderr.
+    fn run_git(repo: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "rediff")
+            .env("GIT_AUTHOR_EMAIL", "rediff@example.com")
+            .env("GIT_COMMITTER_NAME", "rediff")
+            .env("GIT_COMMITTER_EMAIL", "rediff@example.com")
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Build a throwaway repository with a `feature` branch off `main`.
     fn repo_with_branches() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo = dir.path();
-        let run = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "rediff")
-                .env("GIT_AUTHOR_EMAIL", "rediff@example.com")
-                .env("GIT_COMMITTER_NAME", "rediff")
-                .env("GIT_COMMITTER_EMAIL", "rediff@example.com")
-                .output()
-                .expect("git runs");
-            assert!(
-                out.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        run(&["init", "--initial-branch=main", "."]);
-        run(&["commit", "--allow-empty", "-m", "initial"]);
-        run(&["branch", "feature"]);
+        run_git(repo, &["init", "--initial-branch=main", "."]);
+        run_git(repo, &["commit", "--allow-empty", "-m", "initial"]);
+        run_git(repo, &["branch", "feature"]);
         dir
+    }
+
+    /// Switch the main workspace's branch with raw git — fixtures may;
+    /// the app never does.
+    fn raw_checkout(repo: &std::path::Path, branch: &str) {
+        run_git(repo, &["checkout", "-q", branch]);
+    }
+
+    /// A current-thread runtime for the input fetchers — the worker's own
+    /// shape, minus the thread.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
     }
 
     #[test]
@@ -576,5 +735,84 @@ mod tests {
         clear_worktrees(&mut live);
         assert_eq!(live, LiveWorktrees::new());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn working_tree_inputs_review_the_tree_in_place() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        // An uncommitted change for the diff to carry.
+        std::fs::write(repo.join("loose.txt"), "wip\n").expect("write");
+
+        let (raw, _display, splitter_repo, description) =
+            working_tree_inputs(&runtime(), repo).expect("inputs");
+
+        assert!(raw.contains("+wip"), "the tree rides in: {raw}");
+        assert_eq!(splitter_repo, repo, "the main workspace, not a worktree");
+        assert_eq!(description.source, "uncommitted changes");
+        assert_eq!(description.comparison.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn branch_inputs_materialize_the_worktree_and_describe_the_comparison() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        // Give `feature` a commit of its own to review.
+        raw_checkout(repo, "feature");
+        std::fs::write(repo.join("feature.txt"), "mine\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "feature work"]);
+        raw_checkout(repo, "main");
+
+        let mut live: LiveWorktrees = Vec::new();
+        let (raw, _display, splitter_repo, description) =
+            branch_inputs(&runtime(), repo, "feature", &mut live).expect("inputs");
+
+        assert!(raw.contains("feature.txt"), "{raw}");
+        assert!(splitter_repo.is_dir());
+        assert_eq!(
+            splitter_repo.parent(),
+            Some(std::env::temp_dir().as_path()),
+            "the worktree lives under the temp dir"
+        );
+        assert_eq!(live.len(), 1);
+        assert_eq!(description.source, "feature");
+        let comparison = description.comparison.expect("a comparison");
+        assert!(comparison.starts_with("main @ "), "{comparison}");
+
+        clear_worktrees(&mut live);
+    }
+
+    #[test]
+    fn branch_description_names_the_base_and_the_branching_point() {
+        let description = branch_description(
+            "feature/x",
+            "refs/remotes/origin/main",
+            "4a2f1c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b",
+        );
+        assert_eq!(description.source, "feature/x");
+        assert_eq!(description.comparison.as_deref(), Some("main @ 4a2f1c9"));
+    }
+
+    #[test]
+    fn project_info_carries_the_picker_labels() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        std::fs::write(repo.join("loose.txt"), "wip\n").expect("write");
+
+        let info = project_info(repo).expect("info");
+        // Both branches sit on the initial commit: equal dates, so the
+        // name tie-break orders them.
+        assert_eq!(info.branches, vec!["feature".to_owned(), "main".to_owned()]);
+        assert_eq!(info.current.as_deref(), Some("main"));
+        assert_eq!(info.default_branch.as_deref(), Some("main"));
+        assert_eq!(
+            info.working_tree,
+            Some(git::WorkingTreeStats {
+                files: 1,
+                added: 0,
+                deleted: 0,
+            })
+        );
     }
 }

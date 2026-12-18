@@ -69,28 +69,105 @@ fn git_quiet(repo: &std::path::Path, args: &[&str]) -> Option<String> {
     }
 }
 
-/// Local branches only (§3 #12): short names from `for-each-ref`, sorted
-/// alphabetically.
+/// Local branches only (§3 #12): short names from one `for-each-ref`
+/// call carrying each branch's committer date, most recent commit
+/// first — the branch the reviewer works on usually carries the newest
+/// commit. Equal dates fall back to the name, ascending.
 pub fn list_branches(repo: &std::path::Path) -> Result<Vec<String>, GitError> {
     let stdout = git(
         repo,
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)%09%(committerdate:raw)",
+            "refs/heads",
+        ],
     )?;
-    let mut branches: Vec<String> = stdout
+    let mut branches: Vec<(String, i64)> = stdout
         .lines()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
+        .filter_map(|line| {
+            let (name, date) = line.split_once('\t')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            // `committerdate:raw` is the timestamp plus its zone offset;
+            // the leading token is the timestamp. An unparseable date
+            // sorts as "oldest" rather than dropping the branch — every
+            // ref is reviewable.
+            let timestamp = date.split_whitespace().next().unwrap_or("0");
+            Some((name.to_owned(), timestamp.parse().unwrap_or(0)))
+        })
         .collect();
-    branches.sort();
-    branches.dedup();
-    Ok(branches)
+    branches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    branches.dedup_by(|a, b| a.0 == b.0);
+    Ok(branches.into_iter().map(|(name, _)| name).collect())
 }
 
 /// The checked-out branch (`symbolic-ref --short HEAD`). A detached HEAD
 /// or an unreadable ref is simply `None` — no marker.
 pub fn current_branch(repo: &std::path::Path) -> Option<String> {
     git_quiet(repo, &["symbolic-ref", "--short", "HEAD"]).filter(|name| !name.is_empty())
+}
+
+/// A ref as a display name: `refs/heads/main` and
+/// `refs/remotes/origin/main` both read as `main`.
+pub fn short_ref(reference: &str) -> &str {
+    reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/remotes/origin/"))
+        .unwrap_or(reference)
+}
+
+/// The working tree's uncommitted state: how many files changed, and by
+/// how many lines. The file count includes untracked files; the line
+/// stats cover tracked changes only (staged + unstaged vs HEAD) — git
+/// will not numstat an untracked file, and reading every one of them
+/// for a badge would be rude.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingTreeStats {
+    pub files: usize,
+    pub added: usize,
+    pub deleted: usize,
+}
+
+/// The working tree's state, `None` when it is clean. Two reads: the
+/// porcelain status counts entries — `-uall` keeps untracked files
+/// individual instead of collapsing whole directories — and
+/// `diff --numstat HEAD` sums the tracked line changes. Binary files
+/// report `-` instead of counts and contribute nothing to the sums.
+pub fn working_tree_stats(repo: &std::path::Path) -> Result<Option<WorkingTreeStats>, GitError> {
+    let status = git(repo, &["status", "--porcelain", "-uall"])?;
+    if status.is_empty() {
+        return Ok(None);
+    }
+    let numstat = git(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--find-renames",
+            "--numstat",
+            "HEAD",
+        ],
+    )?;
+    let mut added = 0;
+    let mut deleted = 0;
+    for line in numstat.lines() {
+        // A numstat line is `added \t deleted \t path`; the two leading
+        // cells are what matter.
+        let mut counts = line.split('\t');
+        let (Some(added_cell), Some(deleted_cell)) = (counts.next(), counts.next()) else {
+            continue;
+        };
+        added += added_cell.parse().unwrap_or(0);
+        deleted += deleted_cell.parse().unwrap_or(0);
+    }
+    Ok(Some(WorkingTreeStats {
+        files: status.lines().count(),
+        added,
+        deleted,
+    }))
 }
 
 /// The prefix every rediff worktree directory carries — the prune keys on
@@ -271,14 +348,16 @@ pub fn merge_base(
 mod tests {
     use super::*;
 
-    /// A git invocation for test setup: identity env set (the machine's
-    /// gitconfig can inject e.g. `commit.gpgsign`), failure panics with
-    /// git's stderr.
+    /// A git invocation for test setup: identity env set, and the
+    /// machine's global/system gitconfig kept out (it can inject e.g.
+    /// `commit.gpgsign`), failure panics with git's stderr.
     fn run_git(repo: &std::path::Path, args: &[&str]) {
         let out = Command::new("git")
             .arg("-C")
             .arg(repo)
             .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_AUTHOR_NAME", "rediff")
             .env("GIT_AUTHOR_EMAIL", "rediff@example.com")
             .env("GIT_COMMITTER_NAME", "rediff")
@@ -308,11 +387,106 @@ mod tests {
         run_git(repo, &["checkout", "-q", branch]);
     }
 
+    /// An empty commit at a fixed committer date — the date-sorted
+    /// listing needs control over the clock. Isolated from the machine's
+    /// gitconfig like [`run_git`].
+    fn commit_at(repo: &std::path::Path, date: &str, message: &str) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["commit", "--allow-empty", "-m", message])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "rediff")
+            .env("GIT_AUTHOR_EMAIL", "rediff@example.com")
+            .env("GIT_COMMITTER_NAME", "rediff")
+            .env("GIT_COMMITTER_EMAIL", "rediff@example.com")
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
-    fn branches_are_listed_locally_and_sorted() {
+    fn branches_sort_by_commit_date_with_name_as_tie_break() {
         let dir = repo_with_branches();
-        let branches = list_branches(dir.path()).expect("list");
-        assert_eq!(branches, vec!["feature".to_owned(), "main".to_owned()]);
+        let repo = dir.path();
+        // Both branches sit on the initial commit — equal dates — so the
+        // name tie-break decides: `feature` before `main`.
+        assert_eq!(
+            list_branches(repo).expect("list"),
+            vec!["feature".to_owned(), "main".to_owned()]
+        );
+
+        // A far-future commit on `main` lifts it above `feature` —
+        // against the alphabetical order.
+        raw_checkout(repo, "main");
+        commit_at(repo, "2099-01-01T00:00:00", "main moves");
+        assert_eq!(
+            list_branches(repo).expect("list"),
+            vec!["main".to_owned(), "feature".to_owned()]
+        );
+    }
+
+    #[test]
+    fn working_tree_stats_is_none_when_clean_and_counts_when_dirty() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        assert_eq!(working_tree_stats(repo).expect("stats"), None);
+
+        // A tracked baseline, then a staged edit on top of an unstaged
+        // one, plus an untracked file.
+        std::fs::write(repo.join("tracked.txt"), "x\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "tracked baseline"]);
+        std::fs::write(repo.join("tracked.txt"), "y\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        std::fs::write(repo.join("tracked.txt"), "y\nz\nw\n").expect("write");
+        std::fs::write(repo.join("untracked.txt"), "loose\n").expect("write");
+
+        // The file count covers both files; the line stats cover the
+        // staged + unstaged tracked change (`x` out; `y`, `z`, `w` in).
+        assert_eq!(
+            working_tree_stats(repo).expect("stats"),
+            Some(WorkingTreeStats {
+                files: 2,
+                added: 3,
+                deleted: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn working_tree_stats_skip_binary_line_counts() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        std::fs::write(repo.join("bin.dat"), [0u8, 1, 2]).expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "binary"]);
+        // Grow the binary past git's first-bytes heuristic: still binary.
+        std::fs::write(repo.join("bin.dat"), [0u8, 1, 2, 0, 3]).expect("write");
+
+        // The file counts; numstat reports `-` for binary rows, so the
+        // line sums stay at zero.
+        assert_eq!(
+            working_tree_stats(repo).expect("stats"),
+            Some(WorkingTreeStats {
+                files: 1,
+                added: 0,
+                deleted: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn short_ref_strips_its_prefixes() {
+        assert_eq!(short_ref("refs/heads/main"), "main");
+        assert_eq!(short_ref("refs/remotes/origin/main"), "main");
+        assert_eq!(short_ref("HEAD"), "HEAD");
     }
 
     #[test]
