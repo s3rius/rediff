@@ -336,12 +336,15 @@ fn theme_field(
     )
 }
 
-/// The diff style dropdown (Unified | Split): applied and persisted as
-/// it changes; open review pages pick the setting up when they render.
+/// The diff style dropdown (Unified | Split | Dynamic): applied and
+/// persisted as it changes; open review pages pick the setting up when
+/// they render. Dynamic resolves per chunk — split by default, unified
+/// when the chunk's files carry only additions or only deletions.
 fn diff_mode_field(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingField<SharedString> {
     let options = vec![
         ("unified".into(), "Unified".into()),
         ("split".into(), "Split".into()),
+        ("dynamic".into(), "Dynamic".into()),
     ];
     let weak_read = weak_self.cloned();
     let weak_write = weak_self.cloned();
@@ -352,6 +355,7 @@ fn diff_mode_field(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingFie
                 match screen.ui.diff_mode {
                     DiffModePref::Unified => "unified",
                     DiffModePref::Split => "split",
+                    DiffModePref::Dynamic => "dynamic",
                 }
                 .into()
             })
@@ -361,6 +365,7 @@ fn diff_mode_field(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingFie
             entity::with_weak(weak_write.as_ref(), cx, |screen, cx| {
                 let mode = match val.as_str() {
                     "split" => DiffModePref::Split,
+                    "dynamic" => DiffModePref::Dynamic,
                     _ => DiffModePref::Unified,
                 };
                 screen.set_diff_mode(mode, cx);

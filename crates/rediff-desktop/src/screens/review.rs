@@ -15,7 +15,7 @@ use gpui_kit::{
     base::{NavMotion, NavStackState},
     component::{
         IndexPath,
-        diff::{DiffFile, DiffState},
+        diff::{DiffFile, DiffMode, DiffState},
         input::InputState,
         list::{ListEvent, ListState},
     },
@@ -26,7 +26,7 @@ use crate::{
     app::RediffApp,
     chunk_display, entity,
     screens::project::ProjectScreen,
-    settings::TestsFilter,
+    settings::{DiffModePref, TestsFilter},
     views::review_view::{ChunkListDelegate, FileListDelegate, FileRow},
     worker::{self, ChunkDisplay, Outcome, ReviewDescription, ReviewTarget, WorkerHandle},
 };
@@ -58,8 +58,9 @@ pub struct ReviewScreen {
     worker: WorkerHandle,
     /// Stamps the dispatched job; a superseded result is ignored (§5.4).
     generation: u64,
-    /// The diff view mode last applied to the state; synced from the
-    /// Settings screen's setting while the page is covered.
+    /// The diff mode last applied to the state: the persisted style
+    /// preference resolved against the installed chunk's files (§6.6),
+    /// picked up again while the page is covered.
     diff_mode: gpui_kit::component::diff::DiffMode,
 
     /// What this session reviews (§5.3): the working tree or a branch.
@@ -466,8 +467,16 @@ impl ReviewScreen {
         // Installing a chunk always lands on the diff view: a revealed
         // file belongs to the chunk that was on screen when it opened.
         self.revealed_file = None;
+        // The style resolves against the chunk's own files (§6.6):
+        // Dynamic reads them, the explicit styles stand as they are.
+        // With the root gone, the last applied mode stands.
+        let pref = entity::read_weak(self.weak.as_ref(), cx, |root| {
+            root.settings.read(cx).ui.diff_mode
+        });
+        let mode = pref.map_or(self.diff_mode, |pref| resolve_diff_style(pref, &files));
+        self.diff_mode = mode;
         diff_state.update(cx, |state, cx| {
-            state.set_mode(self.diff_mode, cx);
+            state.set_mode(mode, cx);
             // Back to folded context — the reveal showed the file
             // unfolded; `set_files` keeps the setting, so restore it.
             state.set_context_lines(Some(DIFF_CONTEXT_LINES), cx);
@@ -886,6 +895,13 @@ impl ReviewScreen {
         let diff_state = self.diff_state.clone();
         diff_state.update(cx, |state, cx| state.set_mode(mode, cx));
     }
+
+    /// The style Dynamic resolves to for the files standing in the state
+    /// now (§6.6): the Options menu's View row lands it on click; the
+    /// explicit styles never need it.
+    pub fn dynamic_diff_mode(&self, cx: &gpui_kit::App) -> DiffMode {
+        resolve_diff_style(DiffModePref::Dynamic, self.diff_state.read(cx).files())
+    }
 }
 
 impl gpui_kit::Render for ReviewScreen {
@@ -894,21 +910,17 @@ impl gpui_kit::Render for ReviewScreen {
         _window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) -> impl gpui_kit::IntoElement {
-        // The diff mode may have changed in Settings while this page was
-        // covered; pick the current setting up before rendering.
-        let weak = self.weak.clone();
-        let mode = entity::with_weak(weak.as_ref(), cx, |root, cx| {
-            match root.settings.read(cx).ui.diff_mode {
-                crate::settings::DiffModePref::Unified => {
-                    gpui_kit::component::diff::DiffMode::Unified
-                }
-                crate::settings::DiffModePref::Split => gpui_kit::component::diff::DiffMode::Split,
-            }
+        // The diff style may have changed in Settings while this page was
+        // covered; pick the current setting up before rendering. Dynamic
+        // resolves against the files standing in the state right now.
+        let pref = entity::read_weak(self.weak.as_ref(), cx, |root| {
+            root.settings.read(cx).ui.diff_mode
         });
-        if let Some(mode) = mode
-            && self.diff_mode != mode
-        {
-            self.apply_diff_mode(mode, cx);
+        if let Some(pref) = pref {
+            let mode = resolve_diff_style(pref, self.diff_state.read(cx).files());
+            if self.diff_mode != mode {
+                self.apply_diff_mode(mode, cx);
+            }
         }
         crate::views::review_view::render(self, cx)
     }
@@ -925,6 +937,26 @@ const fn chunk_visible(chunk: &DiffChunk, filter: TestsFilter) -> bool {
         // finalize, so the difference counts the production ones.
         TestsFilter::Without => chunk.hunk_ids.len() > chunk.test_hunks.len(),
         TestsFilter::Only => !chunk.test_hunks.is_empty(),
+    }
+}
+
+/// The diff style as it lands (§6.6): the persisted preference resolved
+/// against the chunk's files. Dynamic reads them — a chunk whose every
+/// file carries only additions or only deletions renders unified, the
+/// missing side would otherwise be a column of empty cells; anything
+/// mixed keeps the split. An empty chunk stands at split, the default.
+fn resolve_diff_style(pref: DiffModePref, files: &[DiffFile]) -> DiffMode {
+    match pref {
+        DiffModePref::Unified => DiffMode::Unified,
+        DiffModePref::Split => DiffMode::Split,
+        DiffModePref::Dynamic => {
+            let pure = |file: &DiffFile| file.additions() == 0 || file.deletions() == 0;
+            if !files.is_empty() && files.iter().all(pure) {
+                DiffMode::Unified
+            } else {
+                DiffMode::Split
+            }
+        }
     }
 }
 
@@ -961,5 +993,65 @@ mod tests {
         assert!(chunk_visible(&pure_prod, TestsFilter::With));
         assert!(chunk_visible(&pure_prod, TestsFilter::Without));
         assert!(!chunk_visible(&pure_prod, TestsFilter::Only));
+    }
+
+    const ADDED: &str = "diff --git a/new.txt b/new.txt\nnew file mode 100644\n\
+--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n";
+    const DELETED: &str = "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n\
+--- a/gone.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n";
+    const MIXED: &str = "diff --git a/old.txt b/old.txt\n--- a/old.txt\n+++ b/old.txt\n\
+@@ -1,2 +1,2 @@\n-gone\n+here\n keep\n";
+
+    fn parsed(diff: &str) -> Vec<DiffFile> {
+        DiffFile::parse(diff).expect("the fixture parses")
+    }
+
+    #[test]
+    fn dynamic_style_reads_the_chunk_s_own_mix() {
+        let added = parsed(ADDED);
+        let deleted = parsed(DELETED);
+        let mixed = parsed(MIXED);
+        // The fixtures carry what their names say.
+        assert_eq!(added[0].additions(), 2);
+        assert_eq!(added[0].deletions(), 0);
+        assert_eq!(deleted[0].deletions(), 2);
+        assert_eq!(deleted[0].additions(), 0);
+        assert!(mixed[0].additions() > 0 && mixed[0].deletions() > 0);
+
+        // A chunk of nothing but pure files lands unified.
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Dynamic, &added),
+            DiffMode::Unified
+        );
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Dynamic, &deleted),
+            DiffMode::Unified
+        );
+        assert_eq!(
+            resolve_diff_style(
+                DiffModePref::Dynamic,
+                &[added[0].clone(), deleted[0].clone()]
+            ),
+            DiffMode::Unified
+        );
+        // One mixed file keeps the whole chunk split.
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Dynamic, &[added[0].clone(), mixed[0].clone()]),
+            DiffMode::Split
+        );
+        // An empty chunk stands at split, the default.
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Dynamic, &[]),
+            DiffMode::Split
+        );
+        // The explicit styles stand as they are, whatever the files carry.
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Split, &added),
+            DiffMode::Split
+        );
+        assert_eq!(
+            resolve_diff_style(DiffModePref::Unified, &mixed),
+            DiffMode::Unified
+        );
     }
 }

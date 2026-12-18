@@ -18,6 +18,12 @@ pub enum DiffModePref {
     #[default]
     Unified,
     Split,
+    /// Split by default; a chunk whose every file carries only additions
+    /// or only deletions renders unified — the missing side would
+    /// otherwise be a column of empty cells. The decision is made per
+    /// chunk: the component carries one mode per diff state, the
+    /// granularity a chunk installs at.
+    Dynamic,
 }
 
 /// Which hunks the review stack shows, by test content (the Options
@@ -135,5 +141,17 @@ mod tests {
                 .expect("parses again");
         assert_eq!(back.tests_filter, TestsFilter::Only);
         assert!(back.wrap);
+    }
+
+    #[test]
+    fn the_dynamic_diff_style_round_trips() {
+        let raw = r#"{"diff_mode": "dynamic"}"#;
+        let parsed: UiSettings = serde_json::from_str(raw).expect("parses");
+        assert_eq!(parsed.diff_mode, DiffModePref::Dynamic);
+        // The value survives a save/load round trip.
+        let back: UiSettings =
+            serde_json::from_str(&serde_json::to_string(&parsed).expect("serializes"))
+                .expect("parses again");
+        assert_eq!(back.diff_mode, DiffModePref::Dynamic);
     }
 }

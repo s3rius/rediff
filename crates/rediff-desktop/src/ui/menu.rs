@@ -23,9 +23,9 @@ use crate::{
 
 /// The diff view page's Options menu: the **Tests** filter over the
 /// review stack (With / Without / Only), the **View** mode (Unified /
-/// Split), and **wrap** — the boolean line-wrapping flag. Every choice
-/// is written to the global UI settings, so all diff views use it — this
-/// one included, and every one opened afterwards.
+/// Split / Dynamic), and **wrap** — the boolean line-wrapping flag.
+/// Every choice is written to the global UI settings, so all diff views
+/// use it — this one included, and every one opened afterwards.
 ///
 /// The snapshot arguments (`tests`, `view`, `wrap`) drive the checkmarks:
 /// the caller reads them from the settings right before building, and the
@@ -81,6 +81,12 @@ pub fn options_menu(
                     view == DiffModePref::Split,
                     review_view.clone(),
                 ))
+                .item(view_item(
+                    "Dynamic",
+                    DiffModePref::Dynamic,
+                    view == DiffModePref::Dynamic,
+                    review_view.clone(),
+                ))
             })
             .item(PopupMenuItem::separator())
             .item(
@@ -126,17 +132,15 @@ fn test_item(
 }
 
 /// One View-mode row: checked when it is the active mode; clicking
-/// persists the choice globally and applies it to this review.
+/// persists the choice globally and applies it to this review. Dynamic
+/// resolves against the chunk's files as they stand — the style lands
+/// on the spot, not on the next chunk.
 fn view_item(
     label: &'static str,
     mode: DiffModePref,
     checked: bool,
     review: WeakEntity<ReviewScreen>,
 ) -> PopupMenuItem {
-    let diff_mode = match mode {
-        DiffModePref::Unified => DiffMode::Unified,
-        DiffModePref::Split => DiffMode::Split,
-    };
     PopupMenuItem::new(label)
         .checked(checked)
         .on_click(move |_, _, cx| {
@@ -146,6 +150,11 @@ fn view_item(
                         settings.set_diff_mode(mode, cx);
                     });
                 });
+                let diff_mode = match mode {
+                    DiffModePref::Unified => DiffMode::Unified,
+                    DiffModePref::Split => DiffMode::Split,
+                    DiffModePref::Dynamic => screen.dynamic_diff_mode(cx),
+                };
                 screen.apply_diff_mode(diff_mode, cx);
             });
         })

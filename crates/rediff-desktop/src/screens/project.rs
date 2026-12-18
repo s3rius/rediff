@@ -133,7 +133,9 @@ impl ProjectScreen {
         };
         let mode = match mode {
             DiffModePref::Unified => DiffMode::Unified,
-            DiffModePref::Split => DiffMode::Split,
+            // Split stands as it is; Dynamic stands at split until the
+            // first chunk's files resolve it (§6.6).
+            DiffModePref::Split | DiffModePref::Dynamic => DiffMode::Split,
         };
         let review = cx.new(|cx| {
             ReviewScreen::new(
