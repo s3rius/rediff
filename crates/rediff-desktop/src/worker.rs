@@ -15,13 +15,15 @@
 //! its worktree to the prune at the next project open.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use futures::channel::mpsc as fmpsc;
 use futures::channel::oneshot;
 use gpui_kit::component::diff::DiffFile;
 use rediff_core::{
-    DiskCache, Iteration, RigClient, Splitter, fetch_branch_diff, fetch_diff_with_context,
-    repo_root,
+    DiskCache, Iteration, RigClient, SplitEvent, SplitObserver, Splitter, fetch_branch_diff,
+    fetch_diff_with_context, repo_root,
 };
 
 use crate::git;
@@ -104,17 +106,20 @@ pub enum Job {
     /// default branch, guards the merge-base, fetches the committed diff
     /// (ref-vs-ref), materializes the worktree, and splits; the working
     /// tree diffs against HEAD with synthesis and splits in place.
+    /// `progress` carries the split's progress events out to the UI.
     Review {
         repo: PathBuf,
         target: ReviewTarget,
         config: rediff_core::RediffConfig,
         generation: u64,
         reply: oneshot::Sender<Outcome>,
+        progress: fmpsc::UnboundedSender<SplitEvent>,
     },
     /// Re-run the review flow for `target` and re-group the hunks,
     /// steered by an optional reviewer comment (§6.4): the comment bases
     /// on the newest iteration and joins the conversation the model
-    /// corrects itself with. Replies exactly like a Review.
+    /// corrects itself with. Replies exactly like a Review; `progress`
+    /// carries the re-grouping's events out to the UI.
     Regenerate {
         repo: PathBuf,
         target: ReviewTarget,
@@ -123,6 +128,7 @@ pub enum Job {
         comment: Option<String>,
         generation: u64,
         reply: oneshot::Sender<Outcome>,
+        progress: fmpsc::UnboundedSender<SplitEvent>,
     },
     /// The review screen went away: drop the worktree its session
     /// created. Fire-and-forget — cleanup is best-effort, and anything
@@ -261,6 +267,7 @@ fn run(rx: &Receiver<Job>) {
                 target,
                 config,
                 reply,
+                progress,
                 ..
             } => {
                 // A fresh session: a worktree a previous one left behind
@@ -273,6 +280,7 @@ fn run(rx: &Receiver<Job>) {
                     &target,
                     &config,
                     &mut live_worktrees,
+                    progress,
                 )));
             }
             Job::Regenerate {
@@ -281,6 +289,7 @@ fn run(rx: &Receiver<Job>) {
                 config,
                 comment,
                 reply,
+                progress,
                 ..
             } => {
                 let _ = reply.send(Outcome::Review(regenerate(
@@ -290,6 +299,7 @@ fn run(rx: &Receiver<Job>) {
                     &config,
                     comment,
                     &mut live_worktrees,
+                    progress,
                 )));
             }
             Job::CleanupWorktree => clear_worktrees(&mut live_worktrees),
@@ -420,6 +430,18 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
     })
 }
 
+/// The observer backed by the UI's progress channel: events ride out
+/// unbounded — the review screen drains them — and a gone receiver means
+/// the UI moved on. Progress is best-effort, exactly like the worktree
+/// cleanup: a failed send never fails the review.
+struct MpscObserver(fmpsc::UnboundedSender<SplitEvent>);
+
+impl SplitObserver for MpscObserver {
+    fn on_event(&self, event: &SplitEvent) {
+        let _ = self.0.unbounded_send(event.clone());
+    }
+}
+
 /// The review flow (§5.3) for a target, then split. Any failure comes
 /// back as a message. The user's workspace is never touched: a branch
 /// review writes nothing outside its temp-directory worktree, and the
@@ -430,8 +452,9 @@ fn review(
     target: &ReviewTarget,
     config: &rediff_core::RediffConfig,
     live: &mut LiveWorktrees,
+    progress: fmpsc::UnboundedSender<SplitEvent>,
 ) -> Result<ReviewResult, String> {
-    let (result, _session) = review_with_session(runtime, repo, target, config, live)?;
+    let (result, _session) = review_with_session(runtime, repo, target, config, live, progress)?;
     Ok(result)
 }
 
@@ -450,14 +473,15 @@ fn regenerate(
     config: &rediff_core::RediffConfig,
     comment: Option<String>,
     live: &mut LiveWorktrees,
+    progress: fmpsc::UnboundedSender<SplitEvent>,
 ) -> Result<ReviewResult, String> {
-    let (mut result, mut session) = review_with_session(runtime, repo, target, config, live)?;
+    let (mut result, mut session) = review_with_session(runtime, repo, target, config, live, progress.clone())?;
     if let Some(comment) = comment {
         // The comment bases on the iteration on screen — the newest one
         // the session holds.
         let base = session.iterations().len().saturating_sub(1);
         result.iteration = runtime
-            .block_on(session.comment(&comment, base))
+            .block_on(session.comment_with(&comment, base, Arc::new(MpscObserver(progress))))
             .map_err(|err| err.to_string())?;
     }
     Ok(result)
@@ -595,6 +619,7 @@ fn review_with_session(
     target: &ReviewTarget,
     config: &rediff_core::RediffConfig,
     live: &mut LiveWorktrees,
+    progress: fmpsc::UnboundedSender<SplitEvent>,
 ) -> Result<(ReviewResult, SplitSession), String> {
     let (raw, display_patch, splitter_repo, description) = match target {
         ReviewTarget::WorkingTree => working_tree_inputs(runtime, repo)?,
@@ -603,8 +628,9 @@ fn review_with_session(
 
     let client = RigClient::new(&config.llm);
     let mut splitter = Splitter::new(config.clone(), splitter_repo, client, DiskCache);
+    let observer: Arc<dyn SplitObserver> = Arc::new(MpscObserver(progress));
     let iteration = runtime
-        .block_on(splitter.split(&raw))
+        .block_on(splitter.split_with(&raw, observer))
         .map_err(|err| err.to_string())?;
 
     // Each chunk's display files (§6.4): its files carrying their whole

@@ -18,6 +18,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::RediffError;
+use crate::progress::{SplitEvent, SplitObserver};
 
 /// One turn of the grouping conversation: the reviewer's side (summaries,
 /// comments, violation notices) or the model's side (a grouping answer in
@@ -141,9 +142,10 @@ pub async fn ask<C: LlmClient>(
     conversation: &mut Vec<Message>,
     user: String,
     client: &mut C,
+    observer: &dyn SplitObserver,
 ) -> Result<LlmChunking, RediffError> {
     conversation.push(Message::User(user));
-    let chunking = complete_with_retries(conversation, client).await?;
+    let chunking = complete_with_retries(conversation, client, observer).await?;
     conversation.push(assistant_turn(&chunking));
     Ok(chunking)
 }
@@ -151,10 +153,13 @@ pub async fn ask<C: LlmClient>(
 /// One completion under the retry policy: transient failures retry with
 /// exponential backoff up to [`MAX_ATTEMPTS`]; fatal failures return at
 /// once — repeating them cannot help. The history is sent as-is; its last
-/// message is the turn being answered.
+/// message is the turn being answered. Every retry is a wait the progress
+/// line names — the backoff sleeps are the longest silent stretches a
+/// split has.
 async fn complete_with_retries<C: LlmClient>(
     conversation: &[Message],
     client: &mut C,
+    observer: &dyn SplitObserver,
 ) -> Result<LlmChunking, RediffError> {
     let mut attempt = 0;
     loop {
@@ -173,6 +178,10 @@ async fn complete_with_retries<C: LlmClient>(
                     "LLM attempt {attempt}/{MAX_ATTEMPTS} failed ({message}); retrying in {}s",
                     delay.as_secs()
                 );
+                observer.on_event(&SplitEvent::Note(format!(
+                    "LLM attempt {attempt} failed — retrying in {}s",
+                    delay.as_secs()
+                )));
                 tokio::time::sleep(delay).await;
             }
         }
@@ -191,6 +200,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
+    use crate::progress::NoopObserver;
 
     /// Canned-response mock: scripted answers, every history recorded.
     struct MockLlm {
@@ -249,7 +259,7 @@ mod tests {
             Message::Assistant(r#"{"chunks":[]}"#.to_owned()),
         ];
 
-        let result = ask(&mut conversation, "regroup please".to_owned(), &mut client)
+        let result = ask(&mut conversation, "regroup please".to_owned(), &mut client, &NoopObserver)
             .await
             .expect("ask");
 
@@ -277,7 +287,7 @@ mod tests {
         ]);
         let mut conversation = Vec::new();
 
-        let result = ask(&mut conversation, "group these".to_owned(), &mut client)
+        let result = ask(&mut conversation, "group these".to_owned(), &mut client, &NoopObserver)
             .await
             .expect("ask");
 
@@ -297,7 +307,7 @@ mod tests {
         ]);
         let mut conversation = Vec::new();
 
-        let err = ask(&mut conversation, "group these".to_owned(), &mut client)
+        let err = ask(&mut conversation, "group these".to_owned(), &mut client, &NoopObserver)
             .await
             .expect_err("three failures must surface");
         match err {
@@ -317,7 +327,7 @@ mod tests {
         ))]);
         let mut conversation = Vec::new();
 
-        let err = ask(&mut conversation, "group these".to_owned(), &mut client)
+        let err = ask(&mut conversation, "group these".to_owned(), &mut client, &NoopObserver)
             .await
             .expect_err("fatal must surface");
         match err {

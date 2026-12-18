@@ -7,6 +7,7 @@
 
 use std::{collections::HashSet, path::PathBuf};
 
+use futures::StreamExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, Subscription, WeakEntity,
     base::{NavMotion, NavStackState},
@@ -17,7 +18,7 @@ use gpui_kit::{
         list::{ListEvent, ListState},
     },
 };
-use rediff_core::{DiffChunk, Iteration, RediffConfig};
+use rediff_core::{DiffChunk, Iteration, RediffConfig, SplitEvent};
 
 use crate::{
     app::RediffApp,
@@ -57,6 +58,10 @@ pub struct ReviewScreen {
     /// review runs.
     pub description: Option<ReviewDescription>,
     pub loading: bool,
+    /// The last progress event the running dispatch's split reported: the
+    /// page's loading line reads it (§ progress). `None` until the first
+    /// event of the dispatch arrives.
+    pub(crate) last_event: Option<SplitEvent>,
     pub iteration: Option<Iteration>,
     pub selected_chunk: usize,
     /// The chunk whose content is actually on screen — equals
@@ -118,6 +123,7 @@ impl ReviewScreen {
             target,
             description: None,
             loading: true,
+            last_event: None,
             iteration: None,
             selected_chunk: 0,
             last_installed_chunk: 0,
@@ -178,6 +184,11 @@ impl ReviewScreen {
         // keep what the job took.
         self.repo = Some(repo.clone());
         self.config = Some(config.clone());
+        // The split reports its progress through a channel the worker
+        // holds for the duration of the dispatch; the drain below feeds
+        // the loading line with it (§ progress).
+        self.last_event = None;
+        let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::Review {
             repo,
@@ -185,9 +196,11 @@ impl ReviewScreen {
             config,
             generation,
             reply: tx,
+            progress: progress_tx,
         }) {
             return false;
         }
+        Self::drain_progress(progress_rx, generation, cx);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
             if let Some(screen) = this.upgrade() {
@@ -198,6 +211,37 @@ impl ReviewScreen {
         })
         .detach();
         true
+    }
+
+    /// Drain a dispatch's progress channel into the loading line: every
+    /// event lands on the screen until the dispatch is superseded (then
+    /// the drain stops) or the screen dies. The generation stamp is the
+    /// same one the outcome carries — a stale dispatch's events are not
+    /// this screen's business.
+    fn drain_progress(
+        mut progress: futures::channel::mpsc::UnboundedReceiver<SplitEvent>,
+        generation: u64,
+        cx: &Context<Self>,
+    ) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Some(event) = progress.next().await {
+                let Some(screen) = this.upgrade() else {
+                    break;
+                };
+                let live = screen.update(cx, |screen, cx| {
+                    if screen.generation != generation {
+                        return false;
+                    }
+                    screen.last_event = Some(event);
+                    cx.notify();
+                    true
+                });
+                if !live {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn on_review_outcome(
@@ -610,8 +654,10 @@ impl ReviewScreen {
         };
         // The re-run replaces the diff view with the spinner (§5.4).
         self.loading = true;
+        self.last_event = None;
         cx.notify();
         let generation = self.generation;
+        let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::Regenerate {
             repo,
@@ -620,11 +666,13 @@ impl ReviewScreen {
             comment,
             generation,
             reply: tx,
+            progress: progress_tx,
         }) {
             self.loading = false;
             crate::app::toast(self.weak.as_ref(), "the review was lost — try again", cx);
             return;
         }
+        Self::drain_progress(progress_rx, generation, cx);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
             if let Some(screen) = this.upgrade() {

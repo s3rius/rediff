@@ -35,6 +35,27 @@ use crate::{
     ui::menu::options_menu,
     worker::{ReviewDescription, ReviewTarget},
 };
+use rediff_core::{SplitEvent, SplitStage};
+
+/// The loading line a split event reads as (§ progress): the stage's
+/// label, a counted tick, or the note verbatim. `None` before the first
+/// event of the dispatch arrives — the callers fall back to their own
+/// text until then.
+fn split_status_line(event: Option<&SplitEvent>) -> Option<String> {
+    match event {
+        None => None,
+        Some(SplitEvent::Stage(stage)) => Some(stage.label().to_owned()),
+        Some(SplitEvent::Item {
+            stage,
+            done,
+            total,
+        }) => Some(match stage {
+            SplitStage::Analyzing => format!("Analyzing files {done}/{total}"),
+            other => format!("{} {done}/{total}", other.label()),
+        }),
+        Some(SplitEvent::Note(note)) => Some(note.clone()),
+    }
+}
 
 /// One file row of the current chunk.
 pub struct FileRow {
@@ -298,6 +319,9 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
     // While a file's contents are revealed they replace the chunk diff in
     // the retained state, and the header's actions switch to the way back.
     let revealed = screen.revealed_file.clone();
+    // The loading line the split's progress reports (§ progress): the
+    // header and the center pane read the same one.
+    let split_line = split_status_line(screen.last_event.as_ref());
     // The chunks pane's footer: the re-generate control at the end of
     // the chunk list.
     let chunks_footer = regenerate_footer(weak_review.as_ref(), &target, cx);
@@ -311,8 +335,6 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
         .child(header(
             &target,
             description.as_ref(),
-            loading,
-            cx,
             weak_review.as_ref(),
             tests_filter,
             view_mode,
@@ -325,19 +347,24 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
             h_flex()
                 .flex_1()
                 .min_h_0()
-                .child(side_pane(
-                    files_collapsed,
-                    true,
-                    18.,
-                    "files-toggle",
-                    "Files",
-                    "Files in this chunk",
-                    (IconName::PanelLeftOpen, IconName::PanelLeftClose),
-                    files_list,
-                    None,
-                    cx,
-                    pane_toggle(weak_review.clone(), ReviewScreen::toggle_files_collapsed),
-                ))
+                // The sidebars wait for the split: while it runs the diff
+                // pane owns the whole width, and each pane appears with
+                // the stack it describes.
+                .when(!loading, |this| {
+                    this.child(side_pane(
+                        files_collapsed,
+                        true,
+                        18.,
+                        "files-toggle",
+                        "Files",
+                        "Files in this chunk",
+                        (IconName::PanelLeftOpen, IconName::PanelLeftClose),
+                        files_list,
+                        None,
+                        cx,
+                        pane_toggle(weak_review.clone(), ReviewScreen::toggle_files_collapsed),
+                    ))
+                })
                 .child(center_pane(
                     loading,
                     &target,
@@ -351,20 +378,23 @@ pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::An
                     details,
                     revealed,
                     weak_review.clone(),
+                    split_line.as_deref(),
                 ))
-                .child(side_pane(
-                    chunks_collapsed,
-                    false,
-                    20.,
-                    "chunks-toggle",
-                    "Chunks",
-                    "Review stack",
-                    (IconName::PanelRightOpen, IconName::PanelRightClose),
-                    chunks_list,
-                    Some(chunks_footer),
-                    cx,
-                    pane_toggle(weak_review, ReviewScreen::toggle_chunks_collapsed),
-                )),
+                .when(!loading, |this| {
+                    this.child(side_pane(
+                        chunks_collapsed,
+                        false,
+                        20.,
+                        "chunks-toggle",
+                        "Chunks",
+                        "Review stack",
+                        (IconName::PanelRightOpen, IconName::PanelRightClose),
+                        chunks_list,
+                        Some(chunks_footer),
+                        cx,
+                        pane_toggle(weak_review, ReviewScreen::toggle_chunks_collapsed),
+                    ))
+                }),
         )
         .into_any_element()
 }
@@ -435,14 +465,11 @@ fn reviewing_title(target: &ReviewTarget, description: Option<&ReviewDescription
 fn header(
     target: &ReviewTarget,
     description: Option<&ReviewDescription>,
-    loading: bool,
-    cx: &Context<ReviewScreen>,
     weak_review: Option<&WeakEntity<ReviewScreen>>,
     tests_filter: TestsFilter,
     view_mode: DiffModePref,
     wrap: bool,
 ) -> gpui_kit::AnyElement {
-    let muted = cx.theme().muted_foreground;
     h_flex()
         .flex_none()
         .gap_2()
@@ -468,10 +495,6 @@ fn header(
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .child(reviewing_title(target, description)),
         )
-        .when(loading, |this| {
-            this.child(Spinner::new().small())
-                .child(div().text_sm().text_color(muted).child("Splitting…"))
-        })
         .when_some(weak_review, |this, weak| {
             this.child(
                 div()
@@ -675,9 +698,14 @@ fn center_pane(
     details: Rc<HashMap<String, FileDetails>>,
     revealed: Option<String>,
     weak_review: Option<WeakEntity<ReviewScreen>>,
+    split_line: Option<&str>,
 ) -> gpui_kit::AnyElement {
     let pane = div().flex_1().min_w_0().h_full();
     if loading {
+        let loading_line = split_line.map_or_else(
+            || format!("Splitting {}…", source_label(target)),
+            str::to_owned,
+        );
         return pane
             .child(
                 v_flex()
@@ -686,11 +714,7 @@ fn center_pane(
                     .justify_center()
                     .gap_3()
                     .child(Spinner::new())
-                    .child(
-                        div()
-                            .text_color(muted)
-                            .child(format!("Splitting {}…", source_label(target))),
-                    ),
+                    .child(div().text_color(muted).child(loading_line)),
             )
             .into_any_element();
     }

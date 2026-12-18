@@ -16,6 +16,7 @@ use crate::error::RediffError;
 use crate::llm::{self, LlmChunking, LlmClient, Message};
 use crate::model::DiffChunk;
 use crate::parse::ParsedDiff;
+use crate::progress::{SplitEvent, SplitObserver};
 use crate::routing::FileRoute;
 
 /// The hunk universe for coverage enforcement: every analyzed hunk id, its
@@ -205,6 +206,7 @@ pub async fn ensure_coverage<C: LlmClient>(
     universe: &Universe,
     conversation: &mut Vec<Message>,
     client: &mut C,
+    observer: &dyn SplitObserver,
 ) -> Result<LlmChunking, RediffError> {
     let violations = coverage_violations(&chunking, universe);
     if violations.is_empty() {
@@ -215,7 +217,10 @@ pub async fn ensure_coverage<C: LlmClient>(
         violations.missing,
         violations.duplicated
     );
-    let retry = llm::ask(conversation, violation_turn(&violations), client).await?;
+    observer.on_event(&SplitEvent::Note(
+        "coverage violated — re-prompting the model".to_owned(),
+    ));
+    let retry = llm::ask(conversation, violation_turn(&violations), client, observer).await?;
     let violations = coverage_violations(&retry, universe);
     if violations.is_empty() {
         return Ok(retry);
@@ -347,6 +352,7 @@ pub async fn ensure_reviewable<C: LlmClient>(
     universe: &Universe,
     conversation: &mut Vec<Message>,
     client: &mut C,
+    observer: &dyn SplitObserver,
 ) -> Result<LlmChunking, RediffError> {
     let oversize = oversize_chunks(&chunking, universe);
     if oversize.is_empty() {
@@ -359,7 +365,11 @@ pub async fn ensure_reviewable<C: LlmClient>(
             size_clause(entry)
         );
     }
-    let retry = llm::ask(conversation, oversize_turn(&oversize), client).await?;
+    observer.on_event(&SplitEvent::Note(format!(
+        "{} chunk(s) too big to review — re-prompting the model",
+        oversize.len()
+    )));
+    let retry = llm::ask(conversation, oversize_turn(&oversize), client, observer).await?;
     // A coverage-violating retry cannot be compared as-is; repair is the
     // deterministic fix and costs no extra call.
     let violations = coverage_violations(&retry, universe);
@@ -775,6 +785,7 @@ mod tests {
     use crate::analysis::{Candidate, HunkRef};
     use crate::llm::{LlmChunk, LlmError};
     use crate::parse::{HunkSpan, ParsedFile, ParsedHunk};
+    use crate::progress::NoopObserver;
 
     /// Canned-response mock: scripted answers, every history recorded.
     struct ScriptedLlm {
@@ -940,7 +951,7 @@ mod tests {
             chunks: vec![chunk(vec![0], "A"), chunk(vec![1], "B")],
         };
 
-        let result = ensure_coverage(chunking.clone(), &universe, &mut conversation, &mut client)
+        let result = ensure_coverage(chunking.clone(), &universe, &mut conversation, &mut client, &NoopObserver)
             .await
             .expect("pass");
 
@@ -980,6 +991,7 @@ mod tests {
             &universe,
             &mut conversation,
             &mut client,
+            &NoopObserver,
         )
         .await
         .expect("re-prompt");
@@ -1015,6 +1027,7 @@ mod tests {
             &universe,
             &mut conversation,
             &mut client,
+            &NoopObserver,
         )
         .await
         .expect("fallback");
@@ -1107,7 +1120,7 @@ mod tests {
             chunks: vec![chunk(vec![0], "A"), chunk(vec![1], "B")],
         };
 
-        let result = ensure_reviewable(chunking.clone(), &universe, &mut conversation, &mut client)
+        let result = ensure_reviewable(chunking.clone(), &universe, &mut conversation, &mut client, &NoopObserver)
             .await
             .expect("pass");
 
@@ -1140,6 +1153,7 @@ mod tests {
             &universe,
             &mut conversation,
             &mut client,
+            &NoopObserver,
         )
         .await
         .expect("split");
@@ -1167,7 +1181,7 @@ mod tests {
         let first = LlmChunking {
             chunks: vec![chunk((0..12).collect(), "The whole area")],
         };
-        let result = ensure_reviewable(first.clone(), &universe, &mut conversation, &mut client)
+        let result = ensure_reviewable(first.clone(), &universe, &mut conversation, &mut client, &NoopObserver)
             .await
             .expect("keep");
 
@@ -1197,6 +1211,7 @@ mod tests {
             &universe,
             &mut conversation,
             &mut client,
+            &NoopObserver,
         )
         .await
         .expect("repair");

@@ -13,6 +13,7 @@ mod llm;
 mod lsp;
 mod model;
 mod parse;
+mod progress;
 mod routing;
 mod split;
 mod summary;
@@ -27,4 +28,5 @@ pub use git::{fetch_branch_diff, fetch_diff, fetch_diff_with_context, repo_root}
 pub use llm::rig::RigClient;
 pub use model::DiffChunk;
 pub use parse::HunkSpan;
+pub use progress::{NoopObserver, SplitEvent, SplitObserver, SplitStage};
 pub use split::{Iteration, SplitHistory, SplitStore, Splitter};

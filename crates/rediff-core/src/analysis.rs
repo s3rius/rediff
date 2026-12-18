@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use lsp_types::{Location, Position, Range, SymbolInformation, SymbolKind, Uri};
@@ -34,6 +35,7 @@ use crate::config::RediffConfig;
 use crate::error::RediffError;
 use crate::lsp::{LspClient, LspServer, path_to_uri, uri_to_path};
 use crate::parse::{HunkLine, HunkSpan, ParsedDiff, ParsedHunk};
+use crate::progress::{SplitEvent, SplitObserver, SplitStage};
 use crate::routing::{self, FileRoute};
 
 /// Repo-relative path → `(hunk id, new_start, new_end exclusive)`, 1-based
@@ -128,6 +130,7 @@ pub async fn analyze(
     diff: &ParsedDiff,
     routes: &[FileRoute],
     repo: &Path,
+    observer: Arc<dyn SplitObserver>,
 ) -> Result<Analysis, RediffError> {
     // --no-lsp: no servers at all — every hunk becomes a standalone
     // candidate and the LLM groups on file/line structure alone.
@@ -151,10 +154,21 @@ pub async fn analyze(
 
     // One spawned task per group: the servers are separate processes, so
     // the groups index concurrently. Tasks own their plans — the hunk
-    // table is only touched once the results merge back in.
+    // table is only touched once the results merge back in. The progress
+    // counter and observer ride along with every group: each file that
+    // resolves ticks the shared counter, so the UI's `done/total` counts
+    // the whole analysis across all groups.
+    let plans = plan_groups(config, diff, routes, &hunks, &spans, &repo);
+    let total = plans.iter().map(|plan| plan.files.len()).sum();
+    let counter = Arc::new(AtomicUsize::new(0));
     let mut join_set = JoinSet::new();
-    for plan in plan_groups(config, diff, routes, &hunks, &spans, &repo) {
-        join_set.spawn(resolve_group(plan));
+    for plan in plans {
+        join_set.spawn(resolve_group(
+            plan,
+            Arc::clone(&observer),
+            Arc::clone(&counter),
+            total,
+        ));
     }
 
     // Drain as groups finish. Startup failures already degraded inside
@@ -320,7 +334,12 @@ fn queryable_hunks(hunks: &[HunkInfo], path: &str) -> Vec<(usize, HunkInfo)> {
 /// separate processes, so groups index concurrently; the files of one group
 /// resolve in parallel too — the client pipelines requests, so a file's
 /// queries interleave with its siblings' instead of queueing behind them.
-async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
+async fn resolve_group(
+    plan: GroupPlan,
+    observer: Arc<dyn SplitObserver>,
+    counter: Arc<AtomicUsize>,
+    total: usize,
+) -> Result<GroupOutput, RediffError> {
     tracing::info!(
         server = %plan.cmd.join(" "),
         root = %plan.root.display(),
@@ -330,6 +349,8 @@ async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
     let started = Instant::now();
     // Startup is best-effort by design: a server nobody installed must not
     // kill the run — the group's hunks stand alone and the rest proceeds.
+    // The progress line hears about it either way: the degraded path is
+    // exactly the kind of wait worth naming.
     let server = match LspServer::spawn(&plan.cmd, &plan.root).await {
         Ok(server) => Arc::new(server),
         Err(err) => {
@@ -338,6 +359,10 @@ async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
                 root = %plan.root.display(),
                 "language server failed to start — its files stand alone: {err}"
             );
+            observer.on_event(&SplitEvent::Note(format!(
+                "{} failed to start — its files stand alone",
+                plan.cmd.join(" ")
+            )));
             return Ok(GroupOutput::default());
         }
     };
@@ -347,6 +372,10 @@ async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
             root = %plan.root.display(),
             "language server never became ready — its files stand alone: {err}"
         );
+        observer.on_event(&SplitEvent::Note(format!(
+            "{} never became ready — its files stand alone",
+            plan.cmd.join(" ")
+        )));
         server.shutdown().await;
         return Ok(GroupOutput::default());
     }
@@ -355,10 +384,15 @@ async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
         ready_ms = started.elapsed().as_millis(),
         "language server ready"
     );
+    observer.on_event(&SplitEvent::Note(format!(
+        "{} is ready",
+        plan.cmd.join(" ")
+    )));
 
     // One task per file: each owns its file's plan and returns what it
-    // found; the group merges the findings once every file lands.
-    let total = plan.files.len();
+    // found; the group merges the findings once every file lands. Each
+    // tick rides the shared counter and observer — concurrent groups all
+    // feed the one progress line.
     let spans = Arc::clone(&plan.spans);
     let repo = plan.repo.clone();
     let mut join_set = JoinSet::new();
@@ -366,6 +400,8 @@ async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
         let server = Arc::clone(&server);
         let spans = Arc::clone(&spans);
         let repo = repo.clone();
+        let observer = Arc::clone(&observer);
+        let counter = Arc::clone(&counter);
         join_set.spawn(async move {
             tracing::info!(
                 file = %file.path,
@@ -380,6 +416,12 @@ async fn resolve_group(plan: GroupPlan) -> Result<GroupOutput, RediffError> {
                 ms = started.elapsed().as_millis(),
                 "hunks resolved"
             );
+            let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            observer.on_event(&SplitEvent::Item {
+                stage: SplitStage::Analyzing,
+                done,
+                total,
+            });
             Ok::<_, RediffError>(output)
         });
     }
@@ -1001,6 +1043,7 @@ mod tests {
     use super::*;
     use crate::config::LspConfig;
     use crate::parse::ParsedFile;
+    use crate::progress::NoopObserver;
     use crate::testutil::config;
 
     /// Canned-response mock: scripted results per uri/position, every call
@@ -1232,7 +1275,7 @@ mod tests {
         let mut config = config();
         config.no_lsp = true;
 
-        let analysis = analyze(&config, &diff, &routes, dir.path())
+        let analysis = analyze(&config, &diff, &routes, dir.path(), Arc::new(NoopObserver))
             .await
             .expect("no-lsp analysis");
 
@@ -2198,7 +2241,14 @@ mod tests {
             dir.path(),
         );
 
-        let output = resolve_group(plan).await.expect("degrades, not fails");
+        let output = resolve_group(
+            plan,
+            Arc::new(NoopObserver),
+            Arc::new(AtomicUsize::new(0)),
+            0,
+        )
+        .await
+        .expect("degrades, not fails");
 
         assert_eq!(
             output.edges,
@@ -2224,7 +2274,14 @@ mod tests {
             dir.path(),
         );
 
-        let output = resolve_group(plan).await.expect("degrades, not fails");
+        let output = resolve_group(
+            plan,
+            Arc::new(NoopObserver),
+            Arc::new(AtomicUsize::new(0)),
+            0,
+        )
+        .await
+        .expect("degrades, not fails");
 
         assert_eq!(
             output.edges,

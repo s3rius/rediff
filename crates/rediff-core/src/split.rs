@@ -14,6 +14,7 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,7 @@ use crate::error::RediffError;
 use crate::llm::{self, LlmClient, Message};
 use crate::model::DiffChunk;
 use crate::parse::ParsedDiff;
+use crate::progress::{NoopObserver, SplitEvent, SplitObserver, SplitStage};
 use crate::routing::FileRoute;
 use crate::{analysis, finalize, gate, parse, routing, summary};
 
@@ -167,6 +169,18 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
     /// mechanical-only diff never reaches a provider — there is nothing to
     /// group.
     pub async fn split(&mut self, raw_diff: &str) -> Result<Iteration, RediffError> {
+        self.split_with(raw_diff, Arc::new(NoopObserver)).await
+    }
+
+    /// [`split`](Self::split) with an observer: every stage boundary and
+    /// counted item of the pipeline rides through it. Callers with nothing
+    /// to listen pass nothing; the desktop front-end backs the observer
+    /// with a channel into the review screen.
+    pub async fn split_with(
+        &mut self,
+        raw_diff: &str,
+        observer: Arc<dyn SplitObserver>,
+    ) -> Result<Iteration, RediffError> {
         let key = session_key(raw_diff, &self.config);
         // An empty iteration list means a store that cannot be trusted —
         // the `let ... &&` folds it into the miss and the session
@@ -175,6 +189,10 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
             && let Some(latest) = history.iterations.last().cloned()
         {
             tracing::info!("cache hit — {} iterations", history.iterations.len());
+            observer.on_event(&SplitEvent::Note(format!(
+                "restored from the cache — {} iteration(s)",
+                history.iterations.len()
+            )));
             self.resume(raw_diff, key, &history.analysis, &history.iterations)
                 .await?;
             return Ok(latest);
@@ -184,6 +202,7 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
         let started = Instant::now();
         gate::check_token_gate(self.config.diffs.max_tokens, raw_diff)?;
         let parsed = parse::parse_diff(raw_diff)?;
+        observer.on_event(&SplitEvent::Stage(SplitStage::Routing));
         let routes = routing::route_files(&self.config, &parsed, &self.repo).await;
         let analyzed = routes
             .iter()
@@ -206,7 +225,10 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
         );
 
         let stage = Instant::now();
-        let analysis = analysis::analyze(&self.config, &parsed, &routes, &self.repo).await?;
+        observer.on_event(&SplitEvent::Stage(SplitStage::Analyzing));
+        let analysis =
+            analysis::analyze(&self.config, &parsed, &routes, &self.repo, Arc::clone(&observer))
+                .await?;
         tracing::debug!(stage = "analysis", ms = stage.elapsed().as_millis());
 
         // The LLM never sees raw diffs — only the compact structural
@@ -224,10 +246,12 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
                 candidates = summaries.len(),
                 "asking the LLM to group the changes"
             );
+            observer.on_event(&SplitEvent::Stage(SplitStage::Grouping));
             llm::ask(
                 &mut conversation,
                 llm::build_prompt(&summaries),
                 &mut self.client,
+                &*observer,
             )
             .await?
         };
@@ -244,8 +268,15 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
             analysis,
             summaries,
         };
-        let stack =
-            finalize_tail(assignments, &prepared, &mut conversation, &mut self.client).await?;
+        observer.on_event(&SplitEvent::Stage(SplitStage::Finalizing));
+        let stack = finalize_tail(
+            assignments,
+            &prepared,
+            &mut conversation,
+            &mut self.client,
+            &*observer,
+        )
+        .await?;
         self.prepared = Some(prepared);
         let iteration = Iteration {
             comment: None,
@@ -306,6 +337,19 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
     /// provider — the comment cannot change a stack the LLM never saw:
     /// the iteration comes back as-is, nothing appended, nothing stored.
     pub async fn comment(&mut self, comment: &str, base: usize) -> Result<Iteration, RediffError> {
+        self.comment_with(comment, base, Arc::new(NoopObserver)).await
+    }
+
+    /// [`comment`](Self::comment) with an observer: the regrouping rides
+    /// the same progress seam as the first split — the grouping call and
+    /// the enforcement tail — so a regenerate reads no differently from
+    /// the review screen.
+    pub async fn comment_with(
+        &mut self,
+        comment: &str,
+        base: usize,
+        observer: Arc<dyn SplitObserver>,
+    ) -> Result<Iteration, RediffError> {
         let Some(prepared) = self.prepared.as_ref() else {
             return Err(RediffError::State(
                 "comment() before split() — there is nothing to regroup".to_owned(),
@@ -328,12 +372,21 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
 
         tracing::info!("the reviewer's comment joins the conversation");
         let mut conversation = seed_conversation(&self.iterations, &prepared.summaries);
+        observer.on_event(&SplitEvent::Stage(SplitStage::Grouping));
         let assignments =
-            llm::ask(&mut conversation, comment_turn(comment), &mut self.client).await?;
+            llm::ask(&mut conversation, comment_turn(comment), &mut self.client, &*observer)
+                .await?;
         tracing::info!(chunks = assignments.chunks.len(), "the LLM answered");
 
-        let stack =
-            finalize_tail(assignments, prepared, &mut conversation, &mut self.client).await?;
+        observer.on_event(&SplitEvent::Stage(SplitStage::Finalizing));
+        let stack = finalize_tail(
+            assignments,
+            prepared,
+            &mut conversation,
+            &mut self.client,
+            &*observer,
+        )
+        .await?;
         let iteration = Iteration {
             comment: Some(comment.to_owned()),
             stack,
@@ -365,12 +418,13 @@ async fn finalize_tail<C: LlmClient>(
     prepared: &Prepared,
     conversation: &mut Vec<Message>,
     client: &mut C,
+    observer: &dyn SplitObserver,
 ) -> Result<Vec<DiffChunk>, RediffError> {
     let universe = finalize::Universe::new(&prepared.analysis);
     let assignments =
-        finalize::ensure_coverage(assignments, &universe, conversation, client).await?;
+        finalize::ensure_coverage(assignments, &universe, conversation, client, observer).await?;
     let assignments =
-        finalize::ensure_reviewable(assignments, &universe, conversation, client).await?;
+        finalize::ensure_reviewable(assignments, &universe, conversation, client, observer).await?;
     Ok(finalize::build_stack(
         &assignments,
         &prepared.analysis,
@@ -614,6 +668,162 @@ mod tests {
             iteration.stack[0].diff.contains("f.txt"),
             "{}",
             iteration.stack[0].diff
+        );
+    }
+
+    /// The progress recorder: every event the pipeline reported, in order.
+    #[derive(Clone, Default)]
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<SplitEvent>>>);
+
+    impl Recorder {
+        fn events(&self) -> Vec<SplitEvent> {
+            self.0.lock().expect("uncontended").clone()
+        }
+    }
+
+    impl SplitObserver for Recorder {
+        fn on_event(&self, event: &SplitEvent) {
+            self.0.lock().expect("uncontended").push(event.clone());
+        }
+    }
+
+    /// A diff with one analyzed candidate: an lsp entry claiming `.txt`
+    /// whose server is deliberately missing — the group degrades (a Note
+    /// on the way through) and the hunk stands alone as a candidate, so
+    /// the LLM pass runs.
+    async fn candidate_diff(dir: &std::path::Path) -> String {
+        std::fs::write(dir.join("f.txt"), "after\n").expect("rewrite");
+        crate::git::fetch_diff(dir, "HEAD").await.expect("fetch")
+    }
+
+    /// The config the candidate diff needs: one lsp entry claiming the
+    /// filetype — with a root marker the test repo has — and a command
+    /// that cannot exist.
+    fn txt_lsp_config() -> RediffConfig {
+        let mut config = config(None);
+        config.lsp = vec![LspConfig {
+            cmd: vec!["definitely-not-a-language-server".to_string()],
+            filetypes: vec!["txt".to_string()],
+            root_markers: vec![".git".to_string()],
+            language_ids: BTreeMap::new(),
+        }];
+        config
+    }
+
+    /// One chunk holding the diff's single hunk.
+    fn single_chunk() -> LlmChunking {
+        LlmChunking {
+            chunks: vec![LlmChunk {
+                hunks: vec![0],
+                test_hunks: vec![],
+                title: "The change".to_owned(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn the_split_reports_its_stages_in_order() {
+        let dir = repo_with_commit();
+        let raw = candidate_diff(dir.path()).await;
+        let recorder = Recorder::default();
+        let (llm, _log) = MockLlm::new(vec![Ok(single_chunk())]);
+        let mut splitter = Splitter::new(
+            txt_lsp_config(),
+            dir.path().to_path_buf(),
+            llm,
+            MemoryStore::default(),
+        );
+        splitter
+            .split_with(&raw, Arc::new(recorder.clone()))
+            .await
+            .expect("the split completes");
+
+        let events = recorder.events();
+        let stages: Vec<SplitStage> = events
+            .iter()
+            .filter_map(|event| match event {
+                SplitEvent::Stage(stage) => Some(*stage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stages,
+            vec![
+                SplitStage::Routing,
+                SplitStage::Analyzing,
+                SplitStage::Grouping,
+                SplitStage::Finalizing,
+            ]
+        );
+        // The degraded group names itself on the way through.
+        assert!(
+            events.iter().any(
+                |event| matches!(event, SplitEvent::Note(note) if note.contains("failed to start"))
+            ),
+            "the degraded server must speak up: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cache_hit_reports_the_shortcut() {
+        let dir = repo_with_commit();
+        let raw = candidate_diff(dir.path()).await;
+        let store = MemoryStore::default();
+        let (llm, _log) = MockLlm::new(vec![Ok(single_chunk())]);
+        Splitter::new(
+            txt_lsp_config(),
+            dir.path().to_path_buf(),
+            llm,
+            store.clone(),
+        )
+        .split_with(&raw, Arc::new(Recorder::default()))
+        .await
+        .expect("the first split stores its history");
+
+        // A second session over the same store: the cache answers, and the
+        // progress line names the shortcut before anything else.
+        let recorder = Recorder::default();
+        Splitter::new(
+            txt_lsp_config(),
+            dir.path().to_path_buf(),
+            UnusedLlm,
+            store,
+        )
+        .split_with(&raw, Arc::new(recorder.clone()))
+        .await
+        .expect("the cached split resumes");
+        let events = recorder.events();
+        assert!(
+            matches!(events.first(), Some(SplitEvent::Note(note)) if note.contains("cache")),
+            "the cache hit must name itself first: {events:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_names_itself_on_the_progress_line() {
+        let dir = repo_with_commit();
+        let raw = candidate_diff(dir.path()).await;
+        let recorder = Recorder::default();
+        let (llm, _log) = MockLlm::new(vec![
+            Err(LlmError::Transient("boom".to_owned())),
+            Ok(single_chunk()),
+        ]);
+        let mut splitter = Splitter::new(
+            txt_lsp_config(),
+            dir.path().to_path_buf(),
+            llm,
+            MemoryStore::default(),
+        );
+        splitter
+            .split_with(&raw, Arc::new(recorder.clone()))
+            .await
+            .expect("the retry recovers");
+        let events = recorder.events();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SplitEvent::Note(note) if note.contains("retrying"))),
+            "the retry must be named: {events:?}"
         );
     }
 
