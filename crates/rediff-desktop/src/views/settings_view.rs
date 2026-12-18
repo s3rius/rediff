@@ -22,7 +22,7 @@ use gpui_kit::{
 use crate::{
     entity,
     screens::settings::{LlmForm, SettingsScreen},
-    settings::DiffModePref,
+    settings::{DiffModePref, TestsFilter},
 };
 
 pub fn render(screen: &SettingsScreen, cx: &Context<SettingsScreen>) -> impl IntoElement {
@@ -165,8 +165,9 @@ fn llm_page(
         ])
 }
 
-/// The UI settings page (§6.6): theme, diff view mode, syntax
-/// highlighting — each applied and persisted as it changes.
+/// The UI settings page (§6.6): theme, the diff viewer's style, line
+/// wrapping, the Tests filter, and highlighting — each applied and
+/// persisted as it changes.
 fn ui_page(
     weak_self: Option<&WeakEntity<SettingsScreen>>,
     cx: &Context<SettingsScreen>,
@@ -179,8 +180,12 @@ fn ui_page(
                     .description("Follow the system appearance, or pin a theme."),
             ),
             SettingGroup::new().title("Diff viewer").items(vec![
-                SettingItem::new("Diff view mode", diff_mode_field(weak_self))
+                SettingItem::new("Diff style", diff_mode_field(weak_self))
                     .description("How the diff viewer lays out a chunk."),
+                SettingItem::new("Wrap lines", wrap_field(weak_self))
+                    .description("Wrap long diff lines at the pane width."),
+                SettingItem::new("Tests in diffs", tests_field(weak_self))
+                    .description("Show every hunk, hide the test hunks, or show only them."),
                 SettingItem::new("Syntax highlighting", syntax_field(weak_self))
                     .description("Highlight code in the diff viewer."),
             ]),
@@ -331,8 +336,8 @@ fn theme_field(
     )
 }
 
-/// The diff view mode dropdown: applied and persisted as it changes;
-/// open review pages pick the setting up when they render.
+/// The diff style dropdown (Unified | Split): applied and persisted as
+/// it changes; open review pages pick the setting up when they render.
 fn diff_mode_field(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingField<SharedString> {
     let options = vec![
         ("unified".into(), "Unified".into()),
@@ -359,6 +364,63 @@ fn diff_mode_field(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingFie
                     _ => DiffModePref::Unified,
                 };
                 screen.set_diff_mode(mode, cx);
+            });
+        },
+    )
+}
+
+/// The wrap-lines switch: long diff lines wrap at the pane width
+/// instead of scrolling horizontally. Applied and persisted as it
+/// flips; open review pages pick the setting up when they render.
+fn wrap_field(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingField<bool> {
+    let weak_read = weak_self.cloned();
+    let weak_write = weak_self.cloned();
+    SettingField::switch(
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |screen| screen.ui.wrap).unwrap_or_default()
+        },
+        move |val: bool, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |screen, cx| {
+                screen.set_wrap(val, cx);
+            });
+        },
+    )
+}
+
+/// The Tests-in-diffs dropdown: which hunks the review stack shows, by
+/// test content — Show (every hunk), Hide (test hunks out; a chunk left
+/// with only test hunks drops out), Only tests (test hunks in; a chunk
+/// without them drops out). Applied and persisted as it changes; the
+/// value is the same one the review page's Options menu writes.
+fn tests_field(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingField<SharedString> {
+    let options = vec![
+        ("with".into(), "Show".into()),
+        ("without".into(), "Hide".into()),
+        ("only".into(), "Only tests".into()),
+    ];
+    let weak_read = weak_self.cloned();
+    let weak_write = weak_self.cloned();
+    SettingField::dropdown(
+        options,
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |screen| {
+                match screen.ui.tests_filter {
+                    TestsFilter::With => "with",
+                    TestsFilter::Without => "without",
+                    TestsFilter::Only => "only",
+                }
+                .into()
+            })
+            .unwrap_or_default()
+        },
+        move |val: SharedString, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |screen, cx| {
+                let filter = match val.as_str() {
+                    "without" => TestsFilter::Without,
+                    "only" => TestsFilter::Only,
+                    _ => TestsFilter::With,
+                };
+                screen.set_tests_filter(filter, cx);
             });
         },
     )

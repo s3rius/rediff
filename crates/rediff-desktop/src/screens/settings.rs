@@ -162,7 +162,7 @@ impl SettingsScreen {
         cx.notify();
     }
 
-    /// Diff view mode (§6.6): persist here; open review pages pick the
+    /// The diff style (§6.6): persist here; open review pages pick the
     /// setting up when they render. Also written from the review page's
     /// Options menu — the value is global, every diff view reads it.
     pub fn set_diff_mode(&mut self, mode: DiffModePref, cx: &mut Context<Self>) {
