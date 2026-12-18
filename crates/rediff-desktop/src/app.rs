@@ -8,22 +8,20 @@ use std::{collections::VecDeque, path::PathBuf};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, Render, Subscription,
-    WeakEntity, Window, div, prelude::*,
+    WeakEntity, Window,
     base::{NavMotion, NavStack, NavStackEvent, NavStackState},
     component::{
         ActiveTheme as _, WindowExt as _, h_flex, notification::Notification, spinner::Spinner,
         v_flex,
     },
+    div,
+    prelude::*,
 };
 use rediff_core::RediffConfig;
 
 use crate::{
     config, entity,
-    screens::{
-        project::ProjectScreen,
-        recent::RecentScreen,
-        settings::SettingsScreen,
-    },
+    screens::{project::ProjectScreen, recent::RecentScreen, settings::SettingsScreen},
     ui,
     worker::{self, Outcome, WorkerHandle},
 };
@@ -85,11 +83,7 @@ pub struct RediffApp {
 }
 
 impl RediffApp {
-    pub fn new(
-        folder_arg: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(folder_arg: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let window_handle = window.window_handle();
         let worker = worker::spawn();
@@ -135,10 +129,9 @@ impl RediffApp {
         };
 
         // The stack emits on every change; the host re-renders on it.
-        let stack_sub =
-            cx.subscribe(&app.stack, |_app, _stack, _: &NavStackEvent, cx| {
-                cx.notify();
-            });
+        let stack_sub = cx.subscribe(&app.stack, |_app, _stack, _: &NavStackEvent, cx| {
+            cx.notify();
+        });
         app.subscriptions.push(stack_sub);
 
         if let Some(err) = load_error {
@@ -227,12 +220,7 @@ impl RediffApp {
 
     /// The current page as a given screen type, if that is what is on top.
     fn current_page<T: 'static>(&self, cx: &App) -> Option<Entity<T>> {
-        self.stack
-            .read(cx)
-            .current()
-            .cloned()?
-            .downcast::<T>()
-            .ok()
+        self.stack.read(cx).current().cloned()?.downcast::<T>().ok()
     }
 
     // ------------------------------------------------------------------
@@ -272,14 +260,11 @@ impl RediffApp {
         cx.notify();
 
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self
-            .worker
-            .send(worker::Job::OpenProject {
-                folder: folder.clone(),
-                generation,
-                reply: tx,
-            })
-        {
+        if !self.worker.send(worker::Job::OpenProject {
+            folder: folder.clone(),
+            generation,
+            reply: tx,
+        }) {
             self.opening = None;
             self.notify("the review worker is gone — restart the app");
             return;
@@ -439,7 +424,8 @@ impl RediffApp {
         if let Some(name) = pinned {
             apply_theme(&name, cx);
         } else {
-            self.settings.update(cx, |settings, _| settings.ui.theme = None);
+            self.settings
+                .update(cx, |settings, _| settings.ui.theme = None);
             Theme::sync_system_appearance(Some(window), cx);
             boost_active_row_contrast(cx);
         }
@@ -465,7 +451,6 @@ impl RediffApp {
             window.set_window_title(&format!("Rediff {name}"));
         });
     }
-
 }
 
 /// Queue a toast from anywhere holding the root's weak handle — the
@@ -485,7 +470,7 @@ fn apply_theme(name: &str, cx: &mut gpui_kit::App) {
     use gpui_kit::component::{Theme, ThemeMode, theme::ThemeRegistry};
     let Some(theme) = ThemeRegistry::global(cx).themes().get(name).cloned() else {
         return;
- };
+    };
     {
         let current = Theme::global_mut(cx);
         if theme.mode.is_dark() {

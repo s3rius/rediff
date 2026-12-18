@@ -58,7 +58,11 @@ impl RecentScreen {
 }
 
 impl Render for RecentScreen {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
         crate::views::recent_view::render(self, cx)
     }
 }

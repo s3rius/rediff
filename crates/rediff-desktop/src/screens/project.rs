@@ -1,12 +1,13 @@
 //! The Project screen's entity (§6.3): the opened folder, its branch list
-//! and search input, the refresh flow after a checkout, and starting a
-//! review — a row click or Enter pushes the review page over this one.
+//! and search input, the refresh flow when the view is re-entered, and
+//! starting a review — a row click or Enter pushes the review page over
+//! this one.
 
 use std::path::PathBuf;
 
 use gpui_kit::{
-    Focusable as _,
-    AnyWindowHandle, AppContext as _, Context, Entity, Subscription, WeakEntity, Window,
+    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, Subscription, WeakEntity,
+    Window,
     base::{NavMotion, NavStackState},
     component::{
         diff::DiffMode,
@@ -93,7 +94,8 @@ impl ProjectScreen {
     /// through it.
     pub fn set_weak_self(&mut self, weak: WeakEntity<Self>, cx: &mut Context<Self>) {
         self.weak_self = Some(weak.clone());
-        self.list.update(cx, |list, _| list.delegate_mut().set_weak(weak));
+        self.list
+            .update(cx, |list, _| list.delegate_mut().set_weak(weak));
     }
 
     /// A branch row was clicked (or Enter pressed): push a fresh review
@@ -113,10 +115,7 @@ impl ProjectScreen {
             return;
         }
         let Some((config, mode)) = entity::read_weak(self.weak.as_ref(), cx, |root| {
-            (
-                root.config.clone(),
-                root.settings.read(cx).ui.diff_mode,
-            )
+            (root.config.clone(), root.settings.read(cx).ui.diff_mode)
         }) else {
             return;
         };
@@ -180,8 +179,6 @@ impl ProjectScreen {
         vec![search_sub, list_sub]
     }
 
-    /// Re-read the branch list + current marker — after a checkout, or
-    /// whenever the Project view is re-entered (§6.3).
     /// The `/` keybinding (§6.8): put the cursor in the branch search.
     pub fn focus_search(&mut self, cx: &mut Context<Self>) {
         let search = self.search.clone();
@@ -190,19 +187,19 @@ impl ProjectScreen {
         });
     }
 
+    /// Re-read the branch list + current marker whenever the Project view
+    /// is re-entered (§6.3): the tree may have moved outside the app
+    /// while a review page covered this one.
     pub fn refresh_branches(&mut self, cx: &mut Context<Self>) {
         let repo = self.repo_root.clone();
         self.generation += 1;
         let generation = self.generation;
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self
-            .worker
-            .send(worker::Job::RefreshBranches {
-                repo,
-                generation,
-                reply: tx,
-            })
-        {
+        if !self.worker.send(worker::Job::RefreshBranches {
+            repo,
+            generation,
+            reply: tx,
+        }) {
             return;
         }
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -227,8 +224,8 @@ impl ProjectScreen {
     }
 
     /// Rebuild the list around a fresh worker answer. The search input is
-    /// rebuilt too — a refresh follows a checkout, and the query belonged
-    /// to the pre-checkout list.
+    /// rebuilt too — the query belonged to the list as it stood before
+    /// the refresh.
     fn apply_info(&mut self, info: &worker::ProjectInfo, cx: &mut Context<Self>) {
         let weak = self.weak_self.clone();
         let branches = info.branches.clone();
@@ -267,7 +264,6 @@ impl ProjectScreen {
     pub(crate) fn branch_at(&self, row: usize, cx: &gpui_kit::App) -> Option<String> {
         self.list.read(cx).delegate().branch_at(row)
     }
-
 }
 
 impl gpui_kit::Render for ProjectScreen {

@@ -4,21 +4,20 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    Context, FontWeight, WeakEntity, div, prelude::*,
+    Context, FontWeight, WeakEntity,
     component::{
         ActiveTheme as _, Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex, v_flex,
     },
+    div,
+    prelude::*,
 };
 
 use crate::{app::RediffApp, entity, screens::recent::RecentScreen};
 
-pub fn render(
-    screen: &RecentScreen,
-    cx: &Context<RecentScreen>,
-) -> impl gpui_kit::IntoElement {
+pub fn render(screen: &RecentScreen, cx: &Context<RecentScreen>) -> impl gpui_kit::IntoElement {
     let weak = screen.weak.clone();
     let weak_self = screen.weak_self.clone();
     let entries = screen.entries().to_vec();
@@ -32,24 +31,25 @@ pub fn render(
                 .gap_2()
                 .items_center()
                 .child(Icon::new(IconName::Folder).size_5())
-                .child(div().text_lg().font_weight(FontWeight::MEDIUM).child("Rediff")),
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Rediff"),
+                ),
         )
         .when(entries.is_empty(), |this| {
             this.child(
-                div()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Empty::new().header(
-                            EmptyHeader::new()
-                                .title(EmptyTitle::new().child("No recent projects"))
-                                .description(
-                                    EmptyDescription::new()
-                                        .child("Open a folder to start reviewing its branches."),
-                                ),
-                        ),
+                div().flex_1().items_center().justify_center().child(
+                    Empty::new().header(
+                        EmptyHeader::new()
+                            .title(EmptyTitle::new().child("No recent projects"))
+                            .description(
+                                EmptyDescription::new()
+                                    .child("Open a folder to start reviewing its branches."),
+                            ),
                     ),
+                ),
             )
         })
         .when(!entries.is_empty(), |this| {
@@ -112,8 +112,19 @@ fn recent_row(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().font_weight(FontWeight::MEDIUM).text_ellipsis().child(name))
-                        .child(div().text_sm().text_color(muted).text_ellipsis().child(display)),
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_ellipsis()
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .text_ellipsis()
+                                .child(display),
+                        ),
                 )
                 // The wrapper occludes: it blocks the row's hitbox under
                 // the button, so clicking ✕ removes without also triggering

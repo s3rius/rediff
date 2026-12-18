@@ -167,7 +167,10 @@ mod tests {
     fn store_dir_lives_under_the_cache_dir() {
         // Only asserts the shape where the platform provides one.
         if let Some(dir) = store_dir() {
-            assert_eq!(dir, dirs::cache_dir().expect("cache dir").join("rediff-desktop"));
+            assert_eq!(
+                dir,
+                dirs::cache_dir().expect("cache dir").join("rediff-desktop")
+            );
         }
     }
 }

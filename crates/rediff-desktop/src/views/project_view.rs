@@ -3,14 +3,17 @@
 //! search updates.
 
 use gpui_kit::{
-    Context, FontWeight, Task, WeakEntity, Window, div, prelude::*,
+    Context, FontWeight, Task, WeakEntity, Window,
     component::{
-        Icon, IconName, IndexPath, Sizable as _, h_flex, input::Input,
-        list::{List, ListDelegate, ListState, ListItem},
+        Icon, IconName, IndexPath, Sizable as _, h_flex,
+        input::Input,
+        list::{List, ListDelegate, ListItem, ListState},
         tag::Tag,
         theme::ColorName,
         v_flex,
     },
+    div,
+    prelude::*,
 };
 
 use crate::{entity, screens::project::ProjectScreen};
@@ -61,7 +64,9 @@ impl BranchListDelegate {
 
     /// The branch name at filtered row `row`.
     pub fn branch_at(&self, row: usize) -> Option<String> {
-        self.filtered.get(row).map(|&ix| self.branches[ix].name.clone())
+        self.filtered
+            .get(row)
+            .map(|&ix| self.branches[ix].name.clone())
     }
 
     /// The screen's handle, set by the screen right after construction —
@@ -161,8 +166,24 @@ pub fn render(screen: &ProjectScreen) -> impl IntoElement {
                 .items_center()
                 .flex_none()
                 .child(Icon::new(IconName::Folder).size_5())
-                .child(div().text_lg().font_weight(FontWeight::MEDIUM).text_ellipsis().child(folder_name)),
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_ellipsis()
+                        .child(folder_name),
+                ),
         )
-        .child(div().flex_none().child(Input::new(&screen.search).cleanable(true)))
-        .child(div().flex_1().min_h_0().overflow_hidden().child(List::new(&screen.list)))
+        .child(
+            div()
+                .flex_none()
+                .child(Input::new(&screen.search).cleanable(true)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(List::new(&screen.list)),
+        )
 }

@@ -7,7 +7,7 @@
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use gpui_kit::{
-    Context, Entity, Focusable as _, WeakEntity, Window, div, prelude::*, rems,
+    Context, Entity, Focusable as _, WeakEntity, Window,
     component::{
         ActiveTheme as _, IconName, IndexPath, Sizable as _, WindowExt as _,
         button::Button,
@@ -15,16 +15,17 @@ use gpui_kit::{
         dialog::DialogButtonProps,
         dialog::DialogFooter,
         dialog::DialogId,
-        diff::{
-            Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffState,
-        },
+        diff::{Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffState},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
         input::{Input, InputState},
-        list::{List, ListDelegate, ListState, ListItem},
+        list::{List, ListDelegate, ListItem, ListState},
         spinner::Spinner,
         v_flex,
     },
+    div,
+    prelude::*,
+    rems,
 };
 
 use crate::{
@@ -167,7 +168,9 @@ impl ListDelegate for ChunkListDelegate {
                         .child(div().text_ellipsis().child(title)),
                 )
                 .on_click(move |_, _, cx| {
-                    entity::with_weak(weak.as_ref(), cx, |screen, cx| screen.select_chunk(ix.row, cx));
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        screen.select_chunk(ix.row, cx);
+                    });
                 }),
         )
     }
@@ -192,10 +195,7 @@ pub struct FileListDelegate {
 }
 
 impl FileListDelegate {
-    pub const fn new(
-        weak: Option<WeakEntity<ReviewScreen>>,
-        files: Vec<FileRow>,
-    ) -> Self {
+    pub const fn new(weak: Option<WeakEntity<ReviewScreen>>, files: Vec<FileRow>) -> Self {
         Self { weak, files }
     }
 
@@ -259,42 +259,27 @@ impl ListDelegate for FileListDelegate {
                                 .child(div().flex_none().text_sm().text_color(muted).child(symbol))
                                 .child(div().text_ellipsis().child(path.clone())),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_sm()
-                                .text_color(muted)
-                                .child(stats),
-                        ),
+                        .child(div().flex_none().text_sm().text_color(muted).child(stats)),
                 )
                 .on_click(move |_, _, cx| {
-                    entity::with_weak(weak.as_ref(), cx, |screen, cx| screen.scroll_to_file(&path, cx));
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        screen.scroll_to_file(&path, cx);
+                    });
                 }),
         )
     }
 }
 
-pub fn render(
-    screen: &ReviewScreen,
-    cx: &Context<ReviewScreen>,
-) -> gpui_kit::AnyElement {
+pub fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::AnyElement {
     // The diff-view settings live in the global UI settings — written by
     // the Settings screen and by this page's Options menu alike. The
     // snapshot feeds the Diff element and the Options menu's checkmarks.
-    let (highlight, tests_filter, view_mode, wrap) = entity::read_weak(
-        screen.weak.as_ref(),
-        cx,
-        |root| {
+    let (highlight, tests_filter, view_mode, wrap) =
+        entity::read_weak(screen.weak.as_ref(), cx, |root| {
             let ui = &root.settings.read(cx).ui;
-            (
-                ui.syntax_highlight,
-                ui.tests_filter,
-                ui.diff_mode,
-                ui.wrap,
-            )
-        },
-    )
-    .unwrap_or((true, TestsFilter::With, DiffModePref::Unified, false));
+            (ui.syntax_highlight, ui.tests_filter, ui.diff_mode, ui.wrap)
+        })
+        .unwrap_or((true, TestsFilter::With, DiffModePref::Unified, false));
     let weak_review = screen.weak_self.clone();
 
     // Snapshot everything the panes need: the panes take owned data so no
@@ -451,12 +436,8 @@ fn header(
                 .child(format!("Reviewing {branch}")),
         )
         .when(loading, |this| {
-            this.child(Spinner::new().small()).child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("Splitting…"),
-            )
+            this.child(Spinner::new().small())
+                .child(div().text_sm().text_color(muted).child("Splitting…"))
         })
         .when_some(weak_review, |this, weak| {
             this.child(
@@ -497,29 +478,32 @@ fn side_pane<D: ListDelegate>(
     } else {
         pane.border_l_1()
     };
-    let mut pane = pane
-        .when(!collapsed, |this| this.w(rems(width)))
-        .child(
-            h_flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .px_1()
-                .py_1()
-                .child(collapse_toggle(
-                    id,
-                    if collapsed { open } else { close },
-                    title,
-                    on_toggle,
-                ))
-                .when(!collapsed, |this| {
-                    this.child(div().px_2().text_sm().text_color(muted).child(header))
-                }),
-        );
+    let mut pane = pane.when(!collapsed, |this| this.w(rems(width))).child(
+        h_flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .px_1()
+            .py_1()
+            .child(collapse_toggle(
+                id,
+                if collapsed { open } else { close },
+                title,
+                on_toggle,
+            ))
+            .when(!collapsed, |this| {
+                this.child(div().px_2().text_sm().text_color(muted).child(header))
+            }),
+    );
 
     if !collapsed && let Some(list) = list {
-        pane = pane
-            .child(div().flex_1().min_h_0().overflow_hidden().child(List::new(&list)));
+        pane = pane.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(List::new(&list)),
+        );
     }
     if !collapsed && let Some(footer) = footer {
         pane = pane.child(footer);
@@ -619,14 +603,12 @@ fn open_regen_dialog(
                     ),
             )
             .child(Input::new(&input).w_full())
-            .button_props(
-                DialogButtonProps::default().on_ok(move |_, _, cx| {
-                    entity::with_weak(weak_ok.as_ref(), cx, |screen, cx| {
-                        screen.submit_reprompt(&input_ok, cx);
-                    });
-                    true
-                }),
-            )
+            .button_props(DialogButtonProps::default().on_ok(move |_, _, cx| {
+                entity::with_weak(weak_ok.as_ref(), cx, |screen, cx| {
+                    screen.submit_reprompt(&input_ok, cx);
+                });
+                true
+            }))
             .footer(DialogFooter::new().child(cancel).child(submit))
     });
     dialog_id.set(Some(id));
@@ -676,20 +658,16 @@ fn center_pane(
     if chunk_count == 0 {
         return pane
             .child(
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Empty::new().header(
-                            EmptyHeader::new()
-                                .title(EmptyTitle::new().child("No changes to review"))
-                                .description(
-                                    EmptyDescription::new()
-                                        .child("This branch has no diff against its branching point."),
-                                ),
-                        ),
+                v_flex().size_full().items_center().justify_center().child(
+                    Empty::new().header(
+                        EmptyHeader::new()
+                            .title(EmptyTitle::new().child("No changes to review"))
+                            .description(
+                                EmptyDescription::new()
+                                    .child("This branch has no diff against its branching point."),
+                            ),
                     ),
+                ),
             )
             .into_any_element();
     }
@@ -698,20 +676,16 @@ fn center_pane(
     if visible_count == 0 {
         return pane
             .child(
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Empty::new().header(
-                            EmptyHeader::new()
-                                .title(EmptyTitle::new().child("No chunks to review"))
-                                .description(
-                                    EmptyDescription::new()
-                                        .child("Every chunk is hidden by the current Tests filter."),
-                                ),
-                        ),
+                v_flex().size_full().items_center().justify_center().child(
+                    Empty::new().header(
+                        EmptyHeader::new()
+                            .title(EmptyTitle::new().child("No chunks to review"))
+                            .description(
+                                EmptyDescription::new()
+                                    .child("Every chunk is hidden by the current Tests filter."),
+                            ),
                     ),
+                ),
             )
             .into_any_element();
     }
@@ -735,7 +709,12 @@ fn center_pane(
                 render_file_details(annotation, &details_card, cx)
             })
             .render_header_suffix(move |file, _, _| {
-                header_actions(file, &details_toggle, revealed.as_deref(), weak_review.as_ref())
+                header_actions(
+                    file,
+                    &details_toggle,
+                    revealed.as_deref(),
+                    weak_review.as_ref(),
+                )
             }),
     )
     .into_any_element()
@@ -779,7 +758,9 @@ fn header_actions(
     if revealed == Some(path.as_str()) {
         return back_to_diff(path.as_str(), weak).into_any_element();
     }
-    let mut actions = h_flex().gap_1().child(file_details_toggle(file, details, weak));
+    let mut actions = h_flex()
+        .gap_1()
+        .child(file_details_toggle(file, details, weak));
     if revealable(file) {
         actions = actions.child(view_file_contents(path.as_str(), weak));
     }

@@ -195,8 +195,11 @@ fn rewrite_hunk(
         .iter()
         .filter(|line| line.starts_with([' ', '+']))
         .count();
-    writeln!(out, "@@ -{old_start},{kept_original} +{new_start},{kept_modified} @@")
-        .expect("writing into a String");
+    writeln!(
+        out,
+        "@@ -{old_start},{kept_original} +{new_start},{kept_modified} @@"
+    )
+    .expect("writing into a String");
     for line in &body {
         out.push_str(line);
         out.push('\n');
@@ -218,10 +221,7 @@ fn covers(ranges: &[Range], line: usize) -> bool {
 /// `hunk_ids` passes through untouched: it is not the shape the model
 /// promises, and slicing it would corrupt it.
 pub fn filter_hunks(diff: &str, hunk_ids: &[usize], keep: impl Fn(usize) -> bool) -> String {
-    let hunk_count = diff
-        .lines()
-        .filter(|line| line.starts_with("@@ "))
-        .count();
+    let hunk_count = diff.lines().filter(|line| line.starts_with("@@ ")).count();
     if hunk_count != hunk_ids.len() {
         return diff.to_owned();
     }
@@ -448,14 +448,11 @@ mod tests {
     /// test change, the second production — file b carries hunk 2. The
     /// shape the Tests filter slices.
     fn two_file_chunk() -> String {
-        let mut patch = String::from(
-            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n",
-        );
+        let mut patch =
+            String::from("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n");
         patch.push_str(" line 1\n-line 2\n+TWO\n line 3\n");
         patch.push_str("@@ -5,3 +5,3 @@\n line 5\n-line 6\n+SECOND\n line 7\n");
-        patch.push_str(
-            "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +1,3 @@\n",
-        );
+        patch.push_str("diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +1,3 @@\n");
         patch.push_str(" line 1\n-line 2\n+PROD\n line 3\n");
         patch
     }

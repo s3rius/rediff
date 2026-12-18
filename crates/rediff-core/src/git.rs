@@ -26,19 +26,8 @@ pub async fn repo_root(dir: &Path) -> Result<PathBuf, RediffError> {
 /// consulted. Generous on purpose: real source files stay far below it.
 const MAX_UNTRACKED_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Fetch the raw diff for `reference` against the working tree: `git diff
-/// <ref>` plus synthesized whole-file additions for untracked files.
-///
-/// The working tree vs `<ref>` bundles committed + staged + unstaged
-/// changes — the range mode was deliberately dropped; LSP resolution needs
-/// the post-change state on disk, i.e. the working tree.
-///
-/// The result is raw git-diff text — exported for the frontend's cache
-/// key (the split result is cached under a digest of it); parsing happens
-/// inside [`Splitter::split`](crate::Splitter::split).
-/// The invocation is hardened against the user's gitconfig: every flag
-/// that shapes the output is passed explicitly (rename detection
-/// included), so no gitconfig setting can alter the result:
+/// The hardening flags every diff fetch passes explicitly, so no
+/// gitconfig setting can alter the result:
 ///
 /// * `--no-ext-diff` — an external diff tool (`diff.external`, e.g. difft)
 ///   would replace the unified diff entirely.
@@ -46,12 +35,79 @@ const MAX_UNTRACKED_BYTES: u64 = 32 * 1024 * 1024;
 ///   silently rewrite the hunk content.
 /// * `--src-prefix=a/ --dst-prefix=b/` — `diff.mnemonicprefix` /
 ///   `diff.noprefix` would rewrite the `a/`/`b/` prefixes that the
-///   synthesized additions and the future parser rely on.
+///   synthesized additions and the parser rely on.
+///
+/// Rename detection rides along (`-M --find-renames`). The hunk context is
+/// never here: every caller passes `--unified` explicitly.
+const DIFF_HARDENING: [&str; 6] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "-M",
+    "--find-renames",
+];
+
+/// Git itself refuses ref names starting with `-`; passed through, one
+/// would be re-interpreted as a git flag rather than a revision. Fail
+/// with a clear message instead of letting git guess.
+fn ensure_ref(reference: &str) -> Result<(), RediffError> {
+    if reference.starts_with('-') {
+        return Err(RediffError::Git(
+            "the git reference must not start with `-`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Fetch the raw diff for `reference` against the working tree: `git diff
+/// <ref>` plus synthesized whole-file additions for untracked files.
+///
+/// The working tree vs `<ref>` bundles committed + staged + unstaged
+/// changes — the range mode was deliberately dropped; LSP resolution needs
+/// the post-change state on disk, i.e. the working tree. For the
+/// ref-vs-ref comparison — a branch review's committed diff — use
+/// [`fetch_branch_diff`].
+///
+/// The result is raw git-diff text — exported for the frontend's cache
+/// key (the split result is cached under a digest of it); parsing happens
+/// inside [`Splitter::split`](crate::Splitter::split). The invocation is
+/// hardened against the user's gitconfig via [`DIFF_HARDENING`].
 ///
 /// The hunk context is git's default (three unchanged lines, or whatever
 /// `diff.context` says): use [`fetch_diff_with_context`] for a widened one.
 pub async fn fetch_diff(repo: &Path, reference: &str) -> Result<String, RediffError> {
     fetch_diff_inner(repo, reference, None).await
+}
+
+/// Fetch the committed diff between `base` and `branch`: the three-dot
+/// range — everything `branch` carries since the two diverged, with
+/// `context` unchanged lines around each change.
+///
+/// What `base` did since the branching point is ignored. This is the
+/// ref-vs-ref review mode: both sides are commits, so the working tree
+/// plays no role — and no untracked synthesis runs either, an untracked
+/// file belonging to neither side of the comparison. The invocation
+/// carries the same hardening as [`fetch_diff`] ([`DIFF_HARDENING`]),
+/// like [`fetch_diff_with_context`].
+pub async fn fetch_branch_diff(
+    repo: &Path,
+    base: &str,
+    branch: &str,
+    context: usize,
+) -> Result<String, RediffError> {
+    ensure_ref(base)?;
+    ensure_ref(branch)?;
+    let unified = format!("--unified={context}");
+    let range = format!("{base}...{branch}");
+    let mut args: Vec<&str> = vec!["diff"];
+    args.extend(DIFF_HARDENING);
+    args.push(&unified);
+    args.push(&range);
+    let stdout = run_git(repo, &args).await?;
+    // The same lossy conversion as [`fetch_diff_inner`]: git escapes the
+    // paths, but file *content* bytes can still be invalid UTF-8.
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 /// Like [`fetch_diff`], but every hunk carries `context` unchanged lines
@@ -80,25 +136,11 @@ async fn fetch_diff_inner(
     reference: &str,
     unified: Option<usize>,
 ) -> Result<String, RediffError> {
-    // Git itself refuses ref names starting with `-`; passed through, one
-    // would be re-interpreted as a git flag rather than a revision. Fail
-    // with a clear message instead of letting git guess.
-    if reference.starts_with('-') {
-        return Err(RediffError::Git(
-            "the git reference must not start with `-`".to_owned(),
-        ));
-    }
+    ensure_ref(reference)?;
 
     let unified = unified.map(|lines| format!("--unified={lines}"));
-    let mut args: Vec<&str> = vec![
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "-M",
-        "--find-renames",
-    ];
+    let mut args: Vec<&str> = vec!["diff"];
+    args.extend(DIFF_HARDENING);
     args.extend(unified.as_deref());
     args.push(reference);
     let stdout = run_git(repo, &args).await?;
@@ -600,5 +642,71 @@ mod tests {
 
         let diff = fetch_diff(repo, "HEAD").await.expect("fetch");
         assert!(!diff.contains("huge.txt"), "{diff}");
+    }
+
+    #[tokio::test]
+    async fn fetch_branch_diff_covers_only_the_branch_side_since_divergence() {
+        let dir = init_repo();
+        let repo = dir.path();
+        // The default branch name depends on the machine's gitconfig; pin it.
+        git(repo, &["branch", "-M", "main"]);
+
+        write(repo, "f.txt", "before\n");
+        write(repo, "g.txt", "one\n");
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "base"]);
+
+        // `feature` branches off and changes f.txt; `main` then moves on
+        // with g.txt — past the branching point.
+        git(repo, &["checkout", "-qb", "feature"]);
+        write(repo, "f.txt", "after\n");
+        git(repo, &["commit", "-qam", "feature"]);
+        git(repo, &["checkout", "-q", "main"]);
+        write(repo, "g.txt", "two\n");
+        git(repo, &["commit", "-qam", "main moves on"]);
+
+        // The three-dot range carries the branch's change and nothing of
+        // main's post-branching one.
+        let diff = fetch_branch_diff(repo, "main", "feature", 3)
+            .await
+            .expect("fetch");
+        assert!(diff.contains("diff --git a/f.txt b/f.txt"), "{diff}");
+        assert!(diff.contains("+after"), "{diff}");
+        assert!(!diff.contains("g.txt"), "{diff}");
+    }
+
+    #[tokio::test]
+    async fn fetch_branch_diff_synthesizes_no_untracked_files() {
+        let dir = init_repo();
+        let repo = dir.path();
+        git(repo, &["branch", "-M", "main"]);
+        write(repo, "f.txt", "before\n");
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "base"]);
+        git(repo, &["checkout", "-qb", "feature"]);
+        write(repo, "f.txt", "after\n");
+        git(repo, &["commit", "-qam", "feature"]);
+
+        // An untracked file in the working tree belongs to neither side
+        // of a ref-vs-ref comparison — unlike [`fetch_diff`], it stays out.
+        write(repo, "untracked.txt", "fresh\n");
+        let diff = fetch_branch_diff(repo, "main", "feature", 3)
+            .await
+            .expect("fetch");
+        assert!(diff.contains("+after"), "{diff}");
+        assert!(!diff.contains("untracked.txt"), "{diff}");
+    }
+
+    #[tokio::test]
+    async fn fetch_branch_diff_refuses_dash_refs() {
+        // The guard fires before git runs: no repo needed.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path();
+        for (base, branch) in [("--cached", "main"), ("main", "--cached")] {
+            let err = fetch_branch_diff(repo, base, branch, 3)
+                .await
+                .expect_err("dash refs are refused");
+            assert!(matches!(err, RediffError::Git(_)), "{err:?}");
+        }
     }
 }

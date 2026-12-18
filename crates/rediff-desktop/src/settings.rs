@@ -130,8 +130,9 @@ mod tests {
         assert_eq!(parsed.tests_filter, TestsFilter::Only);
         assert!(parsed.wrap);
         // The same values survive a save/load round trip.
-        let back: UiSettings = serde_json::from_str(&serde_json::to_string(&parsed).expect("serializes"))
-            .expect("parses again");
+        let back: UiSettings =
+            serde_json::from_str(&serde_json::to_string(&parsed).expect("serializes"))
+                .expect("parses again");
         assert_eq!(back.tests_filter, TestsFilter::Only);
         assert!(back.wrap);
     }

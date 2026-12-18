@@ -12,7 +12,8 @@ pub fn with_weak<T: 'static, R, C: AppContext>(
     cx: &mut C,
     f: impl FnOnce(&mut T, &mut Context<T>) -> R,
 ) -> Option<R> {
-    weak.and_then(WeakEntity::upgrade).map(|entity| entity.update(cx, f))
+    weak.and_then(WeakEntity::upgrade)
+        .map(|entity| entity.update(cx, f))
 }
 
 /// Read through the handle without mutation — the render-time sibling of
@@ -28,6 +29,8 @@ pub fn read_weak<T: 'static, R>(
 /// A path's display name: the last component, or the whole path when it
 /// has none (the filesystem root).
 pub fn display_name(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(|| path.to_string_lossy().to_string(), |name| name.to_string_lossy().to_string())
+    path.file_name().map_or_else(
+        || path.to_string_lossy().to_string(),
+        |name| name.to_string_lossy().to_string(),
+    )
 }

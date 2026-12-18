@@ -11,18 +11,17 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, Subscription, WeakEntity,
     base::{NavMotion, NavStackState},
     component::{
+        IndexPath,
         diff::{DiffFile, DiffState},
         input::InputState,
         list::{ListEvent, ListState},
-        IndexPath,
     },
 };
 use rediff_core::{DiffChunk, Iteration, RediffConfig};
 
 use crate::{
     app::RediffApp,
-    chunk_display,
-    entity,
+    chunk_display, entity,
     screens::project::ProjectScreen,
     settings::TestsFilter,
     views::review_view::{ChunkListDelegate, FileListDelegate, FileRow},
@@ -138,9 +137,18 @@ impl ReviewScreen {
         self.weak_self = Some(weak);
     }
 
-    /// The header's back button (§5.2): pop to the branch list. The page
-    /// underneath refreshes — a checkout ran while it was covered.
+    /// The header's back button (§5.2): pop to the branch list. The
+    /// session's worktree goes with it — the review is over. The page
+    /// underneath refreshes: the tree may have moved outside the app
+    /// while this page was covered.
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
+        // Fire-and-forget: cleanup is best-effort, and a removal the
+        // worker misses prunes at the next project open.
+        if !self.worker.send(worker::Job::CleanupWorktree) {
+            tracing::warn!(
+                "the review worker is gone — its worktrees prune at the next project open"
+            );
+        }
         let stack = self.stack.clone();
         stack.update(cx, |stack, cx| {
             stack.pop(NavMotion::Immediate, cx);
@@ -166,16 +174,13 @@ impl ReviewScreen {
         self.repo = Some(repo.clone());
         self.config = Some(config.clone());
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self
-            .worker
-            .send(worker::Job::Review {
-                repo,
-                branch: self.branch.clone(),
-                config,
-                generation,
-                reply: tx,
-            })
-        {
+        if !self.worker.send(worker::Job::Review {
+            repo,
+            branch: self.branch.clone(),
+            config,
+            generation,
+            reply: tx,
+        }) {
             return false;
         }
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -240,23 +245,25 @@ impl ReviewScreen {
         let filter = self.tests_filter(cx);
         let chunk_diff = match filter {
             TestsFilter::With => chunk.diff.clone(),
-            TestsFilter::Without => chunk_display::filter_hunks(
-                &chunk.diff,
-                &chunk.hunk_ids,
-                |id| !chunk.test_hunks.contains(&id),
-            ),
-            TestsFilter::Only => chunk_display::filter_hunks(
-                &chunk.diff,
-                &chunk.hunk_ids,
-                |id| chunk.test_hunks.contains(&id),
-            ),
+            TestsFilter::Without => {
+                chunk_display::filter_hunks(&chunk.diff, &chunk.hunk_ids, |id| {
+                    !chunk.test_hunks.contains(&id)
+                })
+            }
+            TestsFilter::Only => chunk_display::filter_hunks(&chunk.diff, &chunk.hunk_ids, |id| {
+                chunk.test_hunks.contains(&id)
+            }),
         };
         let diff_state = self.diff_state.clone();
 
         let chunk_files = match DiffFile::parse(&chunk_diff) {
             Ok(files) => files,
             Err(err) => {
-                crate::app::toast(self.weak.as_ref(), format!("cannot render the diff: {err}"), cx);
+                crate::app::toast(
+                    self.weak.as_ref(),
+                    format!("cannot render the diff: {err}"),
+                    cx,
+                );
                 return false;
             }
         };
@@ -450,13 +457,11 @@ impl ReviewScreen {
     /// order — the rows of the chunks sidebar (§6.4).
     fn visible_chunk_indices(&self, cx: &gpui_kit::App) -> Vec<usize> {
         let filter = self.tests_filter(cx);
-        self.iteration
-            .as_ref()
-            .map_or_default(|iteration| {
-                (0..iteration.stack.len())
-                    .filter(|&ix| chunk_visible(&iteration.stack[ix], filter))
-                    .collect()
-            })
+        self.iteration.as_ref().map_or_default(|iteration| {
+            (0..iteration.stack.len())
+                .filter(|&ix| chunk_visible(&iteration.stack[ix], filter))
+                .collect()
+        })
     }
 
     /// The Tests filter the Options menu holds right now (§6.4).
@@ -470,11 +475,13 @@ impl ReviewScreen {
     /// The display-files set the Tests filter shows for the selected
     /// chunk, if any (§6.4).
     fn selected_display(&self, filter: TestsFilter) -> Option<&Vec<DiffFile>> {
-        self.chunk_display.get(self.selected_chunk).map(|display| match filter {
-            TestsFilter::With => &display.with,
-            TestsFilter::Without => &display.without,
-            TestsFilter::Only => &display.only,
-        })
+        self.chunk_display
+            .get(self.selected_chunk)
+            .map(|display| match filter {
+                TestsFilter::With => &display.with,
+                TestsFilter::Without => &display.without,
+                TestsFilter::Only => &display.only,
+            })
     }
 
     /// (total chunks, chunks the Tests filter shows) — the center pane
@@ -575,11 +582,7 @@ impl ReviewScreen {
     /// The input entity belongs to the opening that captured it. The job
     /// carries the running generation: a branch switch supersedes it, and
     /// its outcome installs like any review's (§5.4).
-    pub fn submit_reprompt(
-        &mut self,
-        input: &Entity<InputState>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn submit_reprompt(&mut self, input: &Entity<InputState>, cx: &mut Context<Self>) {
         let comment = input.read(cx).value().trim().to_owned();
         let comment = if comment.is_empty() {
             None
@@ -591,7 +594,11 @@ impl ReviewScreen {
             return;
         };
         let Some(config) = self.config.clone() else {
-            crate::app::toast(self.weak.as_ref(), "the review configuration is unknown", cx);
+            crate::app::toast(
+                self.weak.as_ref(),
+                "the review configuration is unknown",
+                cx,
+            );
             return;
         };
         // The re-run replaces the diff view with the spinner (§5.4).
@@ -599,17 +606,14 @@ impl ReviewScreen {
         cx.notify();
         let generation = self.generation;
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self
-            .worker
-            .send(worker::Job::Regenerate {
-                repo,
-                branch: self.branch.clone(),
-                config,
-                comment,
-                generation,
-                reply: tx,
-            })
-        {
+        if !self.worker.send(worker::Job::Regenerate {
+            repo,
+            branch: self.branch.clone(),
+            config,
+            comment,
+            generation,
+            reply: tx,
+        }) {
             self.loading = false;
             crate::app::toast(self.weak.as_ref(), "the review was lost — try again", cx);
             return;
@@ -636,7 +640,6 @@ impl ReviewScreen {
         let diff_state = self.diff_state.clone();
         diff_state.update(cx, |state, cx| state.set_mode(mode, cx));
     }
-
 }
 
 impl gpui_kit::Render for ReviewScreen {
@@ -650,7 +653,9 @@ impl gpui_kit::Render for ReviewScreen {
         let weak = self.weak.clone();
         let mode = entity::with_weak(weak.as_ref(), cx, |root, cx| {
             match root.settings.read(cx).ui.diff_mode {
-                crate::settings::DiffModePref::Unified => gpui_kit::component::diff::DiffMode::Unified,
+                crate::settings::DiffModePref::Unified => {
+                    gpui_kit::component::diff::DiffMode::Unified
+                }
                 crate::settings::DiffModePref::Split => gpui_kit::component::diff::DiffMode::Split,
             }
         });

@@ -12,7 +12,8 @@ use gpui_kit::{
 use secrecy::ExposeSecret as _;
 
 use crate::{
-    app::RediffApp, config, entity,
+    app::RediffApp,
+    config, entity,
     settings::{DiffModePref, TestsFilter, UiSettings},
 };
 
@@ -173,7 +174,9 @@ impl SettingsScreen {
     pub fn set_theme(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
         self.ui.theme = name.map(str::to_owned);
         self.ui.save();
-        entity::with_weak(self.weak.as_ref(), cx, |app, cx| app.apply_theme_pref(name, cx));
+        entity::with_weak(self.weak.as_ref(), cx, |app, cx| {
+            app.apply_theme_pref(name, cx);
+        });
         cx.notify();
     }
 

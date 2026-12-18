@@ -4,7 +4,7 @@
 //! change.
 
 use gpui_kit::{
-    Context, Entity, SharedString, WeakEntity, div, prelude::*, rems,
+    Context, Entity, SharedString, WeakEntity,
     component::{
         ActiveTheme as _, IconName, Sizable as _,
         button::Button,
@@ -15,6 +15,9 @@ use gpui_kit::{
         theme::ThemeRegistry,
         v_flex,
     },
+    div,
+    prelude::*,
+    rems,
 };
 
 use crate::{
@@ -23,10 +26,7 @@ use crate::{
     settings::DiffModePref,
 };
 
-pub fn render(
-    screen: &SettingsScreen,
-    cx: &Context<SettingsScreen>,
-) -> impl IntoElement {
+pub fn render(screen: &SettingsScreen, cx: &Context<SettingsScreen>) -> impl IntoElement {
     let weak_self = screen.weak_self.clone();
     // The gate state and the config path live with the root; snapshot the
     // pieces this view needs as owned values.
@@ -68,7 +68,11 @@ pub fn render(
                             .on_click({
                                 let weak_self = weak_self.clone();
                                 move |_, _, cx| {
-                                    entity::with_weak(weak_self.as_ref(), cx, SettingsScreen::go_back);
+                                    entity::with_weak(
+                                        weak_self.as_ref(),
+                                        cx,
+                                        SettingsScreen::go_back,
+                                    );
                                 }
                             }),
                     )
@@ -83,23 +87,20 @@ pub fn render(
         // Two pages: the search box would match a handful of settings —
         // leave it out (the component's own guidance for small sets).
         .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    Settings::new("rediff-settings")
-                        .searchable(false)
-                        .pages(vec![
-                            llm_page(
-                                screen.weak_self.as_ref(),
-                                &screen.api_key,
-                                config_path,
-                                gate_status,
-                                cx,
-                            ),
-                            ui_page(screen.weak_self.as_ref(), cx),
-                        ]),
-                ),
+            div().flex_1().min_h_0().child(
+                Settings::new("rediff-settings")
+                    .searchable(false)
+                    .pages(vec![
+                        llm_page(
+                            screen.weak_self.as_ref(),
+                            &screen.api_key,
+                            config_path,
+                            gate_status,
+                            cx,
+                        ),
+                        ui_page(screen.weak_self.as_ref(), cx),
+                    ]),
+            ),
         )
 }
 
@@ -119,38 +120,36 @@ fn llm_page(
         .icon(IconName::Bot)
         .default_open(true)
         .groups(vec![
-            SettingGroup::new()
-                .title("Provider")
-                .items(vec![
-                    SettingItem::new(
-                        "Provider",
-                        form_dropdown(
-                            weak_self,
-                            vec![
-                                ("openai".into(), "OpenAI".into()),
-                                ("anthropic".into(), "Anthropic".into()),
-                            ],
-                            |form| form.api_type.clone(),
-                            |form, val| form.api_type = val,
-                        ),
-                    )
-                    .description("The API family the endpoint speaks."),
-                    SettingItem::new(
-                        "Reasoning level",
-                        form_dropdown(
-                            weak_self,
-                            vec![
-                                ("low".into(), "Low".into()),
-                                ("medium".into(), "Medium".into()),
-                                ("high".into(), "High".into()),
-                                ("xhigh".into(), "XHigh".into()),
-                            ],
-                            |form| form.reasoning.clone(),
-                            |form, val| form.reasoning = val,
-                        ),
-                    )
-                    .description("How much the model reasons before answering."),
-                ]),
+            SettingGroup::new().title("Provider").items(vec![
+                SettingItem::new(
+                    "Provider",
+                    form_dropdown(
+                        weak_self,
+                        vec![
+                            ("openai".into(), "OpenAI".into()),
+                            ("anthropic".into(), "Anthropic".into()),
+                        ],
+                        |form| form.api_type.clone(),
+                        |form, val| form.api_type = val,
+                    ),
+                )
+                .description("The API family the endpoint speaks."),
+                SettingItem::new(
+                    "Reasoning level",
+                    form_dropdown(
+                        weak_self,
+                        vec![
+                            ("low".into(), "Low".into()),
+                            ("medium".into(), "Medium".into()),
+                            ("high".into(), "High".into()),
+                            ("xhigh".into(), "XHigh".into()),
+                        ],
+                        |form| form.reasoning.clone(),
+                        |form, val| form.reasoning = val,
+                    ),
+                )
+                .description("How much the model reasons before answering."),
+            ]),
             SettingGroup::new()
                 .title("Connection")
                 .items(vec![
@@ -165,9 +164,13 @@ fn llm_page(
                     .description("The endpoint's root URL."),
                     SettingItem::new(
                         "Model",
-                        form_input(weak_self, |form| form.model.clone(), |form, val| {
-                            form.model = val;
-                        }),
+                        form_input(
+                            weak_self,
+                            |form| form.model.clone(),
+                            |form, val| {
+                                form.model = val;
+                            },
+                        ),
                     )
                     .description("The model to run reviews with."),
                     SettingItem::new("API key", api_key_field(api_key))
@@ -197,26 +200,16 @@ fn ui_page(
     SettingPage::new("UI settings")
         .icon(IconName::Palette)
         .groups(vec![
-            SettingGroup::new()
-                .title("Appearance")
-                .item(
-                    SettingItem::new("Theme", theme_field(weak_self, cx))
-                        .description("Follow the system appearance, or pin a theme."),
-                ),
-            SettingGroup::new()
-                .title("Diff viewer")
-                .items(vec![
-                    SettingItem::new(
-                        "Diff view mode",
-                        diff_mode_field(weak_self),
-                    )
+            SettingGroup::new().title("Appearance").item(
+                SettingItem::new("Theme", theme_field(weak_self, cx))
+                    .description("Follow the system appearance, or pin a theme."),
+            ),
+            SettingGroup::new().title("Diff viewer").items(vec![
+                SettingItem::new("Diff view mode", diff_mode_field(weak_self))
                     .description("How the diff viewer lays out a chunk."),
-                    SettingItem::new(
-                        "Syntax highlighting",
-                        syntax_field(weak_self),
-                    )
+                SettingItem::new("Syntax highlighting", syntax_field(weak_self))
                     .description("Highlight code in the diff viewer."),
-                ]),
+            ]),
         ])
 }
 
@@ -293,19 +286,16 @@ fn save_item(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingItem {
         // The render closure runs on every frame — the click handler
         // takes its own handle per run.
         let weak = weak.clone();
-        h_flex()
-            .w_full()
-            .justify_end()
-            .child(
-                Button::new("save-llm")
-                    .label("Save")
-                    .with_size(options.size())
-                    .on_click(move |_, _, cx| {
-                        entity::with_weak(weak.as_ref(), cx, |screen, cx| {
-                            screen.save_llm(cx);
-                        });
-                    }),
-            )
+        h_flex().w_full().justify_end().child(
+            Button::new("save-llm")
+                .label("Save")
+                .with_size(options.size())
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        screen.save_llm(cx);
+                    });
+                }),
+        )
     })
 }
 

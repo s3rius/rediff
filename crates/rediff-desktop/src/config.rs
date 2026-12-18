@@ -137,10 +137,7 @@ fn generate_default(path: &Path) {
     }
     match fs::write(path, DEFAULT_CONFIG_TEMPLATE) {
         Ok(()) => tracing::info!("wrote the default config to {}", path.display()),
-        Err(err) => tracing::warn!(
-            "cannot write the default config {}: {err}",
-            path.display()
-        ),
+        Err(err) => tracing::warn!("cannot write the default config {}: {err}", path.display()),
     }
 }
 
@@ -201,11 +198,9 @@ pub fn save_llm(
     llm.insert("api_key".to_owned(), toml::Value::from(api_key));
     llm.insert("model".to_owned(), toml::Value::from(model));
 
-    let serialized = toml::to_string(&document).map_err(|err| {
-        ConfigError::Write {
-            path: path.to_path_buf(),
-            source: io::Error::other(err),
-        }
+    let serialized = toml::to_string(&document).map_err(|err| ConfigError::Write {
+        path: path.to_path_buf(),
+        source: io::Error::other(err),
     })?;
     fs::write(path, serialized).map_err(|source| ConfigError::Write {
         path: path.to_path_buf(),

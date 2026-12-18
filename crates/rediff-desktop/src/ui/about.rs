@@ -1,10 +1,9 @@
 //! The About dialog (§3 #17): a centered overlay — not a separate window.
 
 use gpui_kit::{
-    component::{
-        Sizable as _, WindowExt as _, button::Button, v_flex,
-    },
-    div, prelude::*,
+    component::{Sizable as _, WindowExt as _, button::Button, v_flex},
+    div,
+    prelude::*,
 };
 
 /// Open the About dialog over whatever screen is showing.
