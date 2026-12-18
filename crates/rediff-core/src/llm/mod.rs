@@ -76,8 +76,14 @@ hunks belong to different changes. A chunk is one change, not a whole area: \
 a candidate spanning many hunks or files usually contains several changes — \
 split it into them instead of grouping everything about one feature or \
 module together. When in doubt, split: a reviewer should be able to take in \
-a chunk in one sitting. Propose an order a reviewer can follow — structural \
-validation has the final say.
+a chunk in one sitting.
+
+The chunks form the review stack in the order you list them — the reviewer \
+reads them top to bottom, and each chunk may build on the ones before it. \
+Propose that order: what a later chunk builds on comes earlier. Ordering \
+arranges the chunks, it never decides their contents — hunks that form one \
+change stay in one chunk however the order lands. Structural validation \
+has the final say on order.
 
 Every hunk id must appear in exactly one chunk. Give each chunk a short \
 title naming the change.
