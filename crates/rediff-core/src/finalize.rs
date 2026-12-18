@@ -951,9 +951,15 @@ mod tests {
             chunks: vec![chunk(vec![0], "A"), chunk(vec![1], "B")],
         };
 
-        let result = ensure_coverage(chunking.clone(), &universe, &mut conversation, &mut client, &NoopObserver)
-            .await
-            .expect("pass");
+        let result = ensure_coverage(
+            chunking.clone(),
+            &universe,
+            &mut conversation,
+            &mut client,
+            &NoopObserver,
+        )
+        .await
+        .expect("pass");
 
         assert_eq!(result, chunking);
         assert_eq!(client.calls.len(), 0, "a valid answer needs no re-prompt");
@@ -1120,9 +1126,15 @@ mod tests {
             chunks: vec![chunk(vec![0], "A"), chunk(vec![1], "B")],
         };
 
-        let result = ensure_reviewable(chunking.clone(), &universe, &mut conversation, &mut client, &NoopObserver)
-            .await
-            .expect("pass");
+        let result = ensure_reviewable(
+            chunking.clone(),
+            &universe,
+            &mut conversation,
+            &mut client,
+            &NoopObserver,
+        )
+        .await
+        .expect("pass");
 
         assert_eq!(result, chunking);
         assert!(
@@ -1181,9 +1193,15 @@ mod tests {
         let first = LlmChunking {
             chunks: vec![chunk((0..12).collect(), "The whole area")],
         };
-        let result = ensure_reviewable(first.clone(), &universe, &mut conversation, &mut client, &NoopObserver)
-            .await
-            .expect("keep");
+        let result = ensure_reviewable(
+            first.clone(),
+            &universe,
+            &mut conversation,
+            &mut client,
+            &NoopObserver,
+        )
+        .await
+        .expect("keep");
 
         assert_eq!(result, first, "a retry with the same count loses");
     }

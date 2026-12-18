@@ -265,9 +265,14 @@ mod tests {
             Message::Assistant(r#"{"chunks":[]}"#.to_owned()),
         ];
 
-        let result = ask(&mut conversation, "regroup please".to_owned(), &mut client, &NoopObserver)
-            .await
-            .expect("ask");
+        let result = ask(
+            &mut conversation,
+            "regroup please".to_owned(),
+            &mut client,
+            &NoopObserver,
+        )
+        .await
+        .expect("ask");
 
         assert_eq!(result, chunking());
         // The call carried the whole history; the new turn went last.
@@ -293,9 +298,14 @@ mod tests {
         ]);
         let mut conversation = Vec::new();
 
-        let result = ask(&mut conversation, "group these".to_owned(), &mut client, &NoopObserver)
-            .await
-            .expect("ask");
+        let result = ask(
+            &mut conversation,
+            "group these".to_owned(),
+            &mut client,
+            &NoopObserver,
+        )
+        .await
+        .expect("ask");
 
         assert_eq!(result, chunking());
         assert_eq!(client.calls.len(), 2);
@@ -313,9 +323,14 @@ mod tests {
         ]);
         let mut conversation = Vec::new();
 
-        let err = ask(&mut conversation, "group these".to_owned(), &mut client, &NoopObserver)
-            .await
-            .expect_err("three failures must surface");
+        let err = ask(
+            &mut conversation,
+            "group these".to_owned(),
+            &mut client,
+            &NoopObserver,
+        )
+        .await
+        .expect_err("three failures must surface");
         match err {
             RediffError::Llm(message) => assert!(message.contains("3 attempts"), "{message}"),
             other => panic!("expected Llm, got {other:?}"),
@@ -333,9 +348,14 @@ mod tests {
         ))]);
         let mut conversation = Vec::new();
 
-        let err = ask(&mut conversation, "group these".to_owned(), &mut client, &NoopObserver)
-            .await
-            .expect_err("fatal must surface");
+        let err = ask(
+            &mut conversation,
+            "group these".to_owned(),
+            &mut client,
+            &NoopObserver,
+        )
+        .await
+        .expect_err("fatal must surface");
         match err {
             RediffError::Llm(message) => assert!(message.contains("context window"), "{message}"),
             other => panic!("expected Llm, got {other:?}"),

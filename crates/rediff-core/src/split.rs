@@ -259,9 +259,14 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
 
         let stage = Instant::now();
         observer.on_event(&SplitEvent::Stage(SplitStage::Analyzing));
-        let analysis =
-            analysis::analyze(&self.config, &parsed, &routes, &self.repo, Arc::clone(&observer))
-                .await?;
+        let analysis = analysis::analyze(
+            &self.config,
+            &parsed,
+            &routes,
+            &self.repo,
+            Arc::clone(&observer),
+        )
+        .await?;
         tracing::debug!(stage = "analysis", ms = stage.elapsed().as_millis());
 
         // The LLM never sees raw diffs — only the compact structural
@@ -370,7 +375,8 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
     /// provider — the comment cannot change a stack the LLM never saw:
     /// the iteration comes back as-is, nothing appended, nothing stored.
     pub async fn comment(&mut self, comment: &str, base: usize) -> Result<Iteration, RediffError> {
-        self.comment_with(comment, base, Arc::new(NoopObserver)).await
+        self.comment_with(comment, base, Arc::new(NoopObserver))
+            .await
     }
 
     /// [`comment`](Self::comment) with an observer: the regrouping rides
@@ -406,9 +412,13 @@ impl<C: LlmClient, S: SplitStore> Splitter<C, S> {
         tracing::info!("the reviewer's comment joins the conversation");
         let mut conversation = seed_conversation(&self.iterations, &prepared.summaries);
         observer.on_event(&SplitEvent::Stage(SplitStage::Grouping));
-        let assignments =
-            llm::ask(&mut conversation, comment_turn(comment), &mut self.client, &*observer)
-                .await?;
+        let assignments = llm::ask(
+            &mut conversation,
+            comment_turn(comment),
+            &mut self.client,
+            &*observer,
+        )
+        .await?;
         tracing::info!(chunks = assignments.chunks.len(), "the LLM answered");
 
         observer.on_event(&SplitEvent::Stage(SplitStage::Finalizing));
@@ -816,15 +826,10 @@ mod tests {
         // A second session over the same store: the cache answers, and the
         // progress line names the shortcut before anything else.
         let recorder = Recorder::default();
-        Splitter::new(
-            txt_lsp_config(),
-            dir.path().to_path_buf(),
-            UnusedLlm,
-            store,
-        )
-        .split_with(&raw, Arc::new(recorder.clone()))
-        .await
-        .expect("the cached split resumes");
+        Splitter::new(txt_lsp_config(), dir.path().to_path_buf(), UnusedLlm, store)
+            .split_with(&raw, Arc::new(recorder.clone()))
+            .await
+            .expect("the cached split resumes");
         let events = recorder.events();
         assert!(
             matches!(events.first(), Some(SplitEvent::Note(note)) if note.contains("cache")),
