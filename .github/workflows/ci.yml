@@ -1,0 +1,84 @@
+name: ci
+
+# The default checks: fmt, clippy, and the test suite — on every push to
+# master and every pull request. The test job runs the suite under
+# cargo-llvm-cov and prints a coverage report. The Linux jobs install the
+# same gpui build-time libraries release.yml does: the desktop crate is
+# part of the workspace, so clippy and test compile it too.
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # llvm-profdata/llvm-cov for cargo-llvm-cov's instrumentation.
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Build-time system libraries for the gpui stack — the same set
+      # release.yml's Linux job installs; the desktop crate's tests link
+      # against them.
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-llvm-cov
+
+      # Runs the whole suite instrumented; the report step then prints
+      # the per-file coverage table from the run's profile data.
+      - name: Test
+        run: cargo llvm-cov --workspace --locked
+
+      - name: Coverage report
+        run: cargo llvm-cov report
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Build-time system libraries for the gpui stack — same set as the
+      # test job; clippy compiles the desktop crate too.
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Fmt
+        run: cargo fmt --all --check
