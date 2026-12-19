@@ -26,7 +26,7 @@ use rediff_core::{
     fetch_diff_with_context, repo_root,
 };
 
-use crate::git;
+use crate::{autodownload::Notice, git};
 
 /// Unchanged lines every review-diff hunk carries: git's default
 /// three leave the diff viewer nothing to fold — its disclosure buttons,
@@ -128,19 +128,23 @@ pub enum Job {
     /// default branch, guards the merge-base, fetches the committed diff
     /// (ref-vs-ref), materializes the worktree, and splits; the working
     /// tree diffs against HEAD with synthesis and splits in place.
-    /// `progress` carries the split's progress events out to the UI.
+    /// `progress` carries the split's progress events out to the UI;
+    /// `notices` carries the language-server auto-download's install
+    /// notices — both ride out unbounded, the review screen drains them.
     Review {
         repo: PathBuf,
         target: ReviewTarget,
         config: rediff_core::RediffConfig,
         reply: oneshot::Sender<Outcome>,
         progress: fmpsc::UnboundedSender<SplitEvent>,
+        notices: fmpsc::UnboundedSender<Notice>,
     },
     /// Re-run the review flow for `target` and re-group the hunks,
     /// steered by an optional reviewer comment: the comment bases
     /// on the newest iteration and joins the conversation the model
     /// corrects itself with. Replies exactly like a Review; `progress`
-    /// carries the re-grouping's events out to the UI.
+    /// carries the re-grouping's events out to the UI, `notices` the
+    /// auto-download's install notices.
     Regenerate {
         repo: PathBuf,
         target: ReviewTarget,
@@ -149,6 +153,7 @@ pub enum Job {
         comment: Option<String>,
         reply: oneshot::Sender<Outcome>,
         progress: fmpsc::UnboundedSender<SplitEvent>,
+        notices: fmpsc::UnboundedSender<Notice>,
     },
     /// The review screen went away: drop the worktree its session
     /// created. Fire-and-forget — cleanup is best-effort, and anything
@@ -340,6 +345,7 @@ fn run(rx: &Receiver<Job>) {
                 config,
                 reply,
                 progress,
+                notices,
             } => {
                 // A fresh session: a worktree a previous one left behind
                 // is abandoned — remove it before this review creates
@@ -352,6 +358,7 @@ fn run(rx: &Receiver<Job>) {
                     &config,
                     &mut live_worktrees,
                     progress,
+                    &notices,
                 )));
             }
             Job::Regenerate {
@@ -361,6 +368,7 @@ fn run(rx: &Receiver<Job>) {
                 comment,
                 reply,
                 progress,
+                notices,
             } => {
                 let _ = reply.send(Outcome::Review(regenerate(
                     &runtime,
@@ -370,6 +378,7 @@ fn run(rx: &Receiver<Job>) {
                     comment,
                     &mut live_worktrees,
                     progress,
+                    &notices,
                 )));
             }
             Job::CleanupWorktree => clear_worktrees(&mut live_worktrees),
@@ -558,8 +567,11 @@ fn review(
     config: &rediff_core::RediffConfig,
     live: &mut LiveWorktrees,
     progress: fmpsc::UnboundedSender<SplitEvent>,
+    notices: &fmpsc::UnboundedSender<Notice>,
 ) -> Result<ReviewResult, String> {
-    let run = review_with_session(runtime, repo, target, config, live, progress, false)?;
+    let run = review_with_session(
+        runtime, repo, target, config, live, progress, notices, false,
+    )?;
     Ok(finish(run))
 }
 
@@ -577,6 +589,7 @@ fn review(
 /// flow: whatever moved since the last review splits fresh — a tree that
 /// changed, commits a branch gained — and the session's worktree is
 /// reused while the branch stands still.
+#[expect(clippy::too_many_arguments)]
 fn regenerate(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
@@ -585,6 +598,7 @@ fn regenerate(
     comment: Option<String>,
     live: &mut LiveWorktrees,
     progress: fmpsc::UnboundedSender<SplitEvent>,
+    notices: &fmpsc::UnboundedSender<Notice>,
 ) -> Result<ReviewResult, String> {
     let mut run = review_with_session(
         runtime,
@@ -593,6 +607,7 @@ fn regenerate(
         config,
         live,
         progress.clone(),
+        notices,
         comment.is_none(),
     )?;
     if let Some(comment) = comment {
@@ -815,6 +830,13 @@ fn branch_description(branch: &str, default_ref: &str, merge_base: &str) -> Revi
 /// shared tail its repo path and breadcrumb. `fresh` runs the pipeline
 /// regardless of the store: a deliberate re-split wants the split to run,
 /// a reopen wants the cache's shortcut.
+///
+/// Between the inputs and the split, the language servers the diff needs
+/// are ensured ([`crate::autodownload::ensure_for_diff`]): missing ones
+/// install from the embedded registry, the config's `cmd`s are rewritten
+/// to the managed copies, and install notices ride out on `notices`.
+/// Best-effort — a server that cannot be installed simply does not run.
+#[expect(clippy::too_many_arguments)]
 fn review_with_session(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
@@ -822,6 +844,7 @@ fn review_with_session(
     config: &rediff_core::RediffConfig,
     live: &mut LiveWorktrees,
     progress: fmpsc::UnboundedSender<SplitEvent>,
+    notices: &fmpsc::UnboundedSender<Notice>,
     fresh: bool,
 ) -> Result<SplitRun, String> {
     let ReviewInputs {
@@ -835,8 +858,21 @@ fn review_with_session(
         ReviewTarget::Branch { branch } => branch_inputs(runtime, repo, branch, live)?,
     };
 
+    // The servers this diff touches: installed where missing, and the
+    // split's config rewritten to point at the managed copies. The
+    // caller's config stands as written; the rewrite is this run's
+    // business — its absolute paths enter the split's cache key, which
+    // is stable across this machine's runs.
+    let mut config = config.clone();
+    runtime.block_on(crate::autodownload::ensure_for_diff(
+        &mut config,
+        &raw,
+        &progress,
+        notices,
+    ));
+
     let client = RigClient::new(&config.llm);
-    let mut splitter = Splitter::new(config.clone(), splitter_repo, client, DiskCache);
+    let mut splitter = Splitter::new(config, splitter_repo, client, DiskCache);
     let observer: Arc<dyn SplitObserver> = Arc::new(MpscObserver(progress));
     // Each branch blocks the worker thread and answers with the session's
     // newest iteration; the two futures have their own types, so the

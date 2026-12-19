@@ -69,6 +69,12 @@ cmd = ["clangd"]
 filetypes = ["c", "h", "cc", "cpp", "cxx", "c++", "hpp", "hh", "hxx", "inl", "ipp", "ixx", "tcc", "cu", "ino", "m", "mm"]
 root_markers = [".clangd", ".clang-tidy", ".clang-format", "compile_commands.json", "compile_flags.txt", "configure.ac", ".git"]
 
+# C#.
+[[lsp]]
+cmd = ["omnisharp", "--languageserver"]
+filetypes = ["cs", "csx", "cake"]
+root_markers = ["global.json", "Directory.Build.props", "Directory.Build.targets", ".git"]
+
 # Java.
 [[lsp]]
 cmd = ["jdtls"]

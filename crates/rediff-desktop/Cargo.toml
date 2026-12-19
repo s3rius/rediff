@@ -21,6 +21,16 @@ gpui-kit = "1.0.0"
 gpui-component = { version = "1.0.0", features = ["tree-sitter-languages"] }
 # App-owned data (recent projects, UI settings) under dirs::cache_dir().
 dirs = "6"
+# The language-server auto-download: reqwest fetches the release assets,
+# pinned to 0.13 so it unifies with rig's copy in the tree (rustls TLS,
+# the workspace's stack; the system certificate store verifies GitHub's
+# chains). tar/flate2/zip unpack them; xz2 decodes the `tar.xz` assets —
+# unix-only, both because the windows releases ship zips and because
+# liblzma is not a windows dependency.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs"] }
+tar = "0.4"
+flate2 = "1"
+zip = "2"
 # Atomic writes of the comments file (§6.4): a temp file renamed over
 # the target, so an interrupted write never leaves a truncated file.
 tempfile.workspace = true
@@ -46,3 +56,8 @@ tracing-subscriber.workspace = true
 # The headless test context behind #[gpui_kit::test]: gated behind the
 # test-support feature, enabled for test builds like the component's.
 gpui = { version = "0.3.0", features = ["test-support"] }
+
+# xz decoding is unix-only: the `tar.xz` registry assets are unix
+# releases (windows ships zips), and liblzma is not a windows dependency.
+[target.'cfg(unix)'.dependencies]
+xz2 = "0.1"
