@@ -10,6 +10,9 @@ pkgdesc="Desktop front-end for rediff — review and refine AI-assisted code cha
 arch=('x86_64')
 url="https://github.com/s3rius/rediff"
 license=('MIT')
+# This package and the -git one install the same files (binary, desktop
+# entry, icons) and cannot coexist.
+conflicts=('rediff-desktop-git')
 # The link closure of the built binary, mapped to packages:
 #   libgcc_s.so.1         gcc-libs  (Rust unwinding runtime)
 #   libxcb.so.1           libxcb    (also provides libxcb-xkb.so.1 and

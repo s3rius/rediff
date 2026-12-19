@@ -12,6 +12,9 @@ pkgdesc="Desktop front-end for rediff — review and refine AI-assisted code cha
 arch=('x86_64')
 url="https://github.com/s3rius/rediff"
 license=('MIT')
+# This package and the -bin one install the same files (binary, desktop
+# entry, icons) and cannot coexist.
+conflicts=('rediff-desktop-bin')
 # Opt out of makepkg's global `lto` option: when enabled it appends
 # -flto=auto to CFLAGS/CXXFLAGS/LDFLAGS (buildenv/lto.sh + LTOFLAGS), and
 # cc-rs forwards CFLAGS to the C compiler. The vendored tree-sitter runtime,
