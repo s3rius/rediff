@@ -17,8 +17,8 @@
 //! enables it explicitly and Cargo features are additive, so downstream
 //! cannot switch it off — and a second MANIFEST resource fails the link
 //! with CVT1100 "duplicate resource". gpui's manifest is also the right
-//! one for this stack: PerMonitorV2 DPI awareness (gpui_platform_windows
-//! handles WM_DPICHANGED), asInvoker, SegmentHeap, Common-Controls v6.
+//! one for this stack: `PerMonitorV2` DPI awareness (`gpui_platform_windows`
+//! handles `WM_DPICHANGED`), `asInvoker`, `SegmentHeap`, `Common-Controls` v6.
 
 use std::{env, fs, path::Path};
 
