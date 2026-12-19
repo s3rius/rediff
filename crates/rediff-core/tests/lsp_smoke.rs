@@ -1,0 +1,142 @@
+//! End-to-end smoke tests against a real language server.
+//!
+//! These require `rust-analyzer` on `PATH` and are ignored by default so
+//! machines without it stay green:
+//!
+//! ```text
+//! cargo test -p rediff-core -- --ignored
+//! ```
+
+use std::{collections::HashMap, path::PathBuf};
+
+use lsp_types::Position;
+use rediff_core::{LSPClient, config::LSPConfig};
+
+/// Build a throwaway Cargo project with two source files sharing one root.
+fn scratch_project() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+
+    let main_rs = dir.path().join("src/main.rs");
+    std::fs::write(
+        &main_rs,
+        "fn helper(x: i32) -> i32 {\n    x + 1\n}\n\nfn main() {\n    println!(\"{}\", helper(1));\n}\n",
+    )
+    .unwrap();
+
+    let lib_rs = dir.path().join("src/lib.rs");
+    std::fs::write(&lib_rs, "pub fn other() -> i32 {\n    42\n}\n").unwrap();
+
+    (dir, main_rs, lib_rs)
+}
+
+fn rust_analyzer_client(project: &std::path::Path) -> LSPClient {
+    let config: HashMap<String, LSPConfig> = [(
+        "rust-analyzer".to_string(),
+        LSPConfig {
+            cmd: vec!["rust-analyzer".to_string()],
+            file_extensions: vec!["rs".to_string()],
+            root_markers: vec!["Cargo.toml".to_string()],
+            language_ids: [("rs".to_string(), "rust".to_string())].into(),
+        },
+    )]
+    .into();
+    LSPClient::new(config, project)
+}
+
+#[tokio::test]
+#[ignore = "requires rust-analyzer on PATH"]
+async fn definitions_in_file_reuses_one_server_across_files() {
+    let (_dir, main_rs, lib_rs) = scratch_project();
+    let mut client = rust_analyzer_client(&main_rs);
+
+    // Both files live under the same `Cargo.toml` root, so one server serves
+    // both — the second round must also reuse that cached connection.
+    for _ in 0..2 {
+        let main_definitions = client.definitions_in_file(&main_rs).await.unwrap();
+        assert!(
+            main_definitions
+                .iter()
+                .any(|d| d.name.as_deref() == Some("helper")),
+            "expected `helper` in {main_definitions:?}"
+        );
+        assert!(
+            main_definitions
+                .iter()
+                .any(|d| d.name.as_deref() == Some("main")),
+            "expected `main` in {main_definitions:?}"
+        );
+
+        let lib_definitions = client.definitions_in_file(&lib_rs).await.unwrap();
+        assert!(
+            lib_definitions
+                .iter()
+                .any(|d| d.name.as_deref() == Some("other")),
+            "expected `other` in {lib_definitions:?}"
+        );
+    }
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires rust-analyzer on PATH"]
+async fn resolves_definition_at_position() {
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let (_dir, main_rs, _lib_rs) = scratch_project();
+    let mut client = rust_analyzer_client(&main_rs);
+
+    // The `helper` call site inside `main` (zero-based line 5).
+    let call_site = Position {
+        line: 5,
+        character: 20,
+    };
+
+    // Go-to-definition needs the server's analyzed crate graph, which lands
+    // shortly after the document is opened; give it a moment first.
+    client.definitions_in_file(&main_rs).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let definitions = client.go_to_definition(&main_rs, call_site).await.unwrap();
+
+    assert_eq!(definitions.len(), 1, "got {definitions:?}");
+    let definition = &definitions[0];
+    assert_eq!(definition.server, "rust-analyzer");
+    // The definition must point back at `fn helper` on line 0.
+    assert_eq!(definition.range.start.line, 0);
+    assert_eq!(definition.range.start.character, 3); // column of `helper`
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires rust-analyzer on PATH"]
+async fn finds_references_to_a_symbol() {
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let (_dir, main_rs, _lib_rs) = scratch_project();
+    let mut client = rust_analyzer_client(&main_rs);
+
+    // Open the document and give rust-analyzer a moment to analyze it.
+    client.definitions_in_file(&main_rs).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    // The `helper` call site inside `main` (zero-based line 5) — the only
+    // reference in this project, and the declaration is not counted.
+    let call_site = Position {
+        line: 5,
+        character: 20,
+    };
+    let references = client.find_references(&main_rs, call_site).await.unwrap();
+
+    assert_eq!(references.len(), 1, "got {references:?}");
+    // The reference is the call site itself, at the column of `helper`.
+    assert_eq!(references[0].range.start.line, 5);
+    assert_eq!(references[0].range.start.character, 19);
+
+    client.shutdown().await;
+}
