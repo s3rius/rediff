@@ -575,7 +575,7 @@ fn extract_tree(bytes: &[u8], archive: Archive, dest: &Path) -> Result<(), Insta
             #[cfg(not(unix))]
             {
                 let _ = (bytes, dest);
-                Err(InstallError::ArchiveUnsupported)
+                return Err(InstallError::ArchiveUnsupported);
             }
         }
         Archive::Zip => unpack_zip(bytes, dest)?,
