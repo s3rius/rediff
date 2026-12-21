@@ -291,19 +291,7 @@ impl LSPClient {
             return Ok(server_id.clone());
         }
 
-        let Some(program) = config.cmd.first() else {
-            return Err(RediffError::IncorrectLSPCommand(format!(
-                "{name} LSP server command is incorrect"
-            )));
-        };
-
-        let server_config = LspServerConfig::new()
-            .command(program)
-            .args(config.cmd.iter().skip(1))
-            .root_path(&root)
-            .working_directory(&root)
-            .startup_timeout(STARTUP_TIMEOUT)
-            .request_timeout(REQUEST_TIMEOUT);
+        let server_config = build_server_config(name, config, &root)?;
 
         let server_id = format!("{name}-{}", self.next_server_id);
         self.next_server_id += 1;
@@ -619,6 +607,32 @@ impl LSPClient {
             }
         }
     }
+}
+
+/// Build the lsp-bridge configuration for server `name` working on `root`.
+///
+/// The root is also advertised as the workspace folder: servers like taplo
+/// only prepare their per-workspace settings for folders listed in
+/// `initialize`, and without one they treat every document as excluded.
+fn build_server_config(
+    name: &str,
+    config: &LSPConfig,
+    root: &Path,
+) -> RediffResult<LspServerConfig> {
+    let Some(program) = config.cmd.first() else {
+        return Err(RediffError::IncorrectLSPCommand(format!(
+            "{name} LSP server command is incorrect"
+        )));
+    };
+
+    Ok(LspServerConfig::new()
+        .command(program)
+        .args(config.cmd.iter().skip(1))
+        .root_path(root)
+        .working_directory(root)
+        .workspace_folder(root)
+        .startup_timeout(STARTUP_TIMEOUT)
+        .request_timeout(REQUEST_TIMEOUT))
 }
 
 /// Walk up from `file` until a directory contains any of `markers`; fall back
@@ -1003,6 +1017,36 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.to_string(), "LSP error: boom");
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn server_config_advertises_the_root_as_workspace_folder() {
+        let config = LSPConfig {
+            cmd: vec!["taplo".to_string(), "lsp".to_string(), "stdio".to_string()],
+            file_extensions: vec!["toml".to_string()],
+            root_markers: vec![".git".to_string()],
+            language_ids: HashMap::new(),
+        };
+
+        let cfg = build_server_config("taplo", &config, Path::new("/repo")).unwrap();
+        // taplo only prepares its per-workspace config for listed folders;
+        // without one it marks every document excluded.
+        assert_eq!(cfg.workspace_folders, vec![PathBuf::from("/repo")]);
+        assert_eq!(cfg.command, "taplo");
+        assert_eq!(cfg.args, vec!["lsp".to_string(), "stdio".to_string()]);
+        assert_eq!(cfg.root_path, Some(PathBuf::from("/repo")));
+        assert_eq!(cfg.startup_timeout, STARTUP_TIMEOUT);
+        assert_eq!(cfg.request_timeout, REQUEST_TIMEOUT);
+
+        // The empty-command guard still fires.
+        let empty = LSPConfig {
+            cmd: vec![],
+            ..config
+        };
+        assert!(matches!(
+            build_server_config("taplo", &empty, Path::new("/repo")),
+            Err(RediffError::IncorrectLSPCommand(_))
+        ));
     }
 
     #[tokio::test]
