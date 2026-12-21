@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     future::Future,
     path::{Path, PathBuf},
@@ -12,6 +12,7 @@ use lsp_bridge::{
     error::{LspBridgeError, LspError},
     server::ServerId,
 };
+use lsp_bridge::protocol::ServerCapabilities;
 use lsp_types::{
     DocumentSymbol, GotoDefinitionResponse, Location, LocationLink, Position, Range, SymbolKind,
     Uri,
@@ -20,8 +21,16 @@ use sha2::{Digest, Sha256};
 
 use crate::{RediffError, config::LSPConfig, error::RediffResult};
 
-/// Timeout handed to lsp-bridge for server startup and for every request.
-const SERVER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout handed to lsp-bridge for server startup: a cold launch
+/// (rust-analyzer's first index) can legitimately take a while.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for every request after startup. Some servers never
+/// answer a query at all — they wait on a server→client request
+/// (e.g. `workspace/configuration`) that lsp-bridge drops — so a
+/// long request timeout turns one bad server into a per-file stall;
+/// a timed-out server is blacklisted for the session (see
+/// [`LSPClient::note_timeout`]) instead of being retried.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause between attempts when a server answers `ContentModified` — the
 /// document is still settling after a sync.
 const RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -79,6 +88,16 @@ pub struct LSPClient {
     bridge: LspClient,
     /// Started servers, keyed by (server name, root).
     servers: HashMap<(String, PathBuf), ServerId>,
+    /// Capabilities reported by each started server, fetched once
+    /// after startup. Queries the server does not advertise are
+    /// skipped instead of sent into a 30-second hole.
+    capabilities: HashMap<ServerId, ServerCapabilities>,
+    /// Servers that timed out on a request: the bridge drops
+    /// server→client requests such as `workspace/configuration`,
+    /// so some servers wait forever for an answer that never comes.
+    /// Once one times out, it is skipped for the rest of the
+    /// session instead of stalling every file it would have served.
+    unresponsive: HashSet<ServerId>,
     /// SHA-256 of the text last synced, per (server, document) — unchanged
     /// files are never pushed to a server twice.
     doc_states: HashMap<(ServerId, Uri), Vec<u8>>,
@@ -92,6 +111,8 @@ impl LSPClient {
             config,
             bridge: LspClient::new(),
             servers: HashMap::new(),
+            capabilities: HashMap::new(),
+            unresponsive: HashSet::new(),
             doc_states: HashMap::new(),
             project: project.to_path_buf(),
             next_server_id: 0,
@@ -184,8 +205,11 @@ impl LSPClient {
                 tracing::warn!("cannot stop LSP server '{server_id}': {err}");
             }
         }
-        // Fresh servers start empty: make sure every document is re-sent.
+        // Fresh servers start empty: make sure every document is re-sent,
+        // and capabilities/blacklists from the dead processes go with them.
         self.doc_states.clear();
+        self.capabilities.clear();
+        self.unresponsive.clear();
     }
 
     /// Configured server names handling `file`, sorted for determinism.
@@ -246,8 +270,8 @@ impl LSPClient {
             .args(config.cmd.iter().skip(1))
             .root_path(&root)
             .working_directory(&root)
-            .startup_timeout(SERVER_TIMEOUT)
-            .request_timeout(SERVER_TIMEOUT);
+            .startup_timeout(STARTUP_TIMEOUT)
+            .request_timeout(REQUEST_TIMEOUT);
 
         let server_id = format!("{name}-{}", self.next_server_id);
         self.next_server_id += 1;
@@ -260,8 +284,54 @@ impl LSPClient {
             .register_server(server_id.clone(), server)
             .await?;
 
+        // Remember what the server advertised so unsupported queries
+        // are skipped instead of sent. Unknown capabilities stay
+        // permissive.
+        let capabilities = match self.bridge.get_server(&server_id) {
+            Some(server) => server.read().await.capabilities().await,
+            None => None,
+        };
+        match capabilities {
+            Some(capabilities) => {
+                self.capabilities.insert(server_id.clone(), capabilities);
+            }
+            None => tracing::debug!("capabilities of {name} unavailable, querying permissively"),
+        }
+
         self.servers.insert(key, server_id.clone());
         Ok(server_id)
+    }
+
+    /// Whether `server_id` may be asked `check`: unknown capabilities
+    /// stay permissive, a server that timed out before is never
+    /// asked again.
+    fn may_ask(
+        &self,
+        server_id: &ServerId,
+        check: impl Fn(&ServerCapabilities) -> bool,
+    ) -> bool {
+        !self.unresponsive.contains(server_id)
+            && self
+                .capabilities
+                .get(server_id)
+                .is_none_or(|caps| check(caps))
+    }
+
+    /// Blacklist `server_id` when `err` is a request timeout: the
+    /// bridge drops server→client requests, so some servers wait
+    /// forever on an answer that never comes. Returns whether the
+    /// error was a timeout.
+    fn note_timeout(&mut self, server_id: &ServerId, err: &RediffError) -> bool {
+        let timed_out = matches!(
+            err,
+            RediffError::LSPBridge(lsp_bridge::error::LspBridgeError::Lsp(
+                lsp_bridge::error::LspError::Timeout { .. }
+            ))
+        );
+        if timed_out {
+            self.unresponsive.insert(server_id.clone());
+        }
+        timed_out
     }
 
     /// Resolve `file` against the project root when it is relative.
@@ -289,18 +359,28 @@ impl LSPClient {
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file).await?;
+        if !self.may_ask(&server_id, |caps| caps.supports_document_symbol()) {
+            return Ok(Vec::new());
+        }
         let language_id = self.language_id(name, &file);
         self.sync_document(&server_id, &file, &language_id).await?;
         let uri = file_uri(&file)?;
 
-        let symbols = self
+        let symbols = match self
             .settling(|| async {
                 self.bridge
                     .get_document_symbols(&server_id, uri.as_str())
                     .await
                     .map_err(RediffError::from)
             })
-            .await?;
+            .await
+        {
+            Ok(symbols) => symbols,
+            Err(err) => {
+                self.note_timeout(&server_id, &err);
+                return Err(err);
+            }
+        };
 
         let mut definitions = Vec::new();
         flatten_document_symbols(name, &uri, &symbols, &mut definitions);
@@ -317,18 +397,28 @@ impl LSPClient {
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file).await?;
+        if !self.may_ask(&server_id, |caps| caps.supports_definition()) {
+            return Ok(Vec::new());
+        }
         let language_id = self.language_id(name, &file);
         self.sync_document(&server_id, &file, &language_id).await?;
         let uri = file_uri(&file)?;
 
-        let response = self
+        let response = match self
             .settling(|| async {
                 self.bridge
                     .go_to_definition(&server_id, uri.as_str(), position)
                     .await
                     .map_err(RediffError::from)
             })
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                self.note_timeout(&server_id, &err);
+                return Err(err);
+            }
+        };
 
         // The server found nothing at this position.
         let Some(response) = response else {
@@ -359,20 +449,30 @@ impl LSPClient {
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file).await?;
+        if !self.may_ask(&server_id, |caps| caps.supports_references()) {
+            return Ok(Vec::new());
+        }
         let language_id = self.language_id(name, &file);
         self.sync_document(&server_id, &file, &language_id).await?;
         let uri = file_uri(&file)?;
 
         // `include_declaration` stays off: the declaration itself is not a
         // reference.
-        let locations = self
+        let locations = match self
             .settling(|| async {
                 self.bridge
                     .find_references(&server_id, uri.as_str(), position, false)
                     .await
                     .map_err(RediffError::from)
             })
-            .await?;
+            .await
+        {
+            Ok(locations) => locations,
+            Err(err) => {
+                self.note_timeout(&server_id, &err);
+                return Err(err);
+            }
+        };
 
         Ok(locations
             .iter()

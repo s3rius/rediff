@@ -114,6 +114,67 @@ async fn resolves_definition_at_position() {
     client.shutdown().await;
 }
 
+/// Taplo advertises `documentSymbol` but never answers it: it first
+/// asks the client for `workspace/configuration`, which lsp-bridge
+/// drops. The client must bound that damage — unsupported queries
+/// are skipped from the capabilities, and a timed-out server is
+/// blacklisted so the second file does not stall again.
+#[tokio::test]
+#[ignore = "requires taplo on PATH"]
+async fn taplo_queries_are_bounded_by_capabilities_and_timeout_blacklist() {
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.toml"), "[package]\nname = \"a\"\n").unwrap();
+    std::fs::write(dir.path().join("b.toml"), "[package]\nname = \"b\"\n").unwrap();
+    let config: HashMap<String, LSPConfig> = [(
+        "taplo".to_string(),
+        LSPConfig {
+            cmd: vec!["taplo".to_string(), "lsp".to_string(), "stdio".to_string()],
+            file_extensions: vec!["toml".to_string()],
+            root_markers: vec![".git".to_string()],
+            language_ids: HashMap::new(),
+        },
+    )]
+    .into();
+    let mut client = LSPClient::new(config, dir.path());
+
+    // Definition and references are not advertised at all: instant
+    // empties, no request sent.
+    let start = std::time::Instant::now();
+    assert!(client
+        .go_to_definition(&dir.path().join("a.toml"), Position { line: 0, character: 1 })
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(client
+        .find_references(&dir.path().join("a.toml"), Position { line: 0, character: 1 })
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "unsupported queries must not wait: {:?}",
+        start.elapsed()
+    );
+
+    // The first documentSymbol query pays one request timeout…
+    let _ = client.definitions_in_file(&dir.path().join("a.toml")).await;
+    // …the second file is blacklisted and returns at once.
+    let start = std::time::Instant::now();
+    assert!(client
+        .definitions_in_file(&dir.path().join("b.toml"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "blacklisted server must not stall again: {:?}",
+        start.elapsed()
+    );
+
+    client.shutdown().await;
+}
+
 #[tokio::test]
 #[ignore = "requires rust-analyzer on PATH"]
 async fn finds_references_to_a_symbol() {
