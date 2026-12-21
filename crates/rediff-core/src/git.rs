@@ -4,28 +4,40 @@ use tokio::process::Command;
 
 use crate::{RediffError, error::RediffResult};
 
-pub async fn get_diff<'a>(repo: &Path, from_ref: &str, to_ref: &str) -> RediffResult<String> {
-    run_git(repo, &["checkout", "--detach", from_ref]).await?;
-    // Diff the two commits directly. A bare `git diff <to_ref>` would
-    // compare the checked-out working tree (the `from_ref` state)
-    // *against* `to_ref`, i.e. produce the diff backwards.
-    let raw_diff = run_git(
-        repo,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "-M",
-            "--find-renames",
-            "--unified=1000000",
-            from_ref,
-            to_ref,
-        ],
-    )
-    .await?;
-    Ok(String::from_utf8_lossy(&raw_diff).to_string())
+pub async fn detached_checkout(repo: &Path, ref_: &str) -> RediffResult<()> {
+    run_git(repo, &["checkout", "--detach", ref_]).await?;
+    Ok(())
+}
+
+pub async fn get_diff(repo: &Path, from_ref: Option<&str>, to_ref: &str) -> RediffResult<String> {
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-M",
+        "--find-renames",
+        "--unified=1000000",
+    ];
+    match from_ref {
+        // Diff the two commits directly; the checkout state is
+        // irrelevant to a ref-vs-ref diff.
+        Some(from_ref) => {
+            args.push(from_ref);
+            args.push(to_ref);
+        }
+        // No `from_ref`: staged changes only — the index against
+        // `to_ref` (normally `HEAD`). Unstaged edits and untracked
+        // files are invisible until `git add` puts them in the index;
+        // that is the point, not a limitation to work around.
+        None => {
+            args.push("--cached");
+            args.push(to_ref);
+        }
+    }
+    let raw_diff = run_git(repo, &args).await?;
+    Ok(String::from_utf8_lossy(&raw_diff).into_owned())
 }
 
 async fn run_git(repo: &Path, args: &[&str]) -> RediffResult<Vec<u8>> {
@@ -87,7 +99,13 @@ mod tests {
         }
         run_git(dir, &["add", "-A"]);
         run_git(dir, &["commit", "-qm", message]);
-        String::from_utf8(git_cmd(dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout)
+        String::from_utf8(
+            git_cmd(dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
         .unwrap()
         .trim()
         .to_string()
@@ -99,16 +117,22 @@ mod tests {
         let first = commit(dir.path(), &[("f.txt", "a\nb\n")], "first");
         let second = commit(dir.path(), &[("f.txt", "a\nCHANGED\n")], "second");
 
-        let diff = get_diff(dir.path(), &first, &second).await.unwrap();
+        let diff = get_diff(dir.path(), Some(&first), &second).await.unwrap();
         assert!(diff.contains("diff --git a/f.txt b/f.txt"), "{diff}");
-        assert!(diff.contains("-b\n") && diff.contains("+CHANGED\n"), "{diff}");
-        // The checkout side effect is part of the contract: HEAD is
-        // left detached at `from_ref`.
+        assert!(
+            diff.contains("-b\n") && diff.contains("+CHANGED\n"),
+            "{diff}"
+        );
+        // A ref-vs-ref diff is read-only: HEAD stays on the branch.
         let head = String::from_utf8(
-            git_cmd(dir.path()).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+            git_cmd(dir.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .unwrap();
-        assert_eq!(head.trim(), first);
+        assert_eq!(head.trim(), second);
     }
 
     #[tokio::test]
@@ -120,13 +144,17 @@ mod tests {
         run_git(dir.path(), &["add", "-A"]);
         run_git(dir.path(), &["commit", "-qm", "rename"]);
         let second = String::from_utf8(
-            git_cmd(dir.path()).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+            git_cmd(dir.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .unwrap()
         .trim()
         .to_string();
 
-        let diff = get_diff(dir.path(), &first, &second).await.unwrap();
+        let diff = get_diff(dir.path(), Some(&first), &second).await.unwrap();
         assert!(diff.contains("rename from old.txt"), "{diff}");
         assert!(diff.contains("rename to new.txt"), "{diff}");
     }
@@ -135,17 +163,21 @@ mod tests {
     async fn get_diff_is_empty_for_identical_refs() {
         let dir = init_repo();
         let head = commit(dir.path(), &[("f.txt", "a\n")], "only");
-        assert_eq!(get_diff(dir.path(), &head, &head).await.unwrap(), "");
+        assert_eq!(get_diff(dir.path(), Some(&head), &head).await.unwrap(), "");
     }
 
     #[tokio::test]
     async fn get_diff_rejects_unknown_refs() {
         let dir = init_repo();
         let head = commit(dir.path(), &[("f.txt", "a\n")], "only");
-        let err = get_diff(dir.path(), "no-such-ref", &head).await.unwrap_err();
+        let err = get_diff(dir.path(), Some("no-such-ref"), &head)
+            .await
+            .unwrap_err();
         assert!(matches!(err, RediffError::Git(_)), "got {err}");
-        assert!(err.to_string().contains("checkout"), "{err}");
-        let err = get_diff(dir.path(), &head, "no-such-ref").await.unwrap_err();
+        assert!(err.to_string().contains("diff"), "{err}");
+        let err = get_diff(dir.path(), Some(&head), "no-such-ref")
+            .await
+            .unwrap_err();
         assert!(matches!(err, RediffError::Git(_)), "got {err}");
         assert!(err.to_string().contains("diff"), "{err}");
     }
@@ -153,7 +185,54 @@ mod tests {
     #[tokio::test]
     async fn get_diff_rejects_a_non_repository() {
         let dir = tempfile::tempdir().unwrap();
-        let err = get_diff(dir.path(), "HEAD", "HEAD").await.unwrap_err();
+        let err = get_diff(dir.path(), Some("HEAD"), "HEAD").await.unwrap_err();
         assert!(matches!(err, RediffError::Git(_)), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn get_diff_without_from_ref_shows_staged_changes_only() {
+        let dir = init_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("modified.txt"), "before\n").unwrap();
+        std::fs::write(repo.join("deleted.txt"), "gone\n").unwrap();
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "base"]);
+
+        // Unstaged edit, unstaged deletion, untracked file: none of
+        // these is in the index, so none of them may appear.
+        std::fs::write(repo.join("modified.txt"), "after\n").unwrap();
+        std::fs::remove_file(repo.join("deleted.txt")).unwrap();
+        std::fs::write(repo.join("untracked.txt"), "fresh\n").unwrap();
+        assert_eq!(get_diff(repo, None, "HEAD").await.unwrap(), "");
+
+        // Stage the edit, the deletion, and the new file: all three
+        // are now index-vs-HEAD changes.
+        run_git(repo, &["add", "modified.txt"]);
+        run_git(repo, &["rm", "-q", "deleted.txt"]);
+        run_git(repo, &["add", "untracked.txt"]);
+
+        let diff = get_diff(repo, None, "HEAD").await.unwrap();
+        assert!(diff.contains("diff --git a/modified.txt b/modified.txt"), "{diff}");
+        assert!(diff.contains("+after"), "{diff}");
+        assert!(diff.contains("diff --git a/deleted.txt b/deleted.txt"), "{diff}");
+        assert!(diff.contains("diff --git a/untracked.txt b/untracked.txt"), "{diff}");
+        assert!(diff.contains("+fresh"), "{diff}");
+        // Read-only: HEAD still names the `main` tip.
+        let head = String::from_utf8(
+            git_cmd(repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+        )
+        .unwrap();
+        let main = String::from_utf8(
+            git_cmd(repo).args(["rev-parse", "main"]).output().unwrap().stdout,
+        )
+        .unwrap();
+        assert_eq!(head.trim(), main.trim());
+    }
+
+    #[tokio::test]
+    async fn get_diff_without_from_ref_is_empty_for_a_clean_tree() {
+        let dir = init_repo();
+        let _ = commit(dir.path(), &[("f.txt", "a\n")], "only");
+        assert_eq!(get_diff(dir.path(), None, "HEAD").await.unwrap(), "");
     }
 }

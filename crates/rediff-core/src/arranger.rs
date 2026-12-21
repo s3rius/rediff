@@ -669,6 +669,35 @@ impl DiffArranger {
         }
     }
 
+    /// Render `stack` with the metadata the UI needs to drive the
+    /// review: each chunk's title, its rendered diff, and the hunk ids
+    /// it carries (and which of those are test hunks). Mechanical
+    /// chunks carry no hunks and take the "Non-code changes" title.
+    pub fn structured(&self, stack: &[Chunk]) -> Vec<crate::splitter::SplitChunk> {
+        self.render(stack)
+            .into_iter()
+            .zip(stack.iter())
+            .map(|(diff, chunk)| match chunk {
+                Chunk::Group {
+                    title,
+                    hunks,
+                    test_hunks,
+                } => crate::splitter::SplitChunk {
+                    title: title.clone(),
+                    diff,
+                    hunk_ids: hunks.iter().map(|id| id.0).collect(),
+                    test_hunks: test_hunks.iter().map(|id| id.0).collect(),
+                },
+                Chunk::Mechanical { .. } => crate::splitter::SplitChunk {
+                    title: "Non-code changes".to_owned(),
+                    diff,
+                    hunk_ids: Vec::new(),
+                    test_hunks: Vec::new(),
+                },
+            })
+            .collect()
+    }
+
     pub fn render(&self, stack: &[Chunk]) -> Vec<String> {
         stack
             .iter()

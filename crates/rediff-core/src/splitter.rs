@@ -9,6 +9,18 @@ use crate::{
     observer::{self, SplitEvent, SplitObserver},
 };
 
+/// One reviewable chunk of a split: the rendered unified diff plus the
+/// metadata a UI needs to label and filter it. `hunk_ids` are ascending
+/// and align positionally with the diff's `@@` sections; `test_hunks`
+/// is the subset the model classified as test changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitChunk {
+    pub title: String,
+    pub diff: String,
+    pub hunk_ids: Vec<u32>,
+    pub test_hunks: Vec<u32>,
+}
+
 /// One splitting session over a repo: owns the LLM and LSP clients.
 /// The diff itself is parsed per [`split`](Splitter::split) call —
 /// [`DiffArranger`] is cheap to build and the expensive parts (LSP
@@ -40,8 +52,11 @@ impl Splitter {
         &self.llm
     }
 
-    /// Split the diff between `from_ref` and `to_ref` into one rendered
-    /// unified diff per reviewable patch, in review order.
+    /// Split the diff between `from_ref` and `to_ref` into one chunk per
+    /// reviewable patch, in review order. With `from_ref` of `None` the
+    /// diff is staged changes only: the index against `to_ref`
+    /// (normally `HEAD`). Unstaged edits and untracked files do not
+    /// appear until they are staged.
     ///
     /// Groupings that fail validation are sent back to the model for a
     /// revision, up to `max_attempts` times (at least one attempt is
@@ -51,23 +66,68 @@ impl Splitter {
     /// given, it is notified of every stage via [`SplitEvent`]s.
     pub async fn split(
         &mut self,
-        from_ref: &str,
+        from_ref: Option<&str>,
         to_ref: &str,
         max_attempts: usize,
         observer: Option<&dyn SplitObserver>,
-    ) -> RediffResult<Vec<String>> {
+    ) -> RediffResult<Vec<SplitChunk>> {
+        self.split_inner(from_ref, to_ref, max_attempts, observer, None)
+            .await
+    }
+
+    /// Re-split steered by a reviewer `comment` on a previous grouping.
+    /// The conversation history lives on the LLM client, so the model
+    /// sees its earlier grouping and the comment together and corrects
+    /// itself instead of starting from scratch. The diff is fetched
+    /// and enriched again — the repository may have moved since the
+    /// previous split.
+    pub async fn split_with_comment(
+        &mut self,
+        from_ref: Option<&str>,
+        to_ref: &str,
+        max_attempts: usize,
+        comment: &str,
+        observer: Option<&dyn SplitObserver>,
+    ) -> RediffResult<Vec<SplitChunk>> {
+        self.split_inner(from_ref, to_ref, max_attempts, observer, Some(comment))
+            .await
+    }
+
+    async fn split_inner(
+        &mut self,
+        from_ref: Option<&str>,
+        to_ref: &str,
+        max_attempts: usize,
+        observer: Option<&dyn SplitObserver>,
+        comment: Option<&str>,
+    ) -> RediffResult<Vec<SplitChunk>> {
         let max_attempts = max_attempts.max(1);
         observer::report(observer, &SplitEvent::GettingDiff);
-        let diff = git::get_diff(&self.repo, &from_ref, &to_ref).await?;
+        // LSP enrichment queries files by their `to_ref` (new-side)
+        // ranges, so the checkout it reads must be `to_ref` — checking
+        // out `from_ref` would answer against the old file contents.
+        // With no `from_ref` the working tree already stands post-change
+        // and must not be disturbed.
+        if from_ref.is_some() {
+            git::detached_checkout(&self.repo, to_ref).await?;
+        }
+        let diff = git::get_diff(&self.repo, from_ref, to_ref).await?;
         observer::report(observer, &SplitEvent::ParsingDiff);
         let mut arranger = DiffArranger::parse(&diff)?;
         arranger.enrich(&mut self.lsp, observer).await;
         // No hunks at all means only mechanical files: never reach the model.
         if arranger.hunks.is_empty() {
             observer::report(observer, &SplitEvent::Completed);
-            return Ok(arranger.render(&arranger.mechanical_stack()));
+            return Ok(arranger.structured(&arranger.mechanical_stack()));
         }
         let mut prompt = arranger.summary();
+        if let Some(comment) = comment {
+            prompt.push_str(
+                "\n\nReviewer feedback on the previous grouping — revise the \
+                 grouping accordingly and return the complete grouping again:\n",
+            );
+            prompt.push_str(comment);
+        }
         for attempt in 1..=max_attempts {
             observer::report(observer, &SplitEvent::PromptingModel);
             let response = self
@@ -77,7 +137,7 @@ impl Splitter {
             match arranger.validate(&response) {
                 Ok(stack) => {
                     observer::report(observer, &SplitEvent::Completed);
-                    return Ok(arranger.render(&stack));
+                    return Ok(arranger.structured(&stack));
                 }
                 Err(issues) => {
                     let all_issues = issues
@@ -97,7 +157,7 @@ impl Splitter {
                              repairing mechanically"
                         );
                         observer::report(observer, &SplitEvent::Completed);
-                        return Ok(arranger.render(&arranger.repair(response)));
+                        return Ok(arranger.structured(&arranger.repair(response)));
                     }
                     tracing::warn!(
                         "grouping attempt {attempt}/{max_attempts} invalid: \
@@ -184,7 +244,11 @@ mod tests {
 
     fn head(dir: &Path) -> String {
         String::from_utf8(
-            git_cmd(dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+            git_cmd(dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .unwrap()
         .trim()
@@ -202,8 +266,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path().join("script.sh"), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
+            std::fs::set_permissions(
+                dir.path().join("script.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
         }
         git(dir.path(), &["add", "-A"]);
         git(dir.path(), &["commit", "-qm", "chmod"]);
@@ -213,10 +280,49 @@ mod tests {
         let observer = RecordingObserver {
             events: std::sync::Mutex::new(Vec::new()),
         };
-        let stack = splitter.split(&first, &second, 3, Some(&observer)).await.unwrap();
+        let stack = splitter
+            .split(Some(&first), &second, 3, Some(&observer))
+            .await
+            .unwrap();
         assert_eq!(stack.len(), 1);
-        assert!(stack[0].contains("old mode 100644"), "{}", stack[0]);
-        assert!(stack[0].contains("new mode 100755"), "{}", stack[0]);
+        assert_eq!(stack[0].title, "Non-code changes");
+        assert!(stack[0].hunk_ids.is_empty() && stack[0].test_hunks.is_empty());
+        assert!(stack[0].diff.contains("old mode 100644"), "{}", stack[0].diff);
+        assert!(stack[0].diff.contains("new mode 100755"), "{}", stack[0].diff);
+        assert_eq!(
+            *observer.events.lock().unwrap(),
+            vec![
+                SplitEvent::GettingDiff,
+                SplitEvent::ParsingDiff,
+                SplitEvent::Completed
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn split_without_from_ref_reads_the_staged_index() {
+        let dir = init_repo();
+        std::fs::write(dir.path().join("f.txt"), "a\n").unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-qm", "only"]);
+        // A staged binary file: a "Binary files differ" section with
+        // no hunks, so the split stays mechanical and never prompts
+        // the (unreachable) dummy model. The same file unstaged
+        // would be invisible.
+        std::fs::write(dir.path().join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+        git(dir.path(), &["add", "blob.bin"]);
+
+        let mut splitter = Splitter::new(&dir.path().to_path_buf(), dummy_config());
+        let observer = RecordingObserver {
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+        let stack = splitter
+            .split(None, "HEAD", 3, Some(&observer))
+            .await
+            .unwrap();
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].title, "Non-code changes");
+        assert!(stack[0].diff.contains("blob.bin"), "{}", stack[0].diff);
         assert_eq!(
             *observer.events.lock().unwrap(),
             vec![
@@ -239,7 +345,13 @@ mod tests {
         let observer = RecordingObserver {
             events: std::sync::Mutex::new(Vec::new()),
         };
-        assert!(splitter.split(&head, &head, 1, Some(&observer)).await.unwrap().is_empty());
+        assert!(
+            splitter
+                .split(Some(&head), &head, 1, Some(&observer))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             *observer.events.lock().unwrap(),
             vec![
@@ -262,8 +374,14 @@ mod tests {
         let observer = RecordingObserver {
             events: std::sync::Mutex::new(Vec::new()),
         };
-        let err = splitter.split("no-such-ref", &head, 1, Some(&observer)).await.unwrap_err();
+        let err = splitter
+            .split(Some("no-such-ref"), &head, 1, Some(&observer))
+            .await
+            .unwrap_err();
         assert!(matches!(err, RediffError::Git(_)), "got {err}");
-        assert_eq!(*observer.events.lock().unwrap(), vec![SplitEvent::GettingDiff]);
+        assert_eq!(
+            *observer.events.lock().unwrap(),
+            vec![SplitEvent::GettingDiff]
+        );
     }
 }

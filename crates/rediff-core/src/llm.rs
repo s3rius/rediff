@@ -1,7 +1,7 @@
 use rig::{
     AgentBuilder,
     message::Message,
-    providers::{anthropic::Anthropic, openai::OpenAI},
+    providers::{anthropic::AnthropicConfig, openai::OpenAIConfig},
 };
 use secrecy::ExposeSecret;
 
@@ -66,12 +66,17 @@ impl LLMClient {
     pub fn new(config: LLMConfig) -> Self {
         let mut agent_builder = match config.api_type {
             crate::config::LLMApiType::OpenAI => {
-                let model = OpenAI::new(config.api_key.expose_secret()).completion(&config.model);
+                let model = OpenAIConfig::new(config.api_key.expose_secret())
+                    .with_base_url(&config.base_url)
+                    .client()
+                    .completion(&config.model);
                 AgentBuilder::new(model)
             }
             crate::config::LLMApiType::Antropic => {
-                let model =
-                    Anthropic::new(config.api_key.expose_secret()).completion(&config.model);
+                let model = AnthropicConfig::new(config.api_key.expose_secret())
+                    .with_base_url(&config.base_url)
+                    .client()
+                    .completion(&config.model);
                 AgentBuilder::new(model)
             }
         };

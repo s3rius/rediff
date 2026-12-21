@@ -12,7 +12,7 @@ pub async fn main() {
     let conf = toml::de::from_str::<RediffConfig>(&contents).unwrap();
     let mut splitter = Splitter::new(&Path::new("/tmp/shit-tmp1/").to_path_buf(), conf);
     splitter
-        .split("209cb675", "caf05209", 3, None)
+        .split(Some("209cb675"), "caf05209", 3, None)
         .await
         .unwrap();
 }

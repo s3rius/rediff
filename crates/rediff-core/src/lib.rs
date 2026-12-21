@@ -10,4 +10,4 @@ pub(crate) mod splitter;
 
 pub use error::RediffError;
 pub use lsp::{Definition, LSPClient};
-pub use splitter::Splitter;
+pub use splitter::{SplitChunk, Splitter};
