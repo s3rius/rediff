@@ -18,7 +18,7 @@ use gpui_kit::{
         ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _,
         diff::DiffMode,
         h_flex,
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         list::{List, ListDelegate, ListEvent, ListItem, ListState},
         tag::Tag,
         theme::ColorName,
@@ -58,7 +58,9 @@ pub struct ProjectScreen {
     /// reads the same state changes nothing, one that reads a moved state
     /// updates the rows in place.
     info: ProjectInfo,
-    search: Entity<InputState>,
+    /// The topbar's search input, owned here so typing filters this
+    /// screen's picker. Read by the root during its render.
+    pub(crate) search: Entity<InputState>,
     list: Entity<ListState<PickerDelegate>>,
     /// Kept alive for the screen's lifetime — dropping a subscription
     /// detaches the event wiring. The search and the list are never
@@ -95,7 +97,7 @@ impl ProjectScreen {
         // delegate's rows in place.
         let search = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
-            input.set_placeholder("Search…", window, cx);
+            input.set_placeholder("Search branches…", window, cx);
             input
         });
         let list = cx.new(|cx| ListState::new(delegate, window, cx));
@@ -207,12 +209,16 @@ impl ProjectScreen {
         vec![search_sub, list_sub]
     }
 
-    /// The `/` keybinding: put the cursor in the branch search.
-    pub fn focus_search(&mut self, cx: &mut Context<Self>) {
-        let search = self.search.clone();
-        let _ = self.window_handle.update(cx, |_view, window, cx| {
-            search.read(cx).focus_handle(cx).focus(window, cx);
-        });
+    /// The `/` keybinding: put the cursor in the branch search. Takes
+    /// the window the action listener already holds — a
+    /// `window_handle.update` round trip would re-enter `update_window`
+    /// while key dispatch holds it, and fail with "window not found".
+    /// (`&mut Window` is required by `FocusHandle::focus` — clippy's
+    /// needless-pass-by-ref-mut false-positives through the temporary
+    /// chain.)
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     /// Re-read the branch list + current marker: the tree may have moved
@@ -341,11 +347,8 @@ impl Render for ProjectScreen {
                             .child(folder_name),
                     ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .child(Input::new(&self.search).cleanable(true)),
-            )
+            // The search input lives in the root's topbar now, over the
+            // same `search` state this screen filters by.
             .child(
                 div()
                     .flex_1()

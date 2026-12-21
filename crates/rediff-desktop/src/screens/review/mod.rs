@@ -27,11 +27,12 @@ mod view;
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, IntoElement, Render, Subscription,
-    WeakEntity, Window,
+    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, IntoElement, Render,
+    Subscription, WeakEntity, Window,
     base::{NavMotion, NavStackState},
     component::{
         diff::{DiffFile, DiffMode, DiffState},
+        input::{InputEvent, InputState},
         list::ListState,
     },
 };
@@ -147,6 +148,16 @@ pub struct ReviewScreen {
     /// Subscriptions to the sidebar lists; replaced with the lists.
     chunk_sub: Option<Subscription>,
     files_sub: Option<Subscription>,
+    /// The topbar's search input, owned here so typing filters this
+    /// screen's chunk list. `None` only while the window handle refused
+    /// a creation at birth. Read by the root during its render.
+    pub(crate) search: Option<Entity<InputState>>,
+    /// The standing chunk query, lowercased and trimmed.
+    chunk_query: String,
+    /// The search input's subscription; kept alive for the screen's
+    /// lifetime — dropping it detaches the wiring.
+    #[expect(dead_code)]
+    search_sub: Option<Subscription>,
 }
 
 impl ReviewScreen {
@@ -176,6 +187,26 @@ impl ReviewScreen {
         // not on top yet (the push comes right after), and starts asking
         // once the result gives it a baseline.
         Self::spawn_repo_watch(cx);
+        // The topbar's search input, built through the window handle —
+        // the page's constructor gets no window of its own. A refusal
+        // (the window already gone) leaves the search absent; the
+        // topbar then simply does not draw.
+        let search = window_handle
+            .update(cx, |_view, window, cx| {
+                cx.new(|cx| {
+                    let mut input = InputState::new(window, cx);
+                    input.set_placeholder("Search chunks…", window, cx);
+                    input
+                })
+            })
+            .ok();
+        let search_sub = search.as_ref().map(|search| {
+            cx.subscribe(search, |screen, input, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    screen.on_search_changed(&input, cx);
+                }
+            })
+        });
         Self {
             weak,
             stack,
@@ -208,7 +239,25 @@ impl ReviewScreen {
             expanded_files: HashSet::new(),
             chunk_sub: None,
             files_sub: None,
+            search,
+            chunk_query: String::new(),
+            search_sub,
         }
+    }
+
+    /// The `/` keybinding: put the cursor in the topbar search. Takes
+    /// the window the action listener already holds — a
+    /// `window_handle.update` round trip would re-enter `update_window`
+    /// while key dispatch holds it, and fail with "window not found".
+    /// (`&mut Window` is required by `FocusHandle::focus` — clippy's
+    /// needless-pass-by-ref-mut false-positives through the temporary
+    /// chain.)
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = self.search.clone() else {
+            return;
+        };
+        search.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     /// The screen's own weak handle, set right after construction — the
@@ -518,6 +567,26 @@ mod tests {
             cx.debug_bounds("comment-card").is_some(),
             "the card renders in place of the composer"
         );
+    }
+
+    /// The topbar query filters the chunk list by title: row 0 of the
+    /// filtered set is the first matching chunk, not stack index 0.
+    #[gpui_kit::test]
+    fn the_topbar_query_filters_the_chunk_list(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        screen.update(cx, |screen, cx| {
+            screen.chunk_query = "chunk 1".to_owned();
+            assert_eq!(screen.searchable_chunk_indices(cx), vec![1]);
+            // Row 0 under the query is chunk 1.
+            screen.select_chunk(0, cx);
+        });
+        settle(cx);
+        let installed = cx.update(|_window, cx| screen.read(cx).last_installed_chunk);
+        assert_eq!(installed, 1, "the query's row 0 installed chunk 1");
     }
 
     /// The reviewer's exact complaint as a test: write a comment, close

@@ -107,8 +107,21 @@ impl ReviewScreen {
     /// `ListState` never reliably re-binds the pane's List element (the
     /// lesson the files sidebar is built on), and in-place mutation is
     /// safe even from inside this very list's confirm events.
+    /// The topbar search changed: refilter the chunk list by title.
+    pub(super) fn on_search_changed(
+        &mut self,
+        input: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.chunk_query = input.read(cx).value().trim().to_lowercase();
+        self.rebuild_chunks_list(cx);
+        cx.notify();
+    }
+
     pub(super) fn rebuild_chunks_list(&mut self, cx: &mut Context<Self>) {
-        let visible = self.visible_chunk_indices(cx);
+        // Tests filter and the topbar query together decide the rows;
+        // the delegate only ever sees this final set.
+        let visible = self.searchable_chunk_indices(cx);
         let titles: Vec<String> = visible
             .iter()
             .filter_map(|&ix| self.chunks.as_ref()?.get(ix))
@@ -221,7 +234,9 @@ impl ReviewScreen {
     /// Select a chunks-sidebar row: map the row through the Tests filter
     /// to its stack index, then re-install that chunk's diff.
     pub(super) fn select_chunk(&mut self, row: usize, cx: &mut Context<Self>) {
-        let visible = self.visible_chunk_indices(cx);
+        // Rows are positions in the searchable set — the same set
+        // `rebuild_chunks_list` handed the delegate.
+        let visible = self.searchable_chunk_indices(cx);
         let Some(&stack_index) = visible.get(row) else {
             return;
         };
@@ -247,6 +262,25 @@ impl ReviewScreen {
             );
         }
         cx.notify();
+    }
+
+    /// The stack indices of the chunks the Tests filter shows and the
+    /// topbar query keeps (a title containing it), in stack order — the
+    /// rows of the chunks sidebar. With an empty query this is exactly
+    /// [`visible_chunk_indices`](Self::visible_chunk_indices).
+    pub(super) fn searchable_chunk_indices(&self, cx: &gpui_kit::App) -> Vec<usize> {
+        let query = &self.chunk_query;
+        self.visible_chunk_indices(cx)
+            .into_iter()
+            .filter(|&ix| {
+                query.is_empty()
+                    || self
+                        .chunks
+                        .as_ref()
+                        .and_then(|chunks| chunks.get(ix))
+                        .is_some_and(|chunk| chunk.title.to_lowercase().contains(query.as_str()))
+            })
+            .collect()
     }
 
     /// The stack indices of the chunks the Tests filter shows, in stack

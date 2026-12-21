@@ -68,14 +68,14 @@ fn main() {
             gpui_kit::init(cx);
 
             // The basic keyboard set. Arrows/Enter inside the lists are
-            // bound by the list component itself; `/` focuses the branch
-            // search (the handler checks it is meaningful — only on the
-            // Project screen), and Ctrl/Cmd+Q quits. The comment
-            // composer's save key is bound by the review page.
+            // bound by the list component itself; `/` focuses the topbar
+            // search of whichever screen is on top (Settings has none),
+            // and Ctrl/Cmd+Q quits. The comment composer's save key is
+            // bound by the review page.
             cx.bind_keys([
                 gpui_kit::KeyBinding::new("ctrl-q", app::Quit, None),
                 gpui_kit::KeyBinding::new("cmd-q", app::Quit, None),
-                gpui_kit::KeyBinding::new("/", app::FocusBranchSearch, None),
+                gpui_kit::KeyBinding::new("/", app::FocusSearch, None),
             ]);
 
             gpui_kit::open_window(
