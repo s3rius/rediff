@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::Path,
 };
@@ -596,69 +597,99 @@ impl FullHunk {
         segments
     }
 
-    /// Render this hunk keeping only the changes in
-    /// `changed_old`/`changed_new`: every context line stays,
-    /// unselected changes are dropped (not turned into context — an
-    /// inserted line has no pre-image to match), and the header is
-    /// recomputed from the kept lines. Selecting every cluster
+    /// Render this hunk for the chunk whose edits are the line numbers
+    /// in `changed_old`/`changed_new`. Those edits render as `-`/`+`;
+    /// everything else renders as the file's *modified* content in
+    /// plain context, so the chunk reads as the whole file in its final
+    /// state with only this chunk's edits marked. An other chunk's
+    /// inserted or replaced line already carries its new content, which
+    /// becomes the context line on both sides; an other chunk's deleted
+    /// line is absent from the modified file and drops out without
+    /// punching a hole — the context around it simply meets. Nothing is
+    /// dropped mid-hunk, so the kept lines are one contiguous run: a
+    /// single whole-file `@@` section, and no change-free section (the
+    /// empty hunk marker a file's clusters spread over chunks used to
+    /// leave behind). Selecting every cluster transforms nothing and
     /// reproduces the full hunk exactly.
     fn expand(&self, changed_old: &HashSet<usize>, changed_new: &HashSet<usize>) -> String {
-        // Kept lines with the old/new numbers they occupy (a delete
-        // has no new number, an insert no old one).
-        let mut kept: Vec<(&DiffLine, Option<usize>, Option<usize>)> = Vec::new();
+        // The lines this chunk renders, each with its old/new numbers
+        // (a `-` carries no new number, a `+` no old one). Context and
+        // the chunk's own edits pass through with their numbers; an
+        // other chunk's insertion becomes a context line taking the
+        // current numbers on both sides, and its deletion consumes
+        // nothing.
+        let mut rendered: Vec<(Cow<'_, DiffLine>, Option<usize>, Option<usize>)> = Vec::new();
         let (mut old_line, mut new_line) = (self.old_range.start, self.new_range.start);
         for line in &self.lines {
-            let (old_num, new_num) = match line {
-                DiffLine::Context(_) => (Some(old_line), Some(new_line)),
-                DiffLine::Delete(_) => (Some(old_line), None),
-                DiffLine::Insert(_) => (None, Some(new_line)),
-            };
-            let keep = match line {
-                DiffLine::Context(_) => true,
-                DiffLine::Delete(_) => changed_old.contains(&old_line),
-                DiffLine::Insert(_) => changed_new.contains(&new_line),
-            };
-            if keep {
-                kept.push((line, old_num, new_num));
-            }
             match line {
                 DiffLine::Context(_) => {
+                    rendered.push((Cow::Borrowed(line), Some(old_line), Some(new_line)));
                     old_line += 1;
                     new_line += 1;
                 }
-                DiffLine::Delete(_) => old_line += 1,
-                DiffLine::Insert(_) => new_line += 1,
+                DiffLine::Delete(_) => {
+                    // This chunk's deletion renders; another's is gone
+                    // from the modified file and leaves no line behind.
+                    if changed_old.contains(&old_line) {
+                        rendered.push((Cow::Borrowed(line), Some(old_line), None));
+                        old_line += 1;
+                    }
+                }
+                DiffLine::Insert(text) => {
+                    if changed_new.contains(&new_line) {
+                        // This chunk's insertion renders as a `+`.
+                        rendered.push((Cow::Borrowed(line), None, Some(new_line)));
+                    } else {
+                        // Another chunk's insertion/replacement: the
+                        // modified file already carries this content,
+                        // so it is context on both sides, taking the
+                        // numbers the counters stand at.
+                        rendered.push((
+                            Cow::Owned(DiffLine::Context(text.clone())),
+                            Some(old_line),
+                            Some(new_line),
+                        ));
+                        old_line += 1;
+                    }
+                    new_line += 1;
+                }
             }
         }
-        if kept.is_empty() {
+        if rendered.is_empty() {
             return String::new();
         }
+        // The numbers are contiguous per side — every emitted line
+        // advances the side it carries — so the header describes
+        // exactly the lines the body holds. The new side counts the
+        // modified file's true lines; the old side counts the
+        // rendered sequence, which another chunk's vanished deletion
+        // shifts — that line is absent from the modified file too.
         let old_header = LineRange {
-            start: kept
+            start: rendered
                 .iter()
                 .find_map(|(_, old, _)| *old)
                 .unwrap_or(self.old_range.start),
-            len: kept.iter().filter(|(_, old, _)| old.is_some()).count(),
+            len: rendered.iter().filter(|(_, old, _)| old.is_some()).count(),
         }
         .header();
         let new_header = LineRange {
-            start: kept
+            start: rendered
                 .iter()
                 .find_map(|(_, _, new)| *new)
                 .unwrap_or(self.new_range.start),
-            len: kept.iter().filter(|(_, _, new)| new.is_some()).count(),
+            len: rendered.iter().filter(|(_, _, new)| new.is_some()).count(),
         }
         .header();
-        let mut out = format!("@@ -{old_header} +{new_header} @@");
+        let mut section = format!("@@ -{old_header} +{new_header} @@");
         if let Some(ctx) = &self.func_context {
-            out.push(' ');
-            out.push_str(ctx);
+            section.push(' ');
+            section.push_str(ctx);
         }
-        out.push('\n');
-        for (line, _, _) in kept {
-            line.render_into(&mut out);
+        section.push('\n');
+        for (line, _, _) in &rendered {
+            line.render_into(&mut section);
         }
-        out
+        section
     }
 }
 
@@ -1353,8 +1384,9 @@ impl DiffArranger {
             .collect()
     }
 
-    /// Render a group: one expansion per parent hunk, keeping the
-    /// whole file's context and only the selected clusters' changes.
+    /// Render a group: one `@@` section per parent hunk it touches —
+    /// the whole file in its modified state, only the selected
+    /// clusters' changes marked.
     fn render_group(&self, hunks: &[HunkId]) -> String {
         let selected_ids: HashSet<HunkId> = hunks.iter().copied().collect();
         let mut out = String::new();
@@ -2303,14 +2335,229 @@ mod tests {
             hunks: vec![HunkId(1)],
             test_hunks: vec![],
         }]);
-        let mut expected =
-            String::from("diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -2,9 +2,9 @@\n");
+        // The whole file in its modified state: the first cluster's
+        // edit is no longer marked — its new content rides as
+        // context — and only this cluster's change is a `-`/`+`. One
+        // section carries it all.
+        let mut expected = String::from(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,10 +1,10 @@\n new1\n",
+        );
         for i in 2..=9 {
             let _ = writeln!(expected, " ctx{i}");
         }
         expected.push_str("-old10\n+new10\n");
         assert_eq!(rendered, vec![expected]);
         // Selecting both clusters reproduces the input exactly.
+        assert_eq!(
+            arranger.render(&[Chunk::Group {
+                title: "both".into(),
+                hunks: vec![HunkId(0), HunkId(1)],
+                test_hunks: vec![],
+            }]),
+            vec![raw]
+        );
+    }
+
+    /// A dropped cluster no longer breaks the hunk into runs: its
+    /// insertion already carries the modified file's content, which
+    /// rides as a context line on both sides, and its deletion is
+    /// absent from that file and leaves nothing behind. The whole
+    /// file renders as one `@@` section with its numbers intact —
+    /// the change-free section a file's clusters spread over chunks
+    /// used to leave between them (the empty hunk marker) cannot
+    /// occur.
+    #[test]
+    fn expand_renders_one_hunk_with_a_dropped_cluster_as_context() {
+        use std::fmt::Write as _;
+
+        let mut raw = String::from(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,12 +1,12 @@\n-a1\n+b1\n",
+        );
+        for i in 1..=7 {
+            let _ = writeln!(raw, " ctx{i}");
+        }
+        raw.push_str("-c2\n+d2\n");
+        for i in 8..=10 {
+            let _ = writeln!(raw, " ctx{i}");
+        }
+        let arranger = DiffArranger::parse(&raw).unwrap();
+        // Two distant clusters in one parent hunk.
+        assert_eq!(arranger.full_hunks.len(), 1);
+        assert_eq!(arranger.hunks.len(), 2);
+
+        // Only the first cluster: the second's replacement is no
+        // longer marked — `d2` is the modified file's content at
+        // line 9, where `c2` stood, so it rides as context, and the
+        // deleted `c2` leaves no line behind. One section, the
+        // file's numbers intact.
+        let rendered = arranger.render(&[Chunk::Group {
+            title: "first only".into(),
+            hunks: vec![HunkId(0)],
+            test_hunks: vec![],
+        }]);
+        let mut expected = String::from(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,12 +1,12 @@\n-a1\n+b1\n",
+        );
+        for i in 1..=7 {
+            let _ = writeln!(expected, " ctx{i}");
+        }
+        expected.push_str(" d2\n");
+        for i in 8..=10 {
+            let _ = writeln!(expected, " ctx{i}");
+        }
+        assert_eq!(rendered, vec![expected]);
+
+        // Both clusters: nothing transforms — the full hunk exactly.
+        assert_eq!(
+            arranger.render(&[Chunk::Group {
+                title: "both".into(),
+                hunks: vec![HunkId(0), HunkId(1)],
+                test_hunks: vec![],
+            }]),
+            vec![raw]
+        );
+    }
+
+    /// Lines past a dropped cluster keep their own side's numbers
+    /// inside the single section: the change after the drop starts at
+    /// the file's true line past it, not at a number merged into the
+    /// drop — the drop leaves no hole to renumber across.
+    #[test]
+    fn expand_numbers_the_lines_past_a_dropped_change_from_their_own_side() {
+        use std::fmt::Write as _;
+
+        // Changes at lines 1, 9 and 17, seven context lines between.
+        let mut raw = String::from(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,20 +1,20 @@\n-a1\n+b1\n",
+        );
+        for i in 1..=7 {
+            let _ = writeln!(raw, " ctx{i}");
+        }
+        raw.push_str("-c2\n+d2\n");
+        for i in 8..=14 {
+            let _ = writeln!(raw, " ctx{i}");
+        }
+        raw.push_str("-e3\n+e3\n");
+        for i in 15..=17 {
+            let _ = writeln!(raw, " ctx{i}");
+        }
+        let arranger = DiffArranger::parse(&raw).unwrap();
+        assert_eq!(arranger.hunks.len(), 3);
+
+        // The first and last clusters, the middle dropped: one
+        // section. The middle cluster's `d2` is the modified file's
+        // content at line 9 and rides as context; the last change
+        // starts at old/new line 17 — the file's true numbers past
+        // the drop — and the trailing context at 18..=20.
+        let rendered = arranger.render(&[Chunk::Group {
+            title: "first and last".into(),
+            hunks: vec![HunkId(0), HunkId(2)],
+            test_hunks: vec![],
+        }]);
+        let mut expected = String::from(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,20 +1,20 @@\n-a1\n+b1\n",
+        );
+        for i in 1..=7 {
+            let _ = writeln!(expected, " ctx{i}");
+        }
+        expected.push_str(" d2\n");
+        for i in 8..=14 {
+            let _ = writeln!(expected, " ctx{i}");
+        }
+        expected.push_str("-e3\n+e3\n");
+        for i in 15..=17 {
+            let _ = writeln!(expected, " ctx{i}");
+        }
+        assert_eq!(rendered, vec![expected]);
+    }
+
+    /// The review-viewer repro: a file whose changes the model
+    /// spreads over chunks — a replacement at line 15 and the final
+    /// line's lost newline at line 40, twenty-four context lines
+    /// apart. Presenting either chunk renders the whole file as one
+    /// `@@` section: the other chunk's edit rides as modified-content
+    /// context, so no change-free section — the empty hunk marker —
+    /// appears between them, and the `\ No newline at end of file`
+    /// tail survives whichever side it lands on.
+    #[test]
+    fn expand_renders_clusters_scattered_over_a_file_as_one_hunk() {
+        use std::fmt::Write as _;
+
+        let mut raw = String::from(
+            "diff --git a/Main.kt b/Main.kt\n--- a/Main.kt\n+++ b/Main.kt\n@@ -1,40 +1,40 @@\n",
+        );
+        for i in 1..=14 {
+            let _ = writeln!(raw, " line {i}");
+        }
+        raw.push_str("-old-line-15\n+new-line-15\n");
+        for i in 16..=39 {
+            let _ = writeln!(raw, " line {i}");
+        }
+        // The final line loses its trailing newline: the `+` side
+        // carries no newline, which the marker records.
+        raw.push_str("-}\n+}");
+        raw.push_str("\n\\ No newline at end of file\n");
+        let arranger = DiffArranger::parse(&raw).unwrap();
+        assert_eq!(arranger.full_hunks.len(), 1);
+        assert_eq!(arranger.hunks.len(), 2);
+        assert_eq!(arranger.hunks[0].changed_old, vec![15]);
+        assert_eq!(arranger.hunks[0].changed_new, vec![15]);
+        assert_eq!(arranger.hunks[1].changed_old, vec![40]);
+        assert_eq!(arranger.hunks[1].changed_new, vec![40]);
+
+        // Presenting the final-line chunk: the replacement at line 15
+        // belongs to another chunk — its modified content rides as
+        // context — and one section carries the whole file. This is
+        // the regression: the pure-context run before the other
+        // cluster used to render as its own change-free `@@` section.
+        let rendered = arranger.render(&[Chunk::Group {
+            title: "final line only".into(),
+            hunks: vec![HunkId(1)],
+            test_hunks: vec![],
+        }]);
+        let mut expected = String::from(
+            "diff --git a/Main.kt b/Main.kt\n--- a/Main.kt\n+++ b/Main.kt\n@@ -1,40 +1,40 @@\n",
+        );
+        for i in 1..=14 {
+            let _ = writeln!(expected, " line {i}");
+        }
+        let _ = writeln!(expected, " new-line-15");
+        for i in 16..=39 {
+            let _ = writeln!(expected, " line {i}");
+        }
+        expected.push_str("-}\n+}");
+        expected.push_str("\n\\ No newline at end of file\n");
+        assert_eq!(rendered, vec![expected]);
+        assert_eq!(
+            rendered[0].matches("@@ ").count(),
+            1,
+            "one section — no change-free marker between the clusters"
+        );
+
+        // Presenting the replacement's chunk: the mirror image — the
+        // final line's lost newline belongs to another chunk, so its
+        // modified content (the `}` without its newline) rides as
+        // context, marker and all.
+        let rendered = arranger.render(&[Chunk::Group {
+            title: "replacement only".into(),
+            hunks: vec![HunkId(0)],
+            test_hunks: vec![],
+        }]);
+        let mut expected = String::from(
+            "diff --git a/Main.kt b/Main.kt\n--- a/Main.kt\n+++ b/Main.kt\n@@ -1,40 +1,40 @@\n",
+        );
+        for i in 1..=14 {
+            let _ = writeln!(expected, " line {i}");
+        }
+        expected.push_str("-old-line-15\n+new-line-15\n");
+        for i in 16..=39 {
+            let _ = writeln!(expected, " line {i}");
+        }
+        expected.push_str(" }");
+        expected.push_str("\n\\ No newline at end of file\n");
+        assert_eq!(rendered, vec![expected]);
+
+        // Both clusters: nothing transforms — the full hunk exactly.
         assert_eq!(
             arranger.render(&[Chunk::Group {
                 title: "both".into(),

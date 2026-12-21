@@ -16,7 +16,7 @@ use gpui_kit::{
         dialog::{DialogButtonProps, DialogFooter, DialogId},
         diff::{
             Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffLinePosition, DiffLineRange,
-            DiffSide, DiffSpanHighlight,
+            DiffSide, DiffSpanHighlight, DiffTextPosition,
         },
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
@@ -40,7 +40,7 @@ use crate::{
     worker::ReviewTarget,
 };
 
-use super::{ReviewScreen, SaveComment};
+use super::{ReviewScreen, SaveComment, hover, peek};
 
 /// The entry: the whole review page.
 pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::AnyElement {
@@ -558,7 +558,7 @@ impl ReviewScreen {
         let weak_find = weak_review.clone();
         let revealed = self.revealed_file.clone();
         let copied = self.copied_file.clone();
-        let highlights = find_highlights(self, cx);
+        let highlights = span_highlights(self, cx);
 
         // The find bar rides above the diff while it is open; the diff
         // fills what is left of the pane.
@@ -584,6 +584,19 @@ impl ReviewScreen {
                         // The add button beside the hovered or selected lines starts
                         // a comment.
                         .on_add_annotation(add_comment_handler(weak_review.clone()))
+                        // Ctrl/Cmd+click on a symbol: the peek sheets —
+                        // the answer slides in from the right, and a click
+                        // inside travels deeper still.
+                        .on_text_click({
+                            let weak = weak_review.clone();
+                            move |hit, event, window, cx| {
+                                peek::symbol_click(weak.as_ref(), hit, event, window, cx)
+                            }
+                        })
+                        // Ctrl/Cmd+hover on a symbol: the docs card —
+                        // the root raises it beside the mouse with what
+                        // the language servers say about the symbol.
+                        .on_text_hover(diff_hover_handler(weak_review.clone()))
                         // The copy control rides the slot immediately after the path,
                         // so it sits next to the file name in both the header and the
                         // pinned copy.
@@ -804,6 +817,23 @@ fn find_highlights(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> Vec<Dif
             }
         })
         .collect()
+}
+
+/// The diff's span highlights: the search hits' spans, the hover
+/// underline the standing gesture draws once the servers say the
+/// hovered symbol has a definition — the clickable proof — and the span
+/// a same-file go-to-definition jumped to and marked. All stand with or
+/// without the find bar open; the jump's mark rides last, over the
+/// rest.
+fn span_highlights(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> Vec<DiffSpanHighlight> {
+    let mut highlights = find_highlights(screen, cx);
+    if let Some(underline) = &screen.hover_underline {
+        highlights.push(underline.clone());
+    }
+    if let Some(jump) = &screen.jump_highlight {
+        highlights.push(jump.clone());
+    }
+    highlights
 }
 
 /// The loading line a split event reads as: the stage's label, a counted
@@ -1190,6 +1220,24 @@ fn add_comment_handler(
         entity::with_weak(weak.as_ref(), cx, |screen, cx| {
             screen.start_comment(range.path().to_string(), side, start, end, window, cx);
         });
+    }
+}
+
+/// The diff's Ctrl/Cmd+hover handler: the docs card and the underline —
+/// the gesture's home is the review diff itself. See [`hover`].
+fn diff_hover_handler(
+    weak: Option<WeakEntity<ReviewScreen>>,
+) -> impl Fn(Option<&DiffTextPosition>, gpui_kit::Modifiers, &mut Window, &mut gpui_kit::App) + 'static
+{
+    move |hit, modifiers, window, cx| {
+        hover::symbol_hover(
+            weak.as_ref(),
+            hit,
+            modifiers,
+            window,
+            cx,
+            hover::HoverGesture::Diff,
+        );
     }
 }
 

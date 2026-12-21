@@ -26,6 +26,10 @@ gpui-component = { version = "1.0.0", features = ["tree-sitter-languages"] }
 # binaries are unaffected; the patching itself is driven by
 # `dx serve --hot-patch --bin rediff-desktop`, not by `cargo run`.
 gpui = { version = "0.3.0", features = ["hot-reload"] }
+# The picker previews highlight code with the component's tree-sitter
+# highlighter, which takes its text as a `Rope` — pinned to exactly the
+# version gpui-component builds against, so cargo unifies the two.
+ropey = "=2.0.0-beta.1"
 # App-owned data (recent projects, UI settings) under dirs::cache_dir().
 dirs = "6"
 # The language-server auto-download: reqwest fetches the release assets,
