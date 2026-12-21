@@ -51,7 +51,6 @@ them and return the complete grouping again.
 pub struct LLMClient {
     config: LLMConfig,
     agent: rig::Agent,
-    messages: Vec<Message>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -88,22 +87,30 @@ impl LLMClient {
             agent_builder = agent_builder.temperature(temp);
         }
         let agent = agent_builder.build();
-        Self {
-            agent,
-            config,
-            messages: vec![],
-        }
+        Self { config, agent }
     }
 
-    pub async fn group_hunks(&mut self, msg: impl Into<Message>) -> RediffResult<GroupResponse> {
+    /// Group the hunks in `msg` into patches.
+    ///
+    /// `messages` is the conversation so far for *this* split: the
+    /// caller's array, passed in by the caller and extended with the
+    /// exchange this call makes. The client keeps no history of its
+    /// own, so a split never sees another split's diffs or groupings —
+    /// the array starts empty per split and only the attempts inside
+    /// it accumulate.
+    pub async fn group_hunks(
+        &self,
+        msg: impl Into<Message>,
+        messages: &mut Vec<Message>,
+    ) -> RediffResult<GroupResponse> {
         let resp = self
             .agent
             .prompt_typed::<GroupResponse>(msg)
             .preamble(PREAMBLE)
-            .history(self.messages.iter())
+            .history(messages.iter())
             .reasoning(self.config.reasoning)
             .await?;
-        self.messages.extend(resp.messages);
+        messages.extend(resp.messages);
         Ok(resp.output)
     }
 }
@@ -137,10 +144,6 @@ mod tests {
         ] {
             let client = LLMClient::new(config(api_type, temperature));
             assert_eq!(client.config.temperature, temperature);
-            assert!(
-                client.messages.is_empty(),
-                "a fresh client holds no messages"
-            );
         }
     }
 
