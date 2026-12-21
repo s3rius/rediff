@@ -19,6 +19,13 @@ gpui-kit = "1.0.0"
 # highlighting in the Diff component; cargo unifies it with gpui-kit's
 # re-export (same 1.x version line).
 gpui-component = { version = "1.0.0", features = ["tree-sitter-languages"] }
+# Hot reload for dev builds: gpui-kit 1.0.0 has no feature passthrough, so
+# the flag is enabled here instead — cargo unifies features across the
+# direct and gpui-kit's transitive `gpui =0.3.0` copies. GPUI's build
+# script only sets the `gpui_hot_reload` cfg in debug builds, so release
+# binaries are unaffected; the patching itself is driven by
+# `dx serve --hot-patch --bin rediff-desktop`, not by `cargo run`.
+gpui = { version = "0.3.0", features = ["hot-reload"] }
 # App-owned data (recent projects, UI settings) under dirs::cache_dir().
 dirs = "6"
 # The language-server auto-download: reqwest fetches the release assets,
@@ -57,7 +64,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 # The headless test context behind #[gpui_kit::test]: gated behind the
 # test-support feature, enabled for test builds like the component's.
-gpui = { version = "0.3.0", features = ["test-support", "hot-reload"] }
+gpui = { version = "0.3.0", features = ["test-support"] }
 
 # xz decoding is unix-only: the `tar.xz` registry assets are unix
 # releases (windows ships zips), and liblzma is not a windows dependency.

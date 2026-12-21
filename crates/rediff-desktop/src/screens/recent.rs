@@ -39,6 +39,10 @@ pub struct RecentScreen {
     /// The standing query, lowercased and trimmed — what `entries`
     /// filters by.
     query: String,
+    /// The keyboard-selected row of the filtered list, if any. Typing
+    /// selects the first match; Up/Down move it within the filtered
+    /// rows (see [`navigate_search`](Self::navigate_search)).
+    selected: Option<usize>,
     /// Kept alive for the screen's lifetime — dropping a subscription
     /// detaches the event wiring.
     #[expect(dead_code)]
@@ -63,6 +67,7 @@ impl RecentScreen {
             store: RecentStore::load(),
             search,
             query: String::new(),
+            selected: None,
             search_sub,
         }
     }
@@ -81,7 +86,37 @@ impl RecentScreen {
 
     fn on_search_changed(&mut self, input: &gpui_kit::Entity<InputState>, cx: &mut Context<Self>) {
         self.query = input.read(cx).value().trim().to_lowercase();
+        // The first match is the selection from the first keystroke:
+        // arrow keys then step through the filtered rows instead of
+        // starting from nothing.
+        self.selected = (!self.visible_entries().is_empty()).then_some(0);
         cx.notify();
+    }
+
+    /// Move the keyboard selection one filtered row down (`down`) or up.
+    /// Clamped at both ends — Down on the last row and Up on the first
+    /// stay put. A selection-less list (nothing typed yet, or no match)
+    /// lands on the first row. Enter opens it via
+    /// [`confirm_search`](Self::confirm_search).
+    pub fn navigate_search(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.selected = step_selection(self.selected, down, self.visible_entries().len());
+        cx.notify();
+    }
+
+    /// Enter in the search: open the selected project, if any.
+    /// Returns whether a project was opened.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub fn confirm_search(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self
+            .selected
+            .and_then(|ix| self.visible_entries().get(ix).cloned())
+        else {
+            return false;
+        };
+        entity::with_weak(self.weak.as_ref(), cx, |app, cx| {
+            app.dispatch_open_project(path, cx);
+        });
+        true
     }
 
     /// The root's handle, propagated when the root sets its own.
@@ -103,7 +138,15 @@ impl RecentScreen {
     /// persist, then re-render so the row disappears. Purely local — it
     /// never touches the open project or the navigation stack.
     pub fn forget(&mut self, path: &Path, cx: &mut Context<Self>) {
+        // The removed row may have been (or sat above) the selection.
+        let removed = self
+            .visible_entries()
+            .iter()
+            .position(|entry| entry == path);
         self.store.remove(path);
+        self.selected = removed.map_or(self.selected, |removed| {
+            selection_after_removal(self.selected, removed, self.visible_entries().len())
+        });
         cx.notify();
     }
 
@@ -136,6 +179,41 @@ fn filter_entries(entries: &[PathBuf], query: &str) -> Vec<PathBuf> {
         })
         .cloned()
         .collect()
+}
+
+/// One arrow-key step over `len` filtered rows, clamped at both ends:
+/// an empty list has no selection, a selectionless list lands on the
+/// first row.
+fn step_selection(selected: Option<usize>, down: bool, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (selected, down) {
+        (None, _) => 0,
+        (Some(ix), true) => (ix + 1).min(len - 1),
+        (Some(ix), false) => ix.saturating_sub(1),
+    })
+}
+
+/// The selection after the row at `removed` left a list that now has
+/// `len` rows: a selection above the hole keeps its row, one below it
+/// shifts up with the rows, and the removed row itself hands its place
+/// to the next row (clamped to the new last row).
+fn selection_after_removal(selected: Option<usize>, removed: usize, len: usize) -> Option<usize> {
+    let ix = selected?;
+    if ix < removed {
+        return Some(ix);
+    }
+    if len == 0 {
+        return None;
+    }
+    // Below the hole every row shifts up one; the removed row itself
+    // hands its place to the next row, clamped to the new last row.
+    if ix > removed {
+        Some(ix - 1)
+    } else {
+        Some(ix.min(len - 1))
+    }
 }
 
 impl Render for RecentScreen {
@@ -186,7 +264,14 @@ impl Render for RecentScreen {
                 // the row handles into each row.
                 let mut list = v_flex().gap_1();
                 for (ix, path) in entries.into_iter().enumerate() {
-                    list = list.child(recent_row(weak.clone(), weak_self.clone(), ix, path, cx));
+                    list = list.child(recent_row(
+                        weak.clone(),
+                        weak_self.clone(),
+                        ix,
+                        self.selected == Some(ix),
+                        path,
+                        cx,
+                    ));
                 }
                 this.child(div().flex_none().child(list))
             })
@@ -210,12 +295,14 @@ fn recent_row(
     weak: Option<WeakEntity<RediffApp>>,
     weak_self: Option<WeakEntity<RecentScreen>>,
     ix: usize,
+    selected: bool,
     path: PathBuf,
     cx: &Context<RecentScreen>,
 ) -> impl IntoElement {
     let name = entity::display_name(&path);
     let display = path.to_string_lossy().to_string();
     let hover = cx.theme().list_hover;
+    let active = cx.theme().list_active;
     let muted = cx.theme().muted_foreground;
     let radius = cx.theme().radius;
     // The remove button carries its own copy of the path; the row's open
@@ -228,6 +315,7 @@ fn recent_row(
         .rounded(radius)
         .px_3()
         .py_2()
+        .when(selected, |this| this.bg(active))
         .hover(move |this| this.bg(hover))
         .on_click(move |_, _, cx| {
             entity::with_weak(weak.as_ref(), cx, |app, cx| {
@@ -312,5 +400,37 @@ mod tests {
         );
         // Nothing matches.
         assert_eq!(filter_entries(&entries, "zzz"), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn arrow_keys_step_the_selection_and_clamp_at_the_ends() {
+        // No selection lands on the first row either way.
+        assert_eq!(step_selection(None, true, 3), Some(0));
+        assert_eq!(step_selection(None, false, 3), Some(0));
+        // Down walks to the last row and stays; Up walks back and stays.
+        assert_eq!(step_selection(Some(0), true, 3), Some(1));
+        assert_eq!(step_selection(Some(1), true, 3), Some(2));
+        assert_eq!(step_selection(Some(2), true, 3), Some(2));
+        assert_eq!(step_selection(Some(2), false, 3), Some(1));
+        assert_eq!(step_selection(Some(0), false, 3), Some(0));
+        // An empty filtered list has no selection to move.
+        assert_eq!(step_selection(Some(0), true, 0), None);
+        assert_eq!(step_selection(None, true, 0), None);
+    }
+
+    #[test]
+    fn removing_a_row_keeps_the_selection_on_the_same_project() {
+        // Above the hole: untouched.
+        assert_eq!(selection_after_removal(Some(0), 2, 2), Some(0));
+        // Below the hole: shifts up with the rows.
+        assert_eq!(selection_after_removal(Some(2), 0, 2), Some(1));
+        assert_eq!(selection_after_removal(Some(1), 0, 2), Some(0));
+        // The removed row itself: the next row slides into its place.
+        assert_eq!(selection_after_removal(Some(1), 1, 2), Some(1));
+        // …unless it was the last row.
+        assert_eq!(selection_after_removal(Some(2), 2, 2), Some(1));
+        // The last row gone leaves nothing.
+        assert_eq!(selection_after_removal(Some(0), 0, 0), None);
+        assert_eq!(selection_after_removal(None, 0, 2), None);
     }
 }
