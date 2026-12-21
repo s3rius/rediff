@@ -839,7 +839,7 @@ impl DiffArranger {
         let mut edges: Vec<(HunkId, HunkId)> = Vec::new();
         for (done, (file_index, new_path)) in worklist.iter().enumerate() {
             edges.extend(
-                self.enrich_file(lsp, *file_index, new_path, old_contents)
+                self.enrich_file(lsp, *file_index, new_path, old_contents, observer)
                     .await,
             );
             observer::report(
@@ -877,9 +877,13 @@ impl DiffArranger {
         file_index: usize,
         new_path: &str,
         old_contents: &HashMap<String, String>,
+        observer: Option<&dyn SplitObserver>,
     ) -> Vec<(HunkId, HunkId)> {
         let mut edges: Vec<(HunkId, HunkId)> = Vec::new();
-        let definitions = match lsp.definitions_in_file(Path::new(new_path)).await {
+        let definitions = match lsp
+            .definitions_in_file(Path::new(new_path), observer)
+            .await
+        {
             Ok(defs) => defs,
             Err(err) => {
                 tracing::warn!("enrichment skipped for {new_path}: {err}");
@@ -889,9 +893,9 @@ impl DiffArranger {
         if definitions.iter().all(|def| def.name.is_none()) {
             return edges;
         }
-        self.enrich_symbols(lsp, file_index, &definitions, old_contents)
+        self.enrich_symbols(lsp, file_index, &definitions, old_contents, observer)
             .await;
-        self.reference_edges(lsp, file_index, new_path, &definitions)
+        self.reference_edges(lsp, file_index, new_path, &definitions, observer)
             .await
     }
 
@@ -905,6 +909,7 @@ impl DiffArranger {
         file_index: usize,
         definitions: &[crate::lsp::Definition],
         old_contents: &HashMap<String, String>,
+        observer: Option<&dyn SplitObserver>,
     ) {
         // Walk each hunk's lines once; both passes below classify
         // against the cached scans.
@@ -941,7 +946,7 @@ impl DiffArranger {
             .filter_map(|def| def.name.as_deref())
             .collect();
         match lsp
-            .definitions_in_content(Path::new(&old_path), old_text)
+            .definitions_in_content(Path::new(&old_path), old_text, observer)
             .await
         {
             Ok(old_definitions) => {
@@ -978,6 +983,7 @@ impl DiffArranger {
         file_index: usize,
         new_path: &str,
         definitions: &[crate::lsp::Definition],
+        observer: Option<&dyn SplitObserver>,
     ) -> Vec<(HunkId, HunkId)> {
         let mut edges = Vec::new();
         let mut seen_defs: HashSet<(String, u32, u32)> = HashSet::new();
@@ -994,7 +1000,7 @@ impl DiffArranger {
                 continue;
             };
             let references = match lsp
-                .find_references(Path::new(new_path), def.range.start)
+                .find_references(Path::new(new_path), def.range.start, observer)
                 .await
             {
                 Ok(refs) => refs,

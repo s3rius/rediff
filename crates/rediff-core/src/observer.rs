@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 /// Progress events emitted while [`Splitter::split`](crate::Splitter::split)
 /// runs. Observers receive them as they happen, so a UI can show what
 /// stage the split is in instead of waiting on the final result.
@@ -7,6 +9,16 @@ pub enum SplitEvent {
     GettingDiff,
     /// Parsing the raw diff into files and hunks.
     ParsingDiff,
+    /// A language server finished starting: its process spawned and
+    /// the `initialize` handshake succeeded. Emitted once per server
+    /// process, right before its first query is answered — cached
+    /// servers never re-emit.
+    LSPServerStarted {
+        /// Name of the server configuration (e.g. "rust-analyzer").
+        server: String,
+        /// Root the server was started for.
+        root: PathBuf,
+    },
     /// Enriching hunks with LSP symbols and dependency edges, one
     /// file at a time. `processed` counts files finished so far,
     /// `total` is the number of files that will be queried.

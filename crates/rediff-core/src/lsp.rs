@@ -19,7 +19,12 @@ use lsp_types::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{RediffError, config::LSPConfig, error::RediffResult};
+use crate::{
+    RediffError,
+    config::LSPConfig,
+    error::RediffResult,
+    observer::{self, SplitEvent, SplitObserver},
+};
 
 /// Timeout handed to lsp-bridge for server startup: a cold launch
 /// (rust-analyzer's first index) can legitimately take a while.
@@ -139,10 +144,17 @@ impl LSPClient {
     ///
     /// Servers that fail to start, open, or answer contribute nothing and a
     /// `tracing` warning instead of failing the whole call.
-    pub async fn definitions_in_file(&mut self, file: &Path) -> RediffResult<Vec<Definition>> {
+    ///
+    /// An `observer`, if given, receives [`SplitEvent::LSPServerStarted`]
+    /// for every server process that has to start along the way.
+    pub async fn definitions_in_file(
+        &mut self,
+        file: &Path,
+        observer: Option<&dyn SplitObserver>,
+    ) -> RediffResult<Vec<Definition>> {
         let mut definitions = Vec::new();
         for name in self.server_names_for_file(file) {
-            match self.definitions_from_server(&name, file).await {
+            match self.definitions_from_server(&name, file, observer).await {
                 Ok(mut found) => definitions.append(&mut found),
                 Err(err) => tracing::warn!(
                     "cannot collect definitions from {} via {name}: {err}",
@@ -156,14 +168,17 @@ impl LSPClient {
     /// List the symbols defined in `text`, as if it were `file`'s
     /// contents. Used for the old side of a diff, which the checkout
     /// no longer holds.
+    /// An `observer`, if given, receives [`SplitEvent::LSPServerStarted`]
+    /// for every server process that has to start along the way.
     pub async fn definitions_in_content(
         &mut self,
         file: &Path,
         text: &str,
+        observer: Option<&dyn SplitObserver>,
     ) -> RediffResult<Vec<Definition>> {
         let mut definitions = Vec::new();
         for name in self.server_names_for_file(file) {
-            match self.definitions_from_text(&name, file, text).await {
+            match self.definitions_from_text(&name, file, text, observer).await {
                 Ok(mut found) => definitions.append(&mut found),
                 Err(err) => tracing::warn!(
                     "cannot collect definitions from {} via {name}: {err}",
@@ -179,14 +194,18 @@ impl LSPClient {
     /// Uses `textDocument/definition` on every server configured for the
     /// file's extension and merges the results. Positions are zero-based, per
     /// the LSP specification.
+    ///
+    /// An `observer`, if given, receives [`SplitEvent::LSPServerStarted`]
+    /// for every server process that has to start along the way.
     pub async fn go_to_definition(
         &mut self,
         file: &Path,
         position: Position,
+        observer: Option<&dyn SplitObserver>,
     ) -> RediffResult<Vec<Definition>> {
         let mut definitions = Vec::new();
         for name in self.server_names_for_file(file) {
-            match self.definition_at(&name, file, position).await {
+            match self.definition_at(&name, file, position, observer).await {
                 Ok(mut found) => definitions.append(&mut found),
                 Err(err) => tracing::warn!(
                     "cannot resolve definition at {}:{}:{} via {name}: {err}",
@@ -205,14 +224,18 @@ impl LSPClient {
     /// file's extension and merges the results; the declaration itself is not
     /// counted as a reference. Positions are zero-based, per the LSP
     /// specification.
+    ///
+    /// An `observer`, if given, receives [`SplitEvent::LSPServerStarted`]
+    /// for every server process that has to start along the way.
     pub async fn find_references(
         &mut self,
         file: &Path,
         position: Position,
+        observer: Option<&dyn SplitObserver>,
     ) -> RediffResult<Vec<Definition>> {
         let mut definitions = Vec::new();
         for name in self.server_names_for_file(file) {
-            match self.references_at(&name, file, position).await {
+            match self.references_at(&name, file, position, observer).await {
                 Ok(mut found) => definitions.append(&mut found),
                 Err(err) => tracing::warn!(
                     "cannot find references at {}:{}:{} via {name}: {err}",
@@ -277,8 +300,15 @@ impl LSPClient {
     }
 
     /// The started server for `name` working on `file`, reusing a cached one
-    /// when the root matches, and spawning a new one otherwise.
-    async fn server_for(&mut self, name: &str, file: &Path) -> RediffResult<ServerId> {
+    /// when the root matches, and spawning a new one otherwise. A freshly
+    /// started server is reported to `observer` as
+    /// [`SplitEvent::LSPServerStarted`]; cached ones are not.
+    async fn server_for(
+        &mut self,
+        name: &str,
+        file: &Path,
+        observer: Option<&dyn SplitObserver>,
+    ) -> RediffResult<ServerId> {
         let Some(config) = self.config.get(name) else {
             return Err(RediffError::LSPError(format!(
                 "no configuration for LSP server '{name}'"
@@ -318,6 +348,13 @@ impl LSPClient {
             None => tracing::debug!("capabilities of {name} unavailable, querying permissively"),
         }
 
+        observer::report(
+            observer,
+            &SplitEvent::LSPServerStarted {
+                server: name.to_string(),
+                root,
+            },
+        );
         self.servers.insert(key, server_id.clone());
         Ok(server_id)
     }
@@ -376,10 +413,12 @@ impl LSPClient {
         &mut self,
         name: &str,
         file: &Path,
+        observer: Option<&dyn SplitObserver>,
     ) -> RediffResult<Vec<Definition>> {
         let resolved = self.resolve_path(file)?;
         let text = String::from_utf8_lossy(&tokio::fs::read(&resolved).await?).into_owned();
-        self.definitions_from_text(name, &resolved, &text).await
+        self.definitions_from_text(name, &resolved, &text, observer)
+            .await
     }
 
     /// List the symbols defined in `text`, presented to the servers as
@@ -392,9 +431,10 @@ impl LSPClient {
         name: &str,
         file: &Path,
         text: &str,
+        observer: Option<&dyn SplitObserver>,
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
-        let server_id = self.server_for(name, &file).await?;
+        let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, |caps| caps.supports_document_symbol()) {
             return Ok(Vec::new());
         }
@@ -431,9 +471,10 @@ impl LSPClient {
         name: &str,
         file: &Path,
         position: Position,
+        observer: Option<&dyn SplitObserver>,
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
-        let server_id = self.server_for(name, &file).await?;
+        let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, |caps| caps.supports_definition()) {
             return Ok(Vec::new());
         }
@@ -483,9 +524,10 @@ impl LSPClient {
         name: &str,
         file: &Path,
         position: Position,
+        observer: Option<&dyn SplitObserver>,
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
-        let server_id = self.server_for(name, &file).await?;
+        let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, |caps| caps.supports_references()) {
             return Ok(Vec::new());
         }
@@ -1053,7 +1095,7 @@ mod tests {
     async fn server_for_rejects_missing_config_and_empty_command() {
         let mut client = LSPClient::new(HashMap::new(), Path::new("."));
         let err = client
-            .server_for("nope", Path::new("/proj/a.txt"))
+            .server_for("nope", Path::new("/proj/a.txt"), None)
             .await
             .unwrap_err();
         assert!(matches!(err, RediffError::LSPError(_)), "got {err}");
@@ -1070,7 +1112,7 @@ mod tests {
         .into();
         let mut client = LSPClient::new(config, Path::new("."));
         let err = client
-            .server_for("empty", Path::new("/proj/a.txt"))
+            .server_for("empty", Path::new("/proj/a.txt"), None)
             .await
             .unwrap_err();
         assert!(
@@ -1084,7 +1126,7 @@ mod tests {
         let mut client = LSPClient::new(HashMap::new(), Path::new("."));
         assert!(
             client
-                .definitions_in_file(Path::new("a.txt"))
+                .definitions_in_file(Path::new("a.txt"), None)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1096,7 +1138,8 @@ mod tests {
                     Position {
                         line: 0,
                         character: 0
-                    }
+                    },
+                    None,
                 )
                 .await
                 .unwrap()
@@ -1109,7 +1152,8 @@ mod tests {
                     Position {
                         line: 0,
                         character: 0
-                    }
+                    },
+                    None,
                 )
                 .await
                 .unwrap()
@@ -1132,7 +1176,7 @@ mod tests {
         let mut client = LSPClient::new(config, Path::new("."));
         assert!(
             client
-                .definitions_in_file(Path::new("a.txt"))
+                .definitions_in_file(Path::new("a.txt"), None)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1146,7 +1190,8 @@ mod tests {
                     Position {
                         line: 0,
                         character: 0
-                    }
+                    },
+                    None,
                 )
                 .await
                 .unwrap()
@@ -1159,7 +1204,8 @@ mod tests {
                     Position {
                         line: 0,
                         character: 0
-                    }
+                    },
+                    None,
                 )
                 .await
                 .unwrap()

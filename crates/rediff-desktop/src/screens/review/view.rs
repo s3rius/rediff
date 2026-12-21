@@ -660,6 +660,9 @@ fn split_status_line(event: Option<&SplitEvent>) -> Option<String> {
         None => None,
         Some(SplitEvent::GettingDiff) => Some("Getting the diff…".to_owned()),
         Some(SplitEvent::ParsingDiff) => Some("Parsing the diff…".to_owned()),
+        Some(SplitEvent::LSPServerStarted { server, .. }) => {
+            Some(format!("{server} started"))
+        }
         Some(SplitEvent::GettingLSPReferences { processed, total, .. }) => {
             Some(format!("Analyzing files {processed}/{total}"))
         }
