@@ -21,7 +21,8 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
-use rediff_core::{ApiType, Reasoning, RediffConfig};
+use rediff_core::config::{LLMApiType, RediffConfig};
+use rig::completion::Effort as Reasoning;
 use secrecy::ExposeSecret as _;
 
 use crate::{
@@ -34,7 +35,7 @@ use crate::{
 /// them to the config file. The screen outlives its place on the stack,
 /// so unsaved edits survive navigation.
 pub struct LlmForm {
-    pub api_type: ApiType,
+    pub api_type: LLMApiType,
     pub reasoning: Reasoning,
     pub base_url: String,
     pub model: String,
@@ -43,7 +44,7 @@ pub struct LlmForm {
 impl LlmForm {
     fn from_config(config: &RediffConfig) -> Self {
         Self {
-            api_type: config.llm.api_type,
+            api_type: config.llm.api_type.clone(),
             reasoning: config.llm.reasoning,
             base_url: config.llm.base_url.clone(),
             model: config.llm.model.clone(),
@@ -54,49 +55,50 @@ impl LlmForm {
 /// The provider and reasoning options the dropdowns offer, in menu
 /// order: (variant, label). The dropdown round-trips the variant's
 /// config spelling ([`api_type_str`] / [`reasoning_str`]).
-const API_TYPE_OPTIONS: [(ApiType, &str); 2] = [
-    (ApiType::OpenAi, "OpenAI"),
-    (ApiType::Anthropic, "Anthropic"),
+const API_TYPE_OPTIONS: [(LLMApiType, &str); 2] = [
+    (LLMApiType::OpenAI, "OpenAI"),
+    // The core's spelling is `Antropic` (sic) — the serde name is
+    // `"antropic"`, the same one `config.default.toml` ships.
+    (LLMApiType::Antropic, "Anthropic"),
 ];
-const REASONING_OPTIONS: [(Reasoning, &str); 4] = [
+const REASONING_OPTIONS: [(Reasoning, &str); 6] = [
+    (Reasoning::Minimal, "Minimal"),
     (Reasoning::Low, "Low"),
     (Reasoning::Medium, "Medium"),
     (Reasoning::High, "High"),
     (Reasoning::XHigh, "XHigh"),
+    (Reasoning::Max, "Max"),
 ];
 
 /// The provider as its config spelling — the serde rename the TOML uses.
 /// [`api_type_spelling_matches_serde`] pins it to the derive.
-const fn api_type_str(api_type: ApiType) -> &'static str {
+const fn api_type_str(api_type: &LLMApiType) -> &'static str {
     match api_type {
-        ApiType::OpenAi => "openai",
-        ApiType::Anthropic => "anthropic",
+        LLMApiType::OpenAI => "openai",
+        LLMApiType::Antropic => "antropic",
     }
 }
 
-fn api_type_from(spelling: &str) -> ApiType {
+fn api_type_from(spelling: &str) -> LLMApiType {
     match spelling {
-        "anthropic" => ApiType::Anthropic,
-        _ => ApiType::OpenAi,
+        "antropic" => LLMApiType::Antropic,
+        _ => LLMApiType::OpenAI,
     }
 }
 
 /// The reasoning level as its config spelling — the serde rename the
 /// TOML uses. [`reasoning_spelling_matches_serde`] pins it to the derive.
-const fn reasoning_str(reasoning: Reasoning) -> &'static str {
-    match reasoning {
-        Reasoning::Low => "low",
-        Reasoning::Medium => "medium",
-        Reasoning::High => "high",
-        Reasoning::XHigh => "xhigh",
-    }
+fn reasoning_str(reasoning: &Reasoning) -> &'static str {
+    reasoning.as_str()
 }
 
 fn reasoning_from(spelling: &str) -> Reasoning {
     match spelling {
+        "minimal" => Reasoning::Minimal,
         "medium" => Reasoning::Medium,
         "high" => Reasoning::High,
         "xhigh" => Reasoning::XHigh,
+        "max" => Reasoning::Max,
         _ => Reasoning::Low,
     }
 }
@@ -172,7 +174,7 @@ impl SettingsScreen {
         entity::with_weak(self.weak.as_ref(), cx, |root, cx| {
             if let Err(err) = config::save_llm(
                 &root.config_path,
-                self.llm_form.api_type,
+                self.llm_form.api_type.clone(),
                 &base_url,
                 self.llm_form.reasoning,
                 &api_key,
@@ -263,7 +265,7 @@ fn llm_page(
                     form_dropdown(
                         weak_self,
                         option_pairs(&API_TYPE_OPTIONS, api_type_str),
-                        |form| api_type_str(form.api_type).into(),
+                        |form| api_type_str(&form.api_type).into(),
                         |form, val| form.api_type = api_type_from(&val),
                     ),
                 )
@@ -273,7 +275,7 @@ fn llm_page(
                     form_dropdown(
                         weak_self,
                         option_pairs(&REASONING_OPTIONS, reasoning_str),
-                        |form| reasoning_str(form.reasoning).into(),
+                        |form| reasoning_str(&form.reasoning).into(),
                         |form, val| form.reasoning = reasoning_from(&val),
                     ),
                 )
@@ -373,13 +375,13 @@ fn about_page(cx: &Context<SettingsScreen>) -> SettingPage {
 
 /// Dropdown options as owned (value, label) pairs: the settings
 /// component wants `SharedString`s.
-fn option_pairs<T: Copy>(
+fn option_pairs<T>(
     options: &[(T, &str)],
-    spelling: fn(T) -> &'static str,
+    spelling: fn(&T) -> &'static str,
 ) -> Vec<(SharedString, SharedString)> {
     options
         .iter()
-        .map(|(variant, label)| (spelling(*variant).into(), (*label).into()))
+        .map(|(variant, label)| (spelling(variant).into(), (*label).into()))
         .collect()
 }
 
@@ -601,7 +603,7 @@ mod tests {
     #[test]
     fn api_type_spelling_matches_serde() {
         for (api_type, _) in API_TYPE_OPTIONS {
-            let spelled = api_type_str(api_type);
+            let spelled = api_type_str(&api_type);
             assert_eq!(
                 serde_json::to_string(&api_type).expect("serializes"),
                 format!("\"{spelled}\""),
@@ -613,7 +615,7 @@ mod tests {
     #[test]
     fn reasoning_spelling_matches_serde() {
         for (reasoning, _) in REASONING_OPTIONS {
-            let spelled = reasoning_str(reasoning);
+            let spelled = reasoning_str(&reasoning);
             assert_eq!(
                 serde_json::to_string(&reasoning).expect("serializes"),
                 format!("\"{spelled}\""),

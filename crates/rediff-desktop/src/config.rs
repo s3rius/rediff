@@ -9,7 +9,8 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use rediff_core::{ApiType, Reasoning, RediffConfig};
+use rediff_core::config::{LLMApiType, RediffConfig};
+use rig::completion::Effort as Reasoning;
 use secrecy::{ExposeSecret, SecretString};
 
 /// The default template, embedded from the CLI's crate root — one source
@@ -177,7 +178,7 @@ pub fn missing_llm_fields(base_url: &str, api_key: &str, model: &str) -> Vec<Str
 /// never leaves a truncated config behind.
 pub fn save_llm(
     path: &Path,
-    api_type: ApiType,
+    api_type: LLMApiType,
     base_url: &str,
     reasoning: Reasoning,
     api_key: &str,
@@ -312,20 +313,18 @@ reasoning = 'low'
 api_key = 'old-key'
 model = 'old-model'
 
-[diffs]
-max_tokens = 500
-
-[[lsp]]
+[lsp.rust-analyzer]
 cmd = ['rust-analyzer']
-filetypes = ['rs']
+file_extensions = ['rs']
 root_markers = ['Cargo.toml']
+language_ids = {}
 ",
         )
         .expect("writes");
 
         save_llm(
             &path,
-            ApiType::Anthropic,
+            LLMApiType::Antropic,
             "https://new.example/v1",
             Reasoning::High,
             "new-key",
@@ -337,12 +336,18 @@ root_markers = ['Cargo.toml']
         // values, and everything else rode through untouched.
         let raw = fs::read_to_string(&path).expect("reads");
         let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
-        assert_eq!(config.llm.api_type, ApiType::Anthropic);
+        assert_eq!(config.llm.api_type, LLMApiType::Antropic);
         assert_eq!(config.llm.reasoning, Reasoning::High);
         assert_eq!(config.llm.base_url, "https://new.example/v1");
         assert_eq!(config.llm.model, "new-model");
-        assert_eq!(config.diffs.max_tokens, Some(500));
-        assert_eq!(config.lsp.len(), 1);
-        assert_eq!(config.lsp[0].cmd, ["rust-analyzer"]);
+        // The `[lsp.rust-analyzer]` table rides through untouched.
+        assert_eq!(
+            config.lsp["rust-analyzer"].cmd,
+            ["rust-analyzer".to_owned()]
+        );
+        assert_eq!(
+            config.lsp["rust-analyzer"].file_extensions,
+            ["rs".to_owned()]
+        );
     }
 }

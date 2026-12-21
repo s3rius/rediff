@@ -4,7 +4,7 @@
 //! review — a row click or Enter pushes the review page over this one.
 //!
 //! The picker is a `ListState` driven by [`PickerDelegate`]: section 0
-//! carries the uncommitted row (hidden when the tree is clean), section
+//! carries the staged row (hidden when the tree is clean), section
 //! 1 the local branches, section 2 the remote-tracking refs without a
 //! local twin. Filtering is instant as the search updates.
 
@@ -39,7 +39,7 @@ use crate::{
 
 /// The uncommitted row's label — and the text the search matches it
 /// against.
-const UNCOMMITTED_LABEL: &str = "uncommitted changes";
+const STAGED_LABEL: &str = "staged changes";
 
 pub struct ProjectScreen {
     /// Set at construction (by the time a project opens, the root's weak
@@ -141,9 +141,8 @@ impl ProjectScreen {
         if already {
             return;
         }
-        let Some((config, mode)) = entity::read_weak(self.weak.as_ref(), cx, |root| {
-            (root.config.clone(), root.ui.diff_mode)
-        }) else {
+        let Some(mode) = entity::read_weak(self.weak.as_ref(), cx, |root| root.ui.diff_mode)
+        else {
             return;
         };
         let mode = match mode {
@@ -158,6 +157,7 @@ impl ProjectScreen {
                 stack.clone(),
                 self.window_handle,
                 self.worker.clone(),
+                self.repo_root.clone(),
                 target,
                 mode,
                 cx,
@@ -170,9 +170,7 @@ impl ProjectScreen {
         });
         cx.notify();
 
-        if !review.update(cx, |screen, cx| {
-            screen.start(self.repo_root.clone(), config, cx)
-        }) {
+        if !review.update(cx, |screen, cx| screen.start(cx)) {
             // The worker is gone: take the page back off the stack.
             stack.update(cx, |stack, cx| {
                 stack.pop(NavMotion::Immediate, cx);
@@ -374,7 +372,7 @@ struct BranchRow {
     disabled: bool,
 }
 
-/// The picker list's delegate: section 0 carries the uncommitted row
+/// The picker list's delegate: section 0 carries the staged row
 /// (the section hides itself when the tree is clean), section 1 the local
 /// branches, section 2 the remote-tracking refs (hidden without remotes).
 /// Filtering lives here (`perform_search`); rows carry their own click
@@ -467,7 +465,7 @@ impl PickerDelegate {
         // The standing query: a row update re-filters with it.
         query.clone_into(&mut self.query);
         let uncommitted_shows =
-            self.working_tree.is_some() && (query.is_empty() || UNCOMMITTED_LABEL.contains(query));
+            self.working_tree.is_some() && (query.is_empty() || STAGED_LABEL.contains(query));
         self.filtered[0] = if uncommitted_shows { vec![0] } else { vec![] };
         for (section, rows) in [(1, &self.branches), (2, &self.remote_branches)] {
             self.filtered[section] = rows
@@ -534,16 +532,16 @@ impl PickerDelegate {
         let detail = self.working_tree_detail();
         let weak = self.weak.clone();
         Some(
-            ListItem::new(("uncommitted", row))
+            ListItem::new(("staged", row))
                 .h_8()
                 .selected(self.selected == Some((0, row)))
-                .accessibility_label(UNCOMMITTED_LABEL)
+                .accessibility_label(STAGED_LABEL)
                 .child(
                     h_flex()
                         .gap_2()
                         .items_center()
                         .overflow_hidden()
-                        .child(div().text_ellipsis().child(UNCOMMITTED_LABEL))
+                        .child(div().text_ellipsis().child(STAGED_LABEL))
                         .child(
                             div()
                                 .text_sm()
@@ -649,7 +647,7 @@ impl ListDelegate for PickerDelegate {
         cx: &mut Context<ListState<Self>>,
     ) -> Option<impl IntoElement> {
         let label = match section {
-            0 => "Uncommitted",
+            0 => "Staged",
             1 => "Branches",
             _ => "Remote",
         };
@@ -826,13 +824,13 @@ mod tests {
         assert_eq!(picker.filtered[0], vec![0]);
         assert_eq!(picker.filtered[1], vec![0, 1]);
 
-        // A branch query drops the uncommitted row and the other branch.
+        // A branch query drops the staged row and the other branch.
         picker.apply_query("fix");
         assert_eq!(picker.filtered[0], Vec::<usize>::new());
         assert_eq!(picker.filtered[1], vec![1]);
 
-        // The uncommitted row matches its own label.
-        picker.apply_query("uncommitted");
+        // The staged row matches its own label.
+        picker.apply_query("staged");
         assert_eq!(picker.filtered[0], vec![0]);
         assert_eq!(picker.filtered[1], Vec::<usize>::new());
     }

@@ -39,7 +39,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
-use rediff_core::{LspConfig, RediffConfig, SplitEvent};
+use rediff_core::config::{LSPConfig, RediffConfig};
 use serde::Deserialize;
 
 /// The embedded registry: one source of truth, shipped with the app.
@@ -918,7 +918,7 @@ fn placement_of_current(entry: &Entry, root: &Path) -> Option<Placement> {
 /// Point the config entry at the managed install: a binary's `cmd[0]`
 /// becomes the executable's absolute path; an npm package's command
 /// becomes `node <bin entry>` with the entry's own arguments kept.
-fn rewrite(entry: &mut LspConfig, placement: Placement) {
+fn rewrite(entry: &mut LSPConfig, placement: Placement) {
     match placement {
         Placement::Binary(path) => {
             if let Some(first) = entry.cmd.first_mut() {
@@ -940,32 +940,6 @@ fn rewrite(entry: &mut LspConfig, placement: Placement) {
 // The ensure flow
 // ----------------------------------------------------------------------
 
-/// The filetypes a raw diff touches: the extension of every file the
-/// diff carries, read off its `diff --git` headers — the new side's
-/// path, so renames count too. Mirrors the core routing's extension
-/// rule (the last dotted segment of the path's last component;
-/// dotfiles carry none). Paths git quotes for their spaces defeat the
-/// scan: such a file's server is not auto-installed for it — the run
-/// simply stays mechanical there, as it always has.
-fn diff_extensions(diff: &str) -> BTreeSet<String> {
-    let mut extensions = BTreeSet::new();
-    for line in diff.lines() {
-        let Some(rest) = line
-            .strip_prefix("diff --git ")
-            .map(|rest| rest.trim_start_matches('"'))
-        else {
-            continue;
-        };
-        let Some((_, path)) = rest.rsplit_once(" b/") else {
-            continue;
-        };
-        if let Some(extension) = extension_of(path) {
-            extensions.insert(extension.to_owned());
-        }
-    }
-    extensions
-}
-
 /// The filetype of a repo-relative path — its last dotted segment.
 fn extension_of(path: &str) -> Option<&str> {
     let name = path.rsplit_once('/').map_or(path, |(_, last)| last);
@@ -973,24 +947,20 @@ fn extension_of(path: &str) -> Option<&str> {
     (!stem.is_empty()).then_some(extension)
 }
 
-/// Ensure every language server this diff needs: for each `[[lsp]]`
-/// entry whose filetypes the diff touches, make its binary runnable —
-/// leave the user's own installs alone, install (or reinstall) the
-/// registry's managed copies, rewrite the entry's `cmd` to point at
-/// what is on disk. Best-effort by contract: a failed install is a
-/// notice on the `notices` channel and the entry stays as it was —
-/// the core degrades that server's files to mechanical, exactly the
-/// pre-feature behaviour. Progress rides the `progress` channel as
-/// notes, the same aside stream the split itself reports through.
+/// Ensure every language server this review needs: for each
+/// `[lsp.<name>]` entry whose extensions the changed files carry,
+/// make its binary runnable — leave the user's own installs alone,
+/// install (or reinstall) the registry's managed copies, rewrite the
+/// entry's `cmd` to point at what is on disk. Best-effort by
+/// contract: a failed install is a notice on the `notices` channel
+/// and the entry stays as it was — the core degrades that server's
+/// files to mechanical, exactly the pre-feature behaviour. The
+/// caller rebuilds its splitters when a `cmd` actually changes.
 pub async fn ensure_for_diff(
     config: &mut RediffConfig,
-    diff: &str,
-    progress: &UnboundedSender<SplitEvent>,
+    file_names: &[String],
     notices: &UnboundedSender<Notice>,
 ) {
-    if config.no_lsp {
-        return;
-    }
     let Some(root) = lsp_root() else {
         tracing::warn!("the cache directory is unknown — language-server auto-download is off");
         return;
@@ -1003,16 +973,19 @@ pub async fn ensure_for_diff(
         }
     };
     let mut installed = Installed::load(&root);
-    let extensions = diff_extensions(diff);
+    let extensions: BTreeSet<String> = file_names
+        .iter()
+        .filter_map(|name| extension_of(name).map(str::to_owned))
+        .collect();
     let mut handled = BTreeSet::new();
-    for entry in &mut config.lsp {
+    for (_name, entry) in &mut config.lsp {
         let Some(binary) = entry.cmd.first().cloned() else {
             continue;
         };
         if !entry
-            .filetypes
+            .file_extensions
             .iter()
-            .any(|filetype| extensions.contains(filetype.as_str()))
+            .any(|ext| extensions.contains(ext.trim_start_matches('.')))
         {
             continue;
         }
@@ -1020,28 +993,18 @@ pub async fn ensure_for_diff(
         if !handled.insert(binary.clone()) {
             continue;
         }
-        ensure_entry(
-            entry,
-            &binary,
-            &registry,
-            &root,
-            &mut installed,
-            progress,
-            notices,
-        )
-        .await;
+        ensure_entry(entry, &binary, &registry, &root, &mut installed, notices).await;
     }
 }
 
 /// One entry's ensure: decide between leaving it, installing it, and
 /// rewriting it — in that order of preference.
 async fn ensure_entry(
-    entry: &mut LspConfig,
+    entry: &mut LSPConfig,
     binary: &str,
     registry: &Registry,
     root: &Path,
     installed: &mut Installed,
-    progress: &UnboundedSender<SplitEvent>,
     notices: &UnboundedSender<Notice>,
 ) {
     // An absolute `cmd[0]` that exists is the user's own business.
@@ -1065,13 +1028,7 @@ async fn ensure_entry(
         }
         return;
     }
-    // Otherwise install it — the progress note says it started, the
-    // notices channel carries how it ended.
-    let _ = progress.unbounded_send(SplitEvent::Note(format!(
-        "installing `{}` {}…",
-        reg_entry.name(),
-        reg_entry.version()
-    )));
+    // Otherwise install it; the notices channel carries how it ended.
     match install(reg_entry, root).await {
         Ok(placement) => {
             installed.record(reg_entry.name(), reg_entry.version());
@@ -1208,7 +1165,7 @@ mod tests {
         let binaries: BTreeSet<String> = config
             .lsp
             .iter()
-            .filter_map(|entry| entry.cmd.first().cloned())
+            .filter_map(|(_name, entry)| entry.cmd.first().cloned())
             .collect();
         let registry = Registry::embedded().expect("the embedded registry is valid");
         for entry in registry.entries() {
@@ -1495,31 +1452,18 @@ mod tests {
     }
 
     #[test]
-    fn the_diff_scan_collects_the_filetypes_it_touches() {
-        let diff = "diff --git a/src/main.rs b/src/main.rs\n\
-                    index 111..222 100644\n\
-                    --- a/src/main.rs\n\
-                    +++ b/src/main.rs\n\
-                    @@ -1 +1 @@\n\
-                    -old\n\
-                    +new\n\
-                    diff --git a/web/app.tsx b/web/app.tsx\n\
-                    --- a/web/app.tsx\n\
-                    +++ b/web/app.tsx\n\
-                    @@ -1 +1 @@\n\
-                    -old\n\
-                    +new\n\
-                    diff --git a/notes.md b/notes.md\n\
-                    --- a/notes.md\n\
-                    +++ /dev/null\n";
-        let extensions = diff_extensions(diff);
+    fn the_extension_scan_reads_changed_file_names() {
+        let names = ["src/main.rs".to_owned(), "web/app.tsx".to_owned(), "notes.md".to_owned(), ".gitignore".to_owned()];
+        let extensions: BTreeSet<String> = names
+            .iter()
+            .filter_map(|name| extension_of(name).map(str::to_owned))
+            .collect();
         assert!(extensions.contains("rs"), "{extensions:?}");
         assert!(extensions.contains("tsx"), "{extensions:?}");
-        // The deleted file counts too — its filetype's server may still
-        // be needed for the files beside it.
+        // Deleted files count too — the scan is by name, not by side.
         assert!(extensions.contains("md"), "{extensions:?}");
-        // No dotfiles, no directories as extensions.
-        assert!(!extensions.contains("git"), "{extensions:?}");
+        // Dotfiles carry no extension.
+        assert!(!extensions.contains("gitignore"), "{extensions:?}");
     }
 
     #[test]
@@ -1537,11 +1481,11 @@ mod tests {
 
     #[test]
     fn the_rewrite_points_the_entry_at_the_managed_copy() {
-        let mut entry = LspConfig {
+        let mut entry = LSPConfig {
             cmd: vec!["tool".to_owned(), "--stdio".to_owned()],
-            filetypes: vec!["tl".to_owned()],
+            file_extensions: vec!["tl".to_owned()],
             root_markers: vec![".git".to_owned()],
-            language_ids: BTreeMap::new(),
+            language_ids: std::collections::HashMap::new(),
         };
 
         // A binary: only `cmd[0]` moves, the args ride along.

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use secrecy::SecretString;
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LLMApiType {
     OpenAI,
@@ -30,6 +30,9 @@ pub struct LSPConfig {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct RediffConfig {
     pub llm: LLMConfig,
+    /// Language servers are optional: a config with only `[llm]`
+    /// reviews without LSP enrichment, which degrades gracefully.
+    #[serde(default)]
     pub lsp: HashMap<String, LSPConfig>,
 }
 
@@ -75,6 +78,25 @@ mod tests {
             toml::from_str(&SAMPLE.replace("temperature = 0.2", "").replace("\"openai\"", "\"antropic\""))
                 .unwrap();
         assert!(matches!(config.llm.api_type, LLMApiType::Antropic));
+        assert_eq!(config.llm.temperature, None);
+    }
+
+    #[test]
+    fn a_config_without_lsp_parses_with_no_servers() {
+        // A minimal user config: just the LLM, no language servers.
+        let config: RediffConfig = toml::from_str(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://chat.example.stream/v1"
+            reasoning = "low"
+            api_key = "secret"
+            model = "any-lol"
+            "#,
+        )
+        .unwrap();
+        assert!(config.lsp.is_empty());
+        assert_eq!(config.llm.model, "any-lol");
         assert_eq!(config.llm.temperature, None);
     }
 

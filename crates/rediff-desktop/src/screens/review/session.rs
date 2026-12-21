@@ -3,11 +3,9 @@
 //! watcher that raises the outdated banner, regenerate/resplit, and the
 //! diff-mode policy.
 
-use std::path::PathBuf;
-
 use futures::StreamExt as _;
 use gpui_kit::{Context, WeakEntity};
-use rediff_core::{RediffConfig, SplitEvent};
+use rediff_core::observer::SplitEvent;
 
 use crate::{
     app::Toast,
@@ -21,14 +19,11 @@ use super::ReviewScreen;
 impl ReviewScreen {
     /// Dispatch the review job and wait for it on this screen. `false`
     /// when the worker is gone — the caller then unwinds the page's stack
-    /// transition itself.
-    pub fn start(&mut self, repo: PathBuf, config: RediffConfig, cx: &mut Context<Self>) -> bool {
+    /// transition itself. The worker holds the project's splitters;
+    /// the screen only names the target.
+    pub fn start(&mut self, cx: &mut Context<Self>) -> bool {
         self.generation += 1;
         let generation = self.generation;
-        // The re-generate control re-dispatches the same flow — keep what
-        // the job took.
-        self.repo = Some(repo.clone());
-        self.config = Some(config.clone());
         // The stored comments of this review, read back once its identity
         // is known. The page still shows the spinner — the comments ride
         // the first render of the diff.
@@ -37,9 +32,7 @@ impl ReviewScreen {
         let (notices_tx, notices_rx) = futures::channel::mpsc::unbounded();
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::Review {
-            repo,
             target: self.target.clone(),
-            config,
             reply: tx,
             progress: progress_tx,
             notices: notices_tx,
@@ -51,9 +44,10 @@ impl ReviewScreen {
     }
 
     /// Submit the re-generate dialog: the trimmed comment — when there is
-    /// one — steers the regrouping; empty means a plain re-run. The job
-    /// carries the running generation: a branch switch supersedes it, and
-    /// its outcome installs like any review's.
+    /// one — steers the regrouping through the splitter's retained
+    /// history; empty means a plain re-run. The job carries the running
+    /// generation: a branch switch supersedes it, and its outcome
+    /// installs like any review's.
     pub(super) fn submit_reprompt(
         &mut self,
         input: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
@@ -71,17 +65,12 @@ impl ReviewScreen {
         } else {
             Some(comment)
         };
-        let Some((repo, config)) = self.stored_job_inputs(cx) else {
-            return;
-        };
         let generation = self.generation;
         let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
         let (notices_tx, notices_rx) = futures::channel::mpsc::unbounded();
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::Regenerate {
-            repo,
             target: self.target.clone(),
-            config,
             comment,
             reply: tx,
             progress: progress_tx,
@@ -98,43 +87,13 @@ impl ReviewScreen {
         self.begin_dispatch(generation, rx, progress_rx, notices_rx, cx);
     }
 
-    /// The repo + config a re-dispatch needs, or `None` with the reason
-    /// toasted: the regenerate and re-split controls re-run the flow
-    /// `start` ran.
-    fn stored_job_inputs(&self, cx: &mut Context<Self>) -> Option<(PathBuf, RediffConfig)> {
-        let Some(repo) = self.repo.clone() else {
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the repository is unknown",
-                cx,
-            );
-            return None;
-        };
-        let Some(config) = self.config.clone() else {
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review configuration is unknown",
-                cx,
-            );
-            return None;
-        };
-        Some((repo, config))
-    }
-
     /// The outdated banner's re-split button: run the full review flow
-    /// again over the target — the worker clears its worktrees, so the
-    /// branch is re-materialized at its current tip and the diff fetched
-    /// fresh. The banner goes with the click; a re-split that fails
-    /// leaves the old result on screen, and the next watcher tick raises
-    /// the banner again — the repository has not moved back.
+    /// again over the target. The banner goes with the click; a re-split
+    /// that fails leaves the old result on screen, and the next watcher
+    /// tick raises the banner again — the repository has not moved back.
     pub(super) fn resplit(&mut self, cx: &mut Context<Self>) {
-        let Some((repo, config)) = self.stored_job_inputs(cx) else {
-            return;
-        };
         self.outdated = false;
-        if !self.start(repo, config, cx) {
+        if !self.start(cx) {
             // The worker is gone — nothing can re-split: put the banner
             // back rather than show the stale diff as current.
             self.outdated = true;
@@ -149,12 +108,9 @@ impl ReviewScreen {
     }
 
     /// The error pane's retry: re-run the review flow over the same
-    /// inputs the failed dispatch took.
+    /// target.
     pub(super) fn retry(&mut self, cx: &mut Context<Self>) {
-        let Some((repo, config)) = self.stored_job_inputs(cx) else {
-            return;
-        };
-        if !self.start(repo, config, cx) {
+        if !self.start(cx) {
             // The worker is gone: the pane stays up with the reason
             // rather than falling through to an empty state.
             self.failed = Some("the review worker is gone — restart the app".to_owned());
@@ -271,12 +227,9 @@ impl ReviewScreen {
         self.loading = false;
         match outcome {
             Some(Outcome::Review(Ok(result))) => {
-                // The display files ride back with the iteration:
-                // per-chunk whole-file versions, one set per Tests filter
-                // state, ready for the viewer. The worker also named the
-                // breadcrumb the header shows.
-                self.chunk_display = result.chunk_display;
-                self.iteration = Some(result.iteration);
+                // The chunks ride back whole-file already; the
+                // worker also named the breadcrumb the header shows.
+                self.chunks = Some(result.chunks);
                 self.description = Some(result.description);
                 // The watcher baselines on the state this result was
                 // fetched from; a previous banner — raised for the split
@@ -340,9 +293,7 @@ impl ReviewScreen {
         if self.loading || self.outdated || self.fingerprint.is_none() {
             return;
         }
-        let Some(repo) = self.repo.clone() else {
-            return;
-        };
+        let repo = self.repo_root.clone();
         let generation = self.generation;
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::RepoFingerprint {

@@ -13,7 +13,7 @@ use gpui_kit::{
         list::{ListEvent, ListState},
     },
 };
-use rediff_core::DiffChunk;
+use rediff_core::SplitChunk;
 
 use crate::{app::Toast, chunk_display, entity, settings::TestsFilter};
 
@@ -38,16 +38,16 @@ impl ReviewScreen {
     /// notify; the review stays.
     pub(super) fn install_chunk(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(chunk) = self
-            .iteration
+            .chunks
             .as_ref()
-            .and_then(|iteration| iteration.stack.get(self.selected_chunk))
+            .and_then(|chunks| chunks.get(self.selected_chunk))
         else {
             return false;
         };
         // The Tests filter slices the chunk's diff by hunk: `Without`
-        // hides its test hunks, `Only` keeps just those. The worker's
-        // display files mark every hunk of the chunk, so they serve the
-        // unfiltered view alone.
+        // hides its test hunks, `Only` keeps just those. The core's
+        // diffs already carry whole-file context, so the viewer's
+        // fold disclosures reveal the entire file.
         let filter = self.tests_filter(cx);
         let chunk_diff = match filter {
             TestsFilter::With => chunk.diff.clone(),
@@ -62,7 +62,7 @@ impl ReviewScreen {
         };
         let diff_state = self.diff_state.clone();
 
-        let chunk_files = match DiffFile::parse(&chunk_diff) {
+        let files = match DiffFile::parse(&chunk_diff) {
             Ok(files) => files,
             Err(err) => {
                 crate::app::toast(
@@ -74,17 +74,6 @@ impl ReviewScreen {
                 return false;
             }
         };
-        // The chunk's display files: whole-file versions marking only the
-        // hunks this filter keeps, synthesized by the worker — the
-        // viewer's fold disclosures step through the file whatever the
-        // filter shows, and two chunks of one file still render their own
-        // hunks. An empty set (a failed synthesis) falls back to the
-        // chunk's own parse.
-        let files = self
-            .selected_display(filter)
-            .filter(|files| !files.is_empty())
-            .cloned()
-            .unwrap_or(chunk_files);
         // Installing a chunk always lands on the diff view: a revealed
         // file belongs to the chunk that was on screen when it opened.
         self.revealed_file = None;
@@ -122,11 +111,7 @@ impl ReviewScreen {
         let visible = self.visible_chunk_indices(cx);
         let titles: Vec<String> = visible
             .iter()
-            .filter_map(|&ix| {
-                self.iteration
-                    .as_ref()
-                    .and_then(|iteration| iteration.stack.get(ix))
-            })
+            .filter_map(|&ix| self.chunks.as_ref()?.get(ix))
             .map(|chunk| chunk.title.clone())
             .collect();
         // The highlight is a row of the filtered list, not a stack index —
@@ -268,9 +253,9 @@ impl ReviewScreen {
     /// order — the rows of the chunks sidebar.
     pub(super) fn visible_chunk_indices(&self, cx: &gpui_kit::App) -> Vec<usize> {
         let filter = self.tests_filter(cx);
-        self.iteration.as_ref().map_or_default(|iteration| {
-            (0..iteration.stack.len())
-                .filter(|&ix| chunk_visible(&iteration.stack[ix], filter))
+        self.chunks.as_ref().map_or_default(|chunks| {
+            (0..chunks.len())
+                .filter(|&ix| chunk_visible(&chunks[ix], filter))
                 .collect()
         })
     }
@@ -280,25 +265,10 @@ impl ReviewScreen {
         entity::read_weak(self.weak.as_ref(), cx, |root| root.ui.tests_filter).unwrap_or_default()
     }
 
-    /// The display-files set the Tests filter shows for the selected
-    /// chunk, if any.
-    fn selected_display(&self, filter: TestsFilter) -> Option<&Vec<DiffFile>> {
-        self.chunk_display
-            .get(self.selected_chunk)
-            .map(|display| match filter {
-                TestsFilter::With => &display.with,
-                TestsFilter::Without => &display.without,
-                TestsFilter::Only => &display.only,
-            })
-    }
-
     /// (total chunks, chunks the Tests filter shows) — the center pane
     /// tells "nothing to review" apart from "everything is filtered out".
     pub(super) fn chunk_counts(&self, cx: &gpui_kit::App) -> (usize, usize) {
-        let total = self
-            .iteration
-            .as_ref()
-            .map_or(0, |iteration| iteration.stack.len());
+        let total = self.chunks.as_ref().map_or(0, Vec::len);
         (total, self.visible_chunk_indices(cx).len())
     }
 
@@ -418,11 +388,11 @@ impl ReviewScreen {
 /// chunk; `Without` hides its test hunks — the chunk drops out when only
 /// test hunks remain; `Only` keeps a chunk's test hunks — the chunk drops
 /// out when it carries none.
-const fn chunk_visible(chunk: &DiffChunk, filter: TestsFilter) -> bool {
+const fn chunk_visible(chunk: &SplitChunk, filter: TestsFilter) -> bool {
     match filter {
         TestsFilter::With => true,
-        // `test_hunks` is restricted to the chunk's own hunks by
-        // finalize, so the difference counts the production ones.
+        // `test_hunks` only ever lists the chunk's own hunks, so the
+        // difference counts the production ones.
         TestsFilter::Without => chunk.hunk_ids.len() > chunk.test_hunks.len(),
         TestsFilter::Only => !chunk.test_hunks.is_empty(),
     }
@@ -432,8 +402,8 @@ const fn chunk_visible(chunk: &DiffChunk, filter: TestsFilter) -> bool {
 mod tests {
     use super::*;
 
-    fn chunk(hunks: Vec<usize>, test_hunks: Vec<usize>) -> DiffChunk {
-        DiffChunk {
+    fn chunk(hunks: Vec<u32>, test_hunks: Vec<u32>) -> SplitChunk {
+        SplitChunk {
             title: "chunk".to_owned(),
             diff: String::new(),
             hunk_ids: hunks,

@@ -8964,6 +8964,7 @@ dependencies = [
  "gpui-kit",
  "rediff-core",
  "reqwest 0.13.1",
+ "rig",
  "secrecy",
  "serde",
  "serde_json",

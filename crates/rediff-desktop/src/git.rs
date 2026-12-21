@@ -70,6 +70,40 @@ fn git_quiet(repo: &std::path::Path, args: &[&str]) -> Option<String> {
     }
 }
 
+/// The repository root of `dir`: `git rev-parse --show-toplevel`.
+/// Failure doubles as the "is this a git repository?" check.
+pub fn repo_root(dir: &std::path::Path) -> Result<std::path::PathBuf, GitError> {
+    Ok(std::path::PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?.trim()))
+}
+
+/// The files a diff touches, one per line: `git diff --name-only`
+/// between two refs, or `--cached` against `HEAD` when `from` is
+/// `None` (the staged review). The auto-download scan reads
+/// extensions off these names.
+pub fn diff_file_names(
+    repo: &std::path::Path,
+    from: Option<&str>,
+    to: &str,
+) -> Result<Vec<String>, GitError> {
+    let mut args = vec!["diff", "--name-only"];
+    match from {
+        Some(from) => {
+            args.push(from);
+            args.push(to);
+        }
+        None => {
+            args.push("--cached");
+            args.push(to);
+        }
+    }
+    let stdout = git(repo, &args)?;
+    Ok(stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
 /// A reference must not open with `-`: git would read it as one of its own
 /// options instead of the argument it is. The names reach here from the
 /// repository itself — branch listings, a user's `init.defaultBranch` —
@@ -168,11 +202,9 @@ pub fn short_ref(reference: &str) -> &str {
     reference
 }
 
-/// The working tree's uncommitted state: how many files changed, and by
-/// how many lines. The file count includes untracked files; the line
-/// stats cover tracked changes only (staged + unstaged vs HEAD) — git
-/// will not numstat an untracked file, and reading every one of them
-/// for a badge would be rude.
+/// The staged state: how many files are in the index but not yet in
+/// `HEAD`, and by how many lines. This is what the "staged changes"
+/// review shows — unstaged edits and untracked files do not count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkingTreeStats {
     pub files: usize,
@@ -180,20 +212,16 @@ pub struct WorkingTreeStats {
     pub deleted: usize,
 }
 
-/// The working tree's state, `None` when it is clean. Two reads: the
-/// porcelain status counts entries — `-uall` keeps untracked files
-/// individual instead of collapsing whole directories — and
-/// `diff --numstat HEAD` sums the tracked line changes. Binary files
-/// report `-` instead of counts and contribute nothing to the sums.
+/// The staged state, `None` when the index matches `HEAD`. One read:
+/// `diff --cached --numstat HEAD` — the file count and the line sums
+/// come from the same listing. Binary files report `-` instead of
+/// counts and contribute nothing to the sums.
 pub fn working_tree_stats(repo: &std::path::Path) -> Result<Option<WorkingTreeStats>, GitError> {
-    let status = git(repo, &["status", "--porcelain", "-uall"])?;
-    if status.is_empty() {
-        return Ok(None);
-    }
     let numstat = git(
         repo,
         &[
             "diff",
+            "--cached",
             "--no-ext-diff",
             "--no-textconv",
             "--find-renames",
@@ -201,6 +229,9 @@ pub fn working_tree_stats(repo: &std::path::Path) -> Result<Option<WorkingTreeSt
             "HEAD",
         ],
     )?;
+    if numstat.is_empty() {
+        return Ok(None);
+    }
     let mut added = 0;
     let mut deleted = 0;
     for line in numstat.lines() {
@@ -214,7 +245,7 @@ pub fn working_tree_stats(repo: &std::path::Path) -> Result<Option<WorkingTreeSt
         deleted += deleted_cell.parse().unwrap_or(0);
     }
     Ok(Some(WorkingTreeStats {
-        files: status.lines().count(),
+        files: numstat.lines().count(),
         added,
         deleted,
     }))
@@ -256,19 +287,19 @@ pub fn rev_parse_commit(
     }
 }
 
-/// The working tree's fingerprint: a digest over HEAD, the porcelain
-/// status, and the numstat line counts. A commit, a checkout, a file
-/// gained or lost, staged or unstaged, or the line counts of the changes
-/// all move it. An edit that keeps every file's status shape *and* its
-/// line count does not — the watcher trades that blind spot for a check
-/// that stays cheap on big repositories (no patch bytes are read).
+/// The staged state's fingerprint: a digest over HEAD and the staged
+/// numstat. A commit, a checkout, staging or unstaging a file, or a
+/// staged line-count change all move it. An edit that keeps the staged
+/// shape *and* its line counts does not — the watcher trades that
+/// blind spot for a check that stays cheap on big repositories (no
+/// patch bytes are read).
 pub fn working_tree_fingerprint(repo: &std::path::Path) -> Result<String, GitError> {
     let head = git(repo, &["rev-parse", "HEAD"])?;
-    let status = git(repo, &["status", "--porcelain", "-uall"])?;
     let numstat = git(
         repo,
         &[
             "diff",
+            "--cached",
             "--no-ext-diff",
             "--no-textconv",
             "--find-renames",
@@ -276,13 +307,13 @@ pub fn working_tree_fingerprint(repo: &std::path::Path) -> Result<String, GitErr
             "HEAD",
         ],
     )?;
-    Ok(digest([&head, &status, &numstat]))
+    Ok(digest(&[head.as_str(), numstat.as_str()]))
 }
 
 /// A hex SHA-256 over length-prefixed parts: no two part tuples hash
 /// alike, whatever the parts contain — a fingerprint is only ever
 /// compared for equality, never read.
-fn digest(parts: [&str; 3]) -> String {
+fn digest(parts: &[&str]) -> String {
     use sha2::{Digest as _, Sha256};
     let mut hasher = Sha256::new();
     for part in parts {
@@ -611,27 +642,27 @@ mod tests {
     }
 
     #[test]
-    fn working_tree_stats_is_none_when_clean_and_counts_when_dirty() {
+    fn working_tree_stats_is_none_when_clean_and_counts_staged_only() {
         let dir = repo_with_branches();
         let repo = dir.path();
         assert_eq!(working_tree_stats(repo).expect("stats"), None);
 
-        // A tracked baseline, then a staged edit on top of an unstaged
-        // one, plus an untracked file.
+        // A tracked baseline, then an unstaged edit plus an untracked
+        // file: neither is in the index, so the staged state is clean.
         std::fs::write(repo.join("tracked.txt"), "x\n").expect("write");
         run_git(repo, &["add", "-A"]);
         run_git(repo, &["commit", "-qm", "tracked baseline"]);
-        std::fs::write(repo.join("tracked.txt"), "y\n").expect("write");
-        run_git(repo, &["add", "-A"]);
         std::fs::write(repo.join("tracked.txt"), "y\nz\nw\n").expect("write");
         std::fs::write(repo.join("untracked.txt"), "loose\n").expect("write");
+        assert_eq!(working_tree_stats(repo).expect("stats"), None);
 
-        // The file count covers both files; the line stats cover the
-        // staged + unstaged tracked change (`x` out; `y`, `z`, `w` in).
+        // Stage only the edit (`x` out; `y`, `z`, `w` in): the badge
+        // counts the staged change, not the untracked file.
+        run_git(repo, &["add", "tracked.txt"]);
         assert_eq!(
             working_tree_stats(repo).expect("stats"),
             Some(WorkingTreeStats {
-                files: 2,
+                files: 1,
                 added: 3,
                 deleted: 1,
             })
@@ -645,8 +676,10 @@ mod tests {
         std::fs::write(repo.join("bin.dat"), [0u8, 1, 2]).expect("write");
         run_git(repo, &["add", "-A"]);
         run_git(repo, &["commit", "-qm", "binary"]);
-        // Grow the binary past git's first-bytes heuristic: still binary.
+        // Grow the binary past git's first-bytes heuristic and stage
+        // it: still binary.
         std::fs::write(repo.join("bin.dat"), [0u8, 1, 2, 0, 3]).expect("write");
+        run_git(repo, &["add", "bin.dat"]);
 
         // The file counts; numstat reports `-` for binary rows, so the
         // line sums stay at zero.
@@ -698,19 +731,26 @@ mod tests {
         let stable = working_tree_fingerprint(repo).expect("fingerprint");
         // The same state hashes the same.
         assert_eq!(working_tree_fingerprint(repo).expect("fingerprint"), stable);
-        // An untracked file moves it…
+        // An unstaged untracked file does not move it — the index is
+        // what counts.
         std::fs::write(repo.join("loose.txt"), "wip\n").expect("write");
+        assert_eq!(
+            working_tree_fingerprint(repo).expect("fingerprint"),
+            stable
+        );
+        // Staging it does…
+        run_git(repo, &["add", "loose.txt"]);
         let dirty = working_tree_fingerprint(repo).expect("fingerprint");
         assert_ne!(dirty, stable);
-        // …and so does committing that file on top (HEAD moves, the
-        // status empties, the numstat with it).
-        run_git(repo, &["add", "-A"]);
+        // …and so does committing it on top (HEAD moves, the index
+        // empties with it).
         run_git(repo, &["commit", "-qm", "loose work"]);
         let committed = working_tree_fingerprint(repo).expect("fingerprint");
         assert_ne!(committed, dirty);
-        // A further edit that keeps the status shape but changes the
-        // line counts moves it too.
+        // A further staged edit that changes the line counts moves
+        // it too.
         std::fs::write(repo.join("loose.txt"), "wip\nmore\n").expect("write");
+        run_git(repo, &["add", "loose.txt"]);
         assert_ne!(
             working_tree_fingerprint(repo).expect("fingerprint"),
             committed

@@ -35,7 +35,7 @@ use gpui_kit::{
         list::ListState,
     },
 };
-use rediff_core::{Iteration, RediffConfig, SplitEvent};
+use rediff_core::{SplitChunk, observer::SplitEvent};
 
 use crate::{
     app::RediffApp,
@@ -78,7 +78,9 @@ pub struct ReviewScreen {
     /// up again while the page is covered.
     diff_mode: DiffMode,
 
-    /// What this session reviews: the working tree or a branch.
+    /// The main repo root — the watcher fingerprints against it.
+    repo_root: PathBuf,
+    /// What this session reviews: the staged index or a branch.
     pub target: ReviewTarget,
     /// The header breadcrumb the worker named; `None` while the review
     /// runs.
@@ -94,7 +96,9 @@ pub struct ReviewScreen {
     /// the page's loading line reads it. `None` until the first event of
     /// the dispatch arrives.
     last_event: Option<SplitEvent>,
-    iteration: Option<Iteration>,
+    /// The split chunks, in review order — `None` until the first
+    /// result lands.
+    chunks: Option<Vec<SplitChunk>>,
     selected_chunk: usize,
     /// The chunk whose content is actually on screen — equals
     /// `selected_chunk` unless a switch failed to parse and was reverted.
@@ -108,14 +112,6 @@ pub struct ReviewScreen {
     /// diff on screen is outdated. The banner stays until the reviewer
     /// re-splits or leaves the page.
     outdated: bool,
-    /// Each chunk's display files, parallel to the stack: one set per
-    /// Tests filter state — its files carrying their whole file with
-    /// only that state's hunks marked, synthesized by the worker.
-    /// Installing a chunk uses its entry, so the fold disclosures can
-    /// reveal the entire file whatever the filter shows while two chunks
-    /// of one file still render their own hunks. An empty set (a failed
-    /// synthesis) falls back to the chunk's own parsed diff.
-    chunk_display: Vec<worker::ChunkDisplay>,
     /// The file whose whole contents currently replace the chunk diff,
     /// unfolded; `None` while the folded diff shows.
     revealed_file: Option<String>,
@@ -123,11 +119,6 @@ pub struct ReviewScreen {
     /// control's click sets it, a timer clears it — a newer copy
     /// supersedes it.
     copied_file: Option<String>,
-    /// What a re-generation re-dispatches with: the repo root and config
-    /// `start` ran the review with — kept because the re-generate
-    /// control re-runs the same flow, possibly steered by a comment.
-    repo: Option<PathBuf>,
-    config: Option<RediffConfig>,
     diff_state: Entity<DiffState>,
     /// The review's comments: one per diff position, spanning every
     /// chunk of the split — and every change lands on disk in the
@@ -164,6 +155,7 @@ impl ReviewScreen {
         stack: Entity<NavStackState>,
         window_handle: AnyWindowHandle,
         worker: WorkerHandle,
+        repo_root: PathBuf,
         target: ReviewTarget,
         diff_mode: DiffMode,
         cx: &mut Context<Self>,
@@ -187,6 +179,7 @@ impl ReviewScreen {
             weak_self: None,
             window_handle,
             worker,
+            repo_root,
             generation: 0,
             diff_mode,
             target,
@@ -194,16 +187,13 @@ impl ReviewScreen {
             loading: true,
             failed: None,
             last_event: None,
-            iteration: None,
+            chunks: None,
             selected_chunk: 0,
             last_installed_chunk: 0,
             fingerprint: None,
             outdated: false,
-            chunk_display: Vec::new(),
             revealed_file: None,
             copied_file: None,
-            repo: None,
-            config: None,
             diff_state,
             comments: Vec::new(),
             comment_path: None,
@@ -224,17 +214,17 @@ impl ReviewScreen {
         self.weak_self = Some(weak);
     }
 
-    /// The header's back button: pop to the picker. The session's
-    /// worktree goes with it — the review is over. The page underneath
-    /// refreshes: the tree may have moved outside the app while this
-    /// page was covered.
+    /// The header's back button: pop to the picker. The diff is no
+    /// longer being watched, so the language servers stop — the
+    /// splitters and the worktree stay for the next review of this
+    /// project. The page underneath refreshes: the tree may have
+    /// moved outside the app while this page was covered.
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
-        // Fire-and-forget: cleanup is best-effort, and a removal the
-        // worker misses prunes at the next project open.
-        if !self.worker.send(worker::Job::CleanupWorktree) {
-            tracing::warn!(
-                "the review worker is gone — its worktrees prune at the next project open"
-            );
+        // Fire-and-forget: the worker processes it in order, after any
+        // split still in flight, and the servers restart lazily on
+        // the next review.
+        if !self.worker.send(worker::Job::StopLsp) {
+            tracing::warn!("the review worker is gone — language servers stop at shutdown");
         }
         let stack = self.stack.clone();
         stack.update(cx, |stack, cx| {
@@ -289,7 +279,6 @@ fn resolve_diff_style(pref: DiffModePref, files: &[DiffFile]) -> DiffMode {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::diff::DiffSide;
-    use rediff_core::DiffChunk;
 
     use crate::chunk_display;
 
@@ -393,6 +382,7 @@ mod tests {
                     stack.clone(),
                     window.window_handle(),
                     worker.clone(),
+                    PathBuf::from("."),
                     ReviewTarget::WorkingTree,
                     mode,
                     cx,
@@ -405,28 +395,19 @@ mod tests {
         screen.update(cx, |screen, _| screen.set_weak_self(weak_self));
         screen.update(cx, |screen, cx| {
             screen.loading = false;
-            screen.iteration = Some(Iteration {
-                comment: None,
-                stack: chunks
+            screen.chunks = Some(
+                chunks
                     .iter()
                     .enumerate()
-                    .map(|(ix, diff)| DiffChunk {
+                    .map(|(ix, diff)| SplitChunk {
                         title: format!("chunk {ix}"),
                         diff: diff.clone(),
                         hunk_ids: vec![0],
                         test_hunks: Vec::new(),
                     })
                     .collect(),
-            });
-            screen.chunk_display = chunks
-                .iter()
-                .map(|diff| worker::ChunkDisplay {
-                    with: DiffFile::parse(&chunk_display::synthesize(display, diff))
-                        .expect("the synthesized view parses"),
-                    without: Vec::new(),
-                    only: Vec::new(),
-                })
-                .collect();
+            );
+            let _ = display;
             screen.install_chunk(cx);
         });
         settle(cx);
