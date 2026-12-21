@@ -2,10 +2,11 @@
 //! self-rendering pages — the root owns the stack and mediates every
 //! transition; the screens (`screens/`) own their state and behavior.
 //! The window's chrome is a topbar across the top — brand, the current
-//! page's search (45% of the bar), the `/` hint — on every page but
-//! Settings, and a vertical sidebar on the left — projects list, current
-//! project, Settings — rendered on every page but the diff viewer, which
-//! takes the whole window. Also here: the shared config and
+//! page's search (45% of the bar, the `/` focus hint riding inside it)
+//! — on every page (a page without a search, Settings, gets the bar
+//! brand alone), and a vertical sidebar on the left — projects list,
+//! current project, Settings — rendered on every page but the diff
+//! viewer, which takes the whole window. Also here: the shared config and
 //! the startup gate, the global UI settings every screen reads, the
 //! notification hub, and the hand-off to the theme policy (`theme.rs`).
 
@@ -17,7 +18,7 @@ use gpui_kit::{
     base::{NavMotion, NavStack, NavStackEvent, NavStackState},
     component::{
         ActiveTheme as _, WindowExt as _, h_flex,
-        input::{Enter, MoveDown, MoveUp},
+        input::{Enter, Escape, MoveDown, MoveUp},
         notification::Notification,
         spinner::Spinner,
         v_flex,
@@ -30,7 +31,9 @@ use rediff_core::config::RediffConfig;
 use crate::{
     config, entity,
     screens::{
-        project::ProjectScreen, recent::RecentScreen, review::ReviewScreen,
+        project::ProjectScreen,
+        recent::RecentScreen,
+        review::{self, ReviewScreen},
         settings::SettingsScreen,
     },
     settings::{DiffModePref, TestsFilter, UiSettings},
@@ -338,10 +341,11 @@ impl RediffApp {
     }
 
     /// The topbar's search input: the current page's own search state.
-    /// `None` — no topbar — on Settings (which has no search of its own
-    /// and is where the startup gate holds the app), while a project
-    /// open covers the stack, and before any page lands. Every other
-    /// screen owns a search input, so the bar stands over all of them.
+    /// `None` — the bar carries no search — on Settings (which has no
+    /// search of its own and is where the startup gate holds the app),
+    /// while a project open covers the stack, and before any page
+    /// lands. Every other screen owns a search input, so the bar stands
+    /// over all of them.
     fn topbar_search(
         &self,
         cx: &App,
@@ -651,59 +655,97 @@ impl RediffApp {
         });
     }
 
-    /// Arrow/Enter in a topbar search navigate the page's list instead
-    /// of moving the caret: the input owns those keys in its own key
-    /// context, and the list never takes focus while typing. Captured
-    /// on the root — an ancestor of both — and only while that search
-    /// actually has focus, so every other input (Settings, the comment
-    /// composer) keeps its keys.
+    /// Arrow/Enter drive the page's list instead of moving the caret.
+    /// Two focus states route here: the topbar search holding focus —
+    /// the input owns those keys in its own key context, and the list
+    /// never takes focus while typing — and no input holding focus at
+    /// all (the root handle does, or nothing does), where the arrows
+    /// walk the current page's list with nothing typed. Captured on the
+    /// root — an ancestor of both — so every other input (Settings, the
+    /// comment composer) keeps its keys.
     fn capture_search_keys(
         root: gpui_kit::Div,
-        recent: &Entity<RecentScreen>,
+        recent: Option<&Entity<RecentScreen>>,
         project: Option<&Entity<ProjectScreen>>,
+        review: Option<&Entity<ReviewScreen>>,
+        root_focus: &FocusHandle,
     ) -> gpui_kit::Div {
         root.capture_action({
-            let recent = recent.clone();
+            let recent = recent.cloned();
             let project = project.cloned();
-            move |_: &MoveDown, window, cx| {
-                if search_focused(&recent.read(cx).search, window, cx) {
-                    recent.update(cx, |screen, cx| screen.navigate_search(true, cx));
-                    cx.stop_propagation();
-                } else if let Some(project) = &project
-                    && search_focused(&project.read(cx).search, window, cx)
-                {
-                    project.update(cx, |screen, cx| screen.navigate_search(true, window, cx));
+            let review = review.cloned();
+            let root_focus = root_focus.clone();
+            move |_: &MoveDown, window, cx| match nav_target(
+                recent.as_ref(),
+                project.as_ref(),
+                review.as_ref(),
+                &root_focus,
+                window,
+                cx,
+            ) {
+                NavTarget::Recent(screen) => {
+                    screen.update(cx, |screen, cx| screen.navigate_search(true, cx));
                     cx.stop_propagation();
                 }
+                NavTarget::Project(screen) => {
+                    screen.update(cx, |screen, cx| screen.navigate_search(true, window, cx));
+                    cx.stop_propagation();
+                }
+                NavTarget::Review(screen) => {
+                    screen.update(cx, |screen, cx| screen.navigate_chunks(true, cx));
+                    cx.stop_propagation();
+                }
+                NavTarget::None => {}
             }
         })
         .capture_action({
-            let recent = recent.clone();
+            let recent = recent.cloned();
             let project = project.cloned();
-            move |_: &MoveUp, window, cx| {
-                if search_focused(&recent.read(cx).search, window, cx) {
-                    recent.update(cx, |screen, cx| screen.navigate_search(false, cx));
-                    cx.stop_propagation();
-                } else if let Some(project) = &project
-                    && search_focused(&project.read(cx).search, window, cx)
-                {
-                    project.update(cx, |screen, cx| screen.navigate_search(false, window, cx));
+            let review = review.cloned();
+            let root_focus = root_focus.clone();
+            move |_: &MoveUp, window, cx| match nav_target(
+                recent.as_ref(),
+                project.as_ref(),
+                review.as_ref(),
+                &root_focus,
+                window,
+                cx,
+            ) {
+                NavTarget::Recent(screen) => {
+                    screen.update(cx, |screen, cx| screen.navigate_search(false, cx));
                     cx.stop_propagation();
                 }
+                NavTarget::Project(screen) => {
+                    screen.update(cx, |screen, cx| screen.navigate_search(false, window, cx));
+                    cx.stop_propagation();
+                }
+                NavTarget::Review(screen) => {
+                    screen.update(cx, |screen, cx| screen.navigate_chunks(false, cx));
+                    cx.stop_propagation();
+                }
+                NavTarget::None => {}
             }
         })
         .capture_action({
-            let recent = recent.clone();
+            let recent = recent.cloned();
             let project = project.cloned();
+            let review = review.cloned();
+            let root_focus = root_focus.clone();
             move |_: &Enter, window, cx| {
-                let handled = if search_focused(&recent.read(cx).search, window, cx) {
-                    recent.update(cx, RecentScreen::confirm_search)
-                } else if let Some(project) = &project
-                    && search_focused(&project.read(cx).search, window, cx)
-                {
-                    project.update(cx, ProjectScreen::confirm_search)
-                } else {
-                    false
+                // The review screen confirms nothing: its chunks switch
+                // live on the arrow step. In the find bar Enter steps
+                // the matches — that capture sits closer to the input.
+                let handled = match nav_target(
+                    recent.as_ref(),
+                    project.as_ref(),
+                    review.as_ref(),
+                    &root_focus,
+                    window,
+                    cx,
+                ) {
+                    NavTarget::Recent(screen) => screen.update(cx, RecentScreen::confirm_search),
+                    NavTarget::Project(screen) => screen.update(cx, ProjectScreen::confirm_search),
+                    NavTarget::Review(_) | NavTarget::None => false,
                 };
                 if handled {
                     cx.stop_propagation();
@@ -711,6 +753,148 @@ impl RediffApp {
             }
         })
     }
+
+    /// The window's actions on the root element: quit, the topbar
+    /// search's `/` and ESC, and the diff viewer's find bar and change
+    /// jumps — the root only knows which page is on top. The
+    /// bare-character bindings (`/`, `n`, `p`) let a character through
+    /// while a text input holds the caret — see [`text_input_focused`].
+    /// The listeners receive the root as their dispatch-time parameter,
+    /// so nothing here captures it.
+    fn window_actions(root: gpui_kit::Div, cx: &Context<Self>) -> gpui_kit::Div {
+        root.on_action(cx.listener(|_, _: &Quit, _window, cx| {
+            cx.quit();
+        }))
+        .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+            // `/` inside a text input is text: the character
+            // propagates into the input and the focus stays where it
+            // is.
+            if text_input_focused(window) {
+                cx.propagate();
+                return;
+            }
+            // The topbar search belongs to the page on top; the
+            // root only knows which one that is. The window goes
+            // along: the screens focus through it directly, since
+            // a `window_handle.update` from inside key dispatch
+            // would re-enter `update_window` and fail.
+            if let Some(recent) = this.current_page::<RecentScreen>(cx) {
+                recent.update(cx, |screen, cx| screen.focus_search(window, cx));
+            } else if let Some(project) = this.current_page::<ProjectScreen>(cx) {
+                project.update(cx, |screen, cx| screen.focus_search(window, cx));
+            } else if let Some(review) = this.current_page::<ReviewScreen>(cx) {
+                review.update(cx, |screen, cx| screen.focus_search(window, cx));
+            }
+        }))
+        .on_action(cx.listener(|this, _: &Escape, window, cx| {
+            // ESC gives the topbar search back to the window: the root
+            // takes focus from the input, so the page's keys (`/` again,
+            // the arrows) work from the first keystroke. The input's own
+            // Escape handling propagates the action here; only when the
+            // search actually holds focus does it fire — every other
+            // input keeps its Escape.
+            if let Some(search) = this.topbar_search(cx)
+                && search_focused(&search, window, cx)
+            {
+                window.focus(&this.focus_handle, cx);
+                return;
+            }
+            // …and closes the diff viewer's find bar when its input
+            // holds focus — the two never compete for the keystroke.
+            if let Some(review) = this.current_page::<ReviewScreen>(cx) {
+                review.update(cx, |review, cx| {
+                    review.escape_find(window, cx);
+                });
+            }
+        }))
+        .on_action(cx.listener(|this, _: &review::FindInDiff, window, cx| {
+            // Ctrl/Cmd+F opens the diff viewer's find bar — the binding
+            // is global like `/`, the root only knows which page is on
+            // top.
+            if let Some(review) = this.current_page::<ReviewScreen>(cx) {
+                review.update(cx, |review, cx| review.start_find(window, cx));
+            }
+        }))
+        .on_action(cx.listener(|this, _: &review::NextChange, window, cx| {
+            // `n` inside a text input is text, not a jump.
+            if text_input_focused(window) {
+                cx.propagate();
+                return;
+            }
+            if let Some(review) = this.current_page::<ReviewScreen>(cx) {
+                review.update(cx, ReviewScreen::jump_to_next_change);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &review::PreviousChange, window, cx| {
+            // `p` inside a text input is text, not a jump.
+            if text_input_focused(window) {
+                cx.propagate();
+                return;
+            }
+            if let Some(review) = this.current_page::<ReviewScreen>(cx) {
+                review.update(cx, ReviewScreen::jump_to_previous_change);
+            }
+        }))
+    }
+}
+
+/// Which screen a captured arrow/Enter drives, if any. The focused
+/// search's own screen first — typing filtered its list, so the arrows
+/// walk the filtered rows. Failing that, while no input holds focus (the
+/// root handle does, or nothing does), the current page's list
+/// directly: the arrows walk it with nothing typed.
+enum NavTarget {
+    Recent(Entity<RecentScreen>),
+    Project(Entity<ProjectScreen>),
+    Review(Entity<ReviewScreen>),
+    None,
+}
+
+fn nav_target(
+    recent: Option<&Entity<RecentScreen>>,
+    project: Option<&Entity<ProjectScreen>>,
+    review: Option<&Entity<ReviewScreen>>,
+    root_focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+) -> NavTarget {
+    if let Some(recent) = recent
+        && search_focused(&recent.read(cx).search, window, cx)
+    {
+        return NavTarget::Recent(recent.clone());
+    }
+    if let Some(project) = project
+        && search_focused(&project.read(cx).search, window, cx)
+    {
+        return NavTarget::Project(project.clone());
+    }
+    if let Some(review) = review
+        && review
+            .read(cx)
+            .search
+            .as_ref()
+            .is_some_and(|search| search_focused(search, window, cx))
+    {
+        return NavTarget::Review(review.clone());
+    }
+    // No input holds focus: the root handle does, or nothing does (a
+    // click on empty space may leave none) — either way no input claims
+    // the arrows, and the current page's list takes them.
+    let idle = window
+        .focused(cx)
+        .is_none_or(|focused| focused == *root_focus);
+    if idle {
+        if let Some(recent) = recent {
+            return NavTarget::Recent(recent.clone());
+        }
+        if let Some(project) = project {
+            return NavTarget::Project(project.clone());
+        }
+        if let Some(review) = review {
+            return NavTarget::Review(review.clone());
+        }
+    }
+    NavTarget::None
 }
 
 /// Queue a toast from anywhere holding the root's weak handle — the
@@ -737,6 +921,20 @@ fn search_focused(
     window.focused(cx) == Some(search.read(cx).focus_handle(cx))
 }
 
+/// Whether a text input holds the caret: every text element registers
+/// the `Input` key context, so its presence in the focused element's
+/// context chain means a caret is typing somewhere. The bare-character
+/// bindings (`/`, `n`, `p`) consult it: on Linux a matching binding
+/// consumes the keystroke — the character only reaches the input when
+/// the event still propagates — so their handlers let it propagate
+/// instead of eating it while a text input is focused.
+fn text_input_focused(window: &Window) -> bool {
+    window
+        .context_stack()
+        .iter()
+        .any(|context| context.primary().is_some_and(|entry| entry.key == "Input"))
+}
+
 impl Render for RediffApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Drain queued notifications (worker replies land without a
@@ -748,13 +946,12 @@ impl Render for RediffApp {
         // A project open is in flight: loading takes the whole content
         // area over the stack. The sidebar hides too — its navigation
         // would mutate the covered stack, and the completed open replaces
-        // it anyway. The topbar hides with them: the covered page's
-        // search would filter a list nobody can see.
+        // it anyway. The topbar stays on every screen, but `topbar_search`
+        // withholds the search while opening: the covered page's search
+        // would filter a list nobody can see, so the bar is brand alone.
         let opening_name = self.opening.as_deref().map(entity::display_name);
         let stack = self.stack.clone();
-        let topbar = self
-            .topbar_search(cx)
-            .map(|search| ui::topbar::render(&search, cx));
+        let topbar = ui::topbar::render(self.topbar_search(cx).as_ref(), cx);
         let sidebar = if self.opening.is_some() {
             None
         } else {
@@ -763,6 +960,17 @@ impl Render for RediffApp {
                 .map(|page| ui::sidebar::render(self.weak.as_ref(), page, project_open, cx))
         };
 
+        // While a project open is in flight the covered pages take no
+        // list keys: the loading pane hides whatever list they hold.
+        let (nav_recent, nav_project, nav_review) = if self.opening.is_some() {
+            (None, None, None)
+        } else {
+            (
+                self.current_page::<RecentScreen>(cx),
+                self.current_page::<ProjectScreen>(cx),
+                self.current_page::<ReviewScreen>(cx),
+            )
+        };
         let root = Self::capture_search_keys(
             v_flex()
                 .size_full()
@@ -771,29 +979,13 @@ impl Render for RediffApp {
                 // surface.
                 .bg(cx.theme().background)
                 .track_focus(&self.focus_handle),
-            &self.recent,
-            self.current_project.as_ref(),
+            nav_recent.as_ref(),
+            nav_project.as_ref(),
+            nav_review.as_ref(),
+            &self.focus_handle,
         );
-
-        root.on_action(cx.listener(|_, _: &Quit, _window, cx| {
-            cx.quit();
-        }))
-        .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-            // The topbar search belongs to the page on top; the
-            // root only knows which one that is. The window goes
-            // along: the screens focus through it directly, since
-            // a `window_handle.update` from inside key dispatch
-            // would re-enter `update_window` and fail.
-            if let Some(recent) = this.current_page::<RecentScreen>(cx) {
-                recent.update(cx, |screen, cx| screen.focus_search(window, cx));
-            } else if let Some(project) = this.current_page::<ProjectScreen>(cx) {
-                project.update(cx, |screen, cx| screen.focus_search(window, cx));
-            } else if let Some(review) = this.current_page::<ReviewScreen>(cx) {
-                review.update(cx, |screen, cx| screen.focus_search(window, cx));
-            }
-        }))
-        .when_some(topbar, gpui_kit::ParentElement::child)
-        .child(
+        let root = Self::window_actions(root, cx);
+        root.child(topbar).child(
             h_flex()
                 .flex_1()
                 .min_h_0()
@@ -948,7 +1140,7 @@ mod tests {
             "the search input holds focus before the swap"
         );
 
-        // Settings has no topbar: pushing it unmounts the recent search
+        // Settings has no search: pushing it unmounts the recent search
         // with the focus still on it.
         app.update(cx, RediffApp::goto_settings);
         settle(cx);
@@ -964,6 +1156,269 @@ mod tests {
             focused,
             Some(root_focus),
             "the root takes the focus back when nothing holds it"
+        );
+    }
+
+    /// The topbar is window chrome, not page furniture: it renders on
+    /// every screen. Recent carries a search in it; Settings does not, so
+    /// there the bar is brand alone — but the bar itself persists.
+    #[gpui_kit::test]
+    fn the_topbar_persists_across_screens(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak, window, cx));
+        });
+        // Lift the gate and land on Recent, as the slash test does.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+            if app.read(cx).current_page::<RecentScreen>(cx).is_none() {
+                let recent = app.read(cx).recent.clone();
+                let stack = app.read(cx).stack.clone();
+                stack.update(cx, |stack, cx| {
+                    stack.push(recent, NavMotion::Immediate, cx);
+                });
+            }
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("topbar").is_some(),
+            "the topbar renders on the Recent screen"
+        );
+
+        // Settings has no search, but the bar must not disappear with it.
+        app.update(cx, RediffApp::goto_settings);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("topbar").is_some(),
+            "the topbar persists on Settings (brand alone, no search)"
+        );
+    }
+
+    /// The Recent screen's keyboard selection, as the tests see it.
+    fn selected_index(
+        app: &Entity<RediffApp>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<usize> {
+        cx.update(|_window, cx| app.read(cx).recent.read(cx).selected_index())
+    }
+
+    /// Arrow keys drive the recent list with nothing typed: the root
+    /// handle holds focus (the startup default), and Down/Up/Enter still
+    /// reach the screen's navigation. The complaint this guards: arrows
+    /// used to work only once a search had focus.
+    #[gpui_kit::test]
+    fn arrow_keys_navigate_the_recent_list_without_searching(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("down", MoveDown, None),
+                KeyBinding::new("up", MoveUp, None),
+                KeyBinding::new(
+                    "enter",
+                    Enter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    None,
+                ),
+            ]);
+        });
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+
+        // Seed the recents with two real directories — the store drops
+        // anything that is not a directory at load. The first is a git
+        // repository: Enter's open then succeeds instead of toasting an
+        // error, and a bare test window carries no component state for a
+        // toast to land in.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = crate::testutil::repo_with_branches();
+        std::fs::create_dir(dir.path().join("alpha")).expect("dir");
+        let store_path = dir.path().join("recent.json");
+        std::fs::write(
+            &store_path,
+            serde_json::to_string(&crate::recent::RecentFile {
+                entries: vec![repo.path().to_path_buf(), dir.path().join("alpha")],
+            })
+            .expect("serializes"),
+        )
+        .expect("writes");
+        let store = crate::recent::RecentStore::load_at(&store_path);
+
+        // The seeded screen stands in for the machine's own recents.
+        cx.update(|window, cx| {
+            let seeded = cx.new(|cx| RecentScreen::new_with_store(store, window, cx));
+            app.update(cx, |app, cx| {
+                app.recent = seeded;
+                app.initialize(weak, window, cx);
+            });
+        });
+        // Lift the gate and land on Recent, as the slash test does.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+            if app.read(cx).current_page::<RecentScreen>(cx).is_none() {
+                let recent = app.read(cx).recent.clone();
+                let stack = app.read(cx).stack.clone();
+                stack.update(cx, |stack, cx| {
+                    stack.push(recent, NavMotion::Immediate, cx);
+                });
+            }
+        });
+        settle(cx);
+
+        // The root handle holds focus — nothing was clicked, nothing
+        // typed. Down lands on the first row, Down again steps, Up walks
+        // back.
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(
+            selected_index(&app, cx),
+            Some(0),
+            "Down with no selection lands on the first row"
+        );
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        assert_eq!(selected_index(&app, cx), Some(1), "Down steps a row");
+        cx.simulate_keystrokes("up");
+        settle(cx);
+        assert_eq!(selected_index(&app, cx), Some(0), "Up walks back");
+
+        // Enter confirms the selection: the open kicks off — either the
+        // loading state is up or the project page has already landed,
+        // the worker's reply racing the assertion. Both prove the
+        // keystroke routed; neither proves nothing (an unrouted Enter
+        // leaves Recent on the stack with no open in flight).
+        cx.simulate_keystrokes("enter");
+        let opened = cx.update(|_window, cx| {
+            app.read(cx).opening.is_some()
+                || app.read(cx).current_page::<ProjectScreen>(cx).is_some()
+        });
+        assert!(opened, "Enter confirms the selection and opens the project");
+    }
+
+    /// ESC gives the search back to the window: while the topbar search
+    /// holds focus it swallows the page's keys; Escape must return them
+    /// to the root instead of trapping the cursor in the input.
+    #[gpui_kit::test]
+    fn escape_blurs_the_topbar_search(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("/", FocusSearch, None)]);
+        });
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak, window, cx));
+        });
+        // Lift the gate and land on Recent, as the slash test does.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+            if app.read(cx).current_page::<RecentScreen>(cx).is_none() {
+                let recent = app.read(cx).recent.clone();
+                let stack = app.read(cx).stack.clone();
+                stack.update(cx, |stack, cx| {
+                    stack.push(recent, NavMotion::Immediate, cx);
+                });
+            }
+        });
+        settle(cx);
+        cx.simulate_keystrokes("/");
+        settle(cx);
+        let search_focus = cx.update(|_window, cx| {
+            app.read(cx)
+                .recent
+                .read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+        });
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(search_focus),
+            "the search holds focus after `/`"
+        );
+
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        let root_focus = cx.update(|_window, cx| app.read(cx).focus_handle.clone());
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(root_focus),
+            "Escape returns the focus to the root"
+        );
+    }
+
+    /// Bare-character bindings must not eat characters from a focused
+    /// text input: with the bindings main.rs registers, `n` and `/`
+    /// typed into the topbar search land in it — the jump and focus
+    /// actions stay silent while a caret is in an input.
+    #[gpui_kit::test]
+    fn bare_character_bindings_stay_out_of_text_inputs(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("/", FocusSearch, None),
+                KeyBinding::new("n", review::NextChange, None),
+                KeyBinding::new("p", review::PreviousChange, None),
+            ]);
+        });
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak, window, cx));
+        });
+        // Lift the gate and land on Recent, as the slash test does.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+            if app.read(cx).current_page::<RecentScreen>(cx).is_none() {
+                let recent = app.read(cx).recent.clone();
+                let stack = app.read(cx).stack.clone();
+                stack.update(cx, |stack, cx| {
+                    stack.push(recent, NavMotion::Immediate, cx);
+                });
+            }
+        });
+        settle(cx);
+
+        // From the root handle `/` focuses the search — no text input
+        // holds the caret there.
+        cx.simulate_keystrokes("/");
+        settle(cx);
+        let search_focus = cx.update(|_window, cx| {
+            app.read(cx)
+                .recent
+                .read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+        });
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(search_focus.clone()),
+            "`/` from the root focus lands in the search"
+        );
+
+        // Inside the input the same characters are text: `n` types
+        // instead of jumping, `/` types instead of pulling the focus
+        // out of the field.
+        cx.simulate_input("n/");
+        settle(cx);
+        let value = cx.update(|_window, cx| {
+            app.read(cx)
+                .recent
+                .read(cx)
+                .search
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        assert_eq!(value, "n/", "the characters reach the input");
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(search_focus),
+            "the focus stays in the search"
         );
     }
 }

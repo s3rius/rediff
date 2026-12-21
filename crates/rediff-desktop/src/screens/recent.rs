@@ -41,7 +41,8 @@ pub struct RecentScreen {
     query: String,
     /// The keyboard-selected row of the filtered list, if any. Typing
     /// selects the first match; Up/Down move it within the filtered
-    /// rows (see [`navigate_search`](Self::navigate_search)).
+    /// rows — and with no input focused they walk the whole list from
+    /// nothing (see [`navigate_search`](Self::navigate_search)).
     selected: Option<usize>,
     /// Kept alive for the screen's lifetime — dropping a subscription
     /// detaches the event wiring.
@@ -51,6 +52,12 @@ pub struct RecentScreen {
 
 impl RecentScreen {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(RecentStore::load(), window, cx)
+    }
+
+    /// The screen over a given store. `new` loads the machine's recents;
+    /// tests seed one directly.
+    fn build(store: RecentStore, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
             input.set_placeholder("Search recent projects…", window, cx);
@@ -64,12 +71,30 @@ impl RecentScreen {
         Self {
             weak: None,
             weak_self: None,
-            store: RecentStore::load(),
+            store,
             search,
             query: String::new(),
             selected: None,
             search_sub,
         }
+    }
+
+    /// Test-only: the screen over a ready-made store, so a visual test
+    /// can seed the list without touching the machine's recents file.
+    #[cfg(test)]
+    pub(crate) fn new_with_store(
+        store: RecentStore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(store, window, cx)
+    }
+
+    /// Test-only: the keyboard selection, for visual tests asserting
+    /// arrow-key navigation.
+    #[cfg(test)]
+    pub(crate) const fn selected_index(&self) -> Option<usize> {
+        self.selected
     }
 
     /// The `/` keybinding: put the cursor in the topbar search. Takes

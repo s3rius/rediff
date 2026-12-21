@@ -326,8 +326,9 @@ impl ProjectScreen {
 
     /// An arrow key in the branch search: step the list's selection one
     /// filtered row down (`down`) or up, clamped at both ends. The
-    /// search already selected the first match on the last keystroke, so
-    /// this only moves it — the list itself never takes focus.
+    /// search selects the first match on the last keystroke — and a
+    /// step from no selection lands on the first row — so this usually
+    /// only moves it; the list itself never takes focus.
     // The `&mut Window` / `&mut Context` are forwarded to the list
     // entity's own methods, which take them mutably — the same
     // false positive `focus_search` carries.

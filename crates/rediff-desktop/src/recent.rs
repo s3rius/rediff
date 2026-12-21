@@ -38,7 +38,7 @@ impl RecentStore {
         Self::load_at(&dir.join("recent.json"))
     }
 
-    fn load_at(path: &std::path::Path) -> Self {
+    pub(crate) fn load_at(path: &std::path::Path) -> Self {
         let entries = fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str::<RecentFile>(&raw).ok())

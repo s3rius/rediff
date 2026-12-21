@@ -98,6 +98,9 @@ impl ReviewScreen {
         self.expanded_files.clear();
 
         self.rebuild_files_list(cx);
+        // The find bar's matches belong to the installed diff: rescan
+        // under its standing query (the bar, if open, counts the new set).
+        self.refresh_find(cx);
         true
     }
 
@@ -204,6 +207,14 @@ impl ReviewScreen {
                 list.delegate_mut().set_files(files);
                 cx.notify();
             });
+            // The rows are the new chunk's files: the arrow highlight
+            // has no row to stay on.
+            let _ = self.window_handle.update(cx, |_view, window, cx| {
+                list.update(cx, |list, cx| {
+                    list.set_selected_index(None, window, cx);
+                    cx.notify();
+                });
+            });
             return;
         }
         let delegate = FileListDelegate::new(self.weak_self.clone(), files);
@@ -265,7 +276,8 @@ impl ReviewScreen {
     }
 
     /// The stack indices of the chunks the Tests filter shows and the
-    /// topbar query keeps (a title containing it), in stack order — the
+    /// topbar query keeps (a title or the diff's own text containing it
+    /// — file paths ride in the diff's headers), in stack order — the
     /// rows of the chunks sidebar. With an empty query this is exactly
     /// [`visible_chunk_indices`](Self::visible_chunk_indices).
     pub(super) fn searchable_chunk_indices(&self, cx: &gpui_kit::App) -> Vec<usize> {
@@ -278,9 +290,30 @@ impl ReviewScreen {
                         .chunks
                         .as_ref()
                         .and_then(|chunks| chunks.get(ix))
-                        .is_some_and(|chunk| chunk.title.to_lowercase().contains(query.as_str()))
+                        .is_some_and(|chunk| {
+                            chunk.title.to_lowercase().contains(query.as_str())
+                                || chunk.diff.to_lowercase().contains(query.as_str())
+                        })
             })
             .collect()
+    }
+
+    /// An arrow key from the root's capture — the search or the root
+    /// handle holding focus: step the chunks sidebar's highlight one row
+    /// down (`down`) or up through the searchable set, clamped at both
+    /// ends; a step from no highlight lands on the first row. The
+    /// stepped chunk installs immediately — the same live switch a click
+    /// makes. A query change does not select: typing filters the rows,
+    /// the arrows pick among them.
+    pub fn navigate_chunks(&mut self, down: bool, cx: &mut Context<Self>) {
+        let visible = self.searchable_chunk_indices(cx);
+        let current = visible.iter().position(|&ix| ix == self.selected_chunk);
+        let Some(next) = step_row(current, down, visible.len()) else {
+            return;
+        };
+        if Some(next) != current {
+            self.select_chunk(next, cx);
+        }
     }
 
     /// The stack indices of the chunks the Tests filter shows, in stack
@@ -396,6 +429,9 @@ impl ReviewScreen {
             state.set_context_lines(None, cx);
             state.set_files([file], cx);
         });
+        // The revealed file replaces the chunk diff: rescan the bar's
+        // matches under its standing query.
+        self.refresh_find(cx);
         cx.notify();
     }
 
@@ -416,6 +452,19 @@ impl ReviewScreen {
         self.chunks_collapsed = !self.chunks_collapsed;
         cx.notify();
     }
+}
+
+/// One arrow step over `len` rows, clamped at both ends: an empty set
+/// has no row, a row-less start lands on the first.
+fn step_row(selected: Option<usize>, down: bool, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (selected, down) {
+        (None, _) => 0,
+        (Some(ix), true) => (ix + 1).min(len - 1),
+        (Some(ix), false) => ix.saturating_sub(1),
+    })
 }
 
 /// Whether a chunk shows under the Tests filter: `With` keeps every
