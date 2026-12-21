@@ -18,7 +18,7 @@ use gpui_kit::{
         ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _,
         diff::DiffMode,
         h_flex,
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         list::{List, ListDelegate, ListEvent, ListItem, ListState},
         tag::Tag,
         theme::ColorName,
@@ -58,7 +58,9 @@ pub struct ProjectScreen {
     /// reads the same state changes nothing, one that reads a moved state
     /// updates the rows in place.
     info: ProjectInfo,
-    search: Entity<InputState>,
+    /// The topbar's search input, owned here so typing filters this
+    /// screen's picker. Read by the root during its render.
+    pub(crate) search: Entity<InputState>,
     list: Entity<ListState<PickerDelegate>>,
     /// Kept alive for the screen's lifetime — dropping a subscription
     /// detaches the event wiring. The search and the list are never
@@ -95,7 +97,7 @@ impl ProjectScreen {
         // delegate's rows in place.
         let search = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
-            input.set_placeholder("Search…", window, cx);
+            input.set_placeholder("Search branches…", window, cx);
             input
         });
         let list = cx.new(|cx| ListState::new(delegate, window, cx));
@@ -207,12 +209,16 @@ impl ProjectScreen {
         vec![search_sub, list_sub]
     }
 
-    /// The `/` keybinding: put the cursor in the branch search.
-    pub fn focus_search(&mut self, cx: &mut Context<Self>) {
-        let search = self.search.clone();
-        let _ = self.window_handle.update(cx, |_view, window, cx| {
-            search.read(cx).focus_handle(cx).focus(window, cx);
-        });
+    /// The `/` keybinding: put the cursor in the branch search. Takes
+    /// the window the action listener already holds — a
+    /// `window_handle.update` round trip would re-enter `update_window`
+    /// while key dispatch holds it, and fail with "window not found".
+    /// (`&mut Window` is required by `FocusHandle::focus` — clippy's
+    /// needless-pass-by-ref-mut false-positives through the temporary
+    /// chain.)
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     /// Re-read the branch list + current marker: the tree may have moved
@@ -317,6 +323,44 @@ impl ProjectScreen {
     fn target_at(&self, section: usize, row: usize, cx: &gpui_kit::App) -> Option<ReviewTarget> {
         self.list.read(cx).delegate().target_at(section, row)
     }
+
+    /// An arrow key in the branch search: step the list's selection one
+    /// filtered row down (`down`) or up, clamped at both ends. The
+    /// search selects the first match on the last keystroke — and a
+    /// step from no selection lands on the first row — so this usually
+    /// only moves it; the list itself never takes focus.
+    // The `&mut Window` / `&mut Context` are forwarded to the list
+    // entity's own methods, which take them mutably — the same
+    // false positive `focus_search` carries.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub fn navigate_search(&self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let list = self.list.clone();
+        list.update(cx, |list, cx| {
+            let next = list
+                .delegate()
+                .stepped_selection(list.selected_index(), down);
+            if next != list.selected_index() {
+                list.set_selected_index(next, window, cx);
+                list.scroll_to_selected_item(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Enter in the branch search: open the review at the selected row,
+    /// if any — the same confirm the list's Enter would emit. Returns
+    /// whether a review was opened.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub fn confirm_search(&mut self, cx: &mut Context<Self>) -> bool {
+        let ix = self.list.read(cx).selected_index();
+        if let Some(ix) = ix
+            && let Some(target) = self.target_at(ix.section, ix.row, cx)
+        {
+            self.open_review(target, cx);
+            return true;
+        }
+        false
+    }
 }
 
 impl Render for ProjectScreen {
@@ -341,11 +385,8 @@ impl Render for ProjectScreen {
                             .child(folder_name),
                     ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .child(Input::new(&self.search).cleanable(true)),
-            )
+            // The search input lives in the root's topbar now, over the
+            // same `search` state this screen filters by.
             .child(
                 div()
                     .flex_1()
@@ -523,6 +564,35 @@ impl PickerDelegate {
     /// the list entity exists before the screen entity does.
     fn set_weak(&mut self, weak: WeakEntity<ProjectScreen>) {
         self.weak = Some(weak);
+    }
+
+    /// One arrow-key step over the filtered rows, in section order:
+    /// `current` moves one row down (`down`) or up, clamped at both
+    /// ends — an empty filter has no selection, and a selectionless
+    /// list lands on the first row. Disabled rows count: the list's own
+    /// arrow navigation steps over them too.
+    fn stepped_selection(&self, current: Option<IndexPath>, down: bool) -> Option<IndexPath> {
+        let rows: Vec<IndexPath> = (0..3)
+            .flat_map(|section| {
+                (0..self.filtered[section].len())
+                    .map(move |row| IndexPath::new(row).section(section))
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let Some(current) = current else {
+            return Some(rows[0]);
+        };
+        let Some(pos) = rows.iter().position(|&ix| ix == current) else {
+            return Some(rows[0]);
+        };
+        let pos = if down {
+            (pos + 1).min(rows.len() - 1)
+        } else {
+            pos.saturating_sub(1)
+        };
+        Some(rows[pos])
     }
 
     /// The uncommitted row: the label plus its detail text. A clean tree
@@ -890,6 +960,42 @@ mod tests {
         let before = (picker.filtered.clone(), picker.branches.len());
         picker.update_info(&info);
         assert_eq!((picker.filtered.clone(), picker.branches.len()), before);
+    }
+
+    #[test]
+    fn arrow_keys_step_through_the_filtered_sections_and_clamp() {
+        let mut picker = delegate(
+            &["feature", "main"],
+            Some("main"),
+            Some("main"),
+            Some(WorkingTreeStats {
+                files: 1,
+                added: 0,
+                deleted: 0,
+            }),
+            &["origin/hotfix"],
+        );
+        // Staged, then both branches, then the remote ref.
+        let staged = IndexPath::new(0).section(0);
+        let feature = IndexPath::new(0).section(1);
+        let main = IndexPath::new(1).section(1);
+        let remote = IndexPath::new(0).section(2);
+        assert_eq!(picker.stepped_selection(None, true), Some(staged));
+        assert_eq!(picker.stepped_selection(Some(staged), true), Some(feature));
+        assert_eq!(picker.stepped_selection(Some(feature), true), Some(main));
+        assert_eq!(picker.stepped_selection(Some(main), true), Some(remote));
+        // The last row clamps; Up walks the same path back.
+        assert_eq!(picker.stepped_selection(Some(remote), true), Some(remote));
+        assert_eq!(picker.stepped_selection(Some(remote), false), Some(main));
+        assert_eq!(picker.stepped_selection(Some(staged), false), Some(staged));
+
+        // A query that keeps one row leaves nowhere to step to.
+        picker.apply_query("hotfix");
+        assert_eq!(picker.stepped_selection(Some(remote), true), Some(remote));
+        assert_eq!(picker.stepped_selection(Some(remote), false), Some(remote));
+        // A query with no match has no selection at all.
+        picker.apply_query("zzz");
+        assert_eq!(picker.stepped_selection(Some(remote), true), None);
     }
 
     #[test]

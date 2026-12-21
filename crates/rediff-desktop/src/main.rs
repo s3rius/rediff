@@ -25,7 +25,9 @@ use std::{borrow::Cow, path::PathBuf};
 
 use gpui_kit::{
     AppContext as _, AssetSource, SharedString, TaskExt as _, TitlebarOptions, WindowBounds,
-    WindowOptions, px, size,
+    WindowOptions,
+    component::input::{Enter, MoveDown, MoveUp},
+    px, size,
 };
 
 // The default component bundle carries every icon the components reach
@@ -67,15 +69,36 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
 
-            // The basic keyboard set. Arrows/Enter inside the lists are
-            // bound by the list component itself; `/` focuses the branch
-            // search (the handler checks it is meaningful — only on the
-            // Project screen), and Ctrl/Cmd+Q quits. The comment
-            // composer's save key is bound by the review page.
+            // The basic keyboard set. `/` focuses the topbar search of
+            // whichever screen is on top (Settings has none), and
+            // Ctrl/Cmd+Q quits. Arrows/Enter are bound globally so they
+            // reach the root's list navigation with no input focused —
+            // inside an input or a list, the component's own context
+            // binding (caret, row selection) takes over instead. The
+            // diff viewer adds its own on top: Ctrl/Cmd+F opens its find
+            // bar, `n`/`p` jump between its changes — all three handled
+            // at the root, which knows which page is on top. Bare
+            // characters (`/`, `n`, `p`) stay text inside an input: the
+            // root's handlers let them propagate while a caret is in one.
+            // The comment composer's save key is bound by the review page.
             cx.bind_keys([
                 gpui_kit::KeyBinding::new("ctrl-q", app::Quit, None),
                 gpui_kit::KeyBinding::new("cmd-q", app::Quit, None),
-                gpui_kit::KeyBinding::new("/", app::FocusBranchSearch, None),
+                gpui_kit::KeyBinding::new("/", app::FocusSearch, None),
+                gpui_kit::KeyBinding::new("down", MoveDown, None),
+                gpui_kit::KeyBinding::new("up", MoveUp, None),
+                gpui_kit::KeyBinding::new(
+                    "enter",
+                    Enter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    None,
+                ),
+                gpui_kit::KeyBinding::new("ctrl-f", screens::review::FindInDiff, None),
+                gpui_kit::KeyBinding::new("cmd-f", screens::review::FindInDiff, None),
+                gpui_kit::KeyBinding::new("n", screens::review::NextChange, None),
+                gpui_kit::KeyBinding::new("p", screens::review::PreviousChange, None),
             ]);
 
             gpui_kit::open_window(

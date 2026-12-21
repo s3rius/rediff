@@ -139,9 +139,9 @@ pub enum Job {
         notices: fmpsc::UnboundedSender<Notice>,
     },
     /// Re-run the review flow for `target`, steered by an optional
-    /// reviewer comment: the comment joins the conversation the model
-    /// corrects itself with (the same splitter, so its history is
-    /// retained). Replies exactly like a Review.
+    /// reviewer comment: the comment rides with a fresh split of the
+    /// target's diff (no history carries over between splits).
+    /// Replies exactly like a Review.
     Regenerate {
         target: ReviewTarget,
         comment: Option<String>,

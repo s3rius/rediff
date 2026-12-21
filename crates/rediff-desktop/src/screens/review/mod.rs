@@ -13,6 +13,8 @@
 //!   watcher, regenerate/resplit, and the diff-mode policy;
 //! - [`chunks`] — chunk and file selection, the Tests filter, the two
 //!   sidebar lists, reveal/copy/detail toggles;
+//! - [`find`] — the diff viewer's find bar: the query over the installed
+//!   diff's lines, its matches and their highlights;
 //! - [`comments`] — the reviewer's comments: the store, its persistence,
 //!   and the inline composer;
 //! - [`view`] — the elements: header, banner, panes, diff annotations;
@@ -21,17 +23,19 @@
 mod chunks;
 mod comments;
 mod delegates;
+mod find;
 mod session;
 mod view;
 
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, IntoElement, Render, Subscription,
-    WeakEntity, Window,
+    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, IntoElement, Render,
+    Subscription, WeakEntity, Window,
     base::{NavMotion, NavStackState},
     component::{
         diff::{DiffFile, DiffMode, DiffState},
+        input::{InputEvent, InputState},
         list::ListState,
     },
 };
@@ -43,17 +47,23 @@ use crate::{
     worker::{self, ReviewTarget, WorkerHandle},
 };
 
-// The page's own action: the composer's save key. The binding is
-// registered with the page and handled on the composer itself — local to
-// the comment, not at the app's root.
+// The page's own actions: the composer's save key, the find bar's
+// opening, and the diff's change jumps. The save binding is registered
+// with the page and handled on the composer itself — local to the
+// comment; the other three are bound at the app level and handled at the
+// root, which knows which page is on top.
 mod actions {
     #![allow(clippy::derive_partial_eq_without_eq)]
-    gpui_kit::actions!(review, [SaveComment]);
+    gpui_kit::actions!(
+        review,
+        [SaveComment, FindInDiff, NextChange, PreviousChange]
+    );
 }
-pub use actions::SaveComment;
+pub use actions::{FindInDiff, NextChange, PreviousChange, SaveComment};
 
 use comments::DraftComment;
 use delegates::{ChunkListDelegate, FileListDelegate};
+use find::Find;
 use view::render;
 
 /// The Review screen's state. `loading` and `outdated` are independent
@@ -147,6 +157,19 @@ pub struct ReviewScreen {
     /// Subscriptions to the sidebar lists; replaced with the lists.
     chunk_sub: Option<Subscription>,
     files_sub: Option<Subscription>,
+    /// The topbar's search input, owned here so typing filters this
+    /// screen's chunk list. `None` only while the window handle refused
+    /// a creation at birth. Read by the root during its render.
+    pub(crate) search: Option<Entity<InputState>>,
+    /// The standing chunk query, lowercased and trimmed.
+    chunk_query: String,
+    /// The search input's subscription; kept alive for the screen's
+    /// lifetime — dropping it detaches the wiring.
+    #[expect(dead_code)]
+    search_sub: Option<Subscription>,
+    /// The open find bar over the installed diff, if any — `None` while
+    /// the bar is closed. See [`find`].
+    find: Option<Find>,
 }
 
 impl ReviewScreen {
@@ -176,6 +199,26 @@ impl ReviewScreen {
         // not on top yet (the push comes right after), and starts asking
         // once the result gives it a baseline.
         Self::spawn_repo_watch(cx);
+        // The topbar's search input, built through the window handle —
+        // the page's constructor gets no window of its own. A refusal
+        // (the window already gone) leaves the search absent; the
+        // topbar then simply does not draw.
+        let search = window_handle
+            .update(cx, |_view, window, cx| {
+                cx.new(|cx| {
+                    let mut input = InputState::new(window, cx);
+                    input.set_placeholder("Search chunks…", window, cx);
+                    input
+                })
+            })
+            .ok();
+        let search_sub = search.as_ref().map(|search| {
+            cx.subscribe(search, |screen, input, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    screen.on_search_changed(&input, cx);
+                }
+            })
+        });
         Self {
             weak,
             stack,
@@ -208,7 +251,26 @@ impl ReviewScreen {
             expanded_files: HashSet::new(),
             chunk_sub: None,
             files_sub: None,
+            search,
+            chunk_query: String::new(),
+            search_sub,
+            find: None,
         }
+    }
+
+    /// The `/` keybinding: put the cursor in the topbar search. Takes
+    /// the window the action listener already holds — a
+    /// `window_handle.update` round trip would re-enter `update_window`
+    /// while key dispatch holds it, and fail with "window not found".
+    /// (`&mut Window` is required by `FocusHandle::focus` — clippy's
+    /// needless-pass-by-ref-mut false-positives through the temporary
+    /// chain.)
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = self.search.clone() else {
+            return;
+        };
+        search.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     /// The screen's own weak handle, set right after construction — the
@@ -520,6 +582,26 @@ mod tests {
         );
     }
 
+    /// The topbar query filters the chunk list by title: row 0 of the
+    /// filtered set is the first matching chunk, not stack index 0.
+    #[gpui_kit::test]
+    fn the_topbar_query_filters_the_chunk_list(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        screen.update(cx, |screen, cx| {
+            screen.chunk_query = "chunk 1".to_owned();
+            assert_eq!(screen.searchable_chunk_indices(cx), vec![1]);
+            // Row 0 under the query is chunk 1.
+            screen.select_chunk(0, cx);
+        });
+        settle(cx);
+        let installed = cx.update(|_window, cx| screen.read(cx).last_installed_chunk);
+        assert_eq!(installed, 1, "the query's row 0 installed chunk 1");
+    }
+
     /// The reviewer's exact complaint as a test: write a comment, close
     /// the app, reopen the same review — the comment must be back. The
     /// comments file is injected so the test never touches the
@@ -572,5 +654,164 @@ mod tests {
         assert_eq!(loaded[0].start, 10);
         assert_eq!(loaded[0].end, 10);
         assert_eq!(loaded[0].text, "check this");
+    }
+
+    /// The find bar's current match index — `usize::MAX` while the bar
+    /// is closed.
+    fn find_current(screen: &Entity<ReviewScreen>, cx: &mut gpui_kit::VisualTestContext) -> usize {
+        cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .find
+                .as_ref()
+                .map_or(usize::MAX, |find| find.current)
+        })
+    }
+
+    /// The find bar's match count — 0 while the bar is closed.
+    fn find_matches_len(
+        screen: &Entity<ReviewScreen>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> usize {
+        cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .find
+                .as_ref()
+                .map_or(0, |find| find.matches.len())
+        })
+    }
+
+    /// The find bar end to end: opening it focuses the input, typing
+    /// scans the installed diff, the step keys walk the matches with
+    /// wraparound, and ESC closes the bar.
+    #[gpui_kit::test]
+    fn the_find_bar_scans_steps_and_closes(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+
+        // The root routes Ctrl/Cmd+F to `start_find`; the test calls the
+        // method the handler calls.
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| screen.start_find(window, cx));
+        });
+        settle(cx);
+
+        // Typing scans the installed chunk: the hunk's context lines
+        // repeat "line 1" across the change.
+        cx.simulate_input("line 1");
+        let len = find_matches_len(&screen, cx);
+        assert!(len >= 2, "the query scans several matches: {len}");
+
+        // Enter in the input steps the matches — the bar's capture, not
+        // the input's own handling: next advances, previous walks back,
+        // and previous from the first wraps to the last.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(find_current(&screen, cx), 1, "Enter steps the match");
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(find_current(&screen, cx), 0, "Shift+Enter walks back");
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(
+            find_current(&screen, cx),
+            len - 1,
+            "previous wraps to the last match"
+        );
+
+        // ESC closes the bar while its input holds focus.
+        let closed =
+            cx.update(|window, cx| screen.update(cx, |screen, cx| screen.escape_find(window, cx)));
+        assert!(closed, "ESC closes the find bar");
+        assert_eq!(find_current(&screen, cx), usize::MAX, "the bar is gone");
+    }
+
+    /// The bar's matches belong to the installed diff: switching chunks
+    /// rescans under the standing query. The first chunk's marker is
+    /// absent from the second's diff — the bar counts no results.
+    #[gpui_kit::test]
+    fn the_find_bar_rescans_when_the_chunk_switches(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| screen.start_find(window, cx));
+        });
+        settle(cx);
+        cx.simulate_input("TEN");
+        assert_eq!(find_matches_len(&screen, cx), 1, "the marker matches once");
+
+        // Away to the second chunk: its diff carries no TEN.
+        screen.update(cx, |screen, cx| screen.select_chunk(1, cx));
+        settle(cx);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).last_installed_chunk),
+            1,
+            "the trip installed the second chunk"
+        );
+        assert_eq!(find_matches_len(&screen, cx), 0, "the rescan finds nothing");
+    }
+
+    /// Arrow steps over the chunks sidebar — what the root's capture
+    /// routes while the search or the root handle holds focus: the
+    /// stepped chunk installs immediately, clamped at both ends.
+    #[gpui_kit::test]
+    fn arrow_steps_install_chunks_through_the_sidebar(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+
+        screen.update(cx, |screen, cx| screen.navigate_chunks(true, cx));
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            1,
+            "the step lands on the next chunk"
+        );
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).last_installed_chunk),
+            1,
+            "the stepped chunk installs"
+        );
+
+        // Clamped at the last row: it stays put.
+        screen.update(cx, |screen, cx| screen.navigate_chunks(true, cx));
+        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 1);
+
+        // And back down.
+        screen.update(cx, |screen, cx| screen.navigate_chunks(false, cx));
+        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).last_installed_chunk),
+            0,
+            "the trip back installs the first chunk"
+        );
+    }
+
+    /// The topbar query reaches the diff's own text: content and paths
+    /// (which ride in the diff's headers) match like titles do.
+    #[gpui_kit::test]
+    fn the_topbar_query_reaches_diff_content(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        screen.update(cx, |screen, cx| {
+            // Content, case-folded.
+            screen.chunk_query = "ten".to_owned();
+            assert_eq!(screen.searchable_chunk_indices(cx), vec![0]);
+            screen.chunk_query = "hundred".to_owned();
+            assert_eq!(screen.searchable_chunk_indices(cx), vec![1]);
+            // Paths: both chunks' diffs carry f.txt.
+            screen.chunk_query = "f.txt".to_owned();
+            assert_eq!(screen.searchable_chunk_indices(cx), vec![0, 1]);
+            screen.chunk_query = String::new();
+            assert_eq!(screen.searchable_chunk_indices(cx), vec![0, 1]);
+        });
     }
 }

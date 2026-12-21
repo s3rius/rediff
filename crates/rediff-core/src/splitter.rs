@@ -30,7 +30,9 @@ pub struct SplitChunk {
 ///
 /// The diff itself is parsed per [`split`](Splitter::split) call —
 /// [`DiffArranger`] is cheap to build and the expensive parts (LSP
-/// servers, LLM history) live on the clients.
+/// servers, the LLM agent) live on the clients. The conversation
+/// history does not: it is a fresh array per split, so one split's
+/// diff never reaches the next split's prompt.
 pub struct Splitter {
     repo: PathBuf,
     llm: crate::llm::LLMClient,
@@ -86,11 +88,10 @@ impl Splitter {
     }
 
     /// Re-split steered by a reviewer `comment` on a previous grouping.
-    /// The conversation history lives on the LLM client, so the model
-    /// sees its earlier grouping and the comment together and corrects
-    /// itself instead of starting from scratch. The diff is fetched
-    /// and enriched again — the repository may have moved since the
-    /// previous split.
+    /// The diff is fetched and enriched again — the repository may have
+    /// moved since the previous split — and the comment rides along
+    /// with the fresh summary, so the model regroups from the diff as
+    /// it stands now instead of revising from stale history.
     pub async fn split_with_comment(
         &mut self,
         from_ref: Option<&str>,
@@ -156,11 +157,16 @@ impl Splitter {
             );
             prompt.push_str(comment);
         }
+        // This split's conversation, fresh per split: attempts inside
+        // the loop share it (a revision sees the summary and the
+        // rejected grouping), but nothing outlives the loop — the next
+        // split starts from an empty history.
+        let mut messages: Vec<rig::message::Message> = Vec::new();
         for attempt in 1..=max_attempts {
             observer::report(observer, &SplitEvent::PromptingModel);
             let response = self
                 .llm
-                .group_hunks(rig::message::Message::user(prompt))
+                .group_hunks(rig::message::Message::user(prompt), &mut messages)
                 .await?;
             match arranger.validate(&response) {
                 Ok(stack) => {
@@ -207,9 +213,9 @@ impl Splitter {
 /// Prompt for a revision attempt after a rejected grouping.
 ///
 /// The summary is *not* re-sent: it is already in the conversation
-/// history [`LLMClient::group_hunks`](crate::llm::LLMClient::group_hunks)
-/// passes on every attempt, so resending it would duplicate the
-/// largest part of the prompt for no gain. Only coverage failures
+/// history the split's `messages` array carries between attempts, so
+/// resending it would duplicate the largest part of the prompt for no
+/// gain. Only coverage failures
 /// (unknown or missing ids) get a one-line valid-id range — the
 /// minimal re-grounding for a model that invented ids or dropped
 /// some, which is what leaves `repair` with nothing usable and turns

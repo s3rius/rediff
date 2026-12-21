@@ -140,11 +140,18 @@ impl ListDelegate for ChunkListDelegate {
 pub(super) struct FileListDelegate {
     weak: Option<WeakEntity<ReviewScreen>>,
     files: Vec<FileRow>,
+    /// The arrow-highlighted row; Enter on it (or a click) still scrolls
+    /// the diff to the file.
+    selected: Option<usize>,
 }
 
 impl FileListDelegate {
     pub(super) const fn new(weak: Option<WeakEntity<ReviewScreen>>, files: Vec<FileRow>) -> Self {
-        Self { weak, files }
+        Self {
+            weak,
+            files,
+            selected: None,
+        }
     }
 
     /// Swap the file set in place. The list entity is retained across
@@ -169,12 +176,14 @@ impl ListDelegate for FileListDelegate {
 
     fn set_selected_index(
         &mut self,
-        _ix: Option<IndexPath>,
+        ix: Option<IndexPath>,
         _window: &mut Window,
         _cx: &mut Context<ListState<Self>>,
     ) {
-        // The files list is activate-only: clicking (or Enter) scrolls the
-        // diff; there is no persistent selection to track.
+        // Arrow keys move the highlight (the ListState drives this); the
+        // row activates — scrolls the diff to the file — on Enter or a
+        // click, not on the highlight alone.
+        self.selected = ix.map(|ix| ix.row);
     }
 
     fn render_item(
@@ -187,12 +196,14 @@ impl ListDelegate for FileListDelegate {
         let path = file.path.clone();
         let symbol = file.symbol();
         let stats = format!("+{} −{}", file.additions, file.deletions);
+        let selected = self.selected == Some(ix.row);
         let weak = self.weak.clone();
         let muted = cx.theme().muted_foreground;
 
         Some(
             ListItem::new(("file", ix.row))
                 .h_8()
+                .selected(selected)
                 .accessibility_label(format!("{path} ({stats})"))
                 .child(
                     h_flex()

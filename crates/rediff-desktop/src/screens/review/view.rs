@@ -16,11 +16,11 @@ use gpui_kit::{
         dialog::{DialogButtonProps, DialogFooter, DialogId},
         diff::{
             Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffLinePosition, DiffLineRange,
-            DiffSide,
+            DiffSide, DiffSpanHighlight,
         },
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
-        input::{Input, InputState, Textarea, TextareaState},
+        input::{Enter, Input, InputState, Textarea, TextareaState},
         list::{List, ListDelegate, ListState},
         spinner::Spinner,
         v_flex,
@@ -565,51 +565,66 @@ impl ReviewScreen {
         let weak_review = self.weak_self.clone();
         let weak_copy = weak_review.clone();
         let weak_comment = weak_review.clone();
+        let weak_find = weak_review.clone();
         let revealed = self.revealed_file.clone();
         let copied = self.copied_file.clone();
+        let highlights = find_highlights(self, cx);
 
-        pane.child(
-            Diff::new(&self.diff_state)
-                .w_full()
-                .h_full()
-                .line_number(true)
-                .syntax_highlight(settings.highlight)
-                .soft_wrap(settings.wrap)
-                .change_indicator(DiffChangeIndicator::Signs)
-                .annotations(annotations)
-                // The add button beside the hovered or selected lines starts
-                // a comment.
-                .on_add_annotation(add_comment_handler(weak_review.clone()))
-                // The copy control rides the slot immediately after the path,
-                // so it sits next to the file name in both the header and the
-                // pinned copy.
-                .render_header_title_suffix(move |file, _, cx| {
-                    copy_path_button(file, copied.as_deref(), weak_copy.as_ref(), cx)
-                })
-                // File annotations render their detail card; comment
-                // annotations render their card — or the open composer's
-                // box — beneath the line.
-                .render_annotation(move |annotation, _, cx| {
-                    render_annotation_content(
-                        annotation,
-                        &details_card,
-                        &comments,
-                        draft_at.as_ref(),
-                        draft_input.as_ref(),
-                        weak_comment.as_ref(),
-                        cx,
-                    )
-                })
-                .render_header_suffix(move |file, _, _| {
-                    header_actions(
-                        file,
-                        &details_toggle,
-                        revealed.as_deref(),
-                        weak_review.as_ref(),
-                    )
-                }),
-        )
-        .into_any_element()
+        // The find bar rides above the diff while it is open; the diff
+        // fills what is left of the pane.
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .when_some(
+                find_bar(self, weak_find, cx),
+                gpui_kit::ParentElement::child,
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    Diff::new(&self.diff_state)
+                        .w_full()
+                        .h_full()
+                        .line_number(true)
+                        .syntax_highlight(settings.highlight)
+                        .soft_wrap(settings.wrap)
+                        .change_indicator(DiffChangeIndicator::Signs)
+                        .annotations(annotations)
+                        .span_highlights(highlights)
+                        // The add button beside the hovered or selected lines starts
+                        // a comment.
+                        .on_add_annotation(add_comment_handler(weak_review.clone()))
+                        // The copy control rides the slot immediately after the path,
+                        // so it sits next to the file name in both the header and the
+                        // pinned copy.
+                        .render_header_title_suffix(move |file, _, cx| {
+                            copy_path_button(file, copied.as_deref(), weak_copy.as_ref(), cx)
+                        })
+                        // File annotations render their detail card; comment
+                        // annotations render their card — or the open composer's
+                        // box — beneath the line.
+                        .render_annotation(move |annotation, _, cx| {
+                            render_annotation_content(
+                                annotation,
+                                &details_card,
+                                &comments,
+                                draft_at.as_ref(),
+                                draft_input.as_ref(),
+                                weak_comment.as_ref(),
+                                cx,
+                            )
+                        })
+                        .render_header_suffix(move |file, _, _| {
+                            header_actions(
+                                file,
+                                &details_toggle,
+                                revealed.as_deref(),
+                                weak_review.as_ref(),
+                            )
+                        }),
+                ),
+            )
+            .into_any_element()
     }
 
     /// The failure pane: the message with a retry button — a failed
@@ -650,6 +665,120 @@ fn empty_state(title: &'static str, description: &'static str) -> impl IntoEleme
             .title(EmptyTitle::new().child(title))
             .description(EmptyDescription::new().child(description)),
     )
+}
+
+/// The find bar above the diff: the query input, the match count, and
+/// the prev/next/close controls. Enter in the input steps the matches
+/// forward (Shift+Enter back) — captured on the bar, ahead of the input's
+/// own key handling.
+fn find_bar(
+    screen: &ReviewScreen,
+    weak: Option<WeakEntity<ReviewScreen>>,
+    cx: &Context<ReviewScreen>,
+) -> Option<gpui_kit::AnyElement> {
+    let find = screen.find.as_ref()?;
+    let muted = cx.theme().muted_foreground;
+
+    let count = if find.matches.is_empty() {
+        "No results".to_owned()
+    } else {
+        format!("{}/{}", find.current + 1, find.matches.len())
+    };
+
+    // The click handlers outlive this render: every one keeps its own
+    // owned handle.
+    let weak_capture = weak.clone();
+    let weak_next = weak.clone();
+    let weak_close = weak.clone();
+    let weak_prev = weak;
+
+    Some(
+        h_flex()
+            .flex_none()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .capture_action(move |action: &Enter, _, cx| {
+                entity::with_weak(weak_capture.as_ref(), cx, |screen, cx| {
+                    if action.shift {
+                        screen.find_prev(cx);
+                    } else {
+                        screen.find_next(cx);
+                    }
+                });
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .w(rems(18.))
+                    .child(Input::new(&find.input).cleanable(true)),
+            )
+            .child(div().flex_none().text_sm().text_color(muted).child(count))
+            .child(
+                Button::new("find-prev")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronUp)
+                    .accessibility_label("Previous match")
+                    .tooltip("Previous match (Shift+Enter)")
+                    .on_click(move |_, _, cx| {
+                        entity::with_weak(weak_prev.as_ref(), cx, |screen, cx| {
+                            screen.find_prev(cx);
+                        });
+                    }),
+            )
+            .child(
+                Button::new("find-next")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronDown)
+                    .accessibility_label("Next match")
+                    .tooltip("Next match (Enter)")
+                    .on_click(move |_, _, cx| {
+                        entity::with_weak(weak_next.as_ref(), cx, |screen, cx| {
+                            screen.find_next(cx);
+                        });
+                    }),
+            )
+            .child(
+                Button::new("find-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .accessibility_label("Close the find bar")
+                    .tooltip("Close the find bar (Esc)")
+                    .on_click(move |_, _, cx| {
+                        entity::with_weak(weak_close.as_ref(), cx, |screen, cx| {
+                            screen.close_find(cx);
+                        });
+                    }),
+            )
+            .into_any_element(),
+    )
+}
+
+/// The bar's matches as span highlights: every match carries the
+/// component's default warning tint, the counted one a stronger tint
+/// under an underline.
+fn find_highlights(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> Vec<DiffSpanHighlight> {
+    let Some(find) = screen.find.as_ref() else {
+        return Vec::new();
+    };
+    let current = cx.theme().warning.opacity(0.9);
+    find.matches
+        .iter()
+        .enumerate()
+        .map(|(ix, m)| {
+            let highlight = DiffSpanHighlight::new(m.position.clone(), m.span.clone());
+            if ix == find.current {
+                highlight.with_background(current).with_underline()
+            } else {
+                highlight
+            }
+        })
+        .collect()
 }
 
 /// The loading line a split event reads as: the stage's label, a counted
