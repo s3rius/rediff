@@ -12,9 +12,9 @@
 # An entry's `name` is the binary it provides — it must match the
 # `cmd[0]` of an `[[lsp]]` entry in `config.default.toml`, which is how
 # a diff's filetypes turn into "this server is needed". (For npm entries
-# the package often goes by a different name than the binary: the
-# `pyright` package provides `pyright-langserver`, `perlnavigator-server`
-# provides `perlnavigator` — `name` is always the binary.) When a
+# the package often goes by a different name than the binary:
+# `perlnavigator-server` provides `perlnavigator` — `name` is always the
+# binary.) When a
 # review's diff touches a filetype whose server is missing (not on PATH,
 # not yet installed here), the desktop installs the entry and rewrites
 # that entry's `cmd` to point at the managed copy; servers the user
@@ -219,16 +219,24 @@ version = "0.14.1"
 "macos-aarch64" = "https://github.com/coder3101/protols/releases/download/{version}/protols-aarch64-apple-darwin.tar.gz"
 "windows-x86_64" = "https://github.com/coder3101/protols/releases/download/{version}/protols-x86_64-pc-windows-msvc.zip"
 
+# Python. The tag and asset names carry no version prefix; each archive
+# nests the binary under a per-target directory (`ty-<target>/ty`), and
+# members are matched by file name, so no `path` is needed.
+[[lsp_autodownload.bin]]
+name = "ty"
+version = "1.5.0"
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-x86_64-unknown-linux-gnu.tar.gz"
+"linux-aarch64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-aarch64-unknown-linux-gnu.tar.gz"
+"macos-x86_64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-x86_64-apple-darwin.tar.gz"
+"macos-aarch64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-aarch64-apple-darwin.tar.gz"
+"windows-x86_64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-x86_64-pc-windows-msvc.zip"
+"windows-aarch64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-aarch64-pc-windows-msvc.zip"
+
 # --- npm -----------------------------------------------------------------
 # Every entry below installs through the system npm into the app's own
 # tree and spawns as `node <the package's bin entry>`; Node.js on PATH is
 # the requirement, and its absence is notified, not guessed at.
-
-# Python.
-[[lsp_autodownload.npm]]
-name = "pyright-langserver"
-package = "pyright"
-version = "1.1.414"
 
 # JavaScript, JSX, TypeScript, TSX.
 [[lsp_autodownload.npm]]
