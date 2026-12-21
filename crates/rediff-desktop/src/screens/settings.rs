@@ -46,7 +46,7 @@ pub struct LlmForm {
 impl LlmForm {
     fn from_config(config: &RediffConfig) -> Self {
         Self {
-            api_type: config.llm.api_type.clone(),
+            api_type: config.llm.api_type,
             reasoning: config.llm.reasoning,
             base_url: config.llm.base_url.clone(),
             model: config.llm.model.clone(),
@@ -74,7 +74,7 @@ const REASONING_OPTIONS: [(Reasoning, &str); 6] = [
 
 /// The provider as its config spelling — the serde rename the TOML uses.
 /// [`api_type_spelling_matches_serde`] pins it to the derive.
-const fn api_type_str(api_type: &LLMApiType) -> &'static str {
+const fn api_type_str(api_type: LLMApiType) -> &'static str {
     match api_type {
         LLMApiType::OpenAI => "openai",
         LLMApiType::Antropic => "antropic",
@@ -90,7 +90,7 @@ fn api_type_from(spelling: &str) -> LLMApiType {
 
 /// The reasoning level as its config spelling — the serde rename the
 /// TOML uses. [`reasoning_spelling_matches_serde`] pins it to the derive.
-fn reasoning_str(reasoning: &Reasoning) -> &'static str {
+fn reasoning_str(reasoning: Reasoning) -> &'static str {
     reasoning.as_str()
 }
 
@@ -113,7 +113,7 @@ pub struct LspTimeoutsForm {
 }
 
 impl LspTimeoutsForm {
-    fn from_config(config: &RediffConfig) -> Self {
+    const fn from_config(config: &RediffConfig) -> Self {
         Self {
             startup_secs: config.lsp_timeouts.startup_secs,
             request_secs: config.lsp_timeouts.request_secs,
@@ -196,7 +196,7 @@ impl SettingsScreen {
         entity::with_weak(self.weak.as_ref(), cx, |root, cx| {
             if let Err(err) = config::save_llm(
                 &root.config_path,
-                self.llm_form.api_type.clone(),
+                self.llm_form.api_type,
                 &base_url,
                 self.llm_form.reasoning,
                 &api_key,
@@ -217,7 +217,8 @@ impl SettingsScreen {
     pub fn save_lsp_timeouts(&self, cx: &mut Context<Self>) {
         let startup = self.timeouts_form.startup_secs;
         let request = self.timeouts_form.request_secs;
-        if !(startup.is_finite() && startup > 0.0) || !(request.is_finite() && request > 0.0) {
+        let valid = startup.is_finite() && startup > 0.0 && request.is_finite() && request > 0.0;
+        if !valid {
             crate::app::toast(
                 self.weak.as_ref(),
                 Toast::Error,
@@ -316,7 +317,7 @@ fn llm_page(
                     form_dropdown(
                         weak_self,
                         option_pairs(&API_TYPE_OPTIONS, api_type_str),
-                        |form| api_type_str(&form.api_type).into(),
+                        |form| api_type_str(form.api_type).into(),
                         |form, val| form.api_type = api_type_from(&val),
                     ),
                 )
@@ -326,7 +327,7 @@ fn llm_page(
                     form_dropdown(
                         weak_self,
                         option_pairs(&REASONING_OPTIONS, reasoning_str),
-                        |form| reasoning_str(&form.reasoning).into(),
+                        |form| reasoning_str(form.reasoning).into(),
                         |form, val| form.reasoning = reasoning_from(&val),
                     ),
                 )
@@ -517,13 +518,13 @@ fn about_page(cx: &Context<SettingsScreen>) -> SettingPage {
 
 /// Dropdown options as owned (value, label) pairs: the settings
 /// component wants `SharedString`s.
-fn option_pairs<T>(
+fn option_pairs<T: Copy>(
     options: &[(T, &str)],
-    spelling: fn(&T) -> &'static str,
+    spelling: fn(T) -> &'static str,
 ) -> Vec<(SharedString, SharedString)> {
     options
         .iter()
-        .map(|(variant, label)| (spelling(variant).into(), (*label).into()))
+        .map(|(variant, label)| (spelling(*variant).into(), (*label).into()))
         .collect()
 }
 
@@ -745,7 +746,7 @@ mod tests {
     #[test]
     fn api_type_spelling_matches_serde() {
         for (api_type, _) in API_TYPE_OPTIONS {
-            let spelled = api_type_str(&api_type);
+            let spelled = api_type_str(api_type);
             assert_eq!(
                 serde_json::to_string(&api_type).expect("serializes"),
                 format!("\"{spelled}\""),
@@ -757,7 +758,7 @@ mod tests {
     #[test]
     fn reasoning_spelling_matches_serde() {
         for (reasoning, _) in REASONING_OPTIONS {
-            let spelled = reasoning_str(&reasoning);
+            let spelled = reasoning_str(reasoning);
             assert_eq!(
                 serde_json::to_string(&reasoning).expect("serializes"),
                 format!("\"{spelled}\""),

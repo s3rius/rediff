@@ -306,11 +306,14 @@ fn run(rx: &Receiver<Job>) {
                 progress,
                 notices,
             } => {
-                let outcome = if let Some(session) = &mut session {
-                    Outcome::Review(review(&runtime, session, &target, None, progress, &notices))
-                } else {
-                    Outcome::Review(Err("no project is open".to_owned()))
-                };
+                let outcome = session.as_mut().map_or_else(
+                    || Outcome::Review(Err("no project is open".to_owned())),
+                    |session| {
+                        Outcome::Review(review(
+                            &runtime, session, &target, None, progress, &notices,
+                        ))
+                    },
+                );
                 let _ = reply.send(outcome);
             }
             Job::Regenerate {
@@ -320,18 +323,19 @@ fn run(rx: &Receiver<Job>) {
                 progress,
                 notices,
             } => {
-                let outcome = if let Some(session) = &mut session {
-                    Outcome::Review(review(
-                        &runtime,
-                        session,
-                        &target,
-                        comment.as_deref(),
-                        progress,
-                        &notices,
-                    ))
-                } else {
-                    Outcome::Review(Err("no project is open".to_owned()))
-                };
+                let outcome = session.as_mut().map_or_else(
+                    || Outcome::Review(Err("no project is open".to_owned())),
+                    |session| {
+                        Outcome::Review(review(
+                            &runtime,
+                            session,
+                            &target,
+                            comment.as_deref(),
+                            progress,
+                            &notices,
+                        ))
+                    },
+                );
                 let _ = reply.send(outcome);
             }
             Job::StopLsp => stop_lsp(&runtime, &mut session),
@@ -530,10 +534,65 @@ impl SplitObserver for MpscObserver {
     }
 }
 
+/// The refs, the fingerprint baseline, and the breadcrumb for `target`.
+///
+/// The fingerprint is taken before the split: whatever the repo does
+/// afterwards, the watcher sees the move against this baseline. A
+/// fingerprint that cannot be read leaves the review unwatched rather
+/// than failing it — the split is its substance.
+fn review_refs(
+    repo: &std::path::Path,
+    target: &ReviewTarget,
+) -> Result<(Option<String>, String, Option<String>, ReviewDescription), String> {
+    match target {
+        ReviewTarget::Branch { branch } => {
+            let default_ref = git::default_branch_ref(repo)
+                .map_err(|err| format!("cannot resolve the default branch: {err}"))?;
+            let merge_base = git::merge_base(repo, branch, &default_ref).map_err(|err| {
+                format!(
+                    "cannot find the branching point between `{branch}` and `{default_ref}`: {err}"
+                )
+            })?;
+            let fingerprint = match git::rev_parse_commit(repo, branch) {
+                Ok(fingerprint) => fingerprint,
+                Err(err) => {
+                    tracing::warn!("the fingerprint of `{branch}` could not be read: {err}");
+                    None
+                }
+            };
+            Ok((
+                Some(merge_base.clone()),
+                branch.clone(),
+                fingerprint,
+                branch_description(branch, &default_ref, &merge_base),
+            ))
+        }
+        ReviewTarget::WorkingTree => {
+            let fingerprint = match git::working_tree_fingerprint(repo) {
+                Ok(fingerprint) => Some(fingerprint),
+                Err(err) => {
+                    tracing::warn!("the staged fingerprint could not be read: {err}");
+                    None
+                }
+            };
+            Ok((
+                None,
+                "HEAD".to_owned(),
+                fingerprint,
+                ReviewDescription {
+                    source: "staged changes".to_owned(),
+                    comparison: git::current_branch(repo),
+                },
+            ))
+        }
+    }
+}
+
 /// The review flow for a target, optionally steered by a reviewer
 /// comment. The target picks the splitter and the refs: staged
 /// reviews run on the main splitter (`None` → `HEAD`, the index),
 /// branch reviews on the worktree splitter (`merge_base` → branch).
+///
 /// Before splitting, the other splitter's servers are stopped and
 /// the language servers this diff needs are ensured — a config
 /// rewrite rebuilds both splitters on their existing repos.
@@ -546,50 +605,7 @@ fn review(
     notices: &fmpsc::UnboundedSender<Notice>,
 ) -> Result<ReviewResult, String> {
     // The refs, fingerprint baseline, and breadcrumb for the target.
-    // The fingerprint is taken before the split: whatever the repo
-    // does afterwards, the watcher sees the move against this
-    // baseline. A fingerprint that cannot be read leaves the review
-    // unwatched rather than failing it — the split is its substance.
-    let (from_ref, to_ref, fingerprint, description) = match target {
-        ReviewTarget::Branch { branch } => {
-            let default_ref = git::default_branch_ref(&session.repo)
-                .map_err(|err| format!("cannot resolve the default branch: {err}"))?;
-            let merge_base = git::merge_base(&session.repo, branch, &default_ref).map_err(|err| {
-                format!("cannot find the branching point between `{branch}` and `{default_ref}`: {err}")
-            })?;
-            let fingerprint = match git::rev_parse_commit(&session.repo, branch) {
-                Ok(fingerprint) => fingerprint,
-                Err(err) => {
-                    tracing::warn!("the fingerprint of `{branch}` could not be read: {err}");
-                    None
-                }
-            };
-            (
-                Some(merge_base.clone()),
-                branch.clone(),
-                fingerprint,
-                branch_description(branch, &default_ref, &merge_base),
-            )
-        }
-        ReviewTarget::WorkingTree => {
-            let fingerprint = match git::working_tree_fingerprint(&session.repo) {
-                Ok(fingerprint) => Some(fingerprint),
-                Err(err) => {
-                    tracing::warn!("the staged fingerprint could not be read: {err}");
-                    None
-                }
-            };
-            (
-                None,
-                "HEAD".to_owned(),
-                fingerprint,
-                ReviewDescription {
-                    source: "staged changes".to_owned(),
-                    comparison: git::current_branch(&session.repo),
-                },
-            )
-        }
-    };
+    let (from_ref, to_ref, fingerprint, description) = review_refs(&session.repo, target)?;
 
     // Only the splitter this review runs on is watched: stop the
     // other's servers before the split starts any of its own.
@@ -696,7 +712,7 @@ mod tests {
 
     use super::*;
     use crate::testutil::{raw_checkout, repo_with_branches, run_git};
-    use rediff_core::config::{LLMApiType, LLMConfig};
+    use rediff_core::config::{LLMApiType, LLMConfig, LspTimeouts};
 
     /// A current-thread runtime for the session tests — the worker's
     /// own shape, minus the thread.
@@ -720,7 +736,7 @@ mod tests {
                 temperature: None,
             },
             lsp: HashMap::new(),
-            lsp_timeouts: Default::default(),
+            lsp_timeouts: LspTimeouts::default(),
         }
     }
 
@@ -913,13 +929,12 @@ mod tests {
         assert_eq!(description.source, "feature/x");
         assert_eq!(description.comparison.as_deref(), Some("main @ 4a2f1c9"));
     }
-}
 
-#[cfg(test)]
-impl ProjectSession {
-    /// The main-repo splitter's root, for tests: the path the
-    /// session was opened on.
-    fn repo(&self) -> String {
-        self.repo.to_string_lossy().into_owned()
+    impl ProjectSession {
+        /// The main-repo splitter's root, for tests: the path the
+        /// session was opened on.
+        fn repo(&self) -> String {
+            self.repo.to_string_lossy().into_owned()
+        }
     }
 }

@@ -10,7 +10,7 @@ pub async fn main() {
     let mut contents = String::new();
     a.read_to_string(&mut contents).await.unwrap();
     let conf = toml::de::from_str::<RediffConfig>(&contents).unwrap();
-    let mut splitter = Splitter::new(&Path::new("/tmp/shit-tmp1/").to_path_buf(), conf);
+    let mut splitter = Splitter::new(Path::new("/tmp/shit-tmp1/"), conf);
     splitter
         .split(Some("209cb675"), "caf05209", 3, None)
         .await

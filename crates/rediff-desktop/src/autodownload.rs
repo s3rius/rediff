@@ -978,7 +978,7 @@ pub async fn ensure_for_diff(
         .filter_map(|name| extension_of(name).map(str::to_owned))
         .collect();
     let mut handled = BTreeSet::new();
-    for (_name, entry) in &mut config.lsp {
+    for entry in config.lsp.values_mut() {
         let Some(binary) = entry.cmd.first().cloned() else {
             continue;
         };
@@ -1164,8 +1164,8 @@ mod tests {
         let config: RediffConfig = toml::from_str(raw).expect("the default config parses");
         let binaries: BTreeSet<String> = config
             .lsp
-            .iter()
-            .filter_map(|(_name, entry)| entry.cmd.first().cloned())
+            .values()
+            .filter_map(|entry| entry.cmd.first().cloned())
             .collect();
         let registry = Registry::embedded().expect("the embedded registry is valid");
         for entry in registry.entries() {

@@ -1,4 +1,7 @@
-use std::{borrow::Cow, path::PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     arranger::DiffArranger,
@@ -10,9 +13,11 @@ use crate::{
 };
 
 /// One reviewable chunk of a split: the rendered unified diff plus the
-/// metadata a UI needs to label and filter it. `hunk_ids` are ascending
-/// and align positionally with the diff's `@@` sections; `test_hunks`
-/// is the subset the model classified as test changes.
+/// metadata a UI needs to label and filter it.
+///
+/// `hunk_ids` are ascending and align positionally with the diff's
+/// `@@` sections; `test_hunks` is the subset the model classified as
+/// test changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitChunk {
     pub title: String,
@@ -22,6 +27,7 @@ pub struct SplitChunk {
 }
 
 /// One splitting session over a repo: owns the LLM and LSP clients.
+///
 /// The diff itself is parsed per [`split`](Splitter::split) call —
 /// [`DiffArranger`] is cheap to build and the expensive parts (LSP
 /// servers, LLM history) live on the clients.
@@ -32,23 +38,27 @@ pub struct Splitter {
 }
 
 impl Splitter {
-    pub fn new(repo: &PathBuf, config: crate::config::RediffConfig) -> Self {
-        Splitter {
-            repo: repo.clone(),
+    #[must_use]
+    pub fn new(repo: &Path, config: crate::config::RediffConfig) -> Self {
+        Self {
+            repo: repo.to_path_buf(),
             llm: LLMClient::new(config.llm),
             lsp: LSPClient::new(config.lsp, config.lsp_timeouts, repo),
         }
     }
 
+    #[must_use]
     pub fn repo(&self) -> Cow<'_, str> {
         self.repo.to_string_lossy()
     }
 
-    pub fn lsp(&mut self) -> &mut crate::lsp::LSPClient {
+    #[must_use]
+    pub const fn lsp(&mut self) -> &mut crate::lsp::LSPClient {
         &mut self.lsp
     }
 
-    pub fn llm(&self) -> &crate::llm::LLMClient {
+    #[must_use]
+    pub const fn llm(&self) -> &crate::llm::LLMClient {
         &self.llm
     }
 
@@ -207,6 +217,8 @@ impl Splitter {
 /// and order violations need no id list: the model already used
 /// valid ids and only has to move them.
 fn revision_prompt(issues: &[crate::arranger::GroupingIssue], hunk_count: usize) -> String {
+    use std::fmt::Write as _;
+
     let all_issues = issues
         .iter()
         .map(|issue| format!("- {issue}"))
@@ -225,11 +237,12 @@ fn revision_prompt(issues: &[crate::arranger::GroupingIssue], hunk_count: usize)
         )
     }) && hunk_count > 0
     {
-        prompt.push_str(&format!(
+        let _ = write!(
+            prompt,
             "\nValid hunk ids are exactly 0..={} (0-based, `#N` as in the \
              original summary — do not use line numbers or 1-based numbering).",
             hunk_count - 1
-        ));
+        );
     }
     prompt
 }
@@ -244,7 +257,7 @@ mod tests {
     use super::*;
     use crate::{
         RediffError,
-        config::{LLMApiType, LLMConfig, RediffConfig},
+        config::{LLMApiType, LLMConfig, LspTimeouts, RediffConfig},
         observer::{SplitEvent, SplitObserver},
     };
 
@@ -259,7 +272,7 @@ mod tests {
                 temperature: None,
             },
             lsp: HashMap::new(),
-            lsp_timeouts: Default::default(),
+            lsp_timeouts: LspTimeouts::default(),
         }
     }
 
@@ -335,7 +348,7 @@ mod tests {
         git(dir.path(), &["commit", "-qm", "chmod"]);
         let second = head(dir.path());
 
-        let mut splitter = Splitter::new(&dir.path().to_path_buf(), dummy_config());
+        let mut splitter = Splitter::new(dir.path(), dummy_config());
         let observer = RecordingObserver {
             events: std::sync::Mutex::new(Vec::new()),
         };
@@ -379,7 +392,7 @@ mod tests {
         std::fs::write(dir.path().join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
         git(dir.path(), &["add", "blob.bin"]);
 
-        let mut splitter = Splitter::new(&dir.path().to_path_buf(), dummy_config());
+        let mut splitter = Splitter::new(dir.path(), dummy_config());
         let observer = RecordingObserver {
             events: std::sync::Mutex::new(Vec::new()),
         };
@@ -408,7 +421,7 @@ mod tests {
         git(dir.path(), &["commit", "-qm", "only"]);
         let head = head(dir.path());
 
-        let mut splitter = Splitter::new(&dir.path().to_path_buf(), dummy_config());
+        let mut splitter = Splitter::new(dir.path(), dummy_config());
         let observer = RecordingObserver {
             events: std::sync::Mutex::new(Vec::new()),
         };
@@ -417,7 +430,8 @@ mod tests {
                 .split(Some(&head), &head, 1, Some(&observer))
                 .await
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "identical refs leave nothing to split"
         );
         assert_eq!(
             *observer.events.lock().unwrap(),
@@ -437,7 +451,7 @@ mod tests {
         git(dir.path(), &["commit", "-qm", "only"]);
         let head = head(dir.path());
 
-        let mut splitter = Splitter::new(&dir.path().to_path_buf(), dummy_config());
+        let mut splitter = Splitter::new(dir.path(), dummy_config());
         let observer = RecordingObserver {
             events: std::sync::Mutex::new(Vec::new()),
         };

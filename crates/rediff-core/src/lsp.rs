@@ -51,7 +51,7 @@ pub struct Definition {
 impl Definition {
     /// 1-based, inclusive span of this definition's range. An end at
     /// column 0 belongs to the preceding line, not this one.
-    pub fn span(&self) -> (usize, usize) {
+    pub const fn span(&self) -> (usize, usize) {
         let start = self.range.start.line as usize + 1;
         let mut end = self.range.end.line as usize + 1;
         if end > start && self.range.end.character == 0 {
@@ -337,11 +337,10 @@ impl LSPClient {
             Some(server) => server.read().await.capabilities().await,
             None => None,
         };
-        match capabilities {
-            Some(capabilities) => {
-                self.capabilities.insert(server_id.clone(), capabilities);
-            }
-            None => tracing::debug!("capabilities of {name} unavailable, querying permissively"),
+        if let Some(capabilities) = capabilities {
+            self.capabilities.insert(server_id.clone(), capabilities);
+        } else {
+            tracing::debug!("capabilities of {name} unavailable, querying permissively");
         }
 
         observer::report(
@@ -359,11 +358,7 @@ impl LSPClient {
     /// stay permissive, a server that timed out before is never
     /// asked again.
     fn may_ask(&self, server_id: &ServerId, check: impl Fn(&ServerCapabilities) -> bool) -> bool {
-        !self.unresponsive.contains(server_id)
-            && self
-                .capabilities
-                .get(server_id)
-                .is_none_or(|caps| check(caps))
+        !self.unresponsive.contains(server_id) && self.capabilities.get(server_id).is_none_or(check)
     }
 
     /// Blacklist `server_id` when `err` is a request timeout: the
@@ -427,7 +422,7 @@ impl LSPClient {
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
-        if !self.may_ask(&server_id, |caps| caps.supports_document_symbol()) {
+        if !self.may_ask(&server_id, ServerCapabilities::supports_document_symbol) {
             return Ok(Vec::new());
         }
         let language_id = self.language_id(name, &file);
@@ -467,7 +462,7 @@ impl LSPClient {
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
-        if !self.may_ask(&server_id, |caps| caps.supports_definition()) {
+        if !self.may_ask(&server_id, ServerCapabilities::supports_definition) {
             return Ok(Vec::new());
         }
         let language_id = self.language_id(name, &file);
@@ -520,7 +515,7 @@ impl LSPClient {
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
-        if !self.may_ask(&server_id, |caps| caps.supports_references()) {
+        if !self.may_ask(&server_id, ServerCapabilities::supports_references) {
             return Ok(Vec::new());
         }
         let language_id = self.language_id(name, &file);
@@ -603,11 +598,11 @@ impl LSPClient {
 
         if synced_before {
             self.bridge
-                .update_document(server_id, &uri_str, &text)
+                .update_document(server_id, &uri_str, text)
                 .await?;
         } else {
             self.bridge
-                .open_document(server_id, &uri_str, &text, language_id)
+                .open_document(server_id, &uri_str, text, language_id)
                 .await?;
         }
         Ok(())
@@ -1128,7 +1123,8 @@ mod tests {
                 .definitions_in_file(Path::new("a.txt"), None)
                 .await
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "an unconfigured server must answer empty"
         );
         assert!(
             client
@@ -1142,7 +1138,8 @@ mod tests {
                 )
                 .await
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "an unconfigured server must answer empty"
         );
         assert!(
             client
@@ -1156,7 +1153,8 @@ mod tests {
                 )
                 .await
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "an unconfigured server must answer empty"
         );
     }
 
@@ -1178,7 +1176,8 @@ mod tests {
                 .definitions_in_file(Path::new("a.txt"), None)
                 .await
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "a server that failed to start must answer empty"
         );
         // The same failure is swallowed, with a warning, by the other
         // two query entry points.
@@ -1194,7 +1193,8 @@ mod tests {
                 )
                 .await
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "a server that failed to start must answer empty"
         );
         assert!(
             client
@@ -1208,7 +1208,8 @@ mod tests {
                 )
                 .await
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "a server that failed to start must answer empty"
         );
     }
 }

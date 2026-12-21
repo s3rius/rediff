@@ -29,7 +29,7 @@ pub enum DiffModePref {
 impl DiffModePref {
     /// The TOML spelling — the serde rename; the round-trip test pins it
     /// to the derive.
-    pub const fn as_str(&self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Unified => "unified",
             Self::Split => "split",
@@ -66,7 +66,7 @@ pub enum TestsFilter {
 impl TestsFilter {
     /// The TOML spelling — the serde rename; the round-trip test pins it
     /// to the derive.
-    pub const fn as_str(&self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::With => "with",
             Self::Without => "without",

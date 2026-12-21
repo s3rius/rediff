@@ -7,7 +7,7 @@ use secrecy::ExposeSecret;
 
 use crate::{config::LLMConfig, error::RediffResult};
 
-const PREAMBLE: &'static str = r#"
+const PREAMBLE: &str = r"
 You receive structural summaries of a large git diff and group them into
 the most reviewable units: each patch should be a coherent change a reviewer 
 can understand and approve on its own.
@@ -45,7 +45,7 @@ patch changes no tests.
 If a previous attempt is rejected, the rejection lists concrete
 problems — missing, duplicated, or misordered hunks. Fix every one of
 them and return the complete grouping again.
-"#;
+";
 
 #[derive(Clone)]
 pub struct LLMClient {
@@ -137,7 +137,10 @@ mod tests {
         ] {
             let client = LLMClient::new(config(api_type, temperature));
             assert_eq!(client.config.temperature, temperature);
-            assert!(client.messages.is_empty());
+            assert!(
+                client.messages.is_empty(),
+                "a fresh client holds no messages"
+            );
         }
     }
 

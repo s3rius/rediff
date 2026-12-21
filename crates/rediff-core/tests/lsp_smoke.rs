@@ -199,7 +199,8 @@ async fn taplo_queries_are_bounded_by_capabilities_and_timeout_blacklist() {
             )
             .await
             .unwrap()
-            .is_empty()
+            .is_empty(),
+        "definition support is not advertised: no results, no request"
     );
     assert!(
         client
@@ -213,7 +214,8 @@ async fn taplo_queries_are_bounded_by_capabilities_and_timeout_blacklist() {
             )
             .await
             .unwrap()
-            .is_empty()
+            .is_empty(),
+        "reference support is not advertised: no results, no request"
     );
     assert!(
         start.elapsed() < std::time::Duration::from_secs(5),
@@ -232,7 +234,8 @@ async fn taplo_queries_are_bounded_by_capabilities_and_timeout_blacklist() {
             .definitions_in_file(&dir.path().join("b.toml"), None)
             .await
             .unwrap()
-            .is_empty()
+            .is_empty(),
+        "the blacklisted server answers empty without a new request"
     );
     assert!(
         start.elapsed() < std::time::Duration::from_secs(5),

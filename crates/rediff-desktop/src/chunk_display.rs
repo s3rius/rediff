@@ -5,10 +5,6 @@
 //!
 //! Pure text surgery on the git-diff shape; no git, no I/O.
 
-/// One side's coverage: `(start, count)` — one-based line numbers and a
-/// line count, exactly as the `@@` header carries them.
-type Range = (usize, usize);
-
 /// Splits a patch into its file sections: each begins at a `diff --git`
 /// line — the section's key, verbatim — and runs to the next one (or to
 /// the end). Text before the first header belongs to no section.

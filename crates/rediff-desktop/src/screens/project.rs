@@ -170,7 +170,7 @@ impl ProjectScreen {
         });
         cx.notify();
 
-        if !review.update(cx, |screen, cx| screen.start(cx)) {
+        if !review.update(cx, ReviewScreen::start) {
             // The worker is gone: take the page back off the stack.
             stack.update(cx, |stack, cx| {
                 stack.pop(NavMotion::Immediate, cx);

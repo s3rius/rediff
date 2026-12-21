@@ -26,7 +26,7 @@ pub enum RediffError {
 // So why not boxing it?
 impl From<StructuredOutputError> for RediffError {
     fn from(err: StructuredOutputError) -> Self {
-        RediffError::RigError(Box::new(err))
+        Self::RigError(Box::new(err))
     }
 }
 

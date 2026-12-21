@@ -2,7 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use secrecy::SecretString;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LLMApiType {
     OpenAI,

@@ -25,7 +25,7 @@ pub struct LineRange {
 }
 
 impl LineRange {
-    fn contains(&self, line: usize) -> bool {
+    const fn contains(&self, line: usize) -> bool {
         if self.len == 0 {
             line == self.start
         } else {
@@ -147,11 +147,11 @@ pub enum SymbolChange {
 }
 
 impl SymbolChange {
-    pub fn marker(self) -> &'static str {
+    pub const fn marker(self) -> &'static str {
         match self {
-            SymbolChange::Added => "+",
-            SymbolChange::Deleted => "-",
-            SymbolChange::Modified => "~",
+            Self::Added => "+",
+            Self::Deleted => "-",
+            Self::Modified => "~",
         }
     }
 }
@@ -195,10 +195,10 @@ impl TouchedSymbol {
     }
 
     fn render_with_marker(&self, marker: &str) -> String {
-        match self.kind.and_then(kind_label) {
-            Some(label) => format!("{marker}{label} {}", self.name),
-            None => format!("{marker}{}", self.name),
-        }
+        self.kind.and_then(kind_label).map_or_else(
+            || format!("{marker}{}", self.name),
+            |label| format!("{marker}{label} {}", self.name),
+        )
     }
 }
 
@@ -341,10 +341,10 @@ impl Hunk {
         } else {
             // Definition starts outside this hunk: fall back to the
             // header's old/new offset to place its old span.
-            let offset = self.old_range.start as isize - self.new_range.start as isize;
-            let old_start = start as isize + offset;
+            let offset = self.old_range.start.cast_signed() - self.new_range.start.cast_signed();
+            let old_start = start.cast_signed() + offset;
             if old_start > 0 {
-                let old_start = old_start as usize;
+                let old_start = old_start.cast_unsigned();
                 let old_end = old_start + (end - start);
                 if scan
                     .changed_old
@@ -651,7 +651,8 @@ impl FullHunk {
         .header();
         let mut out = format!("@@ -{old_header} +{new_header} @@");
         if let Some(ctx) = &self.func_context {
-            out.push_str(&format!(" {ctx}"));
+            out.push(' ');
+            out.push_str(ctx);
         }
         out.push('\n');
         for (line, _, _) in kept {
@@ -870,7 +871,7 @@ impl DiffArranger {
         old_contents: &HashMap<String, String>,
         observer: Option<&dyn SplitObserver>,
     ) -> Vec<(HunkId, HunkId)> {
-        let mut edges: Vec<(HunkId, HunkId)> = Vec::new();
+        let edges: Vec<(HunkId, HunkId)> = Vec::new();
         let definitions = match lsp.definitions_in_file(Path::new(new_path), observer).await {
             Ok(defs) => defs,
             Err(err) => {
@@ -958,7 +959,7 @@ impl DiffArranger {
                 }
             }
             Err(err) => {
-                tracing::warn!("old-side definitions for {old_path} unavailable: {err}")
+                tracing::warn!("old-side definitions for {old_path} unavailable: {err}");
             }
         }
     }
@@ -966,7 +967,7 @@ impl DiffArranger {
     /// Resolve references for each distinct definition: hunks
     /// containing a reference depend on the defining hunk.
     async fn reference_edges(
-        &mut self,
+        &self,
         lsp: &mut LSPClient,
         file_index: usize,
         new_path: &str,
@@ -1097,29 +1098,33 @@ impl DiffArranger {
     }
 
     pub fn summary(&self) -> String {
+        use std::fmt::Write as _;
+
         let clusters = self.candidates();
         // Mechanical files have no hunks to group; they are listed,
         // not clustered.
         let mechanical = self.mechanical_files();
 
         let mut out = String::new();
-        out.push_str(&format!(
+        let _ = writeln!(
+            out,
             "{} files, {} code hunks in {} cluster(s), {} mechanical file(s) set aside. \
-             Clusters and hunks are listed in dependency order, foundations first.\n",
+             Clusters and hunks are listed in dependency order, foundations first.",
             self.files.len(),
             self.hunks.len(),
             clusters.len(),
             mechanical.len()
-        ));
+        );
         for (n, cluster) in clusters.iter().enumerate() {
-            out.push_str(&format!("\nCandidate {n}:\n"));
+            let _ = write!(out, "\nCandidate {n}:\n");
             for &id in cluster {
                 let hunk = &self.hunks[id.0 as usize];
                 let file = &self.files[hunk.file];
                 let (path, range) = hunk.display(file);
-                out.push_str(&format!("  #{} {path}:{}", id.0, range.format()));
+                let _ = write!(out, "  #{} {path}:{}", id.0, range.format());
                 if let Some(ctx) = &hunk.func_context {
-                    out.push_str(&format!(" {ctx}"));
+                    out.push(' ');
+                    out.push_str(ctx);
                 }
                 if !hunk.symbols.is_empty() {
                     let rendered: Vec<String> = hunk
@@ -1127,7 +1132,7 @@ impl DiffArranger {
                         .iter()
                         .map(|symbol| symbol.render_for(file.kind))
                         .collect();
-                    out.push_str(&format!(" [symbols: {}]", rendered.join(", ")));
+                    let _ = write!(out, " [symbols: {}]", rendered.join(", "));
                 }
                 out.push('\n');
             }
@@ -1141,7 +1146,7 @@ impl DiffArranger {
                     .as_deref()
                     .or(file.old_path.as_deref())
                     .unwrap_or("?");
-                out.push_str(&format!("  {path} ({:?})\n", file.kind));
+                let _ = writeln!(out, "  {path} ({:?})", file.kind);
             }
         }
         out
@@ -1513,8 +1518,14 @@ mod tests {
         assert_eq!(arranger.hunks.len(), 3);
         // Binary and empty-new-file sections have no hunks.
         assert_eq!(arranger.files[3].kind, FileKind::Binary);
-        assert!(arranger.files[3].hunks.is_empty());
-        assert!(arranger.files[4].hunks.is_empty());
+        assert!(
+            arranger.files[3].hunks.is_empty(),
+            "the binary section carries no hunks"
+        );
+        assert!(
+            arranger.files[4].hunks.is_empty(),
+            "the empty-new-file section carries no hunks"
+        );
         assert_eq!(arranger.files[1].new_path, None);
         assert_eq!(arranger.files[1].old_path.as_deref(), Some("gone.txt"));
     }
@@ -1571,11 +1582,13 @@ mod tests {
 
     #[test]
     fn validate_keeps_a_large_coherent_chunk_together() {
+        use std::fmt::Write as _;
+
         // Chunk size is the model's call: a 12-hunk chunk the model
         // judged coherent stays one chunk, not split by file.
         let mut raw = String::from("diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n");
         for i in 0..12 {
-            raw.push_str(&format!("@@ -{i},1 +{i},1 @@\n-a{i}\n+b{i}\n"));
+            let _ = write!(raw, "@@ -{i},1 +{i},1 @@\n-a{i}\n+b{i}\n");
         }
         let arranger = DiffArranger::parse(&raw).unwrap();
         let stack = arranger
@@ -1745,7 +1758,8 @@ mod tests {
         assert!(
             arranger
                 .repair(GroupResponse { patches: vec![] })
-                .is_empty()
+                .is_empty(),
+            "an empty grouping has nothing to repair into"
         );
     }
 
@@ -1985,11 +1999,11 @@ mod tests {
             uri: lsp_types::Uri::from_str("file:///proj/f.rs").unwrap(),
             range: lsp_types::Range {
                 start: lsp_types::Position {
-                    line: (start - 1) as u32,
+                    line: u32::try_from(start - 1).expect("fixture line fits u32"),
                     character: 0,
                 },
                 end: lsp_types::Position {
-                    line: (end - 1) as u32,
+                    line: u32::try_from(end - 1).expect("fixture line fits u32"),
                     character: 1,
                 },
             },
@@ -2207,11 +2221,13 @@ mod tests {
     }
 
     fn mega_hunk_diff() -> String {
+        use std::fmt::Write as _;
+
         let mut diff = String::from(
             "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,10 +1,10 @@\n-old1\n+new1\n",
         );
         for i in 2..=9 {
-            diff.push_str(&format!(" ctx{i}\n"));
+            let _ = writeln!(diff, " ctx{i}");
         }
         diff.push_str("-old10\n+new10\n");
         diff
@@ -2260,12 +2276,14 @@ mod tests {
         // Six context lines between changes is one cluster (git's
         // -U3 merge rule); seven separates them.
         let diff = |gap: usize| {
+            use std::fmt::Write as _;
+
             let mut diff = format!(
                 "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,{n} +1,{n} @@\n-old1\n+new1\n",
                 n = gap + 2
             );
             for i in 0..gap {
-                diff.push_str(&format!(" ctx{i}\n"));
+                let _ = writeln!(diff, " ctx{i}");
             }
             diff.push_str("-old9\n+new9\n");
             diff
@@ -2276,6 +2294,8 @@ mod tests {
 
     #[test]
     fn render_selected_cluster_keeps_full_context_but_only_its_change() {
+        use std::fmt::Write as _;
+
         let raw = mega_hunk_diff();
         let arranger = DiffArranger::parse(&raw).unwrap();
         let rendered = arranger.render(&[Chunk::Group {
@@ -2286,7 +2306,7 @@ mod tests {
         let mut expected =
             String::from("diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -2,9 +2,9 @@\n");
         for i in 2..=9 {
-            expected.push_str(&format!(" ctx{i}\n"));
+            let _ = writeln!(expected, " ctx{i}");
         }
         expected.push_str("-old10\n+new10\n");
         assert_eq!(rendered, vec![expected]);
@@ -2317,7 +2337,10 @@ mod tests {
                     .to_string()
             ]
         );
-        assert!(arranger.render(&[]).is_empty());
+        assert!(
+            arranger.render(&[]).is_empty(),
+            "an empty selection renders nothing"
+        );
     }
 
     #[tokio::test]

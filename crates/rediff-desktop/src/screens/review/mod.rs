@@ -150,6 +150,9 @@ pub struct ReviewScreen {
 }
 
 impl ReviewScreen {
+    // Eight positional handles is the shape every gpui screen
+    // constructor grows to; a params struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         weak: Option<WeakEntity<RediffApp>>,
         stack: Entity<NavStackState>,
