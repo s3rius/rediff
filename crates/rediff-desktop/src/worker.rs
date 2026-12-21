@@ -710,6 +710,7 @@ mod tests {
                 temperature: None,
             },
             lsp: HashMap::new(),
+            lsp_timeouts: Default::default(),
         }
     }
 

@@ -13,7 +13,9 @@ use gpui_kit::{
         button::Button,
         h_flex,
         input::{Input, InputState},
-        setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings},
+        setting::{
+            NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+        },
         theme::ThemeRegistry,
         v_flex,
     },
@@ -103,6 +105,22 @@ fn reasoning_from(spelling: &str) -> Reasoning {
     }
 }
 
+/// The LSP timeouts form's pending values: what the fields hold until
+/// Save writes them to the config file. Same lifecycle as [`LlmForm`].
+pub struct LspTimeoutsForm {
+    pub startup_secs: f64,
+    pub request_secs: f64,
+}
+
+impl LspTimeoutsForm {
+    fn from_config(config: &RediffConfig) -> Self {
+        Self {
+            startup_secs: config.lsp_timeouts.startup_secs,
+            request_secs: config.lsp_timeouts.request_secs,
+        }
+    }
+}
+
 pub struct SettingsScreen {
     /// Set by the root right after construction; the config save and the
     /// toasts travel through it.
@@ -112,6 +130,8 @@ pub struct SettingsScreen {
     weak_self: Option<WeakEntity<Self>>,
     /// The LLM form's pending values: Save persists them.
     llm_form: LlmForm,
+    /// The LSP timeouts form's pending values: Save persists them.
+    timeouts_form: LspTimeoutsForm,
     /// The API-key input — its own entity because the settings component's
     /// built-in input field cannot mask; Save reads it.
     api_key: Entity<InputState>,
@@ -125,6 +145,7 @@ impl SettingsScreen {
         cx: &mut Context<Self>,
     ) -> Self {
         let llm_form = LlmForm::from_config(config);
+        let timeouts_form = LspTimeoutsForm::from_config(config);
         let api_key = cx.new(|cx| {
             let mut input = InputState::new(window, cx).masked(true);
             input.set_value(config.llm.api_key.expose_secret().to_owned(), window, cx);
@@ -134,6 +155,7 @@ impl SettingsScreen {
             weak,
             weak_self: None,
             llm_form,
+            timeouts_form,
             api_key,
         }
     }
@@ -187,6 +209,34 @@ impl SettingsScreen {
         });
         cx.notify();
     }
+
+    /// Save the LSP timeouts form: validate (positive, finite), write the
+    /// `[lsp_timeouts]` section, then let the root reload the config —
+    /// the open sessions' splitters rebuild with the new timeouts on the
+    /// next split.
+    pub fn save_lsp_timeouts(&self, cx: &mut Context<Self>) {
+        let startup = self.timeouts_form.startup_secs;
+        let request = self.timeouts_form.request_secs;
+        if !(startup.is_finite() && startup > 0.0) || !(request.is_finite() && request > 0.0) {
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the timeouts must be positive numbers of seconds",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        entity::with_weak(self.weak.as_ref(), cx, |root, cx| {
+            if let Err(err) = config::save_lsp_timeouts(&root.config_path, startup, request) {
+                root.notify(Toast::Error, format!("cannot save the config: {err}"), cx);
+                return;
+            }
+            root.config_saved(cx);
+        });
+        cx.notify();
+    }
 }
 
 impl Render for SettingsScreen {
@@ -220,7 +270,7 @@ impl Render for SettingsScreen {
                         .child("Settings"),
                 ),
             )
-            // Three pages: the search box would match a handful of
+            // Four pages: the search box would match a handful of
             // settings — leave it out (the component's own guidance for
             // small sets).
             .child(
@@ -235,6 +285,7 @@ impl Render for SettingsScreen {
                                 gate_status,
                                 cx,
                             ),
+                            lsp_timeouts_page(self.weak_self.as_ref(), cx),
                             ui_page(self.weak.as_ref(), cx),
                             about_page(cx),
                         ]),
@@ -320,6 +371,97 @@ fn llm_page(
                 }),
             SettingGroup::new().item(save_item(weak_self)),
         ])
+}
+
+/// The language-servers page: the LSP timeouts — how long a server may
+/// take to start and how long each request may take — and the Save row.
+/// The values stay pending until Save writes them to the config file.
+fn lsp_timeouts_page(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    _cx: &Context<SettingsScreen>,
+) -> SettingPage {
+    SettingPage::new("Language servers")
+        .icon(IconName::Cpu)
+        .description("How long rediff waits for language servers to start and answer.")
+        .groups(vec![
+            SettingGroup::new().title("Timeouts").items(vec![
+                SettingItem::new(
+                    "Startup timeout (seconds)",
+                    timeouts_number_field(
+                        weak_self,
+                        |form| form.startup_secs,
+                        |form, val| form.startup_secs = val,
+                    ),
+                )
+                .description(
+                    "Time a server process gets to start and finish its initialize \
+                     handshake — a cold rust-analyzer launch can take a while.",
+                ),
+                SettingItem::new(
+                    "Request timeout (seconds)",
+                    timeouts_number_field(
+                        weak_self,
+                        |form| form.request_secs,
+                        |form, val| form.request_secs = val,
+                    ),
+                )
+                .description(
+                    "Time every request after startup gets; a server that exceeds it \
+                     stops answering for the rest of the session.",
+                ),
+            ]),
+            SettingGroup::new().item(save_timeouts_item(weak_self)),
+        ])
+}
+
+/// A number input over one of the timeouts form's fields: the value and
+/// set closures travel through the screen's handle. The set notifies —
+/// the field reads the value at render time.
+fn timeouts_number_field(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    read: fn(&LspTimeoutsForm) -> f64,
+    write: fn(&mut LspTimeoutsForm, f64),
+) -> SettingField<f64> {
+    let weak_read = weak_self.cloned();
+    let weak_write = weak_self.cloned();
+    SettingField::number_input(
+        NumberFieldOptions {
+            min: 0.0,
+            max: 3600.0,
+            step: 0.5,
+        },
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |screen| read(&screen.timeouts_form))
+                .unwrap_or_default()
+        },
+        move |val: f64, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |screen, cx| {
+                write(&mut screen.timeouts_form, val);
+                cx.notify();
+            });
+        },
+    )
+}
+
+/// The timeouts page's Save row: reads the form, writes the config
+/// file, lets the root reload it and rebuild the open sessions.
+fn save_timeouts_item(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingItem {
+    let weak = weak_self.cloned();
+    SettingItem::render(move |options, _window, _cx| {
+        // The render closure runs on every frame — the click handler
+        // takes its own handle per run.
+        let weak = weak.clone();
+        h_flex().w_full().justify_end().child(
+            Button::new("save-lsp-timeouts")
+                .label("Save")
+                .with_size(options.size())
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        screen.save_lsp_timeouts(cx);
+                    });
+                }),
+        )
+    })
 }
 
 /// The UI settings page: theme, the diff viewer's style, line wrapping,

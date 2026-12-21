@@ -21,21 +21,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     RediffError,
-    config::LSPConfig,
+    config::{LSPConfig, LspTimeouts},
     error::RediffResult,
     observer::{self, SplitEvent, SplitObserver},
 };
 
-/// Timeout handed to lsp-bridge for server startup: a cold launch
-/// (rust-analyzer's first index) can legitimately take a while.
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Timeout for every request after startup. Some servers never
-/// answer a query at all — they wait on a server→client request
-/// (e.g. `workspace/configuration`) that lsp-bridge drops — so a
-/// long request timeout turns one bad server into a per-file stall;
-/// a timed-out server is blacklisted for the session (see
-/// [`LSPClient::note_timeout`]) instead of being retried.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause between attempts when a server answers `ContentModified` — the
 /// document is still settling after a sync.
 const RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -100,6 +90,8 @@ impl Definition {
 pub struct LSPClient {
     project: PathBuf,
     config: HashMap<String, LSPConfig>,
+    /// Timeouts every started server gets; see [`LspTimeouts`].
+    timeouts: LspTimeouts,
     /// The lsp-bridge client owning every server process.
     bridge: LspClient,
     /// Started servers, keyed by (server name, root).
@@ -122,9 +114,10 @@ pub struct LSPClient {
 
 impl LSPClient {
     #[must_use]
-    pub fn new(config: HashMap<String, LSPConfig>, project: &Path) -> Self {
+    pub fn new(config: HashMap<String, LSPConfig>, timeouts: LspTimeouts, project: &Path) -> Self {
         Self {
             config,
+            timeouts,
             bridge: LspClient::new(),
             servers: HashMap::new(),
             capabilities: HashMap::new(),
@@ -321,7 +314,7 @@ impl LSPClient {
             return Ok(server_id.clone());
         }
 
-        let server_config = build_server_config(name, config, &root)?;
+        let server_config = build_server_config(name, config, &root, &self.timeouts)?;
 
         let server_id = format!("{name}-{}", self.next_server_id);
         self.next_server_id += 1;
@@ -656,10 +649,12 @@ impl LSPClient {
 /// The root is also advertised as the workspace folder: servers like taplo
 /// only prepare their per-workspace settings for folders listed in
 /// `initialize`, and without one they treat every document as excluded.
+/// The timeouts come from the client's [`LspTimeouts`].
 fn build_server_config(
     name: &str,
     config: &LSPConfig,
     root: &Path,
+    timeouts: &LspTimeouts,
 ) -> RediffResult<LspServerConfig> {
     let Some(program) = config.cmd.first() else {
         return Err(RediffError::IncorrectLSPCommand(format!(
@@ -673,8 +668,8 @@ fn build_server_config(
         .root_path(root)
         .working_directory(root)
         .workspace_folder(root)
-        .startup_timeout(STARTUP_TIMEOUT)
-        .request_timeout(REQUEST_TIMEOUT))
+        .startup_timeout(timeouts.startup_timeout())
+        .request_timeout(timeouts.request_timeout()))
 }
 
 /// Walk up from `file` until a directory contains any of `markers`; fall back
@@ -770,7 +765,7 @@ mod tests {
 
     #[test]
     fn resolve_path_anchors_relative_files_at_the_project_root() {
-        let client = LSPClient::new(HashMap::new(), Path::new("/proj"));
+        let client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("/proj"));
 
         // Relative files land under the project root, not under the CWD.
         assert_eq!(
@@ -786,7 +781,7 @@ mod tests {
         );
 
         // A relative project root is itself anchored at the current dir.
-        let client = LSPClient::new(HashMap::new(), Path::new("."));
+        let client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("."));
         let resolved = client.resolve_path(Path::new("src/main.rs")).unwrap();
         assert!(resolved.is_absolute());
         assert_eq!(
@@ -868,7 +863,7 @@ mod tests {
 
     #[test]
     fn relative_path_maps_file_uris_under_the_project() {
-        let client = LSPClient::new(HashMap::new(), Path::new("/proj"));
+        let client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("/proj"));
         let uri = file_uri(Path::new("/proj/src/my file.rs")).unwrap();
         assert_eq!(
             client.relative_path(&uri),
@@ -891,7 +886,7 @@ mod tests {
             },
         )]
         .into();
-        let client = LSPClient::new(config, Path::new("."));
+        let client = LSPClient::new(config, LspTimeouts::default(), Path::new("."));
 
         assert_eq!(
             client.server_names_for_file(Path::new("src/main.rs")),
@@ -922,7 +917,7 @@ mod tests {
             ("other".to_string(), mk("other-ls", &["rs"])),
         ]
         .into();
-        let client = LSPClient::new(config, Path::new("."));
+        let client = LSPClient::new(config, LspTimeouts::default(), Path::new("."));
         // Both `.txt` spellings match; results come back name-sorted.
         assert_eq!(
             client.server_names_for_file(Path::new("a.txt")),
@@ -995,7 +990,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn settling_retries_content_modified_then_succeeds() {
-        let client = LSPClient::new(HashMap::new(), Path::new("."));
+        let client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("."));
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let value = client
             .settling(|| {
@@ -1021,7 +1016,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn settling_gives_up_after_query_attempts_and_never_retries_other_errors() {
-        let client = LSPClient::new(HashMap::new(), Path::new("."));
+        let client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("."));
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let err = client
             .settling(|| {
@@ -1070,15 +1065,20 @@ mod tests {
             language_ids: HashMap::new(),
         };
 
-        let cfg = build_server_config("taplo", &config, Path::new("/repo")).unwrap();
+        let timeouts = LspTimeouts {
+            startup_secs: 7.0,
+            request_secs: 0.2,
+        };
+        let cfg = build_server_config("taplo", &config, Path::new("/repo"), &timeouts).unwrap();
         // taplo only prepares its per-workspace config for listed folders;
         // without one it marks every document excluded.
         assert_eq!(cfg.workspace_folders, vec![PathBuf::from("/repo")]);
         assert_eq!(cfg.command, "taplo");
         assert_eq!(cfg.args, vec!["lsp".to_string(), "stdio".to_string()]);
         assert_eq!(cfg.root_path, Some(PathBuf::from("/repo")));
-        assert_eq!(cfg.startup_timeout, STARTUP_TIMEOUT);
-        assert_eq!(cfg.request_timeout, REQUEST_TIMEOUT);
+        // The configured timeouts ride through, fractions included.
+        assert_eq!(cfg.startup_timeout, Duration::from_secs_f64(7.0));
+        assert_eq!(cfg.request_timeout, Duration::from_millis(200));
 
         // The empty-command guard still fires.
         let empty = LSPConfig {
@@ -1086,14 +1086,14 @@ mod tests {
             ..config
         };
         assert!(matches!(
-            build_server_config("taplo", &empty, Path::new("/repo")),
+            build_server_config("taplo", &empty, Path::new("/repo"), &timeouts),
             Err(RediffError::IncorrectLSPCommand(_))
         ));
     }
 
     #[tokio::test]
     async fn server_for_rejects_missing_config_and_empty_command() {
-        let mut client = LSPClient::new(HashMap::new(), Path::new("."));
+        let mut client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("."));
         let err = client
             .server_for("nope", Path::new("/proj/a.txt"), None)
             .await
@@ -1110,7 +1110,7 @@ mod tests {
             },
         )]
         .into();
-        let mut client = LSPClient::new(config, Path::new("."));
+        let mut client = LSPClient::new(config, LspTimeouts::default(), Path::new("."));
         let err = client
             .server_for("empty", Path::new("/proj/a.txt"), None)
             .await
@@ -1123,7 +1123,7 @@ mod tests {
 
     #[tokio::test]
     async fn queries_without_a_matching_server_are_empty_not_errors() {
-        let mut client = LSPClient::new(HashMap::new(), Path::new("."));
+        let mut client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("."));
         assert!(
             client
                 .definitions_in_file(Path::new("a.txt"), None)
@@ -1173,7 +1173,7 @@ mod tests {
             },
         )]
         .into();
-        let mut client = LSPClient::new(config, Path::new("."));
+        let mut client = LSPClient::new(config, LspTimeouts::default(), Path::new("."));
         assert!(
             client
                 .definitions_in_file(Path::new("a.txt"), None)

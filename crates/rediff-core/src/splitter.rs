@@ -36,7 +36,7 @@ impl Splitter {
         Splitter {
             repo: repo.clone(),
             llm: LLMClient::new(config.llm),
-            lsp: LSPClient::new(config.lsp, repo),
+            lsp: LSPClient::new(config.lsp, config.lsp_timeouts, repo),
         }
     }
 
@@ -259,6 +259,7 @@ mod tests {
                 temperature: None,
             },
             lsp: HashMap::new(),
+            lsp_timeouts: Default::default(),
         }
     }
 

@@ -16,6 +16,18 @@ model = ""
 # Sampling temperature; absent means the provider default.
 # temperature = 0.2
 
+# Timeouts (seconds) of the language-server lifecycle, applied to every
+# server. `startup_secs` covers the process spawn and the `initialize`
+# handshake — a cold rust-analyzer launch can legitimately take a while.
+# `request_secs` covers every request after startup: a server that
+# exceeds it stops answering for the rest of the session (some servers
+# wait on client replies the bridge does not send — e.g. taplo's
+# `workspace/configuration`). Lower values make a broken server fail
+# faster; raise them on slow machines or for large projects.
+[lsp_timeouts]
+startup_secs = 30.0
+request_secs = 10.0
+
 # Language servers feed the structural summaries the LLM groups. Each
 # `[lsp.<name>]` table is one server: `<name>` is its name (results from
 # every server matching a file are merged in name order), `cmd` is what
@@ -357,20 +369,6 @@ language_ids = {}
 [lsp.yaml-language-server]
 cmd = ["yaml-language-server", "--stdio"]
 file_extensions = ["yaml", "yml"]
-root_markers = [".git"]
-language_ids = {}
-
-# TOML.
-[lsp.taplo]
-cmd = ["taplo", "lsp", "stdio"]
-file_extensions = ["toml"]
-root_markers = [".taplo.toml", "taplo.toml", ".git"]
-language_ids = {}
-
-# XML and its cousins.
-[lsp.lemminx]
-cmd = ["lemminx"]
-file_extensions = ["xml", "xsd", "xsl", "xslt", "svg", "xaml", "plist"]
 root_markers = [".git"]
 language_ids = {}
 

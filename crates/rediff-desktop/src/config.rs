@@ -258,6 +258,48 @@ pub fn save_llm(
     write_atomic(path, &serialized)
 }
 
+/// Persist the `[lsp_timeouts]` section: parse the existing document,
+/// rewrite only its two keys, serialize the whole thing back — the
+/// same ride-through rule [`save_llm`] follows. A missing file gets
+/// the embedded template first. The write is atomic, for the same
+/// reason.
+pub fn save_lsp_timeouts(
+    path: &Path,
+    startup_secs: f64,
+    request_secs: f64,
+) -> Result<(), ConfigError> {
+    if !path.exists() {
+        generate_default(path);
+    }
+    let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut document: toml::Table = raw.parse().map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    // A non-table `lsp_timeouts` entry is replaced wholesale — there
+    // is nothing sensible to merge into.
+    let timeouts = document
+        .entry("lsp_timeouts")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !timeouts.is_table() {
+        *timeouts = toml::Value::Table(toml::Table::new());
+    }
+    let Some(timeouts) = timeouts.as_table_mut() else {
+        unreachable!("the entry was just normalized to a table")
+    };
+    timeouts.insert("startup_secs".to_owned(), toml::Value::from(startup_secs));
+    timeouts.insert("request_secs".to_owned(), toml::Value::from(request_secs));
+
+    let serialized = toml::to_string(&document).map_err(|err| ConfigError::Write {
+        path: path.to_path_buf(),
+        source: io::Error::other(err),
+    })?;
+    write_atomic(path, &serialized)
+}
+
 /// Serialize a config enum to its TOML value — the serde rename is the
 /// only spelling that matters, and a failure here would mean the derive
 /// and the loader disagree.
@@ -468,5 +510,64 @@ language_ids = {}
             config.lsp["rust-analyzer"].file_extensions,
             ["rs".to_owned()]
         );
+    }
+
+    #[test]
+    fn save_lsp_timeouts_rewrites_the_section_and_leaves_the_rest_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            r"[llm]
+api_type = 'openai'
+base_url = 'https://old.example/v1'
+reasoning = 'low'
+api_key = 'old-key'
+model = 'old-model'
+
+[lsp.rust-analyzer]
+cmd = ['rust-analyzer']
+file_extensions = ['rs']
+root_markers = ['Cargo.toml']
+language_ids = {}
+",
+        )
+        .expect("writes");
+
+        save_lsp_timeouts(&path, 0.5, 0.2).expect("saves");
+
+        // The file still parses, the timeouts carry the new values, and
+        // everything else rode through untouched.
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert_eq!(config.lsp_timeouts.startup_secs, 0.5);
+        assert_eq!(config.lsp_timeouts.request_secs, 0.2);
+        assert_eq!(config.llm.model, "old-model");
+        assert_eq!(
+            config.lsp["rust-analyzer"].cmd,
+            ["rust-analyzer".to_owned()]
+        );
+
+        // A second save rewrites the same section in place.
+        save_lsp_timeouts(&path, 12.0, 7.5).expect("saves again");
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert_eq!(config.lsp_timeouts.startup_secs, 12.0);
+        assert_eq!(config.lsp_timeouts.request_secs, 7.5);
+    }
+
+    #[test]
+    fn save_lsp_timeouts_writes_the_template_when_the_file_is_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        save_lsp_timeouts(&path, 3.0, 1.0).expect("saves");
+
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert_eq!(config.lsp_timeouts.startup_secs, 3.0);
+        assert_eq!(config.lsp_timeouts.request_secs, 1.0);
+        // The template's servers came along with the generated file.
+        assert!(config.lsp.contains_key("rust-analyzer"));
     }
 }

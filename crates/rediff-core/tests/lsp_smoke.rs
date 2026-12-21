@@ -12,7 +12,7 @@ use std::{collections::HashMap, path::PathBuf};
 use lsp_types::Position;
 use rediff_core::{
     LSPClient,
-    config::LSPConfig,
+    config::{LSPConfig, LspTimeouts},
     observer::{SplitEvent, SplitObserver},
 };
 
@@ -60,7 +60,14 @@ fn rust_analyzer_client(project: &std::path::Path) -> LSPClient {
         },
     )]
     .into();
-    LSPClient::new(config, project)
+    // Bounded but generous: go-to-definition and references need the
+    // server's analyzed crate graph, so a sub-second request timeout
+    // would only make the suite flaky.
+    let timeouts = LspTimeouts {
+        startup_secs: 10.0,
+        request_secs: 5.0,
+    };
+    LSPClient::new(config, timeouts, project)
 }
 
 #[tokio::test]
@@ -165,7 +172,14 @@ async fn taplo_queries_are_bounded_by_capabilities_and_timeout_blacklist() {
         },
     )]
     .into();
-    let mut client = LSPClient::new(config, dir.path());
+    // The deadlocked server's stall costs a fraction of a second
+    // instead of the 10-second default: the query times out just the
+    // same, only faster.
+    let timeouts = LspTimeouts {
+        startup_secs: 5.0,
+        request_secs: 0.2,
+    };
+    let mut client = LSPClient::new(config, timeouts, dir.path());
 
     // Definition and references are not advertised at all: instant
     // empties, no request sent.

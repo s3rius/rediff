@@ -2327,7 +2327,7 @@ mod tests {
                 language_ids: std::collections::HashMap::new(),
             },
         );
-        let mut lsp = LSPClient::new(config, Path::new("/tmp"));
+        let mut lsp = LSPClient::new(config, crate::config::LspTimeouts::default(), Path::new("/tmp"));
         arranger.enrich(&mut lsp, None, &HashMap::new()).await;
         assert!(
             arranger
@@ -2342,7 +2342,11 @@ mod tests {
         let mut arranger = parse_fixture("combined.diff");
         // No servers configured: every query answers empty, but the
         // worklist (files with a new path and hunks) is still walked.
-        let mut lsp = LSPClient::new(HashMap::new(), Path::new("/tmp"));
+        let mut lsp = LSPClient::new(
+            HashMap::new(),
+            crate::config::LspTimeouts::default(),
+            Path::new("/tmp"),
+        );
         let observer = RecordingObserver {
             events: std::sync::Mutex::new(Vec::new()),
         };
