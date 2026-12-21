@@ -43,11 +43,17 @@
 #               under `lsp/tree/<name>/` for servers that need their
 #               payload beside them (lua-language-server runs its
 #               `main.lua` from the extracted tree).
-# - `bin`     — tree layout: the executable's path inside the tree.
+# - `bin`     — tree layout: where the executable may live inside the
+#               tree — one path, or a list of candidates tried in
+#               order, because one release's archives differ in shape
+#               per platform (kotlin-server's nest under a versioned
+#               directory on linux and macOS, ship flat on windows). A
+#               candidate may carry `{version}`.
 #
-# Archives are detected from the URL's suffix: `.zip`, `.tar.gz`/`.tgz`,
-# `.tar.xz` (unix only), `.gz` (a single compressed file — the binary
-# itself), anything else is a raw binary.
+# Archives are detected from the URL's suffix: `.zip`, `.sit` (the
+# kotlin-server macOS assets are zips wearing that extension),
+# `.tar.gz`/`.tgz`, `.tar.xz` (unix only), `.gz` (a single compressed
+# file — the binary itself), anything else is a raw binary.
 #
 # npm entries install with `npm install --prefix <cache>/rediff-
 # desktop/lsp/npm` and spawn as `node <the package's bin entry>`; when
@@ -220,6 +226,27 @@ version = "1.5.0"
 "macos-aarch64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-aarch64-apple-darwin.tar.gz"
 "windows-x86_64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-x86_64-pc-windows-msvc.zip"
 "windows-aarch64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-aarch64-pc-windows-msvc.zip"
+
+# Kotlin. The server is a whole IntelliJ-platform tree — the launcher
+# needs its `lib`, `plugins` and bundled JBR beside it — so the tree is
+# extracted whole. The archives come in two shapes: the linux tarballs
+# and the macOS zips nest everything under a versioned
+# `kotlin-server-<version>/` directory, the windows zip ships it flat —
+# the `bin` candidates cover both, `{version}` riding the pin. The
+# macOS assets carry a `.sit` extension but are zips; the decoder keys
+# off the suffix.
+[[lsp_autodownload.bin]]
+name = "intellij-server"
+version = "271.4960.0"
+layout = "tree"
+bin = ["kotlin-server-{version}/bin/intellij-server", "bin/intellij-server"]
+[lsp_autodownload.bin.links]
+"linux-x86_64" = "https://download.jetbrains.com/language-server/kotlin-server/{version}/kotlin-server-{version}.tar.gz"
+"linux-aarch64" = "https://download.jetbrains.com/language-server/kotlin-server/{version}/kotlin-server-{version}-aarch64.tar.gz"
+"macos-x86_64" = "https://download.jetbrains.com/language-server/kotlin-server/{version}/kotlin-server-{version}.sit"
+"macos-aarch64" = "https://download.jetbrains.com/language-server/kotlin-server/{version}/kotlin-server-{version}-aarch64.sit"
+"windows-x86_64" = "https://download.jetbrains.com/language-server/kotlin-server/{version}/kotlin-server-{version}.win.zip"
+"windows-aarch64" = "https://download.jetbrains.com/language-server/kotlin-server/{version}/kotlin-server-{version}-aarch64.win.zip"
 
 # --- npm -----------------------------------------------------------------
 # Every entry below installs through the system npm into the app's own
