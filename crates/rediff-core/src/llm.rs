@@ -12,8 +12,10 @@ You receive structural summaries of a large git diff and group them into
 the most reviewable units: each patch should be a coherent change a reviewer 
 can understand and approve on its own.
 
-Each candidate lists its hunks with ids (#N), the files and line ranges they 
-touch, the symbols they add or modify, and the links between them. Keep 
+Each candidate lists its hunks with ids (#N), the files and line ranges they
+touch, the symbols they touch, and the links between them. Symbols are
+prefixed by what the hunk does to them: `+name` added, `-name` deleted,
+`~name` modified but still present. Keep 
 linked hunks together where they form one change; split a candidate whose 
 hunks belong to different changes. A patch is one change, not a whole area: 
 a candidate spanning many hunks or files usually contains several changes — 
@@ -148,7 +150,10 @@ mod tests {
         assert_eq!(response.patches[1].title, "tests");
         let again: GroupResponse =
             serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
-        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&response).unwrap());
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&response).unwrap()
+        );
     }
 
     #[test]
@@ -157,15 +162,26 @@ mod tests {
         // shape is part of the contract.
         let schema = serde_json::to_value(schemars::schema_for!(GroupResponse)).unwrap();
         assert_eq!(schema["properties"]["patches"]["type"], "array");
-        assert!(schema["required"].as_array().unwrap().iter().any(|v| v == "patches"));
-        let patch_schema = serde_json::to_value(schemars::schema_for!(GroupedPatch)).unwrap();
-        for field in ["hunks", "test_hunks", "title"] {
-            assert!(patch_schema["properties"].get(field).is_some(), "{field} missing");
-            assert!(patch_schema["required"]
+        assert!(
+            schema["required"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|v| v == field));
+                .any(|v| v == "patches")
+        );
+        let patch_schema = serde_json::to_value(schemars::schema_for!(GroupedPatch)).unwrap();
+        for field in ["hunks", "test_hunks", "title"] {
+            assert!(
+                patch_schema["properties"].get(field).is_some(),
+                "{field} missing"
+            );
+            assert!(
+                patch_schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == field)
+            );
         }
     }
 }

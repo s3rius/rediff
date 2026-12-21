@@ -40,6 +40,16 @@ pub async fn get_diff(repo: &Path, from_ref: Option<&str>, to_ref: &str) -> Redi
     Ok(String::from_utf8_lossy(&raw_diff).into_owned())
 }
 
+/// The text of `path` at `rev`, or `None` when it has none there
+/// (a created file, or a ref that does not hold it). Used to query
+/// the old side of a diff without disturbing the checkout.
+pub async fn show_file(repo: &Path, rev: &str, path: &str) -> Option<String> {
+    let bytes = run_git(repo, &["show", &format!("{rev}:{path}")])
+        .await
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 async fn run_git(repo: &Path, args: &[&str]) -> RediffResult<Vec<u8>> {
     let output = Command::new("git")
         .arg("-C")
@@ -183,9 +193,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn show_file_returns_the_blob_at_a_ref_or_none() {
+        let dir = init_repo();
+        let first = commit(
+            dir.path(),
+            &[("f.txt", "old\n"), ("gone.txt", "bye\n")],
+            "first",
+        );
+        std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+        let second = commit(dir.path(), &[("f.txt", "new\n")], "second");
+        assert_eq!(
+            show_file(dir.path(), &first, "f.txt").await.as_deref(),
+            Some("old\n")
+        );
+        assert_eq!(
+            show_file(dir.path(), &second, "f.txt").await.as_deref(),
+            Some("new\n")
+        );
+        // Absent from the ref: a created file's old side, and a
+        // deleted file at the new ref.
+        assert_eq!(show_file(dir.path(), &second, "gone.txt").await, None);
+        assert_eq!(show_file(dir.path(), &first, "created.txt").await, None);
+    }
+
+    #[tokio::test]
     async fn get_diff_rejects_a_non_repository() {
         let dir = tempfile::tempdir().unwrap();
-        let err = get_diff(dir.path(), Some("HEAD"), "HEAD").await.unwrap_err();
+        let err = get_diff(dir.path(), Some("HEAD"), "HEAD")
+            .await
+            .unwrap_err();
         assert!(matches!(err, RediffError::Git(_)), "got {err}");
     }
 
@@ -212,18 +248,35 @@ mod tests {
         run_git(repo, &["add", "untracked.txt"]);
 
         let diff = get_diff(repo, None, "HEAD").await.unwrap();
-        assert!(diff.contains("diff --git a/modified.txt b/modified.txt"), "{diff}");
+        assert!(
+            diff.contains("diff --git a/modified.txt b/modified.txt"),
+            "{diff}"
+        );
         assert!(diff.contains("+after"), "{diff}");
-        assert!(diff.contains("diff --git a/deleted.txt b/deleted.txt"), "{diff}");
-        assert!(diff.contains("diff --git a/untracked.txt b/untracked.txt"), "{diff}");
+        assert!(
+            diff.contains("diff --git a/deleted.txt b/deleted.txt"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("diff --git a/untracked.txt b/untracked.txt"),
+            "{diff}"
+        );
         assert!(diff.contains("+fresh"), "{diff}");
         // Read-only: HEAD still names the `main` tip.
         let head = String::from_utf8(
-            git_cmd(repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+            git_cmd(repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .unwrap();
         let main = String::from_utf8(
-            git_cmd(repo).args(["rev-parse", "main"]).output().unwrap().stdout,
+            git_cmd(repo)
+                .args(["rev-parse", "main"])
+                .output()
+                .unwrap()
+                .stdout,
         )
         .unwrap();
         assert_eq!(head.trim(), main.trim());

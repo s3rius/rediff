@@ -142,6 +142,27 @@ impl LSPClient {
         Ok(definitions)
     }
 
+    /// List the symbols defined in `text`, as if it were `file`'s
+    /// contents. Used for the old side of a diff, which the checkout
+    /// no longer holds.
+    pub async fn definitions_in_content(
+        &mut self,
+        file: &Path,
+        text: &str,
+    ) -> RediffResult<Vec<Definition>> {
+        let mut definitions = Vec::new();
+        for name in self.server_names_for_file(file) {
+            match self.definitions_from_text(&name, file, text).await {
+                Ok(mut found) => definitions.append(&mut found),
+                Err(err) => tracing::warn!(
+                    "cannot collect definitions from {} via {name}: {err}",
+                    file.display()
+                ),
+            }
+        }
+        Ok(definitions)
+    }
+
     /// Resolve the definition(s) of the symbol at `position` in `file`.
     ///
     /// Uses `textDocument/definition` on every server configured for the
@@ -350,12 +371,28 @@ impl LSPClient {
         Ok(std::env::current_dir()?.join(path))
     }
 
-    /// Sync `file` onto server `name`'s process, then list the symbols it
-    /// defines there.
+    /// List the symbols `file` defines, reading its text from disk
+    /// (the checked-out, new-side version).
     async fn definitions_from_server(
         &mut self,
         name: &str,
         file: &Path,
+    ) -> RediffResult<Vec<Definition>> {
+        let resolved = self.resolve_path(file)?;
+        let text = String::from_utf8_lossy(&tokio::fs::read(&resolved).await?).into_owned();
+        self.definitions_from_text(name, &resolved, &text).await
+    }
+
+    /// List the symbols defined in `text`, presented to the servers as
+    /// `file`. This is how the old side of a diff is queried: its
+    /// contents come from the old ref, not the working tree. The
+    /// document state left behind is the old text; the next sync of
+    /// the file's on-disk text updates it, so nothing is disturbed.
+    async fn definitions_from_text(
+        &mut self,
+        name: &str,
+        file: &Path,
+        text: &str,
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file).await?;
@@ -363,7 +400,8 @@ impl LSPClient {
             return Ok(Vec::new());
         }
         let language_id = self.language_id(name, &file);
-        self.sync_document(&server_id, &file, &language_id).await?;
+        self.sync_text(&server_id, &file, &language_id, text)
+            .await?;
         let uri = file_uri(&file)?;
 
         let symbols = match self
@@ -494,18 +532,30 @@ impl LSPClient {
         absolute.strip_prefix(&root).ok().map(Path::to_path_buf)
     }
 
-    /// Push `path` to server `server_id` unless the text is unchanged since
-    /// the last sync; opens the document the first time, updates it after.
+    /// Push `path`'s on-disk text to server `server_id` unless it is
+    /// unchanged since the last sync; opens the document the first
+    /// time, updates it after.
     async fn sync_document(
         &mut self,
         server_id: &str,
         path: &Path,
         language_id: &str,
     ) -> RediffResult<()> {
+        let text = String::from_utf8_lossy(&tokio::fs::read(path).await?).into_owned();
+        self.sync_text(server_id, path, language_id, &text).await
+    }
+
+    /// Push `text` for `path` to server `server_id` unless it is
+    /// unchanged since the last sync.
+    async fn sync_text(
+        &mut self,
+        server_id: &str,
+        path: &Path,
+        language_id: &str,
+        text: &str,
+    ) -> RediffResult<()> {
         let uri = file_uri(path)?;
-        let bytes = tokio::fs::read(path).await?;
-        let digest = Sha256::digest(&bytes).to_vec();
-        let text = String::from_utf8_lossy(&bytes);
+        let digest = Sha256::digest(text.as_bytes()).to_vec();
         let uri_str = uri.as_str().to_string();
 
         let state_key = (server_id.to_string(), uri.clone());
@@ -819,7 +869,11 @@ mod tests {
 
     #[test]
     fn find_root_without_parent_falls_back_to_project() {
-        let root = find_root(Path::new("file.rs"), Path::new("/fallback"), &[".git".to_string()]);
+        let root = find_root(
+            Path::new("file.rs"),
+            Path::new("/fallback"),
+            &[".git".to_string()],
+        );
         assert_eq!(root, PathBuf::from("/fallback"));
     }
 
@@ -835,19 +889,34 @@ mod tests {
         let location = Location {
             uri: uri.clone(),
             range: Range {
-                start: Position { line: 0, character: 3 },
-                end: Position { line: 0, character: 8 },
+                start: Position {
+                    line: 0,
+                    character: 3,
+                },
+                end: Position {
+                    line: 0,
+                    character: 8,
+                },
             },
         };
         let def = Definition::from_location("fake", &location);
-        assert_eq!((def.server.as_str(), def.uri, def.range), ("fake", uri.clone(), location.range));
+        assert_eq!(
+            (def.server.as_str(), def.uri, def.range),
+            ("fake", uri.clone(), location.range)
+        );
         assert_eq!((def.name, def.kind), (None, None));
 
         let link = LocationLink {
             target_uri: uri.clone(),
             target_range: Range {
-                start: Position { line: 0, character: 0 },
-                end: Position { line: 2, character: 1 },
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 2,
+                    character: 1,
+                },
             },
             target_selection_range: location.range,
             origin_selection_range: None,
@@ -905,7 +974,10 @@ mod tests {
             err,
             RediffError::LSPBridge(LspBridgeError::Lsp(LspError::ContentModified { .. }))
         ));
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), QUERY_ATTEMPTS);
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            QUERY_ATTEMPTS
+        );
 
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let err = client
@@ -946,23 +1018,44 @@ mod tests {
             .server_for("empty", Path::new("/proj/a.txt"))
             .await
             .unwrap_err();
-        assert!(matches!(err, RediffError::IncorrectLSPCommand(_)), "got {err}");
+        assert!(
+            matches!(err, RediffError::IncorrectLSPCommand(_)),
+            "got {err}"
+        );
     }
 
     #[tokio::test]
     async fn queries_without_a_matching_server_are_empty_not_errors() {
         let mut client = LSPClient::new(HashMap::new(), Path::new("."));
-        assert!(client.definitions_in_file(Path::new("a.txt")).await.unwrap().is_empty());
         assert!(
             client
-                .go_to_definition(Path::new("a.txt"), Position { line: 0, character: 0 })
+                .definitions_in_file(Path::new("a.txt"))
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
             client
-                .find_references(Path::new("a.txt"), Position { line: 0, character: 0 })
+                .go_to_definition(
+                    Path::new("a.txt"),
+                    Position {
+                        line: 0,
+                        character: 0
+                    }
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            client
+                .find_references(
+                    Path::new("a.txt"),
+                    Position {
+                        line: 0,
+                        character: 0
+                    }
+                )
                 .await
                 .unwrap()
                 .is_empty()
@@ -982,23 +1075,40 @@ mod tests {
         )]
         .into();
         let mut client = LSPClient::new(config, Path::new("."));
-        assert!(client.definitions_in_file(Path::new("a.txt")).await.unwrap().is_empty());
+        assert!(
+            client
+                .definitions_in_file(Path::new("a.txt"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // The same failure is swallowed, with a warning, by the other
         // two query entry points.
         assert!(
             client
-                .go_to_definition(Path::new("a.txt"), Position { line: 0, character: 0 })
+                .go_to_definition(
+                    Path::new("a.txt"),
+                    Position {
+                        line: 0,
+                        character: 0
+                    }
+                )
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
             client
-                .find_references(Path::new("a.txt"), Position { line: 0, character: 0 })
+                .find_references(
+                    Path::new("a.txt"),
+                    Position {
+                        line: 0,
+                        character: 0
+                    }
+                )
                 .await
                 .unwrap()
                 .is_empty()
         );
     }
-
 }

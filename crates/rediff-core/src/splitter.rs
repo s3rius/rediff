@@ -114,7 +114,25 @@ impl Splitter {
         let diff = git::get_diff(&self.repo, from_ref, to_ref).await?;
         observer::report(observer, &SplitEvent::ParsingDiff);
         let mut arranger = DiffArranger::parse(&diff)?;
-        arranger.enrich(&mut self.lsp, observer).await;
+        // Old-side file contents, for reporting symbols the change
+        // deleted: the old ref when diffing two refs, else `to_ref`
+        // (the base the staged index is diffed against).
+        let old_ref = from_ref.unwrap_or(to_ref);
+        let mut old_contents: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for file in &arranger.files {
+            if file.hunks.is_empty() {
+                continue;
+            }
+            if let Some(old_path) = &file.old_path
+                && let Some(content) = git::show_file(&self.repo, old_ref, old_path).await
+            {
+                old_contents.insert(old_path.clone(), content);
+            }
+        }
+        arranger
+            .enrich(&mut self.lsp, observer, &old_contents)
+            .await;
         // No hunks at all means only mechanical files: never reach the model.
         if arranger.hunks.is_empty() {
             observer::report(observer, &SplitEvent::Completed);
@@ -287,8 +305,16 @@ mod tests {
         assert_eq!(stack.len(), 1);
         assert_eq!(stack[0].title, "Non-code changes");
         assert!(stack[0].hunk_ids.is_empty() && stack[0].test_hunks.is_empty());
-        assert!(stack[0].diff.contains("old mode 100644"), "{}", stack[0].diff);
-        assert!(stack[0].diff.contains("new mode 100755"), "{}", stack[0].diff);
+        assert!(
+            stack[0].diff.contains("old mode 100644"),
+            "{}",
+            stack[0].diff
+        );
+        assert!(
+            stack[0].diff.contains("new mode 100755"),
+            "{}",
+            stack[0].diff
+        );
         assert_eq!(
             *observer.events.lock().unwrap(),
             vec![
