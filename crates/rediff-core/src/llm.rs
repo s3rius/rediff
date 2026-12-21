@@ -14,8 +14,10 @@ can understand and approve on its own.
 
 Each candidate lists its hunks with ids (#N), the files and line ranges they
 touch, the symbols they touch, and the links between them. Symbols are
-prefixed by what the hunk does to them: `+name` added, `-name` deleted,
-`~name` modified but still present. Keep 
+prefixed by what the hunk does to them — `+` added, `-` deleted,
+`~` modified but still present — followed by the symbol's kind and name
+(`~function name`, `+interface name`); the kind is omitted when the
+language server did not report one (`~name`). Keep 
 linked hunks together where they form one change; split a candidate whose 
 hunks belong to different changes. A patch is one change, not a whole area: 
 a candidate spanning many hunks or files usually contains several changes — 

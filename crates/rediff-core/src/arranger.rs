@@ -7,6 +7,7 @@ use diffy::{
     Line,
     patch_set::{FileOperation, ParseOptions, PatchKind, PatchSet},
 };
+use lsp_types::SymbolKind;
 use topological_sort::TopologicalSort;
 use crate::{
     LSPClient,
@@ -140,7 +141,8 @@ impl FileChange {
 
 /// How a hunk touches a symbol, as shown to the model in
 /// [`DiffArranger::summary`]: `+` added, `-` deleted, `~` modified
-/// but still present.
+/// but still present, ahead of the symbol's kind and name
+/// (`~function name`, `+interface name`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SymbolChange {
     Added,
@@ -163,31 +165,81 @@ impl SymbolChange {
 pub struct TouchedSymbol {
     pub name: String,
     pub change: SymbolChange,
+    /// LSP kind reported by the server, when it provided one. The
+    /// summary renders it before the name (`~function name`); an
+    /// absent or unrecognised kind renders as the bare name.
+    pub kind: Option<SymbolKind>,
 }
 
 impl TouchedSymbol {
-    pub fn new(name: impl Into<String>, change: SymbolChange) -> Self {
+    pub fn new(name: impl Into<String>, change: SymbolChange, kind: Option<SymbolKind>) -> Self {
         Self {
             name: name.into(),
             change,
+            kind,
         }
     }
 
-    /// `+name`, `-name`, or `~name` — the summary's symbol spelling.
+    /// `~function name`, `+interface name`, or `~name` when the
+    /// server reported no (recognised) kind — the summary's symbol
+    /// spelling.
     pub fn render(&self) -> String {
-        format!("{}{}", self.change.marker(), self.name)
+        self.render_with_marker(self.change.marker())
     }
 
     /// As [`Self::render`], but a symbol on a created/deleted file
     /// is added/deleted by definition, whatever classification it
-    /// was stored with.
+    /// was stored with. The kind, if any, is kept either way.
     pub fn render_for(&self, kind: FileKind) -> String {
         match kind {
-            FileKind::Created => format!("+{}", self.name),
-            FileKind::Deleted => format!("-{}", self.name),
+            FileKind::Created => self.render_with_marker("+"),
+            FileKind::Deleted => self.render_with_marker("-"),
             _ => self.render(),
         }
     }
+
+    fn render_with_marker(&self, marker: &str) -> String {
+        match self.kind.and_then(kind_label) {
+            Some(label) => format!("{marker}{label} {}", self.name),
+            None => format!("{marker}{}", self.name),
+        }
+    }
+}
+
+/// Lowercase label for an LSP symbol kind, as shown before the name
+/// in the summary. `None` for values outside the known set (a newer
+/// server may invent kinds this build predates), so the name renders
+/// bare rather than with a made-up label.
+const fn kind_label(kind: SymbolKind) -> Option<&'static str> {
+    Some(match kind {
+        SymbolKind::FILE => "file",
+        SymbolKind::MODULE => "module",
+        SymbolKind::NAMESPACE => "namespace",
+        SymbolKind::PACKAGE => "package",
+        SymbolKind::CLASS => "class",
+        SymbolKind::METHOD => "method",
+        SymbolKind::PROPERTY => "property",
+        SymbolKind::FIELD => "field",
+        SymbolKind::CONSTRUCTOR => "constructor",
+        SymbolKind::ENUM => "enum",
+        SymbolKind::INTERFACE => "interface",
+        SymbolKind::FUNCTION => "function",
+        SymbolKind::VARIABLE => "variable",
+        SymbolKind::CONSTANT => "constant",
+        SymbolKind::STRING => "string",
+        SymbolKind::NUMBER => "number",
+        SymbolKind::BOOLEAN => "boolean",
+        SymbolKind::ARRAY => "array",
+        SymbolKind::OBJECT => "object",
+        SymbolKind::KEY => "key",
+        SymbolKind::NULL => "null",
+        SymbolKind::ENUM_MEMBER => "enum-member",
+        SymbolKind::STRUCT => "struct",
+        SymbolKind::EVENT => "event",
+        SymbolKind::OPERATOR => "operator",
+        SymbolKind::TYPE_PARAMETER => "type-parameter",
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -870,7 +922,8 @@ impl DiffArranger {
                 if let Some(change) = hunk.classify_symbol(scan, def)
                     && !hunk.symbols.iter().any(|symbol| symbol.name == *name)
                 {
-                    hunk.symbols.push(TouchedSymbol::new(name.clone(), change));
+                    hunk.symbols
+                        .push(TouchedSymbol::new(name.clone(), change, def.kind));
                 }
             }
             hunk.symbols.sort_by(|a, b| a.name.cmp(&b.name));
@@ -902,8 +955,11 @@ impl DiffArranger {
                         {
                             continue;
                         }
-                        hunk.symbols
-                            .push(TouchedSymbol::new(name.clone(), SymbolChange::Deleted));
+                        hunk.symbols.push(TouchedSymbol::new(
+                            name.clone(),
+                            SymbolChange::Deleted,
+                            def.kind,
+                        ));
                     }
                     hunk.symbols.sort_by(|a, b| a.name.cmp(&b.name));
                 }
@@ -1804,8 +1860,10 @@ mod tests {
         // f.rs hunks share a function; g.rs hunks share a symbol.
         arranger.hunks[0].func_context = Some("do_thing".into());
         arranger.hunks[1].func_context = Some("do_thing".into());
-        arranger.hunks[2].symbols = vec![TouchedSymbol::new("shared", SymbolChange::Modified)];
-        arranger.hunks[3].symbols = vec![TouchedSymbol::new("shared", SymbolChange::Modified)];
+        arranger.hunks[2].symbols =
+            vec![TouchedSymbol::new("shared", SymbolChange::Modified, None)];
+        arranger.hunks[3].symbols =
+            vec![TouchedSymbol::new("shared", SymbolChange::Modified, None)];
         let text = arranger.summary();
         assert!(
             text.contains("2 files, 4 code hunks in 2 cluster(s)"),
@@ -1833,12 +1891,12 @@ mod tests {
     fn summary_renders_deleted_files_and_symbols() {
         let mut arranger = parse_fixture("combined.diff");
         arranger.hunks[0].symbols = vec![
-            TouchedSymbol::new("alpha", SymbolChange::Added),
-            TouchedSymbol::new("beta", SymbolChange::Modified),
+            TouchedSymbol::new("alpha", SymbolChange::Added, None),
+            TouchedSymbol::new("beta", SymbolChange::Modified, None),
         ];
         // A symbol stored on the deleted-file hunk renders as
         // deleted whatever change it was stored with.
-        arranger.hunks[1].symbols = vec![TouchedSymbol::new("gone", SymbolChange::Modified)];
+        arranger.hunks[1].symbols = vec![TouchedSymbol::new("gone", SymbolChange::Modified, None)];
         let text = arranger.summary();
         // Hunk #1 deleted gone.txt: shown from the old side, not as
         // `<deleted>:0-0`.
@@ -1846,6 +1904,57 @@ mod tests {
         assert!(!text.contains("<deleted>"), "{text}");
         assert!(text.contains("[symbols: +alpha, ~beta]"), "{text}");
         assert!(text.contains("[symbols: -gone]"), "{text}");
+    }
+
+    #[test]
+    fn symbol_render_puts_kind_before_name() {
+        assert_eq!(
+            TouchedSymbol::new("shit", SymbolChange::Modified, Some(SymbolKind::FUNCTION)).render(),
+            "~function shit"
+        );
+        assert_eq!(
+            TouchedSymbol::new("piss", SymbolChange::Added, Some(SymbolKind::INTERFACE)).render(),
+            "+interface piss"
+        );
+        assert_eq!(
+            TouchedSymbol::new("Thing", SymbolChange::Deleted, Some(SymbolKind::STRUCT)).render(),
+            "-struct Thing"
+        );
+        assert_eq!(
+            TouchedSymbol::new("T", SymbolChange::Added, Some(SymbolKind::TYPE_PARAMETER)).render(),
+            "+type-parameter T"
+        );
+        // No kind (or one this build predates): the bare name, as before.
+        assert_eq!(
+            TouchedSymbol::new("name", SymbolChange::Modified, None).render(),
+            "~name"
+        );
+        let unknown: SymbolKind = serde_json::from_str("99").unwrap();
+        assert_eq!(
+            TouchedSymbol::new("name", SymbolChange::Modified, Some(unknown)).render(),
+            "~name"
+        );
+        // render_for overrides the marker for created/deleted files
+        // but keeps the kind.
+        let symbol = TouchedSymbol::new("name", SymbolChange::Modified, Some(SymbolKind::FUNCTION));
+        assert_eq!(symbol.render_for(FileKind::Created), "+function name");
+        assert_eq!(symbol.render_for(FileKind::Deleted), "-function name");
+        assert_eq!(symbol.render_for(FileKind::Modified), "~function name");
+    }
+
+    #[test]
+    fn summary_renders_symbol_kinds_before_names() {
+        let mut arranger = parse_fixture("combined.diff");
+        arranger.hunks[0].symbols = vec![
+            TouchedSymbol::new("shit", SymbolChange::Modified, Some(SymbolKind::FUNCTION)),
+            TouchedSymbol::new("piss", SymbolChange::Added, Some(SymbolKind::INTERFACE)),
+            TouchedSymbol::new("bare", SymbolChange::Deleted, None),
+        ];
+        let text = arranger.summary();
+        assert!(
+            text.contains("[symbols: ~function shit, +interface piss, -bare]"),
+            "{text}"
+        );
     }
 
     #[test]
