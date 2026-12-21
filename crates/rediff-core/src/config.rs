@@ -16,7 +16,7 @@ pub struct LLMConfig {
     pub reasoning: rig::completion::Effort,
     pub api_key: SecretString,
     pub model: String,
-    pub temperature: Option<f64>
+    pub temperature: Option<f64>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -141,14 +141,20 @@ mod tests {
         let rust = &config.lsp["rust"];
         assert_eq!(rust.cmd, vec!["rust-analyzer".to_string()]);
         assert_eq!(rust.file_extensions, vec!["rs".to_string()]);
-        assert_eq!(rust.language_ids.get("rs").map(String::as_str), Some("rust"));
+        assert_eq!(
+            rust.language_ids.get("rs").map(String::as_str),
+            Some("rust")
+        );
     }
 
     #[test]
     fn temperature_is_optional_and_antropic_spelling_is_accepted() {
-        let config: RediffConfig =
-            toml::from_str(&SAMPLE.replace("temperature = 0.2", "").replace("\"openai\"", "\"antropic\""))
-                .unwrap();
+        let config: RediffConfig = toml::from_str(
+            &SAMPLE
+                .replace("temperature = 0.2", "")
+                .replace("\"openai\"", "\"antropic\""),
+        )
+        .unwrap();
         assert!(matches!(config.llm.api_type, LLMApiType::Antropic));
         assert_eq!(config.llm.temperature, None);
     }
@@ -183,8 +189,14 @@ mod tests {
     fn lsp_timeouts_stand_at_the_defaults_when_absent() {
         let config: RediffConfig = toml::from_str(SAMPLE).unwrap();
         assert_eq!(config.lsp_timeouts, LspTimeouts::default());
-        assert_eq!(config.lsp_timeouts.startup_timeout(), Duration::from_secs(30));
-        assert_eq!(config.lsp_timeouts.request_timeout(), Duration::from_secs(10));
+        assert_eq!(
+            config.lsp_timeouts.startup_timeout(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            config.lsp_timeouts.request_timeout(),
+            Duration::from_secs(10)
+        );
     }
 
     #[test]
@@ -207,7 +219,10 @@ mod tests {
         .expect("the timeouts section parses");
         assert_eq!(config.lsp_timeouts.startup_secs, 30.0);
         assert_eq!(config.lsp_timeouts.request_secs, 0.2);
-        assert_eq!(config.lsp_timeouts.request_timeout(), Duration::from_millis(200));
+        assert_eq!(
+            config.lsp_timeouts.request_timeout(),
+            Duration::from_millis(200)
+        );
     }
 
     #[test]

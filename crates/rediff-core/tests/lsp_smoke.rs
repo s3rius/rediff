@@ -138,7 +138,10 @@ async fn resolves_definition_at_position() {
     client.definitions_in_file(&main_rs, None).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-    let definitions = client.go_to_definition(&main_rs, call_site, None).await.unwrap();
+    let definitions = client
+        .go_to_definition(&main_rs, call_site, None)
+        .await
+        .unwrap();
 
     assert_eq!(definitions.len(), 1, "got {definitions:?}");
     let definition = &definitions[0];
@@ -184,24 +187,34 @@ async fn taplo_queries_are_bounded_by_capabilities_and_timeout_blacklist() {
     // Definition and references are not advertised at all: instant
     // empties, no request sent.
     let start = std::time::Instant::now();
-    assert!(client
-        .go_to_definition(
-            &dir.path().join("a.toml"),
-            Position { line: 0, character: 1 },
-            None,
-        )
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(client
-        .find_references(
-            &dir.path().join("a.toml"),
-            Position { line: 0, character: 1 },
-            None,
-        )
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        client
+            .go_to_definition(
+                &dir.path().join("a.toml"),
+                Position {
+                    line: 0,
+                    character: 1
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        client
+            .find_references(
+                &dir.path().join("a.toml"),
+                Position {
+                    line: 0,
+                    character: 1
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         start.elapsed() < std::time::Duration::from_secs(5),
         "unsupported queries must not wait: {:?}",
@@ -214,11 +227,13 @@ async fn taplo_queries_are_bounded_by_capabilities_and_timeout_blacklist() {
         .await;
     // …the second file is blacklisted and returns at once.
     let start = std::time::Instant::now();
-    assert!(client
-        .definitions_in_file(&dir.path().join("b.toml"), None)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        client
+            .definitions_in_file(&dir.path().join("b.toml"), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         start.elapsed() < std::time::Duration::from_secs(5),
         "blacklisted server must not stall again: {:?}",
@@ -245,7 +260,10 @@ async fn finds_references_to_a_symbol() {
         line: 5,
         character: 20,
     };
-    let references = client.find_references(&main_rs, call_site, None).await.unwrap();
+    let references = client
+        .find_references(&main_rs, call_site, None)
+        .await
+        .unwrap();
 
     assert_eq!(references.len(), 1, "got {references:?}");
     // The reference is the call site itself, at the column of `helper`.

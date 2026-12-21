@@ -1453,7 +1453,12 @@ mod tests {
 
     #[test]
     fn the_extension_scan_reads_changed_file_names() {
-        let names = ["src/main.rs".to_owned(), "web/app.tsx".to_owned(), "notes.md".to_owned(), ".gitignore".to_owned()];
+        let names = [
+            "src/main.rs".to_owned(),
+            "web/app.tsx".to_owned(),
+            "notes.md".to_owned(),
+            ".gitignore".to_owned(),
+        ];
         let extensions: BTreeSet<String> = names
             .iter()
             .filter_map(|name| extension_of(name).map(str::to_owned))

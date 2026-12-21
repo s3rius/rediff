@@ -107,7 +107,7 @@ pub fn filter_hunks(diff: &str, hunk_ids: &[u32], keep: impl Fn(u32) -> bool) ->
 #[cfg(test)]
 pub mod fixtures {
     use std::fmt::Write as _;
-        /// A 200-line file, changed twice: line 10 becomes TEN (the hunk
+    /// A 200-line file, changed twice: line 10 becomes TEN (the hunk
     /// chunk A holds), line 100 becomes HUNDRED (the hunk chunk B
     /// holds). The display patch carries the whole file with both
     /// changes marked.
@@ -222,5 +222,4 @@ mod tests {
         assert!(out.contains("+SECOND\n"), "{out}");
         assert!(out.contains("Binary files"), "{out}");
     }
-
 }

@@ -108,9 +108,10 @@ pub fn load() -> Result<(RediffConfig, PathBuf), ConfigError> {
 /// merged document is what gets deserialized, so a config that
 /// only sets an API key still carries every default server.
 fn merge_config(user_raw: &str) -> Result<RediffConfig, toml::de::Error> {
-    let raw = std::str::from_utf8(DEFAULT_CONFIG_TEMPLATE)
-        .expect("the embedded default config is UTF-8");
-    let mut base: toml::Table = toml::from_str(raw).expect("the embedded default config parses as a table");
+    let raw =
+        std::str::from_utf8(DEFAULT_CONFIG_TEMPLATE).expect("the embedded default config is UTF-8");
+    let mut base: toml::Table =
+        toml::from_str(raw).expect("the embedded default config parses as a table");
     let overlay: toml::Table = toml::from_str(user_raw)?;
     merge_table(&mut base, overlay);
     let merged = toml::to_string(&base).expect("the merged config serializes");

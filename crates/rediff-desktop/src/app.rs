@@ -492,10 +492,9 @@ impl RediffApp {
         // The open project's splitters were built from the old config:
         // rebuild them on their existing repos. Fire-and-forget — the
         // next split picks the new config up either way.
-        if !self
-            .worker
-            .send(worker::Job::Reconfigure { config: self.config.clone() })
-        {
+        if !self.worker.send(worker::Job::Reconfigure {
+            config: self.config.clone(),
+        }) {
             tracing::warn!("the review worker is gone — the new config applies on reopen");
         }
         if self.gate_blocking && self.gate_missing.is_empty() {

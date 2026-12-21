@@ -3,17 +3,17 @@ use std::{
     path::Path,
 };
 
+use crate::{
+    LSPClient,
+    llm::GroupResponse,
+    observer::{self, SplitEvent, SplitObserver},
+};
 use diffy::{
     Line,
     patch_set::{FileOperation, ParseOptions, PatchKind, PatchSet},
 };
 use lsp_types::SymbolKind;
 use topological_sort::TopologicalSort;
-use crate::{
-    LSPClient,
-    llm::GroupResponse,
-    observer::{self, SplitEvent, SplitObserver},
-};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HunkId(pub u32);
@@ -83,12 +83,8 @@ impl FileChange {
         operation: &FileOperation<'_, str>,
     ) -> (Option<String>, Option<String>, FileKind) {
         match operation {
-            FileOperation::Create(new) => {
-                (None, Some(strip_git_prefix(new)), FileKind::Created)
-            }
-            FileOperation::Delete(old) => {
-                (Some(strip_git_prefix(old)), None, FileKind::Deleted)
-            }
+            FileOperation::Create(new) => (None, Some(strip_git_prefix(new)), FileKind::Created),
+            FileOperation::Delete(old) => (Some(strip_git_prefix(old)), None, FileKind::Deleted),
             FileOperation::Modify { original, modified } => (
                 Some(strip_git_prefix(original)),
                 Some(strip_git_prefix(modified)),
@@ -590,12 +586,8 @@ impl FullHunk {
             };
             for (i, line) in lines[start..end].iter().enumerate() {
                 match line {
-                    DiffLine::Delete(_) => {
-                        segment.changed_old.push(old_num[start + i].unwrap())
-                    }
-                    DiffLine::Insert(_) => {
-                        segment.changed_new.push(new_num[start + i].unwrap())
-                    }
+                    DiffLine::Delete(_) => segment.changed_old.push(old_num[start + i].unwrap()),
+                    DiffLine::Insert(_) => segment.changed_new.push(new_num[start + i].unwrap()),
                     DiffLine::Context(_) => {}
                 }
             }
@@ -775,8 +767,7 @@ impl DiffArranger {
             };
             let file_patch =
                 result.map_err(|e| RearrangeError::Parse(format!("section {index}: {e}")))?;
-            let (old_path, new_path, kind) =
-                FileChange::paths_and_kind(file_patch.operation());
+            let (old_path, new_path, kind) = FileChange::paths_and_kind(file_patch.operation());
             let binary = file_patch.patch().is_binary();
 
             let mut file_hunks = Vec::new();
@@ -880,10 +871,7 @@ impl DiffArranger {
         observer: Option<&dyn SplitObserver>,
     ) -> Vec<(HunkId, HunkId)> {
         let mut edges: Vec<(HunkId, HunkId)> = Vec::new();
-        let definitions = match lsp
-            .definitions_in_file(Path::new(new_path), observer)
-            .await
-        {
+        let definitions = match lsp.definitions_in_file(Path::new(new_path), observer).await {
             Ok(defs) => defs,
             Err(err) => {
                 tracing::warn!("enrichment skipped for {new_path}: {err}");
@@ -2011,7 +1999,12 @@ mod tests {
     }
 
     fn first_hunk(diff: &str) -> Hunk {
-        DiffArranger::parse(diff).unwrap().hunks.into_iter().next().unwrap()
+        DiffArranger::parse(diff)
+            .unwrap()
+            .hunks
+            .into_iter()
+            .next()
+            .unwrap()
     }
 
     #[test]
@@ -2202,7 +2195,10 @@ mod tests {
                 hunks: vec![HunkId(0)],
                 test_hunks: vec![],
             }]),
-            vec!["diff --git a/f.txt b/f.txt\n@@ -1 +1 @@\n-x\n+y\n\\ No newline at end of file\n".to_string()]
+            vec![
+                "diff --git a/f.txt b/f.txt\n@@ -1 +1 @@\n-x\n+y\n\\ No newline at end of file\n"
+                    .to_string()
+            ]
         );
         assert_eq!(
             arranger.render(&[Chunk::Mechanical { files: vec![0] }]),
@@ -2235,16 +2231,28 @@ mod tests {
         assert_eq!(arranger.hunks[1].changed_new, vec![10]);
         // Each cluster carries up to three padding context lines.
         assert_eq!(
-            (arranger.hunks[0].old_range.start, arranger.hunks[0].old_range.len),
+            (
+                arranger.hunks[0].old_range.start,
+                arranger.hunks[0].old_range.len
+            ),
             (1, 4)
         );
         assert_eq!(
-            (arranger.hunks[1].old_range.start, arranger.hunks[1].old_range.len),
+            (
+                arranger.hunks[1].old_range.start,
+                arranger.hunks[1].old_range.len
+            ),
             (7, 4)
         );
         let text = arranger.summary();
-        assert!(text.contains("1 files, 2 code hunks in 2 cluster(s)"), "{text}");
-        assert!(text.contains("#0 f.txt:1-4") && text.contains("#1 f.txt:7-10"), "{text}");
+        assert!(
+            text.contains("1 files, 2 code hunks in 2 cluster(s)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("#0 f.txt:1-4") && text.contains("#1 f.txt:7-10"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2275,9 +2283,8 @@ mod tests {
             hunks: vec![HunkId(1)],
             test_hunks: vec![],
         }]);
-        let mut expected = String::from(
-            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -2,9 +2,9 @@\n",
-        );
+        let mut expected =
+            String::from("diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -2,9 +2,9 @@\n");
         for i in 2..=9 {
             expected.push_str(&format!(" ctx{i}\n"));
         }
@@ -2327,7 +2334,11 @@ mod tests {
                 language_ids: std::collections::HashMap::new(),
             },
         );
-        let mut lsp = LSPClient::new(config, crate::config::LspTimeouts::default(), Path::new("/tmp"));
+        let mut lsp = LSPClient::new(
+            config,
+            crate::config::LspTimeouts::default(),
+            Path::new("/tmp"),
+        );
         arranger.enrich(&mut lsp, None, &HashMap::new()).await;
         assert!(
             arranger

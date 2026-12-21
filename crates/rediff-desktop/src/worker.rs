@@ -402,7 +402,11 @@ fn open_project(
 /// existing repos with it. The servers restart lazily on the next
 /// split. Fire-and-forget — the Settings save already reported its
 /// own outcome.
-fn reconfigure(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSession>, config: RediffConfig) {
+fn reconfigure(
+    runtime: &tokio::runtime::Runtime,
+    session: &mut Option<ProjectSession>,
+    config: RediffConfig,
+) {
     let Some(session) = session.as_mut() else {
         return;
     };
@@ -642,7 +646,12 @@ fn review(
                 }
                 None => {
                     splitter
-                        .split(from_ref.as_deref(), &to_ref, MAX_SPLIT_ATTEMPTS, Some(&observer))
+                        .split(
+                            from_ref.as_deref(),
+                            &to_ref,
+                            MAX_SPLIT_ATTEMPTS,
+                            Some(&observer),
+                        )
                         .await
                 }
             }
@@ -762,7 +771,11 @@ mod tests {
         .expect("staged review");
         assert_eq!(result.chunks.len(), 1);
         assert_eq!(result.chunks[0].title, "Non-code changes");
-        assert!(result.chunks[0].diff.contains("blob.bin"), "{}", result.chunks[0].diff);
+        assert!(
+            result.chunks[0].diff.contains("blob.bin"),
+            "{}",
+            result.chunks[0].diff
+        );
         assert_eq!(result.description.source, "staged changes");
 
         // Leaving the viewer stops the servers but keeps the session
@@ -798,7 +811,11 @@ mod tests {
         )
         .expect("branch review");
         assert_eq!(result.chunks.len(), 1);
-        assert!(result.chunks[0].diff.contains("blob.bin"), "{}", result.chunks[0].diff);
+        assert!(
+            result.chunks[0].diff.contains("blob.bin"),
+            "{}",
+            result.chunks[0].diff
+        );
         assert_eq!(result.description.source, "feature");
         let comparison = result.description.comparison.expect("a comparison");
         assert!(comparison.starts_with("main @ "), "{comparison}");
@@ -810,9 +827,14 @@ mod tests {
     fn the_branch_fingerprint_tracks_the_tip() {
         let dir = repo_with_branches();
         let repo = dir.path();
-        let first = repo_fingerprint(repo, &ReviewTarget::Branch { branch: "feature".to_owned() })
-            .expect("fingerprint")
-            .expect("tip");
+        let first = repo_fingerprint(
+            repo,
+            &ReviewTarget::Branch {
+                branch: "feature".to_owned(),
+            },
+        )
+        .expect("fingerprint")
+        .expect("tip");
         assert_eq!(first.len(), 40, "a sha1");
 
         raw_checkout(repo, "feature");
@@ -821,9 +843,14 @@ mod tests {
         run_git(repo, &["commit", "-qm", "feature work"]);
         raw_checkout(repo, "main");
 
-        let moved = repo_fingerprint(repo, &ReviewTarget::Branch { branch: "feature".to_owned() })
-            .expect("fingerprint")
-            .expect("tip");
+        let moved = repo_fingerprint(
+            repo,
+            &ReviewTarget::Branch {
+                branch: "feature".to_owned(),
+            },
+        )
+        .expect("fingerprint")
+        .expect("tip");
         assert_ne!(moved, first);
     }
 

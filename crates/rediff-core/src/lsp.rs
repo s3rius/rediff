@@ -7,12 +7,12 @@ use std::{
     time::Duration,
 };
 
+use lsp_bridge::protocol::ServerCapabilities;
 use lsp_bridge::{
     LspClient, LspServer, LspServerConfig,
     error::{LspBridgeError, LspError},
     server::ServerId,
 };
-use lsp_bridge::protocol::ServerCapabilities;
 use lsp_types::{
     DocumentSymbol, GotoDefinitionResponse, Location, LocationLink, Position, Range, SymbolKind,
     Uri,
@@ -171,7 +171,10 @@ impl LSPClient {
     ) -> RediffResult<Vec<Definition>> {
         let mut definitions = Vec::new();
         for name in self.server_names_for_file(file) {
-            match self.definitions_from_text(&name, file, text, observer).await {
+            match self
+                .definitions_from_text(&name, file, text, observer)
+                .await
+            {
                 Ok(mut found) => definitions.append(&mut found),
                 Err(err) => tracing::warn!(
                     "cannot collect definitions from {} via {name}: {err}",
@@ -355,11 +358,7 @@ impl LSPClient {
     /// Whether `server_id` may be asked `check`: unknown capabilities
     /// stay permissive, a server that timed out before is never
     /// asked again.
-    fn may_ask(
-        &self,
-        server_id: &ServerId,
-        check: impl Fn(&ServerCapabilities) -> bool,
-    ) -> bool {
+    fn may_ask(&self, server_id: &ServerId, check: impl Fn(&ServerCapabilities) -> bool) -> bool {
         !self.unresponsive.contains(server_id)
             && self
                 .capabilities

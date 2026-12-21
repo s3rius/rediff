@@ -142,8 +142,7 @@ impl ProjectScreen {
         if already {
             return;
         }
-        let Some(mode) = entity::read_weak(self.weak.as_ref(), cx, |root| root.ui.diff_mode)
-        else {
+        let Some(mode) = entity::read_weak(self.weak.as_ref(), cx, |root| root.ui.diff_mode) else {
             return;
         };
         let mode = match mode {

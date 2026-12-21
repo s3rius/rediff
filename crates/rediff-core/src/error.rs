@@ -36,10 +36,7 @@ mod tests {
 
     #[test]
     fn io_errors_convert_and_keep_their_message() {
-        let err = RediffError::from(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "gone",
-        ));
+        let err = RediffError::from(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
         assert!(matches!(err, RediffError::IOError(_)));
         assert!(err.to_string().contains("gone"), "{err}");
     }
@@ -48,12 +45,18 @@ mod tests {
     fn parse_and_simple_variants_render_their_messages() {
         let err = RediffError::from(crate::arranger::RearrangeError::Parse("bad @@".into()));
         assert!(matches!(err, RediffError::Rearrange(_)));
-        assert_eq!(err.to_string(), "LLM grouping is invalid: cannot parse diff: bad @@");
+        assert_eq!(
+            err.to_string(),
+            "LLM grouping is invalid: cannot parse diff: bad @@"
+        );
         assert_eq!(
             RediffError::LSPError("no server".into()).to_string(),
             "LSP error: no server"
         );
-        assert_eq!(RediffError::Git("boom".into()).to_string(), "Git error: boom");
+        assert_eq!(
+            RediffError::Git("boom".into()).to_string(),
+            "Git error: boom"
+        );
         assert_eq!(
             RediffError::IncorrectLSPCommand("empty cmd".into()).to_string(),
             "Misconfigured LSP: empty cmd"
