@@ -1,21 +1,22 @@
 //! Config loading — a frontend concern: the core never reads config from
 //! disk, it just receives a populated [`RediffConfig`].
 //!
-//! The file lives at the XDG config location (`~/.config/rediff/config.toml`),
-//! `REDIFF_CONFIG` overrides the path, and the `REDIFF_LLM_*` env vars
-//! override individual values (env > file). A first run with no file at the
-//! default location writes the embedded `config.default.toml` there — it
-//! defines the built-in language servers for difft's languages. The run then
-//! demands a configured LLM: an empty credential or model would only surface
-//! as a provider error deep inside the split, so it fails here, at the
-//! boundary. Parse errors are frontend-only.
+//! The file lives at `<dir>/config.toml`: the `--config` directory when
+//! given, else the XDG config location (`~/.config/rediff`). The
+//! `REDIFF_LLM_*` env vars override individual values (env > file). A
+//! first run with no file at the default location writes the embedded
+//! `config.default.toml` there — it defines the built-in language servers
+//! for difft's languages; an explicitly given directory must already hold
+//! the file. The run then demands a configured LLM: an empty credential
+//! or model would only surface as a provider error deep inside the split,
+//! so it fails here, at the boundary. Parse errors are frontend-only.
 
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rediff_core::RediffConfig;
+use rediff_core::config::RediffConfig;
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 
@@ -26,7 +27,10 @@ use crate::xdg;
 pub enum ConfigError {
     #[error("cannot determine the config directory (is HOME set?)")]
     NoConfigDir,
-    #[error("config file not found: {path} (REDIFF_CONFIG points at it — it must exist)")]
+    #[error(
+        "config file not found: {path} — an explicitly given --config directory \
+         must already hold one"
+    )]
     Missing { path: PathBuf },
     #[error("cannot read config {path}: {source}")]
     Read {
@@ -47,37 +51,21 @@ pub enum ConfigError {
     LlmNotConfigured { path: PathBuf, missing: String },
 }
 
-/// The config for this run: the file (when present) plus env overrides.
-pub fn load() -> Result<RediffConfig, ConfigError> {
-    let from_env = env::var("REDIFF_CONFIG")
-        .ok()
-        .filter(|value| !value.is_empty());
-    let path = match &from_env {
-        Some(path) => PathBuf::from(path),
-        None => xdg::project_dirs()
-            .map(|dirs| dirs.config_dir().join("config.toml"))
-            .ok_or(ConfigError::NoConfigDir)?,
+/// The config for this run: `<dir>/config.toml` — `--config` when given,
+/// else the XDG config location — plus the env overrides.
+pub fn load(dir: Option<&Path>) -> Result<RediffConfig, ConfigError> {
+    // The default location may be absent on a first run and bootstrap
+    // itself; an explicit directory must already hold the file.
+    let (dir, implicit) = match dir {
+        Some(dir) => (dir.to_path_buf(), false),
+        None => (
+            xdg::project_dirs()
+                .map(|dirs| dirs.config_dir().to_path_buf())
+                .ok_or(ConfigError::NoConfigDir)?,
+            true,
+        ),
     };
-
-    // An explicit REDIFF_CONFIG must exist; the default location may be
-    // absent on a first run — then the embedded template is written there
-    // and parsed back for this run.
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => Some(raw),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(source) => return Err(ConfigError::Read { path, source }),
-    };
-    let mut config = match raw {
-        Some(raw) => match toml::from_str(&raw) {
-            Ok(config) => config,
-            Err(source) => return Err(ConfigError::Parse { path, source }),
-        },
-        None if from_env.is_some() => return Err(ConfigError::Missing { path }),
-        None => {
-            generate_default(&path);
-            defaults()
-        }
-    };
+    let (mut config, path) = load_dir(&dir, implicit)?;
 
     apply_overrides(
         &mut config,
@@ -87,6 +75,31 @@ pub fn load() -> Result<RediffConfig, ConfigError> {
     );
     ensure_llm_configured(&config, &path)?;
     Ok(config)
+}
+
+/// The config `dir` holds: parse its `config.toml`, or — only for the
+/// implicit default location — write the embedded template there and
+/// fall back to the defaults this run. Returns the parsed config and the
+/// file it came from, for the error messages.
+fn load_dir(dir: &Path, implicit: bool) -> Result<(RediffConfig, PathBuf), ConfigError> {
+    let path = dir.join("config.toml");
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => Some(raw),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => return Err(ConfigError::Read { path, source }),
+    };
+    let config = match raw {
+        Some(raw) => match toml::from_str(&raw) {
+            Ok(config) => config,
+            Err(source) => return Err(ConfigError::Parse { path, source }),
+        },
+        None if !implicit => return Err(ConfigError::Missing { path }),
+        None => {
+            generate_default(&path);
+            defaults()
+        }
+    };
+    Ok((config, path))
 }
 
 /// Env overrides: each non-empty `REDIFF_LLM_*` wins over the file.
@@ -173,11 +186,22 @@ fn defaults() -> RediffConfig {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::time::Duration;
 
-    use rediff_core::ApiType;
+    use rediff_core::config::{LLMApiType, LspTimeouts};
     use secrecy::ExposeSecret;
 
     use super::*;
+
+    /// A minimal but complete user config: the LLM only, no servers.
+    const MINIMAL_CONFIG: &str = r#"
+        [llm]
+        api_type = "openai"
+        base_url = "https://chat.example.test/v1"
+        reasoning = "low"
+        api_key = "secret"
+        model = "any-model"
+    "#;
 
     #[test]
     fn env_overrides_win_over_the_file() {
@@ -212,8 +236,13 @@ mod tests {
     #[test]
     fn defaults_are_usable_without_a_config_file() {
         let config = defaults();
-        assert_eq!(config.diffs.max_tokens, None);
-        assert_eq!(config.llm.api_type, ApiType::OpenAi);
+        assert!(matches!(config.llm.api_type, LLMApiType::OpenAI));
+        // The template stands the timeouts at the documented defaults.
+        assert_eq!(config.lsp_timeouts, LspTimeouts::default());
+        assert_eq!(
+            config.lsp_timeouts.startup_timeout(),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]
@@ -222,13 +251,13 @@ mod tests {
         // spot-check the workhorses.
         let config = defaults();
         for filetype in [
-            "rs", "py", "go", "ts", "cpp", "java", "rb", "sh", "tf", "json", "yaml", "toml", "xml",
+            "rs", "py", "go", "ts", "cpp", "java", "rb", "sh", "tf", "json", "yaml",
         ] {
             assert!(
                 config
                     .lsp
-                    .iter()
-                    .any(|entry| entry.filetypes.iter().any(|ft| ft == filetype)),
+                    .values()
+                    .any(|entry| entry.file_extensions.iter().any(|ft| ft == filetype)),
                 "no built-in server for `{filetype}`"
             );
         }
@@ -256,7 +285,7 @@ mod tests {
         ] {
             let entry = config
                 .lsp
-                .iter()
+                .values()
                 .find(|entry| entry.cmd.first().is_some_and(|cmd| cmd == program))
                 .unwrap_or_else(|| panic!("no built-in entry for {program}"));
             for (filetype, language_id) in expected {
@@ -278,6 +307,51 @@ mod tests {
         generate_default(&path);
 
         assert_eq!(fs::read(&path).expect("read"), DEFAULT_CONFIG_TEMPLATE);
+    }
+
+    #[test]
+    fn an_explicit_directory_must_hold_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let err = load_dir(dir.path(), false).expect_err("must exist");
+        assert!(matches!(err, ConfigError::Missing { .. }), "got {err}");
+        assert!(err.to_string().contains("config.toml"), "{err}");
+    }
+
+    #[test]
+    fn a_default_directory_bootstraps_the_template() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let (config, path) = load_dir(dir.path(), true).expect("bootstrapped");
+
+        // The template now exists on disk, and this run stands at its
+        // defaults — one source of truth.
+        assert_eq!(fs::read(&path).expect("read"), DEFAULT_CONFIG_TEMPLATE);
+        assert!(matches!(config.llm.api_type, LLMApiType::OpenAI));
+        assert!(!config.lsp.is_empty());
+    }
+
+    #[test]
+    fn a_config_directory_parses_its_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("config.toml"), MINIMAL_CONFIG).expect("write");
+
+        let (config, path) = load_dir(dir.path(), false).expect("parses");
+
+        assert_eq!(path, dir.path().join("config.toml"));
+        assert_eq!(config.llm.model, "any-model");
+        assert_eq!(config.llm.api_key.expose_secret(), "secret");
+        // No `[lsp]` section: the review runs without language servers.
+        assert!(config.lsp.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_file_is_a_parse_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("config.toml"), "this is not toml").expect("write");
+
+        let err = load_dir(dir.path(), false).expect_err("invalid");
+        assert!(matches!(err, ConfigError::Parse { .. }), "got {err}");
     }
 
     #[test]

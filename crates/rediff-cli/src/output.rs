@@ -1,25 +1,26 @@
-//! `--output-dir` mode: non-interactive chunk writing for scripting —
-//! `0001-<title>.diff`, `0002-<title>.diff`, … in stack order. The index
-//! prefix keeps the names unique even when two chunks share a title.
+//! Writing the split's chunks as diff files: `0-<title>.diff`,
+//! `1-<title>.diff`, … in stack order. The index prefix keeps the names
+//! unique even when two chunks share a title.
 
 use std::fs;
 use std::path::Path;
 
-use rediff_core::DiffChunk;
+use rediff_core::SplitChunk;
 
 use crate::error::CliError;
 
 /// Write every chunk into `dir` in stack order.
-pub fn write_chunks(dir: &Path, chunks: &[DiffChunk]) -> Result<(), CliError> {
+pub fn write_chunks(dir: &Path, chunks: &[SplitChunk]) -> Result<(), CliError> {
     fs::create_dir_all(dir)?;
     for (index, chunk) in chunks.iter().enumerate() {
         let slug = slugify(&chunk.title);
         // A title with no alphanumeric character at all still gets a name.
         let slug = if slug.is_empty() { "chunk" } else { &slug };
-        let path = dir.join(format!("{:04}-{slug}.diff", index + 1));
+        let path = dir.join(format!("{index}-{slug}.diff"));
         fs::write(&path, &chunk.diff)?;
         tracing::info!("wrote {}", path.display());
     }
+    tracing::info!("wrote {} chunks to {}", chunks.len(), dir.display());
     Ok(())
 }
 
@@ -48,6 +49,15 @@ pub fn slugify(title: &str) -> String {
 mod tests {
     use super::*;
 
+    fn chunk(title: &str, diff: &str) -> SplitChunk {
+        SplitChunk {
+            title: title.to_owned(),
+            diff: diff.to_owned(),
+            hunk_ids: Vec::new(),
+            test_hunks: Vec::new(),
+        }
+    }
+
     #[test]
     fn slugs_are_lowercase_dashed_and_path_free() {
         assert_eq!(slugify("Add user validation"), "add-user-validation");
@@ -62,25 +72,10 @@ mod tests {
     fn chunks_land_as_numbered_slugified_diffs() {
         let dir = tempfile::tempdir().expect("tempdir");
         let chunks = vec![
-            DiffChunk {
-                title: "Add validation".to_owned(),
-                diff: "first\n".to_owned(),
-                hunk_ids: Vec::new(),
-                test_hunks: Vec::new(),
-            },
+            chunk("Add validation", "first\n"),
             // Same slug as the first — the index prefix keeps them apart.
-            DiffChunk {
-                title: "add  validation".to_owned(),
-                diff: "second\n".to_owned(),
-                hunk_ids: Vec::new(),
-                test_hunks: Vec::new(),
-            },
-            DiffChunk {
-                title: "Non-code changes".to_owned(),
-                diff: "third\n".to_owned(),
-                hunk_ids: Vec::new(),
-                test_hunks: Vec::new(),
-            },
+            chunk("add  validation", "second\n"),
+            chunk("Non-code changes", "third\n"),
         ];
 
         write_chunks(dir.path(), &chunks).expect("written");
@@ -101,13 +96,13 @@ mod tests {
         assert_eq!(
             names,
             [
-                "0001-add-validation.diff",
-                "0002-add-validation.diff",
-                "0003-non-code-changes.diff",
+                "0-add-validation.diff",
+                "1-add-validation.diff",
+                "2-non-code-changes.diff",
             ]
         );
         assert_eq!(
-            fs::read_to_string(dir.path().join("0001-add-validation.diff")).expect("read"),
+            fs::read_to_string(dir.path().join("0-add-validation.diff")).expect("read"),
             "first\n"
         );
     }

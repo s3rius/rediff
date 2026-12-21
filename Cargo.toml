@@ -1,14 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/rediff-core", "crates/rediff-desktop/"]
+members = ["crates/rediff-cli/", "crates/rediff-core", "crates/rediff-desktop/"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-# CLI: clap derive for argument parsing, XDG config/cache locations,
-# the review picker, and the split-result cache keys.
+# CLI: clap derive for argument parsing; the XDG config location.
 clap = { version = "4", features = ["derive"] }
 diffy = "0.5"
 directories = "6"
@@ -17,10 +16,6 @@ directories = "6"
 # the two requests rediff makes. urlencoding builds file URIs for paths.
 lsp-bridge = { version = "0.4", features = ["definitions", "document-symbols"] }
 lsp-types = "0.97"
-ratatui = "0.30"
-# The re-prompt popup's editor widget: visible cursor, Emacs-like bindings,
-# soft wrap. Built on the same ratatui 0.30 sub-crates — no version skew.
-ratatui-textarea = "0.9"
 rig = { version = "0.47", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
 schemars = { version = "1", features = ["derive"] }
 # Core: the LLM API key rides as a SecretString — redacted Debug, no
