@@ -20,7 +20,7 @@ use gpui_kit::{
     div,
     prelude::*,
 };
-use rediff_core::RediffConfig;
+use rediff_core::config::RediffConfig;
 
 use crate::{
     config, entity,
@@ -374,6 +374,7 @@ impl RediffApp {
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::OpenProject {
             folder: folder.clone(),
+            config: self.config.clone(),
             reply: tx,
         }) {
             self.opening = None;
@@ -488,6 +489,14 @@ impl RediffApp {
             Err(err) => self.notify(Toast::Error, format!("cannot reload the config: {err}"), cx),
         }
         self.gate_missing = config::missing_fields(&self.config);
+        // The open project's splitters were built from the old config:
+        // rebuild them on their existing repos. Fire-and-forget — the
+        // next split picks the new config up either way.
+        if !self.worker.send(worker::Job::Reconfigure {
+            config: self.config.clone(),
+        }) {
+            tracing::warn!("the review worker is gone — the new config applies on reopen");
+        }
         if self.gate_blocking && self.gate_missing.is_empty() {
             self.gate_blocking = false;
             if let Some(folder) = self.folder_arg.clone() {

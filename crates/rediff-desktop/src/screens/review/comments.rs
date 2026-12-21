@@ -85,9 +85,7 @@ impl ReviewScreen {
     /// comments. A re-dispatch of the same review keeps what is on screen
     /// — between loads the in-memory store is authoritative.
     pub(super) fn load_stored_comments(&mut self) {
-        let Some(repo) = self.repo.clone() else {
-            return;
-        };
+        let repo = self.repo_root.clone();
         let Some(path) = comments::file_for(&repo, &self.target) else {
             return;
         };

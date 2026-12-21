@@ -1,392 +1,630 @@
-//! Read-only git access: repo root resolution, diff fetching, and
-//! untracked-file synthesis.
-//!
-//! Everything here reads only — the tool never modifies repository state.
-
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::process::Command;
+use crate::{RediffError, error::RediffResult};
 
-use crate::error::RediffError;
+/// The `for-each-ref` format every branch listing shares: short name,
+/// symbolic-ref target (empty for real branches), committer date.
+const REF_FORMAT: &str = "%(refname:short)%09%(symref)%09%(committerdate:raw)";
 
-/// The repository root of `dir`: `git rev-parse --show-toplevel`.
-///
-/// Diff paths are repo-root-relative and the routing walks root markers up
-/// to the root, so an invocation from a subdirectory resolves to the top
-/// level first.
-pub async fn repo_root(dir: &Path) -> Result<PathBuf, RediffError> {
-    let stdout = run_git(dir, &["rev-parse", "--show-toplevel"]).await?;
-    Ok(PathBuf::from(String::from_utf8_lossy(&stdout).trim()))
-}
+/// The prefix every rediff worktree directory carries — the prune keys on it.
+const WORKTREE_PREFIX: &str = "rediff-";
 
-/// Per-file read cap for untracked synthesis: one file larger than this is
-/// skipped with a warning instead of read whole into memory. The token gate
-/// bounds the *diff*, but it runs after this stage — without a cap here, a
-/// single huge untracked file could OOM the run before the gate is ever
-/// consulted. Generous on purpose: real source files stay far below it.
-const MAX_UNTRACKED_BYTES: u64 = 32 * 1024 * 1024;
+/// The names [`default_branch_ref`] tries when the repository has no
+/// answer of its own.
+const DEFAULT_BRANCH_CANDIDATES: [&str; 6] =
+    ["main", "master", "dev", "develop", "trunk", "default"];
 
-/// The hardening flags every diff fetch passes explicitly, so no
-/// gitconfig setting can alter the result:
-///
-/// * `--no-ext-diff` — an external diff tool (`diff.external`, e.g. difft)
-///   would replace the unified diff entirely.
-/// * `--no-textconv` — a text conversion (`diff.*.textconv`) would
-///   silently rewrite the hunk content.
-/// * `--src-prefix=a/ --dst-prefix=b/` — `diff.mnemonicprefix` /
-///   `diff.noprefix` would rewrite the `a/`/`b/` prefixes that the
-///   synthesized additions and the parser rely on.
-///
-/// Rename detection rides along (`-M --find-renames`). The hunk context is
-/// never here: every caller passes `--unified` explicitly.
-const DIFF_HARDENING: [&str; 6] = [
-    "--no-ext-diff",
-    "--no-textconv",
-    "--src-prefix=a/",
-    "--dst-prefix=b/",
-    "-M",
-    "--find-renames",
-];
-
-/// Git itself refuses ref names starting with `-`; passed through, one
-/// would be re-interpreted as a git flag rather than a revision. Fail
-/// with a clear message instead of letting git guess.
-fn ensure_ref(reference: &str) -> Result<(), RediffError> {
-    if reference.starts_with('-') {
-        return Err(RediffError::Git(
-            "the git reference must not start with `-`".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-/// Fetch the raw diff for `reference` against the working tree: `git diff
-/// <ref>` plus synthesized whole-file additions for untracked files.
-///
-/// The working tree vs `<ref>` bundles committed + staged + unstaged
-/// changes — the range mode was deliberately dropped; LSP resolution needs
-/// the post-change state on disk, i.e. the working tree. For the
-/// ref-vs-ref comparison — a branch review's committed diff — use
-/// [`fetch_branch_diff`].
-///
-/// The result is raw git-diff text — exported for the frontend's cache
-/// key (the split result is cached under a digest of it); parsing happens
-/// inside [`Splitter::split`](crate::Splitter::split). The invocation is
-/// hardened against the user's gitconfig via [`DIFF_HARDENING`].
-///
-/// The hunk context is git's default (three unchanged lines, or whatever
-/// `diff.context` says): use [`fetch_diff_with_context`] for a widened one.
-pub async fn fetch_diff(repo: &Path, reference: &str) -> Result<String, RediffError> {
-    fetch_diff_inner(repo, reference, None).await
-}
-
-/// Fetch the committed diff between `base` and `branch`: the three-dot
-/// range — everything `branch` carries since the two diverged, with
-/// `context` unchanged lines around each change.
-///
-/// What `base` did since the branching point is ignored. This is the
-/// ref-vs-ref review mode: both sides are commits, so the working tree
-/// plays no role — and no untracked synthesis runs either, an untracked
-/// file belonging to neither side of the comparison. The invocation
-/// carries the same hardening as [`fetch_diff`] ([`DIFF_HARDENING`]),
-/// like [`fetch_diff_with_context`].
-pub async fn fetch_branch_diff(
-    repo: &Path,
-    base: &str,
-    branch: &str,
-    context: usize,
-) -> Result<String, RediffError> {
-    ensure_ref(base)?;
-    ensure_ref(branch)?;
-    let unified = format!("--unified={context}");
-    let range = format!("{base}...{branch}");
-    let mut args: Vec<&str> = vec!["diff"];
-    args.extend(DIFF_HARDENING);
-    args.push(&unified);
-    args.push(&range);
-    let stdout = run_git(repo, &args).await?;
-    // The same lossy conversion as [`fetch_diff_inner`]: git escapes the
-    // paths, but file *content* bytes can still be invalid UTF-8.
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
-}
-
-/// Like [`fetch_diff`], but every hunk carries `context` unchanged lines
-/// around its changes (`git diff --unified=<context>`) instead of git's
-/// default three.
-///
-/// The context is passed explicitly like every other output-shaping flag,
-/// so `diff.context` cannot alter it either. Review frontends want this:
-/// a diff viewer that folds unchanged lines beyond its context count
-/// behind disclosure buttons has nothing to fold when the patch carries
-/// only the default three — the buttons the reviewer reveals more with
-/// only exist when the patch carries more than the viewer shows.
-pub async fn fetch_diff_with_context(
-    repo: &Path,
-    reference: &str,
-    context: usize,
-) -> Result<String, RediffError> {
-    fetch_diff_inner(repo, reference, Some(context)).await
-}
-
-/// The shared body of both fetchers: the hardened `git diff` invocation —
-/// `unified` set to `Some(lines)` widens every hunk with `--unified`,
-/// `None` leaves git's default — plus the untracked synthesis.
-async fn fetch_diff_inner(
-    repo: &Path,
-    reference: &str,
-    unified: Option<usize>,
-) -> Result<String, RediffError> {
-    ensure_ref(reference)?;
-
-    let unified = unified.map(|lines| format!("--unified={lines}"));
-    let mut args: Vec<&str> = vec!["diff"];
-    args.extend(DIFF_HARDENING);
-    args.extend(unified.as_deref());
-    args.push(reference);
-    let stdout = run_git(repo, &args).await?;
-    // Git escapes non-ASCII paths in patch output (`core.quotePath`), but file
-    // *content* bytes can still be invalid UTF-8. Lossy-convert instead of
-    // failing the whole run: the affected hunk visibly carries replacement
-    // characters rather than silently corrupting anything.
-    let mut diff = String::from_utf8_lossy(&stdout).into_owned();
-
-    for path in untracked_files(repo).await? {
-        let addition = synthesize_addition(repo, &path).await?;
-        // An empty synthesis is the skip path: an oversized file, warned
-        // about inside — it must not contribute a stray separator either.
-        if addition.is_empty() {
-            continue;
-        }
-        if !diff.is_empty() && !diff.ends_with('\n') {
-            diff.push('\n');
-        }
-        diff.push_str(&addition);
-    }
-
-    Ok(diff)
-}
-
-/// Run `git -C <repo> <args>` and return its raw stdout.
-async fn run_git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, RediffError> {
-    let output = Command::new("git")
+fn git_output(repo: &Path, args: &[&str]) -> RediffResult<std::process::Output> {
+    Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(args)
         .output()
-        .await
-        .map_err(|err| RediffError::Git(format!("failed to spawn git: {err}")))?;
+        .map_err(|err| RediffError::Git(format!("failed to spawn git: {err}")))
+}
 
+fn git_bytes(repo: &Path, args: &[&str]) -> RediffResult<Vec<u8>> {
+    let output = git_output(repo, args)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(RediffError::Git(format!(
             "`git {}` failed: {}",
             args.join(" "),
-            stderr.trim()
+            stderr
         )));
     }
-
     Ok(output.stdout)
 }
 
-/// Untracked files, repo-relative, respecting ignore rules
-/// (`--exclude-standard`). `-z` keeps paths raw: NUL-separated, no C-escaping.
-async fn untracked_files(repo: &Path) -> Result<Vec<PathBuf>, RediffError> {
-    let stdout = run_git(repo, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
-
-    stdout
-        .split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            std::str::from_utf8(entry).map(PathBuf::from).map_err(|_| {
-                RediffError::Git(format!(
-                    "untracked file name is not valid UTF-8: {}",
-                    String::from_utf8_lossy(entry)
-                ))
-            })
-        })
-        .collect()
+/// Trimmed stdout for the single-token answers; payloads (diffs, file
+/// contents) ride `git_bytes` instead — trimming would eat their lines.
+fn git(repo: &Path, args: &[&str]) -> RediffResult<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(repo, args)?)
+        .trim()
+        .to_owned())
 }
 
-/// Build the git-diff entry git itself would show for a brand-new file: a
-/// whole-file addition from `/dev/null`. The shapes match git's
-/// canonical output (verified against git 2.56) — except for the
-/// `index <old>..<new>` line, which is informational; computing blob IDs
-/// would mean hashing every untracked file for zero functional value.
-///
-/// Two guards keep the synthesis from becoming a liability. A symlink is
-/// recorded the way git records it — mode `120000`, the link *target* as
-/// content — and never read through: following one could pull a foreign
-/// file's contents (credentials, say) into the diff, the cache, and the
-/// output. And a file over [`MAX_UNTRACKED_BYTES`] is skipped with a
-/// warning instead of read whole into memory. An empty result is the skip
-/// signal.
-async fn synthesize_addition(repo: &Path, path: &Path) -> Result<String, RediffError> {
-    let full_path = repo.join(path);
-    // One stat, never following links: both the symlink case and the mode
-    // read from this metadata.
-    let meta = tokio::fs::symlink_metadata(&full_path)
-        .await
-        .map_err(|err| {
-            RediffError::Git(format!(
-                "cannot stat untracked file `{}`: {err}",
-                path.display()
-            ))
-        })?;
-    let path_display = path.display();
-
-    if meta.file_type().is_symlink() {
-        // Git's shape for a new symlink: mode 120000, one content line —
-        // the link target. A target that is not valid UTF-8 gets the
-        // binary marker form, like any other non-text content.
-        let target = tokio::fs::read_link(&full_path).await.map_err(|err| {
-            RediffError::Git(format!(
-                "cannot read untracked symlink `{}`: {err}",
-                path.display()
-            ))
-        })?;
-        let header =
-            format!("diff --git a/{path_display} b/{path_display}\nnew file mode 120000\n");
-        let Ok(target) = target.into_string() else {
-            return Ok(format!(
-                "{header}Binary files /dev/null and b/{path_display} differ\n"
-            ));
-        };
-        return Ok(format!(
-            "{header}--- /dev/null\n+++ b/{path_display}\n@@ -0,0 +1 @@\n+{target}\n"
-        ));
-    }
-
-    if meta.len() > MAX_UNTRACKED_BYTES {
-        tracing::warn!(
-            "skipping untracked `{}` — {} bytes exceed the {}-byte cap",
-            path.display(),
-            meta.len(),
-            MAX_UNTRACKED_BYTES
-        );
-        return Ok(String::new());
-    }
-
-    let mode = file_mode(&meta);
-    let header = format!("diff --git a/{path_display} b/{path_display}\nnew file mode {mode}\n");
-    let content = tokio::fs::read(&full_path).await.map_err(|err| {
-        RediffError::Git(format!(
-            "cannot read untracked file `{}`: {err}",
-            path.display()
-        ))
-    })?;
-
-    let Ok(text) = std::str::from_utf8(&content) else {
-        // Invalid UTF-8 cannot flow through the `String`-bound pipeline;
-        // it gets the marker form git uses for binary files.
-        return Ok(format!(
-            "{header}Binary files /dev/null and b/{path_display} differ\n"
-        ));
-    };
-    if content.contains(&0) {
-        // NUL byte: git's binary heuristic.
-        return Ok(format!(
-            "{header}Binary files /dev/null and b/{path_display} differ\n"
-        ));
-    }
-    if text.is_empty() {
-        // Empty file: git shows the header lines only — no `---`/`+++`, no
-        // hunk (verified against git 2.56).
-        return Ok(header);
-    }
-
-    let lines = line_count(text);
-    // Git omits the line count when it is exactly 1 (`@@ -0,0 +1 @@`).
-    let range = if lines == 1 {
-        "+1".to_owned()
+fn git_quiet(repo: &Path, args: &[&str]) -> Option<String> {
+    let output = git_output(repo, args).ok()?;
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
-        format!("+1,{lines}")
-    };
+        None
+    }
+}
 
-    let mut diff = format!("{header}--- /dev/null\n+++ b/{path_display}\n@@ -0,0 {range} @@\n");
-    for line in text.split_inclusive('\n') {
-        diff.push('+');
-        diff.push_str(line);
-        if !line.ends_with('\n') {
-            // Git puts the marker on its own line, after the content line's
-            // newline: `+tail\n\ No newline at end of file\n`.
-            diff.push('\n');
-            diff.push_str("\\ No newline at end of file\n");
+/// Check `ref_` out detached; run it in a worktree you own — the user's
+/// checkout is never moved.
+pub fn detached_checkout(repo: &Path, ref_: &str) -> RediffResult<()> {
+    git(repo, &["checkout", "--detach", ref_])?;
+    Ok(())
+}
+
+/// The raw diff between `from_ref` and `to_ref`; with `from_ref` of
+/// `None`, the staged index against `to_ref` (normally `HEAD`).
+pub fn get_diff(repo: &Path, from_ref: Option<&str>, to_ref: &str) -> RediffResult<String> {
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-M",
+        "--find-renames",
+        "--unified=1000000",
+    ];
+    args.extend(diff_refs(from_ref, to_ref));
+    let raw_diff = git_bytes(repo, &args)?;
+    Ok(String::from_utf8_lossy(&raw_diff).into_owned())
+}
+
+/// The text of `path` at `rev`, or `None` when it has none there.
+#[must_use]
+pub fn show_file(repo: &Path, rev: &str, path: &str) -> Option<String> {
+    let bytes = git_bytes(repo, &["show", &format!("{rev}:{path}")]).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The files a diff touches, one per line.
+pub fn diff_file_names(repo: &Path, from: Option<&str>, to: &str) -> RediffResult<Vec<String>> {
+    let mut args = vec!["diff", "--name-only"];
+    args.extend(diff_refs(from, to));
+    let stdout = git(repo, &args)?;
+    Ok(stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The ref arguments of a diff: the two commits, or `--cached` against
+/// `to_ref` when there is no `from_ref` — staged changes only; unstaged
+/// edits and untracked files stay invisible until `git add` puts them in
+/// the index.
+fn diff_refs<'a>(from: Option<&'a str>, to: &'a str) -> Vec<&'a str> {
+    from.map_or_else(|| vec!["--cached", to], |from| vec![from, to])
+}
+
+/// The repository root of `dir`; failure doubles as the not-a-repo check.
+pub fn repo_root(dir: &Path) -> RediffResult<PathBuf> {
+    Ok(PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?))
+}
+
+/// A `-`-opening name would be read as one of git's own options; refuse it.
+fn ensure_ref(reference: &str) -> RediffResult<()> {
+    if reference.starts_with('-') {
+        return Err(RediffError::Git(format!(
+            "the git reference `{reference}` must not start with `-`"
+        )));
+    }
+    Ok(())
+}
+
+/// A reference as the commit it names. Resolve in the workspace the
+/// caller means — `HEAD` differs between worktrees.
+pub fn resolve_ref(repo: &Path, reference: &str) -> RediffResult<String> {
+    ensure_ref(reference)?;
+    git(repo, &["rev-parse", "--verify", reference])
+}
+
+/// Branches of `repo`: the local ones, or — with `remote` — the
+/// remote-tracking ones that have no local twin.
+pub fn list_branches(repo: &Path, remote: bool) -> RediffResult<Vec<String>> {
+    let refs = list_refs(repo, if remote { "refs/remotes" } else { "refs/heads" })?;
+    if !remote {
+        return Ok(refs);
+    }
+    // A remote hides behind the local branch mirroring it: the picker
+    // never shows the same branch twice.
+    let local = list_refs(repo, "refs/heads")?;
+    Ok(refs
+        .into_iter()
+        .filter(|name| !has_local_twin(name, &local))
+        .collect())
+}
+
+fn has_local_twin(remote_name: &str, local: &[String]) -> bool {
+    remote_name
+        .split_once('/')
+        .is_some_and(|(_, branch)| local.iter().any(|b| b == branch))
+}
+
+fn list_refs(repo: &Path, namespace: &str) -> RediffResult<Vec<String>> {
+    let stdout = git(
+        repo,
+        &["for-each-ref", &format!("--format={REF_FORMAT}"), namespace],
+    )?;
+    let mut refs: Vec<(String, i64)> = stdout
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.split_once('\t')?;
+            let (symref, date) = rest.split_once('\t')?;
+            let name = name.trim();
+            // Symbolic refs (`origin/HEAD`) are pointers, not branches.
+            if name.is_empty() || !symref.trim().is_empty() {
+                return None;
+            }
+            let timestamp = date.split_whitespace().next().unwrap_or("0");
+            Some((name.to_owned(), timestamp.parse().unwrap_or(0)))
+        })
+        .collect();
+    refs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(refs.into_iter().map(|(name, _)| name).collect())
+}
+
+/// The checked-out branch, or `None` for a detached HEAD.
+#[must_use]
+pub fn current_branch(repo: &Path) -> Option<String> {
+    git_quiet(repo, &["symbolic-ref", "--short", "HEAD"]).filter(|name| !name.is_empty())
+}
+
+/// A ref as a display name: `refs/heads/main` and `refs/remotes/origin/main`
+/// both read as `main`.
+#[must_use]
+pub fn short_ref(reference: &str) -> &str {
+    if let Some(name) = reference.strip_prefix("refs/heads/") {
+        return name;
+    }
+    if let Some(rest) = reference.strip_prefix("refs/remotes/") {
+        return rest.split_once('/').map_or(rest, |(_, branch)| branch);
+    }
+    reference
+}
+
+/// The default branch `D`: the repository's own answer (`origin/HEAD`)
+/// first, then [`DEFAULT_BRANCH_CANDIDATES`], then
+/// `git var GIT_DEFAULT_BRANCH`.
+pub fn default_branch_ref(repo: &Path) -> RediffResult<String> {
+    if let Some(target) = git_quiet(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--symbolic-full-name",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .filter(|target| !target.is_empty())
+    {
+        return Ok(target);
+    }
+    for name in DEFAULT_BRANCH_CANDIDATES {
+        if let Some(found) = resolve_branch_ref(repo, name) {
+            return Ok(found);
         }
     }
-    Ok(diff)
+    let name = git(repo, &["var", "GIT_DEFAULT_BRANCH"])?;
+    if name.is_empty() {
+        return Err(RediffError::Git(
+            "the repository has no resolvable default branch".to_owned(),
+        ));
+    }
+    resolve_branch_ref(repo, &name).ok_or_else(|| {
+        RediffError::Git(format!(
+            "git reports the default branch as `{name}`, but it does not exist"
+        ))
+    })
 }
 
-/// Number of lines in `text`: newline count, plus one for a trailing line
-/// without a newline (git counts that as a line too).
-fn line_count(text: &str) -> usize {
-    if text.is_empty() {
-        0
-    } else {
-        text.matches('\n').count() + usize::from(!text.ends_with('\n'))
+/// A branch name as a ref that exists: local first, then `origin/`.
+fn resolve_branch_ref(repo: &Path, name: &str) -> Option<String> {
+    [
+        format!("refs/heads/{name}"),
+        format!("refs/remotes/origin/{name}"),
+    ]
+    .into_iter()
+    .find(|candidate| git_quiet(repo, &["rev-parse", "--verify", "--quiet", candidate]).is_some())
+}
+
+/// The closest branching point: `git merge-base <branch> <default_ref>`.
+pub fn merge_base(repo: &Path, branch: &str, default_ref: &str) -> RediffResult<String> {
+    ensure_ref(branch)?;
+    ensure_ref(default_ref)?;
+    let x_ref = git(repo, &["rev-parse", "--symbolic-full-name", branch])?;
+    let d_ref = git(repo, &["rev-parse", "--symbolic-full-name", default_ref])?;
+    // X == D: git does not fail there (a commit is its own merge-base)
+    // and the diff would be empty — refuse it here instead.
+    if x_ref == d_ref {
+        return Err(RediffError::Git(format!(
+            "`{branch}` is the default branch — there is no diff against itself"
+        )));
+    }
+    let sha = git(repo, &["merge-base", branch, default_ref])?;
+    if sha.is_empty() {
+        return Err(RediffError::Git(format!(
+            "git merge-base found no branching point between `{branch}` and `{default_ref}`"
+        )));
+    }
+    Ok(sha)
+}
+
+/// The staged state: how many files are in the index but not yet in
+/// `HEAD`, and by how many lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingTreeStats {
+    pub files: usize,
+    pub added: usize,
+    pub deleted: usize,
+}
+
+/// The staged numstat: one `added \t deleted \t path` line per staged
+/// file.
+fn staged_numstat(repo: &Path) -> RediffResult<String> {
+    git(
+        repo,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--find-renames",
+            "--numstat",
+            "HEAD",
+        ],
+    )
+}
+
+/// The staged state, `None` when the index matches `HEAD`. Binary files
+/// report `-` and contribute nothing to the sums.
+pub fn working_tree_stats(repo: &Path) -> RediffResult<Option<WorkingTreeStats>> {
+    let numstat = staged_numstat(repo)?;
+    if numstat.is_empty() {
+        return Ok(None);
+    }
+    let mut added = 0;
+    let mut deleted = 0;
+    for line in numstat.lines() {
+        // A numstat line is `added \t deleted \t path`.
+        let mut counts = line.split('\t');
+        let (Some(added_cell), Some(deleted_cell)) = (counts.next(), counts.next()) else {
+            continue;
+        };
+        added += added_cell.parse().unwrap_or(0);
+        deleted += deleted_cell.parse().unwrap_or(0);
+    }
+    Ok(Some(WorkingTreeStats {
+        files: numstat.lines().count(),
+        added,
+        deleted,
+    }))
+}
+
+/// The commit SHA a ref names, or `None` when it does not exist.
+pub fn rev_parse_commit(repo: &Path, reference: &str) -> RediffResult<Option<String>> {
+    ensure_ref(reference)?;
+    let output = git_output(repo, &["rev-parse", "--verify", "--quiet", reference])?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        )),
+        // `--quiet`: a missing ref exits 1 without a word.
+        Some(1) => Ok(None),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Err(RediffError::Git(if stderr.is_empty() {
+                format!("git rev-parse {reference} failed")
+            } else {
+                stderr
+            }))
+        }
     }
 }
 
-/// The `new file mode` value: git reports executables as `100755`, everything
-/// else as `100644`.
-#[cfg(unix)]
-fn file_mode(meta: &std::fs::Metadata) -> &'static str {
-    use std::os::unix::fs::PermissionsExt;
-    if meta.permissions().mode() & 0o111 != 0 {
-        "100755"
-    } else {
-        "100644"
+/// A digest over HEAD and the staged numstat — the watcher's signal that
+/// the repository moved.
+pub fn working_tree_fingerprint(repo: &Path) -> RediffResult<String> {
+    let head = git(repo, &["rev-parse", "HEAD"])?;
+    let numstat = staged_numstat(repo)?;
+    Ok(digest(&[head.as_str(), numstat.as_str()]))
+}
+
+/// A hex SHA-256 over length-prefixed parts: compared for equality only.
+fn digest(parts: &[&str]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
     }
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
-/// The `new file mode` value: no Unix permission bits to inspect; git
-/// would report 100644 too.
-#[cfg(not(unix))]
-fn file_mode(_meta: &std::fs::Metadata) -> &'static str {
-    "100644"
+/// Materialize `rev` in a fresh detached worktree under the temp
+/// directory. The caller owns removal ([`worktree_remove`]).
+pub fn worktree_add_detached(repo: &Path, rev: &str) -> RediffResult<PathBuf> {
+    ensure_ref(rev)?;
+    for _ in 0..8 {
+        let path = candidate_worktree_path();
+        if path.exists() {
+            continue;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        match git(repo, &["worktree", "add", "--detach", &path_str, rev]) {
+            Ok(_) => return Ok(path),
+            Err(err) => {
+                // Lost the race for the name: the path exists now even
+                // though it did not a moment ago.
+                if path.exists() {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(RediffError::Git(
+        "could not find a free temporary worktree path".to_owned(),
+    ))
 }
 
+fn candidate_worktree_path() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or_default(|since| since.as_nanos());
+    std::env::temp_dir().join(format!("{WORKTREE_PREFIX}{}-{nanos:x}", std::process::id()))
+}
+
+/// Remove a worktree: its directory and its administrative entry.
+/// `--force` because the run may have left writes inside — rediff owns
+/// the directory outright.
+pub fn worktree_remove(repo: &Path, path: &Path) -> RediffResult<()> {
+    let path_str = path.to_string_lossy().into_owned();
+    git(repo, &["worktree", "remove", "--force", &path_str]).map(|_| ())
+}
+
+/// The worktree paths registered for `repo`, main workspace first.
+pub fn worktree_list(repo: &Path) -> RediffResult<Vec<PathBuf>> {
+    let stdout = git(repo, &["worktree", "list", "--porcelain"])?;
+    Ok(stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .collect())
+}
+
+/// Remove every stale rediff worktree of `repo` — leftovers of sessions
+/// that ended badly — then prune the entries whose directories are gone.
+/// Assumes one rediff process at a time.
+pub fn prune_temp_worktrees(repo: &Path) -> RediffResult<()> {
+    let temp = std::env::temp_dir();
+    let stale = worktree_list(repo)?
+        .into_iter()
+        .filter(|path| {
+            path.starts_with(&temp)
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(WORKTREE_PREFIX))
+        })
+        .collect::<Vec<_>>();
+    for path in &stale {
+        // The directory may already be gone: the prune below drops the
+        // administrative entry instead.
+        if let Err(err) = worktree_remove(repo, path) {
+            tracing::debug!(
+                "stale worktree `{}` could not be removed: {err}",
+                path.display()
+            );
+        }
+    }
+    git(repo, &["worktree", "prune"]).map(|_| ())
+}
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use tempfile::TempDir;
-
     use super::*;
-    use crate::testutil::git;
+    use std::process::Command;
 
-    fn write(dir: &Path, name: &str, content: &str) {
-        std::fs::write(dir.join(name), content).expect("write test file");
+    /// Every fixture git invocation isolates the machine's gitconfig and
+    /// sets a fixed identity: host settings must never leak into a test repo.
+    fn git_cmd(dir: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "rediff")
+            .env("GIT_AUTHOR_EMAIL", "rediff@example.com")
+            .env("GIT_COMMITTER_NAME", "rediff")
+            .env("GIT_COMMITTER_EMAIL", "rediff@example.com")
+            .output()
+            .expect("git runs")
     }
 
-    fn init_repo() -> TempDir {
-        let dir = tempfile::tempdir().expect("temp dir");
-        git(dir.path(), &["init", "-q"]);
-        git(dir.path(), &["config", "user.email", "test@example.com"]);
-        git(dir.path(), &["config", "user.name", "Test"]);
+    fn run_git(dir: &Path, args: &[&str]) {
+        let output = git_cmd(dir, args);
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
         dir
     }
 
-    #[tokio::test]
-    async fn fetch_diff_combines_tracked_changes_with_untracked_additions() {
+    fn commit(dir: &Path, files: &[(&str, &str)], message: &str) -> String {
+        for (name, contents) in files {
+            std::fs::write(dir.join(name), contents).unwrap();
+        }
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-qm", message]);
+        head(dir)
+    }
+
+    fn head(dir: &Path) -> String {
+        String::from_utf8(git_cmd(dir, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    /// A throwaway repository with a `feature` branch off `main`.
+    fn repo_with_branches() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        run_git(repo, &["init", "--initial-branch=main", "."]);
+        run_git(repo, &["commit", "--allow-empty", "-m", "initial"]);
+        run_git(repo, &["branch", "feature"]);
+        dir
+    }
+
+    fn raw_checkout(repo: &Path, branch: &str) {
+        run_git(repo, &["checkout", "-q", branch]);
+    }
+
+    /// An empty commit at a fixed committer date — the date-sorted listing
+    /// needs control over the clock.
+    fn commit_at(repo: &Path, date: &str, message: &str) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["commit", "--allow-empty", "-m", message])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "rediff")
+            .env("GIT_AUTHOR_EMAIL", "rediff@example.com")
+            .env("GIT_COMMITTER_NAME", "rediff")
+            .env("GIT_COMMITTER_EMAIL", "rediff@example.com")
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn get_diff_reports_changes_between_two_commits() {
+        let dir = init_repo();
+        let first = commit(dir.path(), &[("f.txt", "a\nb\n")], "first");
+        let second = commit(dir.path(), &[("f.txt", "a\nCHANGED\n")], "second");
+
+        let diff = get_diff(dir.path(), Some(&first), &second).unwrap();
+        assert!(diff.contains("diff --git a/f.txt b/f.txt"), "{diff}");
+        assert!(
+            diff.contains("-b\n") && diff.contains("+CHANGED\n"),
+            "{diff}"
+        );
+        // A ref-vs-ref diff is read-only.
+        assert_eq!(head(dir.path()), second);
+    }
+
+    #[test]
+    fn get_diff_detects_renames() {
+        let dir = init_repo();
+        let first = commit(dir.path(), &[("old.txt", "keep\n-old\n")], "first");
+        std::fs::rename(dir.path().join("old.txt"), dir.path().join("new.txt")).unwrap();
+        std::fs::write(dir.path().join("new.txt"), "keep\n+new\n").unwrap();
+        run_git(dir.path(), &["add", "-A"]);
+        run_git(dir.path(), &["commit", "-qm", "rename"]);
+        let second = head(dir.path());
+
+        let diff = get_diff(dir.path(), Some(&first), &second).unwrap();
+        assert!(diff.contains("rename from old.txt"), "{diff}");
+        assert!(diff.contains("rename to new.txt"), "{diff}");
+    }
+
+    #[test]
+    fn get_diff_is_empty_for_identical_refs() {
+        let dir = init_repo();
+        let head = commit(dir.path(), &[("f.txt", "a\n")], "only");
+        assert_eq!(get_diff(dir.path(), Some(&head), &head).unwrap(), "");
+    }
+
+    #[test]
+    fn get_diff_rejects_unknown_refs() {
+        let dir = init_repo();
+        let head = commit(dir.path(), &[("f.txt", "a\n")], "only");
+        let err = get_diff(dir.path(), Some("no-such-ref"), &head).unwrap_err();
+        assert!(err.to_string().contains("no-such-ref"), "{err}");
+        let err = get_diff(dir.path(), Some(&head), "no-such-ref").unwrap_err();
+        assert!(err.to_string().contains("no-such-ref"), "{err}");
+    }
+
+    #[test]
+    fn show_file_returns_the_blob_at_a_ref_or_none() {
+        let dir = init_repo();
+        let first = commit(
+            dir.path(),
+            &[("f.txt", "old\n"), ("gone.txt", "bye\n")],
+            "first",
+        );
+        std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+        let second = commit(dir.path(), &[("f.txt", "new\n")], "second");
+        assert_eq!(
+            show_file(dir.path(), &first, "f.txt").as_deref(),
+            Some("old\n")
+        );
+        assert_eq!(
+            show_file(dir.path(), &second, "f.txt").as_deref(),
+            Some("new\n")
+        );
+        // A created file's old side, and a deleted file at the new ref.
+        assert_eq!(show_file(dir.path(), &second, "gone.txt"), None);
+        assert_eq!(show_file(dir.path(), &first, "created.txt"), None);
+    }
+
+    #[test]
+    fn get_diff_rejects_a_non_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(get_diff(dir.path(), Some("HEAD"), "HEAD").is_err());
+    }
+
+    #[test]
+    fn get_diff_without_from_ref_shows_staged_changes_only() {
         let dir = init_repo();
         let repo = dir.path();
+        std::fs::write(repo.join("modified.txt"), "before\n").unwrap();
+        std::fs::write(repo.join("deleted.txt"), "gone\n").unwrap();
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "base"]);
 
-        write(repo, "kept.txt", "kept\n");
-        write(repo, "modified.txt", "before\n");
-        write(repo, "deleted.txt", "gone\n");
-        git(repo, &["add", "-A"]);
-        git(repo, &["commit", "-qm", "base"]);
+        // Unstaged edit, unstaged deletion, untracked file: none of
+        // these is in the index.
+        std::fs::write(repo.join("modified.txt"), "after\n").unwrap();
+        std::fs::remove_file(repo.join("deleted.txt")).unwrap();
+        std::fs::write(repo.join("untracked.txt"), "fresh\n").unwrap();
+        assert_eq!(get_diff(repo, None, "HEAD").unwrap(), "");
 
-        // Worktree vs HEAD: modify, delete, add untracked files.
-        write(repo, "modified.txt", "after\n");
-        std::fs::remove_file(repo.join("deleted.txt")).expect("remove file");
-        write(repo, "new.txt", "fresh\nlines\n");
-        write(repo, "ignored.txt", "hidden\n");
-        write(repo, ".gitignore", "ig*\n");
+        run_git(repo, &["add", "modified.txt"]);
+        run_git(repo, &["rm", "-q", "deleted.txt"]);
+        run_git(repo, &["add", "untracked.txt"]);
 
-        let diff = fetch_diff(repo, "HEAD").await.expect("fetch succeeds");
-
-        // Tracked modification + deletion.
+        let diff = get_diff(repo, None, "HEAD").unwrap();
         assert!(
             diff.contains("diff --git a/modified.txt b/modified.txt"),
             "{diff}"
@@ -396,317 +634,435 @@ mod tests {
             diff.contains("diff --git a/deleted.txt b/deleted.txt"),
             "{diff}"
         );
-        assert!(diff.contains("-gone"), "{diff}");
-        // Untracked: synthesized whole-file additions.
-        assert!(diff.contains("diff --git a/new.txt b/new.txt"), "{diff}");
-        assert!(diff.contains("+fresh\n+lines"), "{diff}");
-        // The .gitignore file itself is untracked, so it is synthesized too…
         assert!(
-            diff.contains("diff --git a/.gitignore b/.gitignore"),
+            diff.contains("diff --git a/untracked.txt b/untracked.txt"),
             "{diff}"
         );
-        // …while --exclude-standard keeps ignored.txt out.
-        assert!(!diff.contains("ignored.txt"), "{diff}");
+        assert!(diff.contains("+fresh"), "{diff}");
+        // Read-only: HEAD still names the `main` tip.
+        assert_eq!(head(repo), git(repo, &["rev-parse", "main"]).unwrap());
     }
 
-    #[tokio::test]
-    async fn synthesize_addition_matches_git_output_shapes() {
-        // Synthesis only reads/stats files — no repo needed.
-        let dir = tempfile::tempdir().expect("temp dir");
+    #[test]
+    fn get_diff_without_from_ref_is_empty_for_a_clean_tree() {
+        let dir = init_repo();
+        let _ = commit(dir.path(), &[("f.txt", "a\n")], "only");
+        assert_eq!(get_diff(dir.path(), None, "HEAD").unwrap(), "");
+    }
+
+    #[test]
+    fn diff_file_names_lists_the_changed_files_either_way() {
+        let dir = init_repo();
         let repo = dir.path();
+        let first = commit(repo, &[("f.txt", "a\n"), ("g.txt", "b\n")], "first");
+        commit(
+            repo,
+            &[("f.txt", "changed\n"), ("h.txt", "new\n")],
+            "second",
+        );
+        let second = head(repo);
 
-        write(repo, "empty.txt", "");
-        write(repo, "one.txt", "one\n");
-        write(repo, "many.txt", "a\nb\nc\n");
-        write(repo, "no-nl.txt", "tail");
-        write(repo, "binary.dat", "x\0y");
-        std::fs::write(repo.join("invalid-utf8.bin"), [0xff, 0xfe]).expect("write bytes");
-
-        // Empty file: header lines only — no `---`/`+++`, no hunk.
         assert_eq!(
-            synthesize_addition(repo, Path::new("empty.txt"))
-                .await
-                .expect("synth"),
-            "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\n"
+            diff_file_names(repo, Some(&first), &second).expect("names"),
+            vec!["f.txt".to_owned(), "h.txt".to_owned()]
         );
-        // Single line: git omits the `,1` count.
+        // Nothing staged against HEAD: no names.
         assert_eq!(
-            synthesize_addition(repo, Path::new("one.txt"))
-                .await
-                .expect("synth"),
-            "diff --git a/one.txt b/one.txt\nnew file mode 100644\n\
-             --- /dev/null\n\
-             +++ b/one.txt\n\
-             @@ -0,0 +1 @@\n\
-             +one\n"
+            diff_file_names(repo, None, "HEAD").expect("names"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn repo_root_resolves_the_top_level() {
+        let dir = init_repo();
+        let nested = dir.path().join("crates").join("inner");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+
+        // Canonicalized on both sides: a symlinked temp directory must
+        // not skew the comparison.
+        assert_eq!(
+            repo_root(&nested).expect("root"),
+            dir.path().canonicalize().expect("canonical")
+        );
+    }
+
+    #[test]
+    fn repo_root_rejects_a_non_repository() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = repo_root(dir.path()).expect_err("not a repo");
+        assert!(err.to_string().contains("not a git repository"), "{err}");
+    }
+
+    #[test]
+    fn resolve_ref_resolves_refs_and_reports_unknown_ones() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+
+        let resolved = resolve_ref(repo, "feature").expect("resolves");
+        assert_eq!(resolved.len(), 40, "a sha1: {resolved}");
+        assert_eq!(Some(resolved), git(repo, &["rev-parse", "feature"]).ok());
+        // HEAD resolves — in the workspace being resolved in.
+        assert_eq!(resolve_ref(repo, "HEAD").expect("head"), head(repo));
+        // A missing ref fails with git's own wording; a `-`-opening name
+        // is refused before the run.
+        assert!(resolve_ref(repo, "no-such-ref").is_err());
+        assert!(resolve_ref(repo, "-feature").is_err());
+    }
+
+    #[test]
+    fn branches_sort_by_commit_date_with_name_as_tie_break() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        // Both branches sit on the initial commit — equal dates — so the
+        // name tie-break decides.
+        assert_eq!(
+            list_branches(repo, false).expect("list"),
+            vec!["feature".to_owned(), "main".to_owned()]
+        );
+
+        raw_checkout(repo, "main");
+        commit_at(repo, "2099-01-01T00:00:00", "main moves");
+        assert_eq!(
+            list_branches(repo, false).expect("list"),
+            vec!["main".to_owned(), "feature".to_owned()]
+        );
+    }
+
+    #[test]
+    fn remote_branches_hide_local_twins_and_skip_symbolic_refs() {
+        let origin = tempfile::tempdir().expect("tempdir");
+        let origin_repo = origin.path();
+        run_git(origin_repo, &["init", "--initial-branch=main", "."]);
+        std::fs::write(origin_repo.join("a.txt"), "a\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        commit_at(origin_repo, "2024-01-01T00:00:00", "origin main");
+        run_git(origin_repo, &["checkout", "-qb", "hotfix"]);
+        std::fs::write(origin_repo.join("h.txt"), "h\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        commit_at(origin_repo, "2024-03-01T00:00:00", "origin hotfix");
+        run_git(origin_repo, &["checkout", "-qb", "topic"]);
+        std::fs::write(origin_repo.join("t.txt"), "t\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        commit_at(origin_repo, "2024-06-01T00:00:00", "origin topic");
+
+        // A fresh clone checks out the origin's HEAD (`topic`) and
+        // carries the remote refs, including the `origin/HEAD` pointer.
+        let work = tempfile::tempdir().expect("tempdir");
+        run_git(
+            work.path(),
+            &["clone", "-q", origin_repo.to_str().expect("utf8 path"), "."],
+        );
+
+        // `origin/topic` hides behind the local `topic`; `origin/HEAD`
+        // is a pointer, not a branch. What remains is date-sorted.
+        assert_eq!(
+            list_branches(work.path(), true).expect("list"),
+            vec!["origin/hotfix".to_owned(), "origin/main".to_owned()]
         );
         assert_eq!(
-            synthesize_addition(repo, Path::new("many.txt"))
-                .await
-                .expect("synth"),
-            "diff --git a/many.txt b/many.txt\nnew file mode 100644\n\
-             --- /dev/null\n\
-             +++ b/many.txt\n\
-             @@ -0,0 +1,3 @@\n\
-             +a\n\
-             +b\n\
-             +c\n"
+            list_branches(work.path(), false).expect("list"),
+            vec!["topic".to_owned()]
         );
-        // Missing trailing newline: marker after the last `+` line.
+    }
+
+    #[test]
+    fn remote_branches_are_empty_without_remotes() {
+        let dir = repo_with_branches();
         assert_eq!(
-            synthesize_addition(repo, Path::new("no-nl.txt"))
-                .await
-                .expect("synth"),
-            "diff --git a/no-nl.txt b/no-nl.txt\nnew file mode 100644\n\
-             --- /dev/null\n\
-             +++ b/no-nl.txt\n\
-             @@ -0,0 +1 @@\n\
-             +tail\n\
-             \\ No newline at end of file\n"
-        );
-        // NUL byte and invalid UTF-8 both get git's binary marker form.
-        for name in ["binary.dat", "invalid-utf8.bin"] {
-            assert_eq!(
-                synthesize_addition(repo, Path::new(name))
-                    .await
-                    .expect("synth"),
-                format!(
-                    "diff --git a/{name} b/{name}\n\
-                     new file mode 100644\n\
-                     Binary files /dev/null and b/{name} differ\n"
-                )
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn synthesize_addition_reports_executable_mode() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().expect("temp dir");
-        let repo = dir.path();
-        write(repo, "script.sh", "#!/bin/sh\n");
-        std::fs::set_permissions(
-            repo.join("script.sh"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .expect("chmod");
-
-        let diff = synthesize_addition(repo, Path::new("script.sh"))
-            .await
-            .expect("synth");
-        assert!(
-            diff.starts_with("diff --git a/script.sh b/script.sh\nnew file mode 100755\n"),
-            "{diff}"
+            list_branches(dir.path(), true).expect("list"),
+            Vec::<String>::new()
         );
     }
 
-    #[tokio::test]
-    async fn fetch_diff_with_context_widens_the_hunks() {
-        use std::fmt::Write as _;
-
-        let dir = init_repo();
-        let repo = dir.path();
-
-        // Thirty lines, the middle one changed in the working tree.
-        let mut base = String::new();
-        for n in 1..=30 {
-            writeln!(base, "line {n}").expect("writing into a String");
-        }
-        std::fs::write(repo.join("f.txt"), &base).expect("write base");
-        git(repo, &["add", "-A"]);
-        git(repo, &["commit", "-qm", "base"]);
-        let mut changed = String::new();
-        for n in 1..=30 {
-            if n == 15 {
-                writeln!(changed, "CHANGED").expect("writing into a String");
-            } else {
-                writeln!(changed, "line {n}").expect("writing into a String");
-            }
-        }
-        std::fs::write(repo.join("f.txt"), changed).expect("write change");
-
-        // git's default: three unchanged lines around the change. The
-        // assertions are newline-delimited — the bare text also appears
-        // in the hunk header's enclosing scope (`@@ … @@ line 11`).
-        let default = fetch_diff(repo, "HEAD").await.expect("fetch");
-        assert!(default.contains("\n line 12\n"), "{default}");
-        assert!(default.contains("\n line 18\n"), "{default}");
-        assert!(!default.contains("\n line 11\n"), "{default}");
-
-        // The widened fetch carries twenty on each side — enough for a
-        // viewer folding at three to offer its reveal disclosures.
-        let wide = fetch_diff_with_context(repo, "HEAD", 20)
-            .await
-            .expect("fetch with context");
-        assert!(wide.contains("\n line 1\n"), "{wide}");
-        assert!(wide.contains("\n line 30\n"), "{wide}");
+    #[test]
+    fn short_ref_strips_its_prefixes() {
+        assert_eq!(short_ref("refs/heads/main"), "main");
+        assert_eq!(short_ref("refs/remotes/origin/main"), "main");
+        // Any remote, and a nested branch name keeps its shape past it.
+        assert_eq!(short_ref("refs/remotes/upstream/main"), "main");
+        assert_eq!(short_ref("refs/remotes/origin/feature/x"), "feature/x");
+        assert_eq!(short_ref("HEAD"), "HEAD");
     }
 
-    #[tokio::test]
-    async fn fetch_diff_fails_on_bad_ref() {
-        let dir = init_repo();
-        let repo = dir.path();
-        write(repo, "f.txt", "x\n");
-        git(repo, &["add", "-A"]);
-        git(repo, &["commit", "-qm", "base"]);
-
-        let err = fetch_diff(repo, "no-such-ref")
-            .await
-            .expect_err("bogus ref must fail");
-        match err {
-            RediffError::Git(message) => assert!(message.contains("fatal"), "{message}"),
-            other => panic!("expected a Git error, got {other:?}"),
-        }
+    #[test]
+    fn current_branch_marks_the_checkout() {
+        let dir = repo_with_branches();
+        assert_eq!(current_branch(dir.path()).as_deref(), Some("main"));
+        raw_checkout(dir.path(), "feature");
+        assert_eq!(current_branch(dir.path()).as_deref(), Some("feature"));
     }
 
-    #[tokio::test]
-    async fn fetch_diff_fails_outside_a_repo() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let err = fetch_diff(dir.path(), "HEAD")
-            .await
-            .expect_err("not a git repo must fail");
-        assert!(matches!(err, RediffError::Git(_)), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn repo_root_resolves_from_a_subdirectory() {
-        let dir = init_repo();
-        std::fs::create_dir_all(dir.path().join("nested")).expect("dirs");
-        // An invocation from a subdirectory resolves to the top level.
-        let root = repo_root(&dir.path().join("nested")).await.expect("root");
-        // Canonicalize both sides: temp dirs can carry symlinked paths
-        // (macOS `/tmp`), and git resolves them itself.
+    #[test]
+    fn default_branch_prefers_local_over_origin() {
+        let dir = repo_with_branches();
+        // `main` exists locally and as no remote: the local ref wins.
         assert_eq!(
-            root.canonicalize().expect("canon"),
-            dir.path().canonicalize().expect("canon")
+            default_branch_ref(dir.path()).expect("default"),
+            "refs/heads/main"
         );
     }
 
-    #[tokio::test]
-    async fn a_ref_starting_with_a_dash_is_refused() {
-        // Git would re-interpret a dash-leading ref as one of its own
-        // flags; rediff refuses it with a clear message instead.
-        let dir = init_repo();
-        let err = fetch_diff(dir.path(), "--cached")
-            .await
-            .expect_err("dash refs are refused");
-        assert!(matches!(err, RediffError::Git(_)), "{err:?}");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn untracked_symlinks_are_recorded_never_read_through() {
-        let dir = init_repo();
-        let repo = dir.path();
-        write(repo, "f.txt", "x\n");
-        git(repo, &["add", "-A"]);
-        git(repo, &["commit", "-qm", "base"]);
-
-        // A secret file outside the repo and an untracked symlink pointing
-        // at it: synthesis must record the link the way git does (mode
-        // 120000, the target as content) and never follow it into the
-        // secret's contents.
-        let outside = tempfile::tempdir().expect("outside dir");
-        let secret = outside.path().join("secret.txt");
-        std::fs::write(&secret, "hunter2\n").expect("write secret");
-        std::os::unix::fs::symlink(&secret, repo.join("leak.txt")).expect("symlink");
-
-        let diff = fetch_diff(repo, "HEAD").await.expect("fetch");
-
-        assert!(diff.contains("new file mode 120000"), "{diff}");
-        assert!(
-            diff.contains(&format!("+{}", secret.display())),
-            "the link target rides as content: {diff}"
+    #[test]
+    fn default_branch_trusts_origin_head_over_the_guess() {
+        // An origin whose default branch is not one the heuristic knows.
+        let origin = tempfile::tempdir().expect("tempdir");
+        run_git(
+            origin.path(),
+            &["init", "-q", "--initial-branch=release", "."],
         );
-        assert!(
-            !diff.contains("hunter2"),
-            "the target's contents must never leak: {diff}"
+        std::fs::write(origin.path().join("base.txt"), "b\n").expect("write");
+        run_git(origin.path(), &["add", "-A"]);
+        run_git(origin.path(), &["commit", "-qm", "origin base"]);
+
+        // The clone carries `origin/HEAD` pointing at the remote's
+        // default — the repository's own answer outranks the heuristic.
+        let work = tempfile::tempdir().expect("tempdir");
+        run_git(
+            work.path(),
+            &[
+                "clone",
+                "-q",
+                origin.path().to_str().expect("utf8 path"),
+                ".",
+            ],
+        );
+        assert_eq!(
+            default_branch_ref(work.path()).expect("default"),
+            "refs/remotes/origin/release"
         );
     }
 
-    #[tokio::test]
-    async fn oversized_untracked_files_are_skipped() {
-        let dir = init_repo();
+    #[test]
+    fn references_opening_with_a_dash_are_refused() {
+        let dir = repo_with_branches();
         let repo = dir.path();
-        write(repo, "f.txt", "x\n");
-        git(repo, &["add", "-A"]);
-        git(repo, &["commit", "-qm", "base"]);
-
-        // `set_len` extends the file instantly (sparse on Unix): the cap
-        // must fire on the stat — before any read — so the run never
-        // allocates the file's size.
-        let huge = std::fs::File::create(repo.join("huge.txt")).expect("create");
-        huge.set_len(MAX_UNTRACKED_BYTES + 1).expect("extend");
-
-        let diff = fetch_diff(repo, "HEAD").await.expect("fetch");
-        assert!(!diff.contains("huge.txt"), "{diff}");
+        assert!(rev_parse_commit(repo, "-main").is_err());
+        assert!(merge_base(repo, "-feature", "refs/heads/main").is_err());
+        assert!(worktree_add_detached(repo, "-feature").is_err());
     }
 
-    #[tokio::test]
-    async fn fetch_branch_diff_covers_only_the_branch_side_since_divergence() {
-        let dir = init_repo();
-        let repo = dir.path();
-        // The default branch name depends on the machine's gitconfig; pin it.
-        git(repo, &["branch", "-M", "main"]);
-
-        write(repo, "f.txt", "before\n");
-        write(repo, "g.txt", "one\n");
-        git(repo, &["add", "-A"]);
-        git(repo, &["commit", "-qm", "base"]);
-
-        // `feature` branches off and changes f.txt; `main` then moves on
-        // with g.txt — past the branching point.
-        git(repo, &["checkout", "-qb", "feature"]);
-        write(repo, "f.txt", "after\n");
-        git(repo, &["commit", "-qam", "feature"]);
-        git(repo, &["checkout", "-q", "main"]);
-        write(repo, "g.txt", "two\n");
-        git(repo, &["commit", "-qam", "main moves on"]);
-
-        // The three-dot range carries the branch's change and nothing of
-        // main's post-branching one.
-        let diff = fetch_branch_diff(repo, "main", "feature", 3)
-            .await
-            .expect("fetch");
-        assert!(diff.contains("diff --git a/f.txt b/f.txt"), "{diff}");
-        assert!(diff.contains("+after"), "{diff}");
-        assert!(!diff.contains("g.txt"), "{diff}");
+    #[test]
+    fn merge_base_finds_the_branching_point() {
+        let dir = repo_with_branches();
+        let default = default_branch_ref(dir.path()).expect("default");
+        let sha = merge_base(dir.path(), "feature", &default).expect("merge-base");
+        assert_eq!(sha.len(), 40, "a sha1: {sha}");
     }
 
-    #[tokio::test]
-    async fn fetch_branch_diff_synthesizes_no_untracked_files() {
-        let dir = init_repo();
-        let repo = dir.path();
-        git(repo, &["branch", "-M", "main"]);
-        write(repo, "f.txt", "before\n");
-        git(repo, &["add", "-A"]);
-        git(repo, &["commit", "-qm", "base"]);
-        git(repo, &["checkout", "-qb", "feature"]);
-        write(repo, "f.txt", "after\n");
-        git(repo, &["commit", "-qam", "feature"]);
-
-        // An untracked file in the working tree belongs to neither side
-        // of a ref-vs-ref comparison — unlike [`fetch_diff`], it stays out.
-        write(repo, "untracked.txt", "fresh\n");
-        let diff = fetch_branch_diff(repo, "main", "feature", 3)
-            .await
-            .expect("fetch");
-        assert!(diff.contains("+after"), "{diff}");
-        assert!(!diff.contains("untracked.txt"), "{diff}");
+    #[test]
+    fn merge_base_of_the_same_branch_fails() {
+        let dir = repo_with_branches();
+        let default = default_branch_ref(dir.path()).expect("default");
+        assert!(merge_base(dir.path(), "main", &default).is_err());
     }
 
-    #[tokio::test]
-    async fn fetch_branch_diff_refuses_dash_refs() {
-        // The guard fires before git runs: no repo needed.
-        let dir = tempfile::tempdir().expect("temp dir");
+    #[test]
+    fn working_tree_stats_is_none_when_clean_and_counts_staged_only() {
+        let dir = repo_with_branches();
         let repo = dir.path();
-        for (base, branch) in [("--cached", "main"), ("main", "--cached")] {
-            let err = fetch_branch_diff(repo, base, branch, 3)
-                .await
-                .expect_err("dash refs are refused");
-            assert!(matches!(err, RediffError::Git(_)), "{err:?}");
-        }
+        assert_eq!(working_tree_stats(repo).expect("stats"), None);
+
+        std::fs::write(repo.join("tracked.txt"), "x\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "tracked baseline"]);
+        std::fs::write(repo.join("tracked.txt"), "y\nz\nw\n").expect("write");
+        std::fs::write(repo.join("untracked.txt"), "loose\n").expect("write");
+        // Neither the unstaged edit nor the untracked file is in the
+        // index: the staged state is still clean.
+        assert_eq!(working_tree_stats(repo).expect("stats"), None);
+
+        run_git(repo, &["add", "tracked.txt"]);
+        assert_eq!(
+            working_tree_stats(repo).expect("stats"),
+            Some(WorkingTreeStats {
+                files: 1,
+                added: 3,
+                deleted: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn working_tree_stats_skip_binary_line_counts() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        std::fs::write(repo.join("bin.dat"), [0u8, 1, 2]).expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "binary"]);
+        // Grow the binary past git's first-bytes heuristic and stage it.
+        std::fs::write(repo.join("bin.dat"), [0u8, 1, 2, 0, 3]).expect("write");
+        run_git(repo, &["add", "bin.dat"]);
+
+        // numstat reports `-` for binary rows: the file counts, the line
+        // sums stay at zero.
+        assert_eq!(
+            working_tree_stats(repo).expect("stats"),
+            Some(WorkingTreeStats {
+                files: 1,
+                added: 0,
+                deleted: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn rev_parse_commit_resolves_refs_and_reports_missing_ones() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        let sha = rev_parse_commit(repo, "main")
+            .expect("git runs")
+            .expect("main exists");
+        assert_eq!(sha.len(), 40, "a sha1: {sha}");
+        assert_eq!(Some(sha), git(repo, &["rev-parse", "main"]).ok());
+        // A branch that never existed: `None`, not an error.
+        assert_eq!(
+            rev_parse_commit(repo, "no-such-branch").expect("git runs"),
+            None
+        );
+        run_git(repo, &["branch", "-D", "feature"]);
+        assert_eq!(rev_parse_commit(repo, "feature").expect("git runs"), None);
+    }
+
+    #[test]
+    fn the_working_tree_fingerprint_moves_with_the_repository() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        let stable = working_tree_fingerprint(repo).expect("fingerprint");
+        // The same state hashes the same.
+        assert_eq!(working_tree_fingerprint(repo).expect("fingerprint"), stable);
+        // An unstaged untracked file does not move it.
+        std::fs::write(repo.join("loose.txt"), "wip\n").expect("write");
+        assert_eq!(working_tree_fingerprint(repo).expect("fingerprint"), stable);
+        // Staging it does…
+        run_git(repo, &["add", "loose.txt"]);
+        let dirty = working_tree_fingerprint(repo).expect("fingerprint");
+        assert_ne!(dirty, stable);
+        // …and so does committing it (HEAD moves, the index empties).
+        run_git(repo, &["commit", "-qm", "loose work"]);
+        let committed = working_tree_fingerprint(repo).expect("fingerprint");
+        assert_ne!(committed, dirty);
+        // A further staged edit that changes the line counts moves it too.
+        std::fs::write(repo.join("loose.txt"), "wip\nmore\n").expect("write");
+        run_git(repo, &["add", "loose.txt"]);
+        assert_ne!(
+            working_tree_fingerprint(repo).expect("fingerprint"),
+            committed
+        );
+    }
+
+    #[test]
+    fn the_worktree_carries_the_branch_tip_and_nothing_else() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+
+        // `feature` grows a file of its own; the main workspace picks up
+        // loose ends that must NOT ride along.
+        raw_checkout(repo, "feature");
+        std::fs::write(repo.join("feature-only.txt"), "mine\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "feature work"]);
+        raw_checkout(repo, "main");
+        std::fs::write(repo.join("untracked.txt"), "loose\n").expect("write");
+        std::fs::write(repo.join(".gitignore"), "ignored.txt\n").expect("write");
+        std::fs::write(repo.join("ignored.txt"), "hidden\n").expect("write");
+
+        let wt = worktree_add_detached(repo, "feature").expect("add");
+        assert!(wt.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(wt.join("feature-only.txt")).expect("read"),
+            "mine\n"
+        );
+        // A fresh checkout materializes tracked files only.
+        assert!(!wt.join("untracked.txt").exists());
+        assert!(!wt.join("ignored.txt").exists());
+        // No branch was created — `refs/heads` is untouched.
+        assert_eq!(
+            list_branches(repo, false).expect("list"),
+            vec!["feature".to_owned(), "main".to_owned()]
+        );
+
+        worktree_remove(repo, &wt).expect("remove");
+        assert!(!wt.exists());
+        assert_eq!(worktree_list(repo).expect("list").len(), 1);
+    }
+
+    #[test]
+    fn a_worktree_materializes_its_rev_and_leaves_the_checkout_alone() {
+        let dir = init_repo();
+        let repo = dir.path();
+        commit(repo, &[("f.txt", "a\n")], "base");
+        run_git(repo, &["switch", "-qc", "feature"]);
+        commit(repo, &[("g.txt", "feature\n")], "feature");
+        // `feature` stays checked out in the main workspace — `--detach`
+        // must still materialize it.
+        let tip = commit(repo, &[("h.txt", "feature again\n")], "feature tip");
+
+        let worktree = worktree_add_detached(repo, "feature").expect("worktree");
+
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("h.txt")).expect("read"),
+            "feature again\n"
+        );
+        assert!(worktree.join("g.txt").try_exists().expect("exists"));
+        // The main workspace is untouched: still on `feature` at the tip.
+        assert_eq!(head(repo), tip);
+
+        worktree_remove(repo, &worktree).expect("remove");
+        assert!(!worktree.exists());
+        assert_eq!(worktree_list(repo).expect("list").len(), 1);
+    }
+
+    #[test]
+    fn detach_works_when_the_branch_is_the_current_checkout() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        // A plain `git worktree add <path> feature` would be refused
+        // ("already checked out"); detached is not.
+        raw_checkout(repo, "feature");
+        let wt = worktree_add_detached(repo, "feature").expect("add");
+        assert!(wt.is_dir());
+        worktree_remove(repo, &wt).expect("remove");
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn prune_removes_stale_rediff_worktrees_and_leaves_others_alone() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+
+        // One abandoned with its directory still on disk…
+        let abandoned = worktree_add_detached(repo, "feature").expect("add");
+        // …and one whose directory is already gone.
+        let vanished = worktree_add_detached(repo, "feature").expect("add");
+        std::fs::remove_dir_all(&vanished).expect("remove dir");
+
+        // A worktree that is not ours — under the temp dir, wrong prefix.
+        let foreign_dir = tempfile::tempdir().expect("tempdir");
+        let foreign = foreign_dir.path().join("not-rediff");
+        run_git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                foreign.to_str().expect("utf8 path"),
+                "feature",
+            ],
+        );
+
+        prune_temp_worktrees(repo).expect("prune");
+
+        let remaining = worktree_list(repo).expect("list");
+        assert_eq!(remaining.len(), 2, "main + the foreign one: {remaining:?}");
+        assert!(!abandoned.exists());
+        assert!(foreign.is_dir());
+    }
+
+    #[test]
+    fn prune_is_a_no_op_without_temp_worktrees() {
+        let dir = repo_with_branches();
+        prune_temp_worktrees(dir.path()).expect("prune");
+        assert_eq!(worktree_list(dir.path()).expect("list").len(), 1);
     }
 }

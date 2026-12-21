@@ -1,255 +1,267 @@
-//! Configuration types.
-//!
-//! The core never reads config from disk — the frontend (CLI) populates
-//! [`RediffConfig`] and passes it in. The derives only lock the TOML
-//! shape (`snake_case` keys, `openai`/`anthropic`, `low`…`xhigh`);
-//! `Serialize` mirrors `Deserialize` so the frontend can fold the whole
-//! config into its cache keys — the API key excepted: secrecy refuses to
-//! serialize it, and the credential changes no split result.
+use std::{collections::HashMap, time::Duration};
 
-use std::collections::BTreeMap;
+use secrecy::SecretString;
 
-use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
-
-/// Everything the core needs to split a diff.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct RediffConfig {
-    pub llm: LlmConfig,
-    pub diffs: DiffsConfig,
-    pub lsp: Vec<LspConfig>,
-    /// Skip language servers entirely: every hunk becomes a standalone
-    /// candidate and the LLM groups on file/line structure alone (the CLI
-    /// sets it from `--no-lsp`). Absent in TOML ⇒ false.
-    #[serde(default)]
-    pub no_lsp: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LLMApiType {
+    OpenAI,
+    Antropic,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct LlmConfig {
-    pub api_type: ApiType,
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LLMConfig {
+    pub api_type: LLMApiType,
     pub base_url: String,
-    pub reasoning: Reasoning,
-    /// The provider credential — a `SecretString`: redacted in `Debug`
-    /// output, refused by `Serialize`, zeroized on drop. It is skipped
-    /// from serialization entirely: the cache key digests the config, and
-    /// the credential changes no split result — rotating keys must not
-    /// invalidate cached stacks.
-    #[serde(skip_serializing)]
+    pub reasoning: rig::completion::Effort,
     pub api_key: SecretString,
     pub model: String,
+    pub temperature: Option<f64>,
 }
 
-/// Manual [`PartialEq`]/[`Eq`]: `SecretString` deliberately provides no
-/// equality impl. The key compares on its exposed value — these
-/// comparisons feed tests and cache bookkeeping, never an authentication
-/// decision, so plain string equality is the right tool.
-impl PartialEq for LlmConfig {
-    fn eq(&self, other: &Self) -> bool {
-        self.api_type == other.api_type
-            && self.base_url == other.base_url
-            && self.reasoning == other.reasoning
-            && self.api_key.expose_secret() == other.api_key.expose_secret()
-            && self.model == other.model
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LSPConfig {
+    pub cmd: Vec<String>,
+    pub file_extensions: Vec<String>,
+    pub root_markers: Vec<String>,
+    pub language_ids: HashMap<String, String>,
+}
+
+/// Startup-timeout fallback, in seconds: a cold launch
+/// (rust-analyzer's first index) can legitimately take a while.
+pub const DEFAULT_LSP_STARTUP_SECS: f64 = 30.0;
+/// Request-timeout fallback, in seconds.
+///
+/// Some servers never answer a query at all — they wait on a
+/// server→client request (e.g. `workspace/configuration`) that
+/// lsp-bridge drops — so a long request timeout turns one bad server
+/// into a per-file stall; a timed-out server is blacklisted for the
+/// session instead of being retried.
+pub const DEFAULT_LSP_REQUEST_SECS: f64 = 10.0;
+
+/// Timeouts (seconds) of the language-server lifecycle, applied to
+/// every server. Configurable per deployment — tests can drop them to
+/// fractions of a second — through the `[lsp_timeouts]` section.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct LspTimeouts {
+    /// Seconds a server process gets to start and finish the
+    /// `initialize` handshake.
+    #[serde(default = "default_lsp_startup_secs")]
+    pub startup_secs: f64,
+    /// Seconds every request after startup gets before the server
+    /// counts as unresponsive for the session.
+    #[serde(default = "default_lsp_request_secs")]
+    pub request_secs: f64,
+}
+
+const fn default_lsp_startup_secs() -> f64 {
+    DEFAULT_LSP_STARTUP_SECS
+}
+
+const fn default_lsp_request_secs() -> f64 {
+    DEFAULT_LSP_REQUEST_SECS
+}
+
+impl Default for LspTimeouts {
+    fn default() -> Self {
+        Self {
+            startup_secs: DEFAULT_LSP_STARTUP_SECS,
+            request_secs: DEFAULT_LSP_REQUEST_SECS,
+        }
     }
 }
 
-impl Eq for LlmConfig {}
+impl LspTimeouts {
+    /// The startup timeout as a [`Duration`]: a non-positive or
+    /// non-finite configured value falls back to the default rather
+    /// than stalling (or instantly failing) every server.
+    #[must_use]
+    pub fn startup_timeout(&self) -> Duration {
+        sanitize_secs(self.startup_secs, DEFAULT_LSP_STARTUP_SECS)
+    }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ApiType {
-    OpenAi,
-    Anthropic,
+    /// The per-request timeout as a [`Duration`], same fallback rule.
+    #[must_use]
+    pub fn request_timeout(&self) -> Duration {
+        sanitize_secs(self.request_secs, DEFAULT_LSP_REQUEST_SECS)
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Reasoning {
-    Low,
-    Medium,
-    High,
-    XHigh,
+fn sanitize_secs(secs: f64, default: f64) -> Duration {
+    if secs.is_finite() && secs > 0.0 {
+        Duration::from_secs_f64(secs)
+    } else {
+        Duration::from_secs_f64(default)
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub struct DiffsConfig {
-    /// Absent ⇒ unlimited (TOML has no `null`).
-    pub max_tokens: Option<usize>,
-}
-
-/// One language server entry; Neovim-style `[[lsp]]` array of tables.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct LspConfig {
-    /// Program + args (a list, not a string).
-    pub cmd: Vec<String>,
-    pub filetypes: Vec<String>,
-    pub root_markers: Vec<String>,
-    /// Extension → the LSP `languageId` the server expects for it, for
-    /// `textDocument/didOpen`. Workspace-indexing servers (rust-analyzer,
-    /// gopls, …) read the tree themselves and never need this — absent
-    /// means rediff never `didOpen`s for the entry. Document-store
-    /// servers do need it: the terraform-ls family only sees files the
-    /// client opened, and rejects an extension as a `languageId` ("no
-    /// feature found for language tf") — hence the explicit mapping.
-    /// `BTreeMap` so serialization (the cache key) is deterministic.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub language_ids: BTreeMap<String, String>,
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RediffConfig {
+    pub llm: LLMConfig,
+    /// Language servers are optional: a config with only `[llm]`
+    /// reviews without LSP enrichment, which degrades gracefully.
+    #[serde(default)]
+    pub lsp: HashMap<String, LSPConfig>,
+    /// Timeouts of the language-server lifecycle; a config without
+    /// the `[lsp_timeouts]` section stands at the defaults.
+    #[serde(default)]
+    pub lsp_timeouts: LspTimeouts,
 }
 
 #[cfg(test)]
 mod tests {
+    use secrecy::ExposeSecret;
+
     use super::*;
 
+    const SAMPLE: &str = r#"
+        [llm]
+        api_type = "openai"
+        base_url = "https://api.example.test/v1"
+        reasoning = "medium"
+        api_key = "sk-test"
+        model = "some-model"
+        temperature = 0.2
+
+        [lsp.rust]
+        cmd = ["rust-analyzer"]
+        file_extensions = ["rs"]
+        root_markers = ["Cargo.toml", ".git"]
+        language_ids = { rs = "rust" }
+    "#;
+
     #[test]
-    fn parses_a_full_config() {
-        let raw = r"
-[llm]
-api_type = 'openai'
-base_url = 'https://example.com/v1'
-reasoning = 'medium'
-api_key  = 'sk-test'
-model    = 'some-model'
-
-[diffs]
-max_tokens = 200000
-
-[[lsp]]
-cmd = ['rust-analyzer']
-filetypes = ['rs']
-root_markers = ['Cargo.toml']
-";
-        let config: RediffConfig =
-            toml::from_str(raw).expect("config matches the locked TOML shape");
-        assert_eq!(config.llm.api_type, ApiType::OpenAi);
-        assert_eq!(config.llm.reasoning, Reasoning::Medium);
-        assert_eq!(config.diffs.max_tokens, Some(200_000));
-        assert_eq!(config.lsp.len(), 1);
-        assert_eq!(config.lsp[0].cmd, ["rust-analyzer"]);
-        assert_eq!(config.lsp[0].filetypes, ["rs"]);
-        assert_eq!(config.lsp[0].root_markers, ["Cargo.toml"]);
+    fn parses_a_full_config_file() {
+        let config: RediffConfig = toml::from_str(SAMPLE).unwrap();
+        assert!(matches!(config.llm.api_type, LLMApiType::OpenAI));
+        assert_eq!(config.llm.base_url, "https://api.example.test/v1");
+        assert_eq!(config.llm.model, "some-model");
+        assert_eq!(config.llm.temperature, Some(0.2));
+        assert_eq!(config.llm.api_key.expose_secret(), "sk-test");
+        let rust = &config.lsp["rust"];
+        assert_eq!(rust.cmd, vec!["rust-analyzer".to_string()]);
+        assert_eq!(rust.file_extensions, vec!["rs".to_string()]);
+        assert_eq!(
+            rust.language_ids.get("rs").map(String::as_str),
+            Some("rust")
+        );
     }
 
     #[test]
-    fn omitted_max_tokens_means_unlimited() {
-        let raw = r"
-[llm]
-api_type = 'anthropic'
-base_url = 'https://example.com'
-reasoning = 'xhigh'
-api_key  = 'sk-test'
-model    = 'some-model'
-
-[diffs]
-
-[[lsp]]
-cmd = ['rust-analyzer']
-filetypes = ['rs']
-root_markers = ['Cargo.toml']
-";
-        let config: RediffConfig = toml::from_str(raw).expect("valid config");
-        assert_eq!(config.diffs.max_tokens, None);
-        assert_eq!(config.llm.api_type, ApiType::Anthropic);
-        assert_eq!(config.llm.reasoning, Reasoning::XHigh);
+    fn temperature_is_optional_and_antropic_spelling_is_accepted() {
+        let config: RediffConfig = toml::from_str(
+            &SAMPLE
+                .replace("temperature = 0.2", "")
+                .replace("\"openai\"", "\"antropic\""),
+        )
+        .unwrap();
+        assert!(matches!(config.llm.api_type, LLMApiType::Antropic));
+        assert_eq!(config.llm.temperature, None);
     }
 
     #[test]
-    fn no_lsp_defaults_to_off_and_can_be_set() {
-        let base = r"
-[llm]
-api_type = 'openai'
-base_url = 'https://example.com'
-reasoning = 'medium'
-api_key  = 'sk-test'
-model    = 'some-model'
-
-[diffs]
-
-[[lsp]]
-cmd = ['rust-analyzer']
-filetypes = ['rs']
-root_markers = ['Cargo.toml']
-";
-        let config: RediffConfig = toml::from_str(base).expect("valid config");
-        assert!(!config.no_lsp, "absent means off");
-
-        // Top-level keys must precede any table: splice it in ahead of `[llm]`.
-        let raw = base.replace("[llm]", "no_lsp = true\n\n[llm]");
-        let config: RediffConfig = toml::from_str(&raw).expect("no_lsp parses");
-        assert!(config.no_lsp);
-
-        // The cache key hashes the serialized config — the flag must show
-        // up there, or LSP and --no-lsp runs would share entries.
-        let serialized = toml::to_string(&config).expect("serializes");
-        assert!(serialized.contains("no_lsp = true"), "{serialized}");
+    fn a_config_without_lsp_parses_with_no_servers() {
+        // A minimal user config: just the LLM, no language servers.
+        let config: RediffConfig = toml::from_str(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://chat.example.stream/v1"
+            reasoning = "low"
+            api_key = "secret"
+            model = "any-lol"
+            "#,
+        )
+        .unwrap();
+        assert!(config.lsp.is_empty());
+        assert_eq!(config.llm.model, "any-lol");
+        assert_eq!(config.llm.temperature, None);
     }
 
     #[test]
-    fn language_ids_default_to_empty_and_survive_a_round_trip() {
-        let base = r"
-[llm]
-api_type = 'openai'
-base_url = 'https://example.com/v1'
-reasoning = 'medium'
-api_key  = 'sk-test'
-model    = 'some-model'
-
-[diffs]
-
-[[lsp]]
-cmd = ['tofu-ls', 'serve']
-filetypes = ['tf', 'tfvars', 'tofu']
-root_markers = ['.terraform']
-";
-        // Absent ⇒ no didOpen mapping for the entry.
-        let config: RediffConfig = toml::from_str(base).expect("valid config");
-        assert!(config.lsp[0].language_ids.is_empty());
-
-        // Set ⇒ parsed, and the serialization keeps it (the cache key
-        // digests it) — deterministically ordered.
-        let raw =
-            format!("{base}language_ids = {{ tf = 'terraform', tfvars = 'terraform-vars' }}\n");
-        let config: RediffConfig = toml::from_str(&raw).expect("language_ids parses");
-        assert_eq!(config.lsp[0].language_ids["tf"], "terraform");
-        assert_eq!(config.lsp[0].language_ids["tfvars"], "terraform-vars");
-
-        let serialized = toml::to_string(&config).expect("serializes");
-        assert!(serialized.contains("language_ids"), "{serialized}");
-        let tf_pos = serialized.find("\"tf\"").expect("tf key");
-        let tfvars_pos = serialized.find("\"tfvars\"").expect("tfvars key");
-        assert!(tf_pos < tfvars_pos, "BTreeMap order: {serialized}");
-
-        // Empty maps stay out of the serialization: entries that never
-        // didOpen keep their exact cache-key shape.
-        let plain: RediffConfig = toml::from_str(base).expect("valid config");
-        let serialized = toml::to_string(&plain).expect("serializes");
-        assert!(!serialized.contains("language_ids"), "{serialized}");
+    fn unknown_api_type_is_rejected() {
+        let result: Result<RediffConfig, _> =
+            toml::from_str(&SAMPLE.replace("\"openai\"", "\"gemini\""));
+        assert!(result.is_err());
     }
 
     #[test]
-    fn debug_output_redacts_the_api_key() {
-        let config = LlmConfig {
-            api_type: ApiType::OpenAi,
-            base_url: "https://example.com".to_owned(),
-            reasoning: Reasoning::Medium,
-            api_key: SecretString::from("sk-secret"),
-            model: "test-model".to_owned(),
+    fn lsp_timeouts_stand_at_the_defaults_when_absent() {
+        let config: RediffConfig = toml::from_str(SAMPLE).unwrap();
+        assert_eq!(config.lsp_timeouts, LspTimeouts::default());
+        assert_eq!(
+            config.lsp_timeouts.startup_timeout(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            config.lsp_timeouts.request_timeout(),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn lsp_timeouts_parse_from_the_config_file() {
+        // Integer and fractional literals both land in the f64 fields.
+        let config: RediffConfig = toml::from_str(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://api.example.test/v1"
+            reasoning = "medium"
+            api_key = "sk-test"
+            model = "some-model"
+
+            [lsp_timeouts]
+            startup_secs = 30
+            request_secs = 0.2
+            "#,
+        )
+        .expect("the timeouts section parses");
+        assert_eq!(config.lsp_timeouts.startup_secs, 30.0);
+        assert_eq!(config.lsp_timeouts.request_secs, 0.2);
+        assert_eq!(
+            config.lsp_timeouts.request_timeout(),
+            Duration::from_millis(200)
+        );
+    }
+
+    #[test]
+    fn partial_timeout_sections_keep_their_defaults() {
+        let config: RediffConfig = toml::from_str(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://api.example.test/v1"
+            reasoning = "medium"
+            api_key = "sk-test"
+            model = "some-model"
+
+            [lsp_timeouts]
+            request_secs = 2.5
+            "#,
+        )
+        .expect("the partial section parses");
+        assert_eq!(config.lsp_timeouts.startup_secs, DEFAULT_LSP_STARTUP_SECS);
+        assert_eq!(config.lsp_timeouts.request_secs, 2.5);
+    }
+
+    #[test]
+    fn timeout_accessors_fall_back_on_non_positive_values() {
+        // Zero, negative, and NaN all stand at the defaults instead of
+        // stalling (or instantly failing) every server.
+        for bad in [0.0, -5.0, f64::NAN] {
+            let timeouts = LspTimeouts {
+                startup_secs: bad,
+                request_secs: bad,
+            };
+            assert_eq!(timeouts.startup_timeout(), Duration::from_secs(30));
+            assert_eq!(timeouts.request_timeout(), Duration::from_secs(10));
+        }
+        let timeouts = LspTimeouts {
+            startup_secs: 0.5,
+            request_secs: 7.0,
         };
-        let debug = format!("{config:?}");
-        assert!(!debug.contains("sk-secret"), "{debug}");
-        assert!(debug.contains("[REDACTED]"), "{debug}");
-    }
-
-    #[test]
-    fn the_api_key_is_never_serialized() {
-        let config = LlmConfig {
-            api_type: ApiType::OpenAi,
-            base_url: "https://example.com".to_owned(),
-            reasoning: Reasoning::Medium,
-            api_key: SecretString::from("sk-secret"),
-            model: "test-model".to_owned(),
-        };
-        let serialized = toml::to_string(&config).expect("serializes");
-        assert!(!serialized.contains("sk-secret"), "{serialized}");
+        assert_eq!(timeouts.startup_timeout(), Duration::from_millis(500));
+        assert_eq!(timeouts.request_timeout(), Duration::from_secs(7));
     }
 }

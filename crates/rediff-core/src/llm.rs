@@ -1,0 +1,192 @@
+use rig::{
+    AgentBuilder,
+    message::Message,
+    providers::{anthropic::AnthropicConfig, openai::OpenAIConfig},
+};
+use secrecy::ExposeSecret;
+
+use crate::{config::LLMConfig, error::RediffResult};
+
+const PREAMBLE: &str = r"
+You receive structural summaries of a large git diff and group them into
+the most reviewable units: each patch should be a coherent change a reviewer 
+can understand and approve on its own.
+
+Each candidate lists its hunks with ids (#N), the files and line ranges they
+touch, the symbols they touch, and the links between them. Symbols are
+prefixed by what the hunk does to them — `+` added, `-` deleted,
+`~` modified but still present — followed by the symbol's kind and name
+(`~function name`, `+interface name`); the kind is omitted when the
+language server did not report one (`~name`). Keep 
+linked hunks together where they form one change; split a candidate whose 
+hunks belong to different changes. A patch is one change, not a whole area: 
+a candidate spanning many hunks or files usually contains several changes — 
+split it into them instead of grouping everything about one feature or 
+module together. When in doubt, split: a reviewer should be able to take in 
+a patch in one sitting.
+
+The patchs form the review stack in the order you list them — the reviewer 
+reads them top to bottom, and each patch may build on the ones before it. 
+Propose that order: what a later patch builds on comes earlier. Ordering 
+arranges the patchs, it never decides their contents — hunks that form one 
+change stay in one patch however the order lands. Structural validation 
+has the final say on order.
+
+Every hunk id must appear in exactly one patch. Give each patch a short 
+title naming the change.
+
+Tests belong with the functionality they test: a change's tests go in the 
+same patch as the code they verify, so a reviewer can see both together.
+
+For each patch, list in test_hunks the ids of its hunks that are test
+changes — tests, fixtures, snapshots — and leave test_hunks empty when the
+patch changes no tests.
+
+If a previous attempt is rejected, the rejection lists concrete
+problems — missing, duplicated, or misordered hunks. Fix every one of
+them and return the complete grouping again.
+";
+
+#[derive(Clone)]
+pub struct LLMClient {
+    config: LLMConfig,
+    agent: rig::Agent,
+    messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct GroupedPatch {
+    pub(crate) hunks: Vec<u32>,
+    pub(crate) test_hunks: Vec<u32>,
+    pub(crate) title: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct GroupResponse {
+    pub(crate) patches: Vec<GroupedPatch>,
+}
+
+impl LLMClient {
+    pub fn new(config: LLMConfig) -> Self {
+        let mut agent_builder = match config.api_type {
+            crate::config::LLMApiType::OpenAI => {
+                let model = OpenAIConfig::new(config.api_key.expose_secret())
+                    .with_base_url(&config.base_url)
+                    .client()
+                    .completion(&config.model);
+                AgentBuilder::new(model)
+            }
+            crate::config::LLMApiType::Antropic => {
+                let model = AnthropicConfig::new(config.api_key.expose_secret())
+                    .with_base_url(&config.base_url)
+                    .client()
+                    .completion(&config.model);
+                AgentBuilder::new(model)
+            }
+        };
+        if let Some(temp) = config.temperature {
+            agent_builder = agent_builder.temperature(temp);
+        }
+        let agent = agent_builder.build();
+        Self {
+            agent,
+            config,
+            messages: vec![],
+        }
+    }
+
+    pub async fn group_hunks(&mut self, msg: impl Into<Message>) -> RediffResult<GroupResponse> {
+        let resp = self
+            .agent
+            .prompt_typed::<GroupResponse>(msg)
+            .preamble(PREAMBLE)
+            .history(self.messages.iter())
+            .reasoning(self.config.reasoning)
+            .await?;
+        self.messages.extend(resp.messages);
+        Ok(resp.output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::SecretString;
+
+    use super::*;
+    use crate::config::{LLMApiType, LLMConfig};
+
+    fn config(api_type: LLMApiType, temperature: Option<f64>) -> LLMConfig {
+        LLMConfig {
+            api_type,
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            reasoning: rig::completion::Effort::Low,
+            api_key: SecretString::from("test-key"),
+            model: "test-model".to_string(),
+            temperature,
+        }
+    }
+
+    #[test]
+    fn new_builds_agents_for_both_providers_with_or_without_temperature() {
+        // Construction only: no network is touched until `group_hunks`.
+        for (api_type, temperature) in [
+            (LLMApiType::OpenAI, None),
+            (LLMApiType::OpenAI, Some(0.2)),
+            (LLMApiType::Antropic, None),
+            (LLMApiType::Antropic, Some(0.0)),
+        ] {
+            let client = LLMClient::new(config(api_type, temperature));
+            assert_eq!(client.config.temperature, temperature);
+            assert!(
+                client.messages.is_empty(),
+                "a fresh client holds no messages"
+            );
+        }
+    }
+
+    #[test]
+    fn group_response_round_trips_through_json() {
+        let json = r#"{"patches":[{"hunks":[0,1],"test_hunks":[1],"title":"core"},
+            {"hunks":[2],"test_hunks":[],"title":"tests"}]}"#;
+        let response: GroupResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(response.patches.len(), 2);
+        assert_eq!(response.patches[0].hunks, vec![0, 1]);
+        assert_eq!(response.patches[0].test_hunks, vec![1]);
+        assert_eq!(response.patches[1].title, "tests");
+        let again: GroupResponse =
+            serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&response).unwrap()
+        );
+    }
+
+    #[test]
+    fn group_response_schema_describes_the_patches_array() {
+        // The schema is what the model is asked to produce, so its
+        // shape is part of the contract.
+        let schema = serde_json::to_value(schemars::schema_for!(GroupResponse)).unwrap();
+        assert_eq!(schema["properties"]["patches"]["type"], "array");
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "patches")
+        );
+        let patch_schema = serde_json::to_value(schemars::schema_for!(GroupedPatch)).unwrap();
+        for field in ["hunks", "test_hunks", "title"] {
+            assert!(
+                patch_schema["properties"].get(field).is_some(),
+                "{field} missing"
+            );
+            assert!(
+                patch_schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == field)
+            );
+        }
+    }
+}

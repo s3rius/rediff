@@ -9,7 +9,8 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use rediff_core::{ApiType, Reasoning, RediffConfig};
+use rediff_core::config::{LLMApiType, RediffConfig};
+use rig::completion::Effort as Reasoning;
 use secrecy::{ExposeSecret, SecretString};
 
 /// The default template, embedded from the CLI's crate root — one source
@@ -76,7 +77,11 @@ pub fn load() -> Result<(RediffConfig, PathBuf), ConfigError> {
         Err(source) => return Err(ConfigError::Read { path, source }),
     };
     let mut config = match raw {
-        Some(raw) => match toml::from_str(&raw) {
+        // The user's file overrides the embedded defaults, field by
+        // field: a minimal `[llm]`-only config still gets every
+        // default language server, and a partial `[lsp.<name>]`
+        // entry keeps the rest of its default table.
+        Some(raw) => match merge_config(&raw) {
             Ok(config) => config,
             Err(source) => return Err(ConfigError::Parse { path, source }),
         },
@@ -94,6 +99,38 @@ pub fn load() -> Result<(RediffConfig, PathBuf), ConfigError> {
         env::var("REDIFF_LLM_MODEL").ok(),
     );
     Ok((config, path))
+}
+
+/// The user's config merged over the embedded defaults: tables
+/// merge recursively (so a partial `[llm]` or `[lsp.<name>]` keeps
+/// the default values it does not mention), everything else —
+/// scalars and arrays — is replaced by the user's value. The
+/// merged document is what gets deserialized, so a config that
+/// only sets an API key still carries every default server.
+fn merge_config(user_raw: &str) -> Result<RediffConfig, toml::de::Error> {
+    let raw =
+        std::str::from_utf8(DEFAULT_CONFIG_TEMPLATE).expect("the embedded default config is UTF-8");
+    let mut base: toml::Table =
+        toml::from_str(raw).expect("the embedded default config parses as a table");
+    let overlay: toml::Table = toml::from_str(user_raw)?;
+    merge_table(&mut base, overlay);
+    let merged = toml::to_string(&base).expect("the merged config serializes");
+    toml::from_str(&merged)
+}
+
+/// Recursively merge `overlay` into `base`: nested tables merge,
+/// every other value replaces.
+fn merge_table(base: &mut toml::Table, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base_table)), toml::Value::Table(overlay_table)) => {
+                merge_table(base_table, overlay_table);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
 }
 
 /// The stand-in for a first run whose template was just written: the
@@ -177,7 +214,7 @@ pub fn missing_llm_fields(base_url: &str, api_key: &str, model: &str) -> Vec<Str
 /// never leaves a truncated config behind.
 pub fn save_llm(
     path: &Path,
-    api_type: ApiType,
+    api_type: LLMApiType,
     base_url: &str,
     reasoning: Reasoning,
     api_key: &str,
@@ -214,6 +251,48 @@ pub fn save_llm(
     llm.insert("reasoning".to_owned(), reasoning);
     llm.insert("api_key".to_owned(), toml::Value::from(api_key));
     llm.insert("model".to_owned(), toml::Value::from(model));
+
+    let serialized = toml::to_string(&document).map_err(|err| ConfigError::Write {
+        path: path.to_path_buf(),
+        source: io::Error::other(err),
+    })?;
+    write_atomic(path, &serialized)
+}
+
+/// Persist the `[lsp_timeouts]` section: parse the existing document,
+/// rewrite only its two keys, serialize the whole thing back — the
+/// same ride-through rule [`save_llm`] follows. A missing file gets
+/// the embedded template first. The write is atomic, for the same
+/// reason.
+pub fn save_lsp_timeouts(
+    path: &Path,
+    startup_secs: f64,
+    request_secs: f64,
+) -> Result<(), ConfigError> {
+    if !path.exists() {
+        generate_default(path);
+    }
+    let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut document: toml::Table = raw.parse().map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    // A non-table `lsp_timeouts` entry is replaced wholesale — there
+    // is nothing sensible to merge into.
+    let timeouts = document
+        .entry("lsp_timeouts")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !timeouts.is_table() {
+        *timeouts = toml::Value::Table(toml::Table::new());
+    }
+    let Some(timeouts) = timeouts.as_table_mut() else {
+        unreachable!("the entry was just normalized to a table")
+    };
+    timeouts.insert("startup_secs".to_owned(), toml::Value::from(startup_secs));
+    timeouts.insert("request_secs".to_owned(), toml::Value::from(request_secs));
 
     let serialized = toml::to_string(&document).map_err(|err| ConfigError::Write {
         path: path.to_path_buf(),
@@ -290,6 +369,90 @@ mod tests {
     }
 
     #[test]
+    fn a_minimal_user_config_inherits_the_default_servers() {
+        let config = merge_config(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://chat.example.stream/v1"
+            reasoning = "low"
+            api_key = "secret"
+            model = "any-lol"
+            "#,
+        )
+        .expect("the minimal config merges");
+        // The user's LLM wins…
+        assert_eq!(config.llm.model, "any-lol");
+        assert_eq!(config.llm.base_url, "https://chat.example.stream/v1");
+        assert_eq!(config.llm.reasoning, Reasoning::Low);
+        // …and every default language server comes along.
+        assert!(
+            !config.lsp.is_empty(),
+            "the defaults must supply the servers"
+        );
+        assert_eq!(
+            config.lsp["rust-analyzer"].cmd,
+            ["rust-analyzer".to_owned()]
+        );
+        assert_eq!(
+            config.lsp["rust-analyzer"].file_extensions,
+            ["rs".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_partial_server_entry_keeps_its_default_fields() {
+        let config = merge_config(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://example.test/v1"
+            reasoning = "low"
+            api_key = "secret"
+            model = "m"
+
+            [lsp.rust-analyzer]
+            cmd = ["/opt/custom/rust-analyzer"]
+            "#,
+        )
+        .expect("the partial config merges");
+        let rust = &config.lsp["rust-analyzer"];
+        assert_eq!(rust.cmd, ["/opt/custom/rust-analyzer".to_owned()]);
+        // The fields the user did not mention stay default.
+        assert_eq!(rust.file_extensions, ["rs".to_owned()]);
+        assert!(rust.root_markers.contains(&"Cargo.toml".to_owned()));
+        // Untouched servers ride along too.
+        assert!(config.lsp.contains_key("gopls"));
+    }
+
+    #[test]
+    fn a_new_server_entry_is_added_alongside_the_defaults() {
+        let config = merge_config(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://example.test/v1"
+            reasoning = "low"
+            api_key = "secret"
+            model = "m"
+
+            [lsp.my-server]
+            cmd = ["my-server", "--stdio"]
+            file_extensions = ["foo"]
+            root_markers = [".git"]
+            language_ids = {}
+            "#,
+        )
+        .expect("the config with a new server merges");
+        assert_eq!(
+            config.lsp["my-server"].cmd,
+            ["my-server".to_owned(), "--stdio".to_owned()]
+        );
+        assert_eq!(config.lsp["my-server"].file_extensions, ["foo".to_owned()]);
+        assert!(config.lsp.contains_key("rust-analyzer"));
+    }
+
+    #[test]
     fn missing_llm_fields_lists_every_empty_field() {
         assert!(
             missing_llm_fields("https://x", "k", "m").is_empty(),
@@ -312,20 +475,18 @@ reasoning = 'low'
 api_key = 'old-key'
 model = 'old-model'
 
-[diffs]
-max_tokens = 500
-
-[[lsp]]
+[lsp.rust-analyzer]
 cmd = ['rust-analyzer']
-filetypes = ['rs']
+file_extensions = ['rs']
 root_markers = ['Cargo.toml']
+language_ids = {}
 ",
         )
         .expect("writes");
 
         save_llm(
             &path,
-            ApiType::Anthropic,
+            LLMApiType::Antropic,
             "https://new.example/v1",
             Reasoning::High,
             "new-key",
@@ -337,12 +498,77 @@ root_markers = ['Cargo.toml']
         // values, and everything else rode through untouched.
         let raw = fs::read_to_string(&path).expect("reads");
         let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
-        assert_eq!(config.llm.api_type, ApiType::Anthropic);
+        assert_eq!(config.llm.api_type, LLMApiType::Antropic);
         assert_eq!(config.llm.reasoning, Reasoning::High);
         assert_eq!(config.llm.base_url, "https://new.example/v1");
         assert_eq!(config.llm.model, "new-model");
-        assert_eq!(config.diffs.max_tokens, Some(500));
-        assert_eq!(config.lsp.len(), 1);
-        assert_eq!(config.lsp[0].cmd, ["rust-analyzer"]);
+        // The `[lsp.rust-analyzer]` table rides through untouched.
+        assert_eq!(
+            config.lsp["rust-analyzer"].cmd,
+            ["rust-analyzer".to_owned()]
+        );
+        assert_eq!(
+            config.lsp["rust-analyzer"].file_extensions,
+            ["rs".to_owned()]
+        );
+    }
+
+    #[test]
+    fn save_lsp_timeouts_rewrites_the_section_and_leaves_the_rest_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            r"[llm]
+api_type = 'openai'
+base_url = 'https://old.example/v1'
+reasoning = 'low'
+api_key = 'old-key'
+model = 'old-model'
+
+[lsp.rust-analyzer]
+cmd = ['rust-analyzer']
+file_extensions = ['rs']
+root_markers = ['Cargo.toml']
+language_ids = {}
+",
+        )
+        .expect("writes");
+
+        save_lsp_timeouts(&path, 0.5, 0.2).expect("saves");
+
+        // The file still parses, the timeouts carry the new values, and
+        // everything else rode through untouched.
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert_eq!(config.lsp_timeouts.startup_secs, 0.5);
+        assert_eq!(config.lsp_timeouts.request_secs, 0.2);
+        assert_eq!(config.llm.model, "old-model");
+        assert_eq!(
+            config.lsp["rust-analyzer"].cmd,
+            ["rust-analyzer".to_owned()]
+        );
+
+        // A second save rewrites the same section in place.
+        save_lsp_timeouts(&path, 12.0, 7.5).expect("saves again");
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert_eq!(config.lsp_timeouts.startup_secs, 12.0);
+        assert_eq!(config.lsp_timeouts.request_secs, 7.5);
+    }
+
+    #[test]
+    fn save_lsp_timeouts_writes_the_template_when_the_file_is_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        save_lsp_timeouts(&path, 3.0, 1.0).expect("saves");
+
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert_eq!(config.lsp_timeouts.startup_secs, 3.0);
+        assert_eq!(config.lsp_timeouts.request_secs, 1.0);
+        // The template's servers came along with the generated file.
+        assert!(config.lsp.contains_key("rust-analyzer"));
     }
 }

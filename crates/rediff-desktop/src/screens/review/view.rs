@@ -29,7 +29,7 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
-use rediff_core::{SplitEvent, SplitStage};
+use rediff_core::observer::SplitEvent;
 
 use crate::{
     app::RediffApp,
@@ -658,12 +658,15 @@ fn empty_state(title: &'static str, description: &'static str) -> impl IntoEleme
 fn split_status_line(event: Option<&SplitEvent>) -> Option<String> {
     match event {
         None => None,
-        Some(SplitEvent::Stage(stage)) => Some(stage.label().to_owned()),
-        Some(SplitEvent::Item { stage, done, total }) => Some(match stage {
-            SplitStage::Analyzing => format!("Analyzing files {done}/{total}"),
-            other => format!("{} {done}/{total}", other.label()),
-        }),
-        Some(SplitEvent::Note(note)) => Some(note.clone()),
+        Some(SplitEvent::GettingDiff) => Some("Getting the diff…".to_owned()),
+        Some(SplitEvent::ParsingDiff) => Some("Parsing the diff…".to_owned()),
+        Some(SplitEvent::LSPServerStarted { server, .. }) => Some(format!("{server} started")),
+        Some(SplitEvent::GettingLSPReferences {
+            processed, total, ..
+        }) => Some(format!("Analyzing files {processed}/{total}")),
+        Some(SplitEvent::PromptingModel) => Some("Asking the model…".to_owned()),
+        Some(SplitEvent::SplitRejected { .. }) => Some("Revising the grouping…".to_owned()),
+        Some(SplitEvent::Completed) => Some("Done".to_owned()),
     }
 }
 
