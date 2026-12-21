@@ -11,7 +11,7 @@ use crate::{
     app::Toast,
     autodownload::Notice,
     settings::DiffModePref,
-    worker::{self, Outcome},
+    worker::{self, CancelToken, Outcome},
 };
 
 use super::ReviewScreen;
@@ -31,14 +31,17 @@ impl ReviewScreen {
         let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
         let (notices_tx, notices_rx) = futures::channel::mpsc::unbounded();
         let (tx, rx) = futures::channel::oneshot::channel();
+        let cancel = CancelToken::new();
         if !self.worker.send(worker::Job::Review {
             target: self.target.clone(),
             reply: tx,
             progress: progress_tx,
             notices: notices_tx,
+            cancel: cancel.clone(),
         }) {
             return false;
         }
+        self.cancel = Some(cancel);
         self.begin_dispatch(generation, rx, progress_rx, notices_rx, cx);
         true
     }
@@ -69,12 +72,14 @@ impl ReviewScreen {
         let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
         let (notices_tx, notices_rx) = futures::channel::mpsc::unbounded();
         let (tx, rx) = futures::channel::oneshot::channel();
+        let cancel = CancelToken::new();
         if !self.worker.send(worker::Job::Regenerate {
             target: self.target.clone(),
             comment,
             reply: tx,
             progress: progress_tx,
             notices: notices_tx,
+            cancel: cancel.clone(),
         }) {
             crate::app::toast(
                 self.weak.as_ref(),
@@ -84,6 +89,7 @@ impl ReviewScreen {
             );
             return;
         }
+        self.cancel = Some(cancel);
         self.begin_dispatch(generation, rx, progress_rx, notices_rx, cx);
     }
 
@@ -225,6 +231,8 @@ impl ReviewScreen {
             return;
         }
         self.loading = false;
+        // The dispatch is over — its cancel token has no further use.
+        self.cancel = None;
         match outcome {
             Some(Outcome::Review(Ok(result))) => {
                 // The chunks ride back whole-file already; the

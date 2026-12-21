@@ -80,6 +80,8 @@ fn main() {
             // at the root, which knows which page is on top. Bare
             // characters (`/`, `n`, `p`) stay text inside an input: the
             // root's handlers let them propagate while a caret is in one.
+            // ESC cancels a running split — bound globally like the rest,
+            // but the root hands the stroke to any focused input first.
             // The comment composer's save key is bound by the review page.
             cx.bind_keys([
                 gpui_kit::KeyBinding::new("ctrl-q", app::Quit, None),
@@ -99,6 +101,7 @@ fn main() {
                 gpui_kit::KeyBinding::new("cmd-f", screens::review::FindInDiff, None),
                 gpui_kit::KeyBinding::new("n", screens::review::NextChange, None),
                 gpui_kit::KeyBinding::new("p", screens::review::PreviousChange, None),
+                gpui_kit::KeyBinding::new("escape", screens::review::CancelSplit, None),
             ]);
 
             gpui_kit::open_window(

@@ -44,22 +44,29 @@ use rediff_core::{SplitChunk, observer::SplitEvent};
 use crate::{
     app::RediffApp,
     settings::DiffModePref,
-    worker::{self, ReviewTarget, WorkerHandle},
+    worker::{self, CancelToken, ReviewTarget, WorkerHandle},
 };
 
 // The page's own actions: the composer's save key, the find bar's
-// opening, and the diff's change jumps. The save binding is registered
-// with the page and handled on the composer itself — local to the
-// comment; the other three are bound at the app level and handled at the
-// root, which knows which page is on top.
+// opening, the diff's change jumps, and the running split's cancel.
+// The save binding is registered with the page and handled on the
+// composer itself — local to the comment; the other four are bound at
+// the app level and handled at the root, which knows which page is on
+// top.
 mod actions {
     #![allow(clippy::derive_partial_eq_without_eq)]
     gpui_kit::actions!(
         review,
-        [SaveComment, FindInDiff, NextChange, PreviousChange]
+        [
+            SaveComment,
+            FindInDiff,
+            NextChange,
+            PreviousChange,
+            CancelSplit
+        ]
     );
 }
-pub use actions::{FindInDiff, NextChange, PreviousChange, SaveComment};
+pub use actions::{CancelSplit, FindInDiff, NextChange, PreviousChange, SaveComment};
 
 use comments::DraftComment;
 use delegates::{ChunkListDelegate, FileListDelegate};
@@ -83,6 +90,10 @@ pub struct ReviewScreen {
     worker: WorkerHandle,
     /// Stamps the dispatched job; a superseded result is ignored.
     generation: u64,
+    /// The running dispatch's cancel token: the CANCEL button and ESC
+    /// fire it, the worker aborts the split with it. `None` outside a
+    /// dispatch.
+    cancel: Option<CancelToken>,
     /// The diff mode last applied to the state: the persisted style
     /// preference resolved against the installed chunk's files, picked
     /// up again while the page is covered.
@@ -227,6 +238,7 @@ impl ReviewScreen {
             worker,
             repo_root,
             generation: 0,
+            cancel: None,
             diff_mode,
             target,
             description: None,
@@ -302,6 +314,20 @@ impl ReviewScreen {
             }
         });
         cx.notify();
+    }
+
+    /// The CANCEL button or ESC over a running split: fire the
+    /// dispatch's cancel token — the worker drops whatever the split
+    /// waits on with the future — and take the trip home: the back
+    /// button's own pop, the language servers' shutdown and all.
+    pub fn cancel_split(&mut self, cx: &mut Context<Self>) {
+        if !self.loading {
+            return;
+        }
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+        self.go_back(cx);
     }
 }
 
@@ -477,6 +503,63 @@ mod tests {
         });
         settle(cx);
         (screen, cx)
+    }
+
+    /// The page underneath a review on the test stack: the pop's
+    /// landing spot, as the project screen stands under a real review.
+    struct UnderPage;
+
+    impl Render for UnderPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    /// A review screen with a dispatch in flight: the spinner takes the
+    /// page and the screen carries the cancel token a live dispatch
+    /// would — the state `start` leaves the screen in until the worker
+    /// answers. The page underneath is the pop's landing spot.
+    fn loading_over(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        Entity<ReviewScreen>,
+        &mut gpui_kit::VisualTestContext,
+        CancelToken,
+    ) {
+        let worker = worker::spawn();
+        let stack = cx.new(|_| NavStackState::new());
+        let under = cx.new(|_| UnderPage);
+        stack.update(cx, |stack, cx| {
+            stack.push(under, NavMotion::Immediate, cx);
+        });
+        let view_stack = stack.clone();
+        let (screen, cx) = cx.add_window_view({
+            move |window, cx| {
+                ReviewScreen::new(
+                    None,
+                    view_stack,
+                    window.window_handle(),
+                    worker,
+                    PathBuf::from("."),
+                    ReviewTarget::WorkingTree,
+                    DiffMode::Unified,
+                    cx,
+                )
+            }
+        });
+        let weak_self = screen.downgrade();
+        screen.update(cx, |screen, _| screen.set_weak_self(weak_self));
+        // The review rides the stack like the real push does: the
+        // pop's trip home is what the cancel test measures.
+        stack.update(cx, |stack, cx| {
+            stack.push(screen.clone(), NavMotion::Immediate, cx);
+        });
+        let cancel = CancelToken::new();
+        screen.update(cx, |screen, _| {
+            screen.loading = true;
+            screen.cancel = Some(cancel.clone());
+        });
+        (screen, cx, cancel)
     }
 
     /// The baseline: one file, a replacement hunk per chunk, unified.
@@ -813,5 +896,58 @@ mod tests {
             screen.chunk_query = String::new();
             assert_eq!(screen.searchable_chunk_indices(cx), vec![0, 1]);
         });
+    }
+
+    /// The loading pane stands its way out: while the split runs, the
+    /// spinner carries the Cancel button under the progress line.
+    #[gpui_kit::test]
+    fn the_loading_pane_draws_the_cancel_button(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_screen, cx, _cancel) = loading_over(cx);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("cancel-split").is_some(),
+            "the running split draws its Cancel button under the progress line"
+        );
+    }
+
+    /// The cancel trip: the dispatch's token fires — the worker aborts
+    /// the split with it — and the page pops home, the back button's
+    /// own trip, landing on the page underneath.
+    #[gpui_kit::test]
+    fn cancel_split_fires_the_token_and_pops_home(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (screen, cx, cancel) = loading_over(cx);
+        screen.update(cx, ReviewScreen::cancel_split);
+        assert!(cancel.is_cancelled(), "the dispatch's cancel token fired");
+        let stack = cx.update(|_window, cx| screen.read(cx).stack.clone());
+        let on_under = cx.update(|_window, cx| {
+            stack
+                .read(cx)
+                .current()
+                .cloned()
+                .is_some_and(|view| view.downcast::<UnderPage>().is_ok())
+        });
+        assert!(on_under, "the page went home to the one underneath");
+    }
+
+    /// The guard: a review that is not splitting cancels nothing — the
+    /// button and ESC only ever reach a running dispatch.
+    #[gpui_kit::test]
+    fn a_finished_review_cancels_nothing(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (screen, cx, cancel) = loading_over(cx);
+        screen.update(cx, |screen, _| screen.loading = false);
+        screen.update(cx, ReviewScreen::cancel_split);
+        assert!(!cancel.is_cancelled(), "the token stands un-fired");
+        let stack = cx.update(|_window, cx| screen.read(cx).stack.clone());
+        let still_review = cx.update(|_window, cx| {
+            stack
+                .read(cx)
+                .current()
+                .cloned()
+                .is_some_and(|view| view.downcast::<ReviewScreen>().is_ok())
+        });
+        assert!(still_review, "the page did not move");
     }
 }

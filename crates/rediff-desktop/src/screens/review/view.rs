@@ -511,17 +511,7 @@ impl ReviewScreen {
         let pane = div().flex_1().min_w_0().h_full();
 
         if self.loading {
-            let loading_line = split_status_line(self.last_event.as_ref())
-                .unwrap_or_else(|| format!("Splitting {}…", source_label(&self.target)));
-            return pane
-                .child(
-                    centered().child(Spinner::new()).child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(loading_line),
-                    ),
-                )
-                .into_any_element();
+            return self.loading_view(cx);
         }
 
         // A failed dispatch: the message with a retry — a failure must
@@ -623,6 +613,41 @@ impl ReviewScreen {
                             )
                         }),
                 ),
+            )
+            .into_any_element()
+    }
+
+    /// The loading state: the spinner, the split's latest progress
+    /// line, and the way out — CANCEL fires the dispatch's cancel
+    /// token and pops the page home; ESC takes the same trip.
+    fn loading_view(&self, cx: &Context<Self>) -> gpui_kit::AnyElement {
+        let loading_line = split_status_line(self.last_event.as_ref())
+            .unwrap_or_else(|| format!("Splitting {}…", source_label(&self.target)));
+        // The handler outlives the render — own the handle.
+        let weak_cancel = self.weak_self.clone();
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(
+                centered()
+                    .child(Spinner::new())
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(loading_line),
+                    )
+                    .child(
+                        Button::new("cancel-split")
+                            .ghost()
+                            .small()
+                            .label("Cancel")
+                            .debug_selector(|| "cancel-split".to_owned())
+                            .tooltip("Cancel the split and go back (Esc)")
+                            .on_click(move |_, _, cx| {
+                                entity::with_weak(weak_cancel.as_ref(), cx, Self::cancel_split);
+                            }),
+                    ),
             )
             .into_any_element()
     }

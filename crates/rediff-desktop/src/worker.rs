@@ -6,7 +6,10 @@
 //! path — it lives here, on one thread, sequentially. The UI sends jobs
 //! over a channel; a new job supersedes queued ones (latest wins), and the
 //! UI stamps every result with a generation counter, so a slow result for
-//! an abandoned branch is simply ignored.
+//! an abandoned branch is simply ignored. A running review can also be
+//! cancelled: the dispatch carries a [`CancelToken`], and the review flow
+//! is raced against it — the cancel drops whatever the split waits on
+//! with the future.
 //!
 //! One project, two splitters: the *main* one roots at the user's
 //! repository and serves staged reviews (`split(None, "HEAD")` — the
@@ -32,6 +35,7 @@ use rediff_core::{
     git,
     observer::{SplitEvent, SplitObserver},
 };
+use tokio::sync::watch;
 
 use crate::autodownload::Notice;
 
@@ -94,6 +98,47 @@ pub struct ReviewDescription {
     pub comparison: Option<String>,
 }
 
+/// One dispatch's cancel handle: the screen holds it for the whole
+/// flight, the worker races the review flow against it. A watch
+/// channel — the standing value wins — so a cancel that lands before
+/// the worker gets there still aborts the split, and firing twice is
+/// simply cancelled twice.
+#[derive(Clone)]
+pub struct CancelToken {
+    tx: watch::Sender<bool>,
+    rx: watch::Receiver<bool>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self { tx, rx }
+    }
+
+    /// Fire the cancel — from any thread, any number of times. A send
+    /// failure means every receiver is gone: nobody left to abort for.
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Whether the cancel has fired. Test-only: production code waits
+    /// on [`wait_cancelled`](Self::wait_cancelled) instead of peeking.
+    #[cfg(test)]
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Wait until the cancel fires. The standing value counts: a cancel
+    /// that landed before this await began still completes it — the
+    /// race never sleeps through an already-fired cancel.
+    pub async fn wait_cancelled(&self) {
+        let mut rx = self.rx.clone();
+        // `wait_for` consults the standing value before it waits, and
+        // the job holds a sender, so the channel cannot close under it.
+        let _ = rx.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
 /// A unit of work for the worker thread. The UI stamps its own
 /// generation counter on the outcomes it awaits — a result for a
 /// superseded generation is simply ignored there; the worker needs no
@@ -131,12 +176,14 @@ pub enum Job {
     /// the language servers it needs, shut down the other splitter's
     /// servers, and split. `progress` carries the split's events out
     /// to the UI; `notices` carries the auto-download's install
-    /// notices — both ride out unbounded, the review screen drains them.
+    /// notices — both ride out unbounded, the review screen drains
+    /// them. `cancel` aborts the flow when the reviewer cancels it.
     Review {
         target: ReviewTarget,
         reply: oneshot::Sender<Outcome>,
         progress: fmpsc::UnboundedSender<SplitEvent>,
         notices: fmpsc::UnboundedSender<Notice>,
+        cancel: CancelToken,
     },
     /// Re-run the review flow for `target`, steered by an optional
     /// reviewer comment: the comment rides with a fresh split of the
@@ -148,6 +195,7 @@ pub enum Job {
         reply: oneshot::Sender<Outcome>,
         progress: fmpsc::UnboundedSender<SplitEvent>,
         notices: fmpsc::UnboundedSender<Notice>,
+        cancel: CancelToken,
     },
     /// The review page went away: stop every language server. The
     /// splitters and the worktree stay — only the diff was being
@@ -305,13 +353,15 @@ fn run(rx: &Receiver<Job>) {
                 reply,
                 progress,
                 notices,
+                cancel,
             } => {
                 let outcome = session.as_mut().map_or_else(
                     || Outcome::Review(Err("no project is open".to_owned())),
                     |session| {
-                        Outcome::Review(review(
-                            &runtime, session, &target, None, progress, &notices,
-                        ))
+                        Outcome::Review(runtime.block_on(review_cancellable(
+                            &cancel,
+                            review(session, &target, None, progress, &notices),
+                        )))
                     },
                 );
                 let _ = reply.send(outcome);
@@ -322,18 +372,15 @@ fn run(rx: &Receiver<Job>) {
                 reply,
                 progress,
                 notices,
+                cancel,
             } => {
                 let outcome = session.as_mut().map_or_else(
                     || Outcome::Review(Err("no project is open".to_owned())),
                     |session| {
-                        Outcome::Review(review(
-                            &runtime,
-                            session,
-                            &target,
-                            comment.as_deref(),
-                            progress,
-                            &notices,
-                        ))
+                        Outcome::Review(runtime.block_on(review_cancellable(
+                            &cancel,
+                            review(session, &target, comment.as_deref(), progress, &notices),
+                        )))
                     },
                 );
                 let _ = reply.send(outcome);
@@ -588,6 +635,26 @@ fn review_refs(
     }
 }
 
+/// The review flow raced against the dispatch's cancel token: whatever
+/// the split waits on — the diff fetch, a language server, the model —
+/// drops with the future the moment the reviewer cancels, and the job
+/// answers as cancelled instead. The worker thread is free for the next
+/// job either way.
+async fn review_cancellable(
+    cancel: &CancelToken,
+    flow: impl std::future::Future<Output = Result<ReviewResult, String>>,
+) -> Result<ReviewResult, String> {
+    // Biased, cancel first: a fired cancel wins over a flow completing
+    // in the same instant — the reviewer's intent stands, and the
+    // result it would have landed is discarded by the page's guards
+    // anyway.
+    tokio::select! {
+        biased;
+        () = cancel.wait_cancelled() => Err("the split was cancelled".to_owned()),
+        result = flow => result,
+    }
+}
+
 /// The review flow for a target, optionally steered by a reviewer
 /// comment. The target picks the splitter and the refs: staged
 /// reviews run on the main splitter (`None` → `HEAD`, the index),
@@ -596,8 +663,7 @@ fn review_refs(
 /// Before splitting, the other splitter's servers are stopped and
 /// the language servers this diff needs are ensured — a config
 /// rewrite rebuilds both splitters on their existing repos.
-fn review(
-    runtime: &tokio::runtime::Runtime,
+async fn review(
     session: &mut ProjectSession,
     target: &ReviewTarget,
     comment: Option<&str>,
@@ -609,12 +675,10 @@ fn review(
 
     // Only the splitter this review runs on is watched: stop the
     // other's servers before the split starts any of its own.
-    runtime.block_on(async {
-        match target {
-            ReviewTarget::Branch { .. } => session.main.lsp().shutdown().await,
-            ReviewTarget::WorkingTree => session.branch.lsp().shutdown().await,
-        }
-    });
+    match target {
+        ReviewTarget::Branch { .. } => session.main.lsp().shutdown().await,
+        ReviewTarget::WorkingTree => session.branch.lsp().shutdown().await,
+    }
 
     // The servers this review needs: installed where missing, and
     // the config rewritten to point at the managed copies. A rewrite
@@ -626,16 +690,10 @@ fn review(
             tracing::warn!("the changed-file scan failed: {err}");
             Vec::new()
         });
-    runtime.block_on(crate::autodownload::ensure_for_diff(
-        &mut config,
-        &file_names,
-        notices,
-    ));
+    crate::autodownload::ensure_for_diff(&mut config, &file_names, notices).await;
     if cmds_changed(&session.config, &config) {
-        runtime.block_on(async {
-            session.main.lsp().shutdown().await;
-            session.branch.lsp().shutdown().await;
-        });
+        session.main.lsp().shutdown().await;
+        session.branch.lsp().shutdown().await;
         session.main = Splitter::new(&session.repo.clone(), config.clone());
         session.branch = Splitter::new(&session.worktree.clone(), config.clone());
         session.config = config;
@@ -646,33 +704,30 @@ fn review(
         ReviewTarget::Branch { .. } => &mut session.branch,
         ReviewTarget::WorkingTree => &mut session.main,
     };
-    let chunks = runtime
-        .block_on(async {
-            match comment {
-                Some(comment) => {
-                    splitter
-                        .split_with_comment(
-                            from_ref.as_deref(),
-                            &to_ref,
-                            MAX_SPLIT_ATTEMPTS,
-                            comment,
-                            Some(&observer),
-                        )
-                        .await
-                }
-                None => {
-                    splitter
-                        .split(
-                            from_ref.as_deref(),
-                            &to_ref,
-                            MAX_SPLIT_ATTEMPTS,
-                            Some(&observer),
-                        )
-                        .await
-                }
-            }
-        })
-        .map_err(|err| err.to_string())?;
+    let chunks = match comment {
+        Some(comment) => {
+            splitter
+                .split_with_comment(
+                    from_ref.as_deref(),
+                    &to_ref,
+                    MAX_SPLIT_ATTEMPTS,
+                    comment,
+                    Some(&observer),
+                )
+                .await
+        }
+        None => {
+            splitter
+                .split(
+                    from_ref.as_deref(),
+                    &to_ref,
+                    MAX_SPLIT_ATTEMPTS,
+                    Some(&observer),
+                )
+                .await
+        }
+    }
+    .map_err(|err| err.to_string())?;
 
     Ok(ReviewResult {
         chunks,
@@ -776,15 +831,15 @@ mod tests {
         let mut session = open(repo);
         let (progress_tx, _progress_rx) = fmpsc::unbounded::<SplitEvent>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
-        let result = review(
-            &runtime(),
-            &mut session,
-            &ReviewTarget::WorkingTree,
-            None,
-            progress_tx,
-            &notices_tx,
-        )
-        .expect("staged review");
+        let result = runtime()
+            .block_on(review(
+                &mut session,
+                &ReviewTarget::WorkingTree,
+                None,
+                progress_tx,
+                &notices_tx,
+            ))
+            .expect("staged review");
         assert_eq!(result.chunks.len(), 1);
         assert_eq!(result.chunks[0].title, "Non-code changes");
         assert!(
@@ -815,17 +870,17 @@ mod tests {
         let mut session = open(repo);
         let (progress_tx, _progress_rx) = fmpsc::unbounded::<SplitEvent>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
-        let result = review(
-            &runtime(),
-            &mut session,
-            &ReviewTarget::Branch {
-                branch: "feature".to_owned(),
-            },
-            None,
-            progress_tx,
-            &notices_tx,
-        )
-        .expect("branch review");
+        let result = runtime()
+            .block_on(review(
+                &mut session,
+                &ReviewTarget::Branch {
+                    branch: "feature".to_owned(),
+                },
+                None,
+                progress_tx,
+                &notices_tx,
+            ))
+            .expect("branch review");
         assert_eq!(result.chunks.len(), 1);
         assert!(
             result.chunks[0].diff.contains("blob.bin"),
@@ -928,6 +983,67 @@ mod tests {
         );
         assert_eq!(description.source, "feature/x");
         assert_eq!(description.comparison.as_deref(), Some("main @ 4a2f1c9"));
+    }
+
+    /// A review result stub for the race tests: the flow's own outcome
+    /// never matters — only which side of the race wins.
+    fn stub_result() -> ReviewResult {
+        ReviewResult {
+            chunks: Vec::new(),
+            description: ReviewDescription {
+                source: String::new(),
+                comparison: None,
+            },
+            fingerprint: None,
+        }
+    }
+
+    /// The cancel that lands before the race even starts still aborts
+    /// the flow: the watch channel's standing value is what the wait
+    /// consults first — no wake-up is lost to the ordering.
+    #[tokio::test]
+    async fn a_cancel_fired_before_the_race_lands_still_aborts() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = review_cancellable(&cancel, async { Ok(stub_result()) }).await;
+        assert!(result.is_err(), "the fired cancel aborts the flow");
+    }
+
+    /// No cancel: the flow's own result lands untouched.
+    #[tokio::test]
+    async fn a_flow_that_completes_first_lands_its_result() {
+        let cancel = CancelToken::new();
+        let result = review_cancellable(&cancel, async { Ok(stub_result()) }).await;
+        assert!(
+            result.is_ok(),
+            "the completed flow wins when no cancel fired"
+        );
+    }
+
+    /// The cancel mid-flight: the flow parks on a gate that would
+    /// complete it — the fired cancel must drop it instead, so the
+    /// gate's send finds its receiver gone and the race answers as
+    /// cancelled.
+    #[tokio::test]
+    async fn a_cancel_mid_flight_aborts_a_waiting_flow() {
+        let cancel = CancelToken::new();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let race = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                review_cancellable(&cancel, async move {
+                    let _ = gate_rx.await;
+                    Ok(stub_result())
+                })
+                .await
+            })
+        };
+        // Let the race park on the flow's await before the cancel.
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        let _ = gate_tx.send(());
+        let result = race.await.expect("the race finished");
+        assert!(result.is_err(), "the mid-flight cancel aborts the split");
     }
 
     impl ProjectSession {
