@@ -176,18 +176,6 @@ version = "5.26.0"
 "windows-x86_64" = "https://github.com/latex-lsp/texlab/releases/download/v{version}/texlab-x86_64-windows.zip"
 "windows-aarch64" = "https://github.com/latex-lsp/texlab/releases/download/v{version}/texlab-aarch64-windows.zip"
 
-# TOML. The windows assets are zips; unix ones single-file gzips.
-[[lsp_autodownload.bin]]
-name = "taplo"
-version = "0.10.0"
-[lsp_autodownload.bin.links]
-"linux-x86_64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-linux-x86_64.gz"
-"linux-aarch64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-linux-aarch64.gz"
-"macos-x86_64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-darwin-x86_64.gz"
-"macos-aarch64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-darwin-aarch64.gz"
-"windows-x86_64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-windows-x86_64.zip"
-"windows-aarch64" = "https://github.com/tamasfe/taplo/releases/download/{version}/taplo-windows-aarch64.zip"
-
 # Ada. No windows-aarch64 build exists.
 [[lsp_autodownload.bin]]
 name = "ada_language_server"

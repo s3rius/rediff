@@ -21,8 +21,8 @@ model = ""
 # handshake — a cold rust-analyzer launch can legitimately take a while.
 # `request_secs` covers every request after startup: a server that
 # exceeds it stops answering for the rest of the session (some servers
-# wait on client replies the bridge does not send — e.g. taplo's
-# `workspace/configuration`). Lower values make a broken server fail
+# wait on client replies the bridge does not send — e.g. a
+# `workspace/configuration` request). Lower values make a broken server fail
 # faster; raise them on slow machines or for large projects.
 [lsp_timeouts]
 startup_secs = 30.0
@@ -388,3 +388,4 @@ cmd = ["vscode-css-language-server", "--stdio"]
 file_extensions = ["css"]
 root_markers = [".git"]
 language_ids = {}
+

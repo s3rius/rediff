@@ -640,7 +640,7 @@ impl LSPClient {
 
 /// Build the lsp-bridge configuration for server `name` working on `root`.
 ///
-/// The root is also advertised as the workspace folder: servers like taplo
+/// The root is also advertised as the workspace folder: some servers
 /// only prepare their per-workspace settings for folders listed in
 /// `initialize`, and without one they treat every document as excluded.
 /// The timeouts come from the client's [`LspTimeouts`].
@@ -1053,9 +1053,9 @@ mod tests {
     #[test]
     fn server_config_advertises_the_root_as_workspace_folder() {
         let config = LSPConfig {
-            cmd: vec!["taplo".to_string(), "lsp".to_string(), "stdio".to_string()],
-            file_extensions: vec!["toml".to_string()],
-            root_markers: vec![".git".to_string()],
+            cmd: vec!["rust-analyzer".to_string()],
+            file_extensions: vec!["rs".to_string()],
+            root_markers: vec!["Cargo.toml".to_string()],
             language_ids: HashMap::new(),
         };
 
@@ -1063,12 +1063,11 @@ mod tests {
             startup_secs: 7.0,
             request_secs: 0.2,
         };
-        let cfg = build_server_config("taplo", &config, Path::new("/repo"), &timeouts).unwrap();
-        // taplo only prepares its per-workspace config for listed folders;
-        // without one it marks every document excluded.
+        let cfg =
+            build_server_config("rust-analyzer", &config, Path::new("/repo"), &timeouts).unwrap();
         assert_eq!(cfg.workspace_folders, vec![PathBuf::from("/repo")]);
-        assert_eq!(cfg.command, "taplo");
-        assert_eq!(cfg.args, vec!["lsp".to_string(), "stdio".to_string()]);
+        assert_eq!(cfg.command, "rust-analyzer");
+        assert_eq!(cfg.args, Vec::<String>::new());
         assert_eq!(cfg.root_path, Some(PathBuf::from("/repo")));
         // The configured timeouts ride through, fractions included.
         assert_eq!(cfg.startup_timeout, Duration::from_secs_f64(7.0));
@@ -1080,7 +1079,7 @@ mod tests {
             ..config
         };
         assert!(matches!(
-            build_server_config("taplo", &empty, Path::new("/repo"), &timeouts),
+            build_server_config("rust-analyzer", &empty, Path::new("/repo"), &timeouts),
             Err(RediffError::IncorrectLSPCommand(_))
         ));
     }
