@@ -20,9 +20,9 @@ sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+topological-sort.workspace = true
 tracing.workspace = true
 urlencoding.workspace = true
-topological-sort.workspace = true
 
 [dev-dependencies]
 toml.workspace = true

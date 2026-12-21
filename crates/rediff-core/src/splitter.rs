@@ -170,28 +170,68 @@ impl Splitter {
                         },
                     );
                     if attempt == max_attempts {
+                        // Log the offending reply itself: without it, a
+                        // mechanically repaired stack (every hunk a
+                        // singleton "Unassigned changes") says nothing
+                        // about whether the model grouped nothing, used
+                        // the wrong ids, or misordered dependencies.
                         tracing::warn!(
-                            "grouping still invalid after {max_attempts} attempts; \
-                             repairing mechanically"
+                            ?response,
+                            "grouping still invalid after {max_attempts} attempts: \
+                             {all_issues}; repairing mechanically"
                         );
                         observer::report(observer, &SplitEvent::Completed);
                         return Ok(arranger.structured(&arranger.repair(response)));
                     }
                     tracing::warn!(
-                        "grouping attempt {attempt}/{max_attempts} invalid: \
-                         {} issue(s)",
-                        issues.len()
+                        "grouping attempt {attempt}/{max_attempts} invalid: {all_issues}"
                     );
-                    prompt = format!(
-                        "The previous grouping was invalid and must be revised. \
-                         Fix every problem below and return the complete grouping again — \
-                         every hunk exactly once, in dependency order:\n{all_issues}"
-                    );
+                    prompt = revision_prompt(&issues, arranger.hunks.len());
                 }
             }
         }
         unreachable!("the loop returns on every path");
     }
+}
+
+/// Prompt for a revision attempt after a rejected grouping.
+///
+/// The summary is *not* re-sent: it is already in the conversation
+/// history [`LLMClient::group_hunks`](crate::llm::LLMClient::group_hunks)
+/// passes on every attempt, so resending it would duplicate the
+/// largest part of the prompt for no gain. Only coverage failures
+/// (unknown or missing ids) get a one-line valid-id range — the
+/// minimal re-grounding for a model that invented ids or dropped
+/// some, which is what leaves `repair` with nothing usable and turns
+/// every hunk into a singleton "Unassigned changes" chunk. Duplicate
+/// and order violations need no id list: the model already used
+/// valid ids and only has to move them.
+fn revision_prompt(issues: &[crate::arranger::GroupingIssue], hunk_count: usize) -> String {
+    let all_issues = issues
+        .iter()
+        .map(|issue| format!("- {issue}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut prompt = format!(
+        "The previous grouping was invalid and must be revised. \
+         Fix every problem below and return the complete grouping again — \
+         every hunk exactly once, in dependency order:\n{all_issues}"
+    );
+    if issues.iter().any(|issue| {
+        matches!(
+            issue,
+            crate::arranger::GroupingIssue::UnknownHunk(_)
+                | crate::arranger::GroupingIssue::MissingHunk(_)
+        )
+    }) && hunk_count > 0
+    {
+        prompt.push_str(&format!(
+            "\nValid hunk ids are exactly 0..={} (0-based, `#N` as in the \
+             original summary — do not use line numbers or 1-based numbering).",
+            hunk_count - 1
+        ));
+    }
+    prompt
 }
 
 #[cfg(test)]
@@ -409,5 +449,46 @@ mod tests {
             *observer.events.lock().unwrap(),
             vec![SplitEvent::GettingDiff]
         );
+    }
+
+    #[test]
+    fn revision_prompt_gives_valid_id_range_only_for_coverage_issues() {
+        // Unknown/missing ids: the model invented or dropped ids, so
+        // re-ground it with the valid range only — the summary itself
+        // stays in history and is not duplicated.
+        let prompt = revision_prompt(
+            &[
+                crate::arranger::GroupingIssue::UnknownHunk(99),
+                crate::arranger::GroupingIssue::MissingHunk(1),
+            ],
+            3,
+        );
+        assert!(prompt.contains("hunk #99 does not exist"), "{prompt}");
+        assert!(prompt.contains("hunk #1 is missing"), "{prompt}");
+        assert!(
+            prompt.contains("Valid hunk ids are exactly 0..=2"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("0-based"), "{prompt}");
+        assert!(!prompt.contains("src/"), "{prompt}");
+
+        // Duplicate/order violations use valid ids already; a range
+        // would only burn tokens.
+        let prompt = revision_prompt(
+            &[
+                crate::arranger::GroupingIssue::DuplicateHunk(0),
+                crate::arranger::GroupingIssue::OrderViolation {
+                    dependency: crate::arranger::HunkId(0),
+                    dependent: crate::arranger::HunkId(2),
+                },
+            ],
+            3,
+        );
+        assert!(
+            prompt.contains("hunk #0 appears in more than one chunk"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("depends on hunk #0"), "{prompt}");
+        assert!(!prompt.contains("Valid hunk ids"), "{prompt}");
     }
 }

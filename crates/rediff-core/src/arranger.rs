@@ -8,7 +8,6 @@ use diffy::{
     patch_set::{FileOperation, ParseOptions, PatchKind, PatchSet},
 };
 use topological_sort::TopologicalSort;
-
 use crate::{
     LSPClient,
     llm::GroupResponse,
@@ -32,6 +31,28 @@ impl LineRange {
             line >= self.start && line < self.start + self.len
         }
     }
+
+    /// A `@@` header range, diffy-style: a bare start for a single
+    /// line, `start,len` otherwise (including `0,0` for an empty
+    /// side).
+    fn header(&self) -> String {
+        if self.len == 1 {
+            self.start.to_string()
+        } else {
+            format!("{},{}", self.start, self.len)
+        }
+    }
+
+    /// `start-end` (1-based, inclusive) for a range with lines; a
+    /// zero-length range is a single insertion/deletion point, shown
+    /// as just its start.
+    fn format(&self) -> String {
+        if self.len == 0 {
+            self.start.to_string()
+        } else {
+            format!("{}-{}", self.start, self.start + self.len - 1)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,9 +70,72 @@ pub struct FileChange {
     pub old_path: Option<String>,
     pub new_path: Option<String>,
     pub kind: FileKind,
-    pub header: String,
+    /// The whole `diff --git` section, verbatim. The pre-`@@`
+    /// header is a prefix of it (see [`Self::header_text`]).
     pub section: String,
     pub hunks: Vec<HunkId>,
+}
+
+impl FileChange {
+    /// Old/new paths and kind from a diffy file operation.
+    fn paths_and_kind(
+        operation: &FileOperation<'_, str>,
+    ) -> (Option<String>, Option<String>, FileKind) {
+        match operation {
+            FileOperation::Create(new) => {
+                (None, Some(strip_git_prefix(new)), FileKind::Created)
+            }
+            FileOperation::Delete(old) => {
+                (Some(strip_git_prefix(old)), None, FileKind::Deleted)
+            }
+            FileOperation::Modify { original, modified } => (
+                Some(strip_git_prefix(original)),
+                Some(strip_git_prefix(modified)),
+                FileKind::Modified,
+            ),
+            FileOperation::Rename { from, to } => (
+                Some(from.to_string()),
+                Some(to.to_string()),
+                FileKind::Renamed,
+            ),
+            FileOperation::Copy { from, to } => (
+                Some(from.to_string()),
+                Some(to.to_string()),
+                FileKind::Copied,
+            ),
+        }
+    }
+
+    /// The pre-`@@` part of the section (extended headers, modes,
+    /// hashes): everything before the first hunk, or the whole
+    /// section for files without hunks.
+    fn header_text(&self) -> &str {
+        if self.section.starts_with("@@ ") {
+            return "";
+        }
+        match self.section.find("\n@@ ") {
+            Some(at) => &self.section[..=at],
+            None => &self.section,
+        }
+    }
+
+    /// Append the pre-`@@` header, ensuring it ends with a newline.
+    fn push_header(&self, out: &mut String) {
+        Self::push_text(out, self.header_text());
+    }
+
+    /// Append the whole `diff --git` section, ensuring it ends with
+    /// a newline.
+    fn push_section(&self, out: &mut String) {
+        Self::push_text(out, &self.section);
+    }
+
+    fn push_text(out: &mut String, text: &str) {
+        out.push_str(text);
+        if !text.ends_with('\n') {
+            out.push('\n');
+        }
+    }
 }
 
 /// How a hunk touches a symbol, as shown to the model in
@@ -93,6 +177,17 @@ impl TouchedSymbol {
     pub fn render(&self) -> String {
         format!("{}{}", self.change.marker(), self.name)
     }
+
+    /// As [`Self::render`], but a symbol on a created/deleted file
+    /// is added/deleted by definition, whatever classification it
+    /// was stored with.
+    pub fn render_for(&self, kind: FileKind) -> String {
+        match kind {
+            FileKind::Created => format!("+{}", self.name),
+            FileKind::Deleted => format!("-{}", self.name),
+            _ => self.render(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +199,422 @@ pub struct Hunk {
     pub func_context: Option<String>,
     pub symbols: Vec<TouchedSymbol>,
     pub depends_on: Vec<HunkId>,
-    pub raw: String,
+    /// Index into `DiffArranger::full_hunks`: the whole `@@` hunk
+    /// this cluster was cut from, kept for full-context display.
+    pub parent: usize,
+    /// This cluster's lines: only the change cluster plus a few
+    /// context lines (see `FullHunk::split`).
+    pub lines: Vec<DiffLine>,
+    /// 1-based old/new line numbers of this cluster's deletions
+    /// and insertions, for expanding the parent at render time.
+    pub changed_old: Vec<usize>,
+    pub changed_new: Vec<usize>,
+}
+
+/// A hunk's lines walked once, in 1-based line numbers: which new
+/// lines are context vs insertions, which old lines are deleted, and
+/// how context lines pair old and new numbers.
+#[derive(Debug, Default)]
+struct HunkScan {
+    new_kind: HashMap<usize, char>, // ' ' context, '+' inserted
+    changed_new: HashSet<usize>,
+    changed_old: HashSet<usize>,
+    new_to_old: HashMap<usize, usize>,
+}
+
+impl HunkScan {
+    /// Whether a definition from the old file is touched by this
+    /// hunk: some deleted line falls inside its old span.
+    fn touches_old_span(&self, def: &crate::lsp::Definition) -> bool {
+        let (start, end) = def.span();
+        self.changed_old
+            .iter()
+            .any(|line| *line >= start && *line <= end)
+    }
+}
+
+impl Hunk {
+    /// Walk this hunk's lines into a [`HunkScan`].
+    fn scan(&self) -> HunkScan {
+        let mut scan = HunkScan::default();
+        let (mut old_line, mut new_line) = (self.old_range.start, self.new_range.start);
+        for line in &self.lines {
+            match line {
+                DiffLine::Insert(_) => {
+                    scan.new_kind.insert(new_line, '+');
+                    scan.changed_new.insert(new_line);
+                    new_line += 1;
+                }
+                DiffLine::Delete(_) => {
+                    scan.changed_old.insert(old_line);
+                    old_line += 1;
+                }
+                DiffLine::Context(_) => {
+                    scan.new_kind.insert(new_line, ' ');
+                    scan.new_to_old.insert(new_line, old_line);
+                    old_line += 1;
+                    new_line += 1;
+                }
+            }
+        }
+        scan
+    }
+
+    /// Classify a definition that still exists in the new file
+    /// against this hunk: an inserted definition line is an addition;
+    /// a change inside a surviving definition's span is a modification;
+    /// a hunk that only touches context around the definition is not
+    /// a touch.
+    fn classify_symbol(
+        &self,
+        scan: &HunkScan,
+        def: &crate::lsp::Definition,
+    ) -> Option<SymbolChange> {
+        let (start, end) = def.span();
+        if scan.new_kind.get(&start) == Some(&'+') {
+            return Some(SymbolChange::Added);
+        }
+        if scan
+            .changed_new
+            .iter()
+            .any(|line| *line >= start && *line <= end)
+        {
+            return Some(SymbolChange::Modified);
+        }
+        if let Some(old_start) = scan.new_to_old.get(&start) {
+            let old_end = old_start + (end - start);
+            if scan
+                .changed_old
+                .iter()
+                .any(|line| line >= old_start && line <= &old_end)
+            {
+                return Some(SymbolChange::Modified);
+            }
+        } else {
+            // Definition starts outside this hunk: fall back to the
+            // header's old/new offset to place its old span.
+            let offset = self.old_range.start as isize - self.new_range.start as isize;
+            let old_start = start as isize + offset;
+            if old_start > 0 {
+                let old_start = old_start as usize;
+                let old_end = old_start + (end - start);
+                if scan
+                    .changed_old
+                    .iter()
+                    .any(|line| line >= &old_start && line <= &old_end)
+                {
+                    return Some(SymbolChange::Modified);
+                }
+            }
+        }
+        None
+    }
+
+    /// The path and line range to show for this hunk: the side that
+    /// has lines. A deleted file has no new path and a zero-length
+    /// new range, and a pure deletion in a modified file likewise has
+    /// no new lines — prefer the new side when it has content, else
+    /// the old.
+    fn display<'a>(&self, file: &'a FileChange) -> (&'a str, LineRange) {
+        if self.new_range.len > 0 {
+            (file.new_path.as_deref().unwrap_or("?"), self.new_range)
+        } else if self.old_range.len > 0 {
+            (file.old_path.as_deref().unwrap_or("?"), self.old_range)
+        } else if file.new_path.is_some() {
+            (file.new_path.as_deref().unwrap_or("?"), self.new_range)
+        } else {
+            (file.old_path.as_deref().unwrap_or("?"), self.old_range)
+        }
+    }
+}
+
+/// One body line of a `@@` hunk, as diffy parsed it. The text keeps
+/// its trailing newline when the source line had one; a missing
+/// newline is what makes the renderer append the
+/// `\ No newline at end of file` marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffLine {
+    Context(String),
+    Delete(String),
+    Insert(String),
+}
+
+impl DiffLine {
+    fn from_diffy(line: &Line<'_, str>) -> Self {
+        match line {
+            Line::Context(text) => Self::Context((*text).to_string()),
+            Line::Delete(text) => Self::Delete((*text).to_string()),
+            Line::Insert(text) => Self::Insert((*text).to_string()),
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::Context(text) | Self::Delete(text) | Self::Insert(text) => text,
+        }
+    }
+
+    const fn sign(&self) -> char {
+        match self {
+            Self::Context(_) => ' ',
+            Self::Delete(_) => '-',
+            Self::Insert(_) => '+',
+        }
+    }
+
+    const fn is_change(&self) -> bool {
+        !matches!(self, Self::Context(_))
+    }
+
+    /// Append this line, mirroring diffy's formatter: blank context
+    /// lines carry no prefix, and a line without a trailing newline
+    /// is followed by the `\\ No newline at end of file` marker.
+    fn render_into(&self, out: &mut String) {
+        if !(self.sign() == ' ' && self.text() == "\n") {
+            out.push(self.sign());
+        }
+        out.push_str(self.text());
+        if !self.text().ends_with('\n') {
+            out.push_str("\n\\ No newline at end of file\n");
+        }
+    }
+}
+
+/// One `@@` hunk as diffy parsed it, before splitting into change
+/// clusters. Kept so `render()` can show a selected cluster with
+/// the full context the diff was requested with.
+#[derive(Debug, Clone)]
+pub struct FullHunk {
+    pub file: usize,
+    pub old_range: LineRange,
+    pub new_range: LineRange,
+    pub func_context: Option<String>,
+    pub lines: Vec<DiffLine>,
+}
+
+impl FullHunk {
+    /// Build from a diffy hunk, keeping its parsed lines as owned
+    /// `DiffLine`s. diffy's `function_context` keeps the header
+    /// line's trailing newline; strip it so `func_context` stays
+    /// single-line.
+    fn from_diffy(file: usize, hunk: &diffy::Hunk<'_, str>) -> Self {
+        let func_context = hunk
+            .function_context()
+            .map(|ctx| ctx.trim_end_matches('\n').to_string());
+        Self {
+            file,
+            old_range: LineRange {
+                start: hunk.old_range().start(),
+                len: hunk.old_range().len(),
+            },
+            new_range: LineRange {
+                start: hunk.new_range().start(),
+                len: hunk.new_range().len(),
+            },
+            func_context,
+            lines: hunk.lines().iter().map(DiffLine::from_diffy).collect(),
+        }
+    }
+
+    /// Cut this hunk into grouping clusters (see [`Self::split`]),
+    /// assigning ids from `next_id`. Only the first cluster carries
+    /// the hunk's function context; sharing it would link every
+    /// cluster of the file into one candidate.
+    fn into_clusters(self, parent: usize, next_id: &mut u32) -> Vec<Hunk> {
+        self.split()
+            .into_iter()
+            .enumerate()
+            .map(|(segment_index, segment)| {
+                let id = HunkId(*next_id);
+                *next_id += 1;
+                Hunk {
+                    id,
+                    file: self.file,
+                    old_range: LineRange {
+                        start: segment.old_start,
+                        len: segment.old_len,
+                    },
+                    new_range: LineRange {
+                        start: segment.new_start,
+                        len: segment.new_len,
+                    },
+                    func_context: if segment_index == 0 {
+                        self.func_context.clone()
+                    } else {
+                        None
+                    },
+                    symbols: Vec::new(),
+                    depends_on: Vec::new(),
+                    parent,
+                    lines: self.lines[segment.range].to_vec(),
+                    changed_old: segment.changed_old,
+                    changed_new: segment.changed_new,
+                }
+            })
+            .collect()
+    }
+
+    /// Cut this hunk into change clusters: maximal runs of changes
+    /// separated by at most `SPLIT_GAP` context lines, each padded
+    /// with up to `SPLIT_CONTEXT` context lines. A hunk with no
+    /// changes (not expected from git) stays a single segment.
+    fn split(&self) -> Vec<HunkSegment> {
+        let lines = &self.lines;
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        let mut old_before = Vec::with_capacity(lines.len());
+        let mut new_before = Vec::with_capacity(lines.len());
+        let mut old_num: Vec<Option<usize>> = Vec::with_capacity(lines.len());
+        let mut new_num: Vec<Option<usize>> = Vec::with_capacity(lines.len());
+        let (mut old, mut new) = (self.old_range.start, self.new_range.start);
+        for line in lines {
+            old_before.push(old);
+            new_before.push(new);
+            match line {
+                DiffLine::Context(_) => {
+                    old_num.push(Some(old));
+                    new_num.push(Some(new));
+                    old += 1;
+                    new += 1;
+                }
+                DiffLine::Delete(_) => {
+                    old_num.push(Some(old));
+                    new_num.push(None);
+                    old += 1;
+                }
+                DiffLine::Insert(_) => {
+                    old_num.push(None);
+                    new_num.push(Some(new));
+                    new += 1;
+                }
+            }
+        }
+        let change_indices: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| line.is_change().then_some(i))
+            .collect();
+        let groups: Vec<(usize, usize)> = if change_indices.is_empty() {
+            vec![(0, lines.len().saturating_sub(1))]
+        } else {
+            let mut groups = Vec::new();
+            let mut first = change_indices[0];
+            let mut prev = change_indices[0];
+            for &idx in &change_indices[1..] {
+                // Every line between two changes is context.
+                if idx - prev - 1 > SPLIT_GAP {
+                    groups.push((first, prev));
+                    first = idx;
+                }
+                prev = idx;
+            }
+            groups.push((first, prev));
+            groups
+        };
+        let mut segments = Vec::new();
+        let mut prev_end = 0usize;
+        for (g, &(first, last)) in groups.iter().enumerate() {
+            let start = if g == 0 {
+                first.saturating_sub(SPLIT_CONTEXT)
+            } else {
+                first.saturating_sub(SPLIT_CONTEXT).max(prev_end)
+            };
+            let end = match groups.get(g + 1) {
+                Some(&(next_first, _)) => (last + 1 + SPLIT_CONTEXT)
+                    .min(next_first.saturating_sub(SPLIT_CONTEXT).max(start + 1)),
+                None => (last + 1 + SPLIT_CONTEXT).min(lines.len()),
+            };
+            let end = end.max(start + 1).min(lines.len());
+            prev_end = end;
+            let mut segment = HunkSegment {
+                range: start..end,
+                old_start: old_before[start],
+                old_len: old_num[start..end].iter().filter(|n| n.is_some()).count(),
+                new_start: new_before[start],
+                new_len: new_num[start..end].iter().filter(|n| n.is_some()).count(),
+                changed_old: Vec::new(),
+                changed_new: Vec::new(),
+            };
+            for (i, line) in lines[start..end].iter().enumerate() {
+                match line {
+                    DiffLine::Delete(_) => {
+                        segment.changed_old.push(old_num[start + i].unwrap())
+                    }
+                    DiffLine::Insert(_) => {
+                        segment.changed_new.push(new_num[start + i].unwrap())
+                    }
+                    DiffLine::Context(_) => {}
+                }
+            }
+            segments.push(segment);
+        }
+        segments
+    }
+
+    /// Render this hunk keeping only the changes in
+    /// `changed_old`/`changed_new`: every context line stays,
+    /// unselected changes are dropped (not turned into context — an
+    /// inserted line has no pre-image to match), and the header is
+    /// recomputed from the kept lines. Selecting every cluster
+    /// reproduces the full hunk exactly.
+    fn expand(&self, changed_old: &HashSet<usize>, changed_new: &HashSet<usize>) -> String {
+        // Kept lines with the old/new numbers they occupy (a delete
+        // has no new number, an insert no old one).
+        let mut kept: Vec<(&DiffLine, Option<usize>, Option<usize>)> = Vec::new();
+        let (mut old_line, mut new_line) = (self.old_range.start, self.new_range.start);
+        for line in &self.lines {
+            let (old_num, new_num) = match line {
+                DiffLine::Context(_) => (Some(old_line), Some(new_line)),
+                DiffLine::Delete(_) => (Some(old_line), None),
+                DiffLine::Insert(_) => (None, Some(new_line)),
+            };
+            let keep = match line {
+                DiffLine::Context(_) => true,
+                DiffLine::Delete(_) => changed_old.contains(&old_line),
+                DiffLine::Insert(_) => changed_new.contains(&new_line),
+            };
+            if keep {
+                kept.push((line, old_num, new_num));
+            }
+            match line {
+                DiffLine::Context(_) => {
+                    old_line += 1;
+                    new_line += 1;
+                }
+                DiffLine::Delete(_) => old_line += 1,
+                DiffLine::Insert(_) => new_line += 1,
+            }
+        }
+        if kept.is_empty() {
+            return String::new();
+        }
+        let old_header = LineRange {
+            start: kept
+                .iter()
+                .find_map(|(_, old, _)| *old)
+                .unwrap_or(self.old_range.start),
+            len: kept.iter().filter(|(_, old, _)| old.is_some()).count(),
+        }
+        .header();
+        let new_header = LineRange {
+            start: kept
+                .iter()
+                .find_map(|(_, _, new)| *new)
+                .unwrap_or(self.new_range.start),
+            len: kept.iter().filter(|(_, _, new)| new.is_some()).count(),
+        }
+        .header();
+        let mut out = format!("@@ -{old_header} +{new_header} @@");
+        if let Some(ctx) = &self.func_context {
+            out.push_str(&format!(" {ctx}"));
+        }
+        out.push('\n');
+        for (line, _, _) in kept {
+            line.render_into(&mut out);
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,32 +668,24 @@ struct Assembled {
 
 pub struct DiffArranger {
     pub files: Vec<FileChange>,
+    /// Change clusters: the units the model groups.
     pub hunks: Vec<Hunk>,
+    /// The unsplit `@@` hunks the clusters were cut from.
+    pub full_hunks: Vec<FullHunk>,
 }
 
 impl DiffArranger {
-    pub fn parse(diff: &str) -> Result<Self, RearrangeError> {
-        // The only hand-written part: slice each `diff --git` section's
-        // header (extended headers, modes, hashes). diffy discards
-        // those, and render() needs them verbatim. Everything else —
-        // file operations, hunks, ranges, lines — comes from
-        // `PatchSet` below.
-        let mut sections: Vec<(String, String)> = Vec::new();
-        let mut in_hunks = false;
+    /// Slice a diff into its `diff --git` sections, verbatim.
+    /// diffy discards the extended headers (modes, hashes) that
+    /// `render()` needs, so the raw text is kept per section.
+    fn split_sections(diff: &str) -> Result<Vec<String>, RearrangeError> {
+        let mut sections: Vec<String> = Vec::new();
         for line in diff.split_inclusive('\n') {
             if line.starts_with("diff --git ") {
-                sections.push((String::new(), String::new()));
-                in_hunks = false;
+                sections.push(String::new());
             }
             match sections.last_mut() {
-                Some((header, section)) => {
-                    section.push_str(line);
-                    if line.starts_with("@@ ") {
-                        in_hunks = true;
-                    } else if !in_hunks {
-                        header.push_str(line);
-                    }
-                }
+                Some(section) => section.push_str(line),
                 None if !line.trim().is_empty() => {
                     return Err(RearrangeError::Parse(
                         "content before the first `diff --git` line".into(),
@@ -192,7 +694,11 @@ impl DiffArranger {
                 None => {}
             }
         }
+        Ok(sections)
+    }
 
+    pub fn parse(diff: &str) -> Result<Self, RearrangeError> {
+        let sections = Self::split_sections(diff)?;
         // Blank input reaches here only when there is no `diff --git`
         // section at all (non-blank preambles errored out above): an
         // empty diff is a valid, empty arranger, not a parse error.
@@ -200,14 +706,16 @@ impl DiffArranger {
             return Ok(Self {
                 files: Vec::new(),
                 hunks: Vec::new(),
+                full_hunks: Vec::new(),
             });
         }
 
         let mut files: Vec<FileChange> = Vec::new();
         let mut hunks: Vec<Hunk> = Vec::new();
+        let mut full_hunks: Vec<FullHunk> = Vec::new();
         let mut next_id = 0u32;
         let mut patches = PatchSet::parse(diff, ParseOptions::gitdiff());
-        for (index, (header, section)) in sections.into_iter().enumerate() {
+        for (index, section) in sections.into_iter().enumerate() {
             let Some(result) = patches.next() else {
                 return Err(RearrangeError::Parse(format!(
                     "section {index}: no patch found"
@@ -215,90 +723,31 @@ impl DiffArranger {
             };
             let file_patch =
                 result.map_err(|e| RearrangeError::Parse(format!("section {index}: {e}")))?;
-            let (old_path, new_path, kind) = match file_patch.operation() {
-                FileOperation::Create(new) => {
-                    (None, Some(strip_git_prefix(new)), FileKind::Created)
-                }
-                FileOperation::Delete(old) => {
-                    (Some(strip_git_prefix(old)), None, FileKind::Deleted)
-                }
-                FileOperation::Modify { original, modified } => (
-                    Some(strip_git_prefix(original)),
-                    Some(strip_git_prefix(modified)),
-                    FileKind::Modified,
-                ),
-                FileOperation::Rename { from, to } => (
-                    Some(from.to_string()),
-                    Some(to.to_string()),
-                    FileKind::Renamed,
-                ),
-                FileOperation::Copy { from, to } => (
-                    Some(from.to_string()),
-                    Some(to.to_string()),
-                    FileKind::Copied,
-                ),
-            };
+            let (old_path, new_path, kind) =
+                FileChange::paths_and_kind(file_patch.operation());
             let binary = file_patch.patch().is_binary();
 
             let mut file_hunks = Vec::new();
             if let PatchKind::Text(text_patch) = file_patch.patch() {
+                // A diff requested with a huge unified context
+                // merges every change in a file into one hunk,
+                // which the model could only ever take whole.
+                // Cut it into change clusters so each one can be
+                // grouped on its own; the full hunk is kept for
+                // full-context display at render time.
                 for hunk in text_patch.hunks() {
-                    let id = HunkId(next_id);
-                    next_id += 1;
-                    file_hunks.push(id);
-                    // Regenerate the hunk text from diffy's parsed
-                    // ranges and lines, mirroring diffy's formatter:
-                    // blank context lines carry no prefix, and a line
-                    // without a trailing newline is followed by the
-                    // `\\ No newline at end of file` marker.
-                    // diffy's `function_context` keeps the header line's
-                    // trailing newline; strip it so `raw` (which adds its
-                    // own) and `func_context` stay single-line.
-                    let func_context = hunk
-                        .function_context()
-                        .map(|ctx| ctx.trim_end_matches('\n').to_string());
-                    let mut raw = format!("@@ -{} +{} @@", hunk.old_range(), hunk.new_range());
-                    if let Some(ctx) = &func_context {
-                        raw.push_str(&format!(" {ctx}"));
-                    }
-                    raw.push('\n');
-                    for line in hunk.lines() {
-                        let (sign, text) = match line {
-                            Line::Context(text) => (' ', text),
-                            Line::Delete(text) => ('-', text),
-                            Line::Insert(text) => ('+', text),
-                        };
-                        if !(sign == ' ' && *text == "\n") {
-                            raw.push(sign);
-                        }
-                        raw.push_str(text);
-                        if !text.ends_with('\n') {
-                            raw.push_str("\n\\ No newline at end of file\n");
-                        }
-                    }
-                    hunks.push(Hunk {
-                        id,
-                        file: index,
-                        old_range: LineRange {
-                            start: hunk.old_range().start(),
-                            len: hunk.old_range().len(),
-                        },
-                        new_range: LineRange {
-                            start: hunk.new_range().start(),
-                            len: hunk.new_range().len(),
-                        },
-                        func_context,
-                        symbols: Vec::new(),
-                        depends_on: Vec::new(),
-                        raw,
-                    });
+                    let full = FullHunk::from_diffy(index, hunk);
+                    let parent = full_hunks.len();
+                    let clusters = full.clone().into_clusters(parent, &mut next_id);
+                    file_hunks.extend(clusters.iter().map(|h| h.id));
+                    hunks.extend(clusters);
+                    full_hunks.push(full);
                 }
             }
             files.push(FileChange {
                 old_path,
                 new_path,
                 kind: if binary { FileKind::Binary } else { kind },
-                header,
                 section,
                 hunks: file_hunks,
             });
@@ -306,7 +755,11 @@ impl DiffArranger {
         if patches.next().is_some() {
             return Err(RearrangeError::Parse("more patches than sections".into()));
         }
-        Ok(Self { files, hunks })
+        Ok(Self {
+            files,
+            hunks,
+            full_hunks,
+        })
     }
 
     /// Enrich hunks with LSP symbols and dependency edges. `old_contents`
@@ -346,12 +799,17 @@ impl DiffArranger {
                 },
             );
         }
+        let mut by_dependent: HashMap<HunkId, HashSet<HunkId>> = HashMap::new();
+        for (dependent, dependency) in edges {
+            by_dependent
+                .entry(dependent)
+                .or_default()
+                .insert(dependency);
+        }
         for hunk in &mut self.hunks {
-            let mut deps: Vec<HunkId> = edges
-                .iter()
-                .filter(|(dependent, _)| *dependent == hunk.id)
-                .map(|(_, dependency)| *dependency)
-                .collect::<HashSet<_>>()
+            let mut deps: Vec<HunkId> = by_dependent
+                .remove(&hunk.id)
+                .unwrap_or_default()
                 .into_iter()
                 .collect();
             deps.sort_unstable();
@@ -379,19 +837,37 @@ impl DiffArranger {
         if definitions.iter().all(|def| def.name.is_none()) {
             return edges;
         }
-        let new_names: HashSet<&str> = definitions
+        self.enrich_symbols(lsp, file_index, &definitions, old_contents)
+            .await;
+        self.reference_edges(lsp, file_index, new_path, &definitions)
+            .await
+    }
+
+    /// Tag this file's hunks with the symbols they touch: definitions
+    /// still present in the new file, classified from each hunk's own
+    /// `+`/`-`/context lines, plus definitions defined in the old
+    /// text but gone from the new file.
+    async fn enrich_symbols(
+        &mut self,
+        lsp: &mut LSPClient,
+        file_index: usize,
+        definitions: &[crate::lsp::Definition],
+        old_contents: &HashMap<String, String>,
+    ) {
+        // Walk each hunk's lines once; both passes below classify
+        // against the cached scans.
+        let scans: Vec<(usize, HunkScan)> = self
+            .hunks
             .iter()
-            .filter_map(|def| def.name.as_deref())
+            .enumerate()
+            .filter(|(_, hunk)| hunk.file == file_index)
+            .map(|(index, hunk)| (index, hunk.scan()))
             .collect();
-        // Classify each new-side definition against each hunk of this
-        // file from the hunk's own `+`/`-`/context lines: an inserted
-        // definition line is an addition, a change inside a surviving
-        // definition's span is a modification.
-        for hunk in self.hunks.iter_mut().filter(|h| h.file == file_index) {
-            let scan = scan_hunk_lines(hunk);
-            for def in &definitions {
+        for (index, scan) in &scans {
+            let hunk = &mut self.hunks[*index];
+            for def in definitions {
                 let Some(name) = &def.name else { continue };
-                if let Some(change) = classify_new_symbol(hunk, &scan, def)
+                if let Some(change) = hunk.classify_symbol(scan, def)
                     && !hunk.symbols.iter().any(|symbol| symbol.name == *name)
                 {
                     hunk.symbols.push(TouchedSymbol::new(name.clone(), change));
@@ -401,39 +877,55 @@ impl DiffArranger {
         }
         // Deleted symbols: defined in the old text, absent from the
         // new file, and their old span is touched by this hunk.
-        if let Some(old_path) = self.files[file_index].old_path.clone()
-            && let Some(old_text) = old_contents.get(&old_path)
+        let Some(old_path) = self.files[file_index].old_path.clone() else {
+            return;
+        };
+        let Some(old_text) = old_contents.get(&old_path) else {
+            return;
+        };
+        let new_names: HashSet<&str> = definitions
+            .iter()
+            .filter_map(|def| def.name.as_deref())
+            .collect();
+        match lsp
+            .definitions_in_content(Path::new(&old_path), old_text)
+            .await
         {
-            match lsp
-                .definitions_in_content(Path::new(&old_path), old_text)
-                .await
-            {
-                Ok(old_definitions) => {
-                    for hunk in self.hunks.iter_mut().filter(|h| h.file == file_index) {
-                        let scan = scan_hunk_lines(hunk);
-                        for def in &old_definitions {
-                            let Some(name) = &def.name else { continue };
-                            if new_names.contains(name.as_str())
-                                || hunk.symbols.iter().any(|s| s.name == *name)
-                                || !touches_old_span(&scan, def)
-                            {
-                                continue;
-                            }
-                            hunk.symbols
-                                .push(TouchedSymbol::new(name.clone(), SymbolChange::Deleted));
+            Ok(old_definitions) => {
+                for (index, scan) in &scans {
+                    let hunk = &mut self.hunks[*index];
+                    for def in &old_definitions {
+                        let Some(name) = &def.name else { continue };
+                        if new_names.contains(name.as_str())
+                            || hunk.symbols.iter().any(|s| s.name == *name)
+                            || !scan.touches_old_span(def)
+                        {
+                            continue;
                         }
-                        hunk.symbols.sort_by(|a, b| a.name.cmp(&b.name));
+                        hunk.symbols
+                            .push(TouchedSymbol::new(name.clone(), SymbolChange::Deleted));
                     }
-                }
-                Err(err) => {
-                    tracing::warn!("old-side definitions for {old_path} unavailable: {err}")
+                    hunk.symbols.sort_by(|a, b| a.name.cmp(&b.name));
                 }
             }
+            Err(err) => {
+                tracing::warn!("old-side definitions for {old_path} unavailable: {err}")
+            }
         }
-        // Resolve references for each distinct definition: hunks
-        // containing a reference depend on the defining hunk.
+    }
+
+    /// Resolve references for each distinct definition: hunks
+    /// containing a reference depend on the defining hunk.
+    async fn reference_edges(
+        &mut self,
+        lsp: &mut LSPClient,
+        file_index: usize,
+        new_path: &str,
+        definitions: &[crate::lsp::Definition],
+    ) -> Vec<(HunkId, HunkId)> {
+        let mut edges = Vec::new();
         let mut seen_defs: HashSet<(String, u32, u32)> = HashSet::new();
-        for def in &definitions {
+        for def in definitions {
             let Some(name) = &def.name else { continue };
             if !seen_defs.insert((
                 name.clone(),
@@ -442,13 +934,7 @@ impl DiffArranger {
             )) {
                 continue;
             }
-            let def_line = def.range.start.line as usize + 1;
-            let Some(defining) = self
-                .hunks
-                .iter()
-                .find(|h| h.file == file_index && h.new_range.contains(def_line))
-                .map(|h| h.id)
-            else {
+            let Some(defining) = self.defining_hunk(file_index, def.span()) else {
                 continue;
             };
             let references = match lsp
@@ -487,48 +973,58 @@ impl DiffArranger {
         edges
     }
 
-    pub fn summary(&self) -> String {
-        let mut parent: Vec<usize> = (0..self.hunks.len()).collect();
-
-        // Link hunks that share a symbol or touch the same function
-        // in the same file. Without LSP enrichment only the second
-        // link can fire — that is the documented fallback, not an
-        // error.
-        for (i, a) in self.hunks.iter().enumerate() {
-            for (j, b) in self.hunks.iter().enumerate().skip(i + 1) {
-                let linked = a.file == b.file
-                    && (a
-                        .symbols
+    /// The defining cluster for a definition span: the one whose
+    /// tight range holds the definition line, or whose changes fall
+    /// inside the span (a body edit, whose definition line itself is
+    /// unchanged context).
+    fn defining_hunk(&self, file_index: usize, (start, end): (usize, usize)) -> Option<HunkId> {
+        self.hunks
+            .iter()
+            .filter(|h| h.file == file_index)
+            .find(|h| {
+                h.new_range.contains(start)
+                    || h.changed_new
                         .iter()
-                        .any(|s| b.symbols.iter().any(|t| t.name == s.name))
-                        || matches!(
-                            (&a.func_context, &b.func_context),
-                            (Some(x), Some(y)) if x == y
-                        ));
-                if linked {
-                    let (ra, rb) = (
-                        find_cluster_root(&mut parent, i),
-                        find_cluster_root(&mut parent, j),
-                    );
-                    if ra != rb {
-                        parent[rb] = ra;
-                    }
-                }
+                        .any(|line| *line >= start && *line <= end)
+            })
+            .map(|h| h.id)
+    }
+
+    /// Candidate clusters for the model: hunks linked by a shared
+    /// symbol or the same function in the same file, presented in
+    /// dependency order — foundations first — so the model sees what
+    /// builds on what before it has to decide the grouping.
+    fn candidates(&self) -> Vec<Vec<HunkId>> {
+        // Union each hunk with the first one seen for that key.
+        // Without LSP enrichment only the function link can fire —
+        // that is the documented fallback, not an error.
+        let mut forest = ClusterForest::new(self.hunks.len());
+        let mut first_by_symbol: HashMap<(usize, &str), usize> = HashMap::new();
+        let mut first_by_context: HashMap<(usize, &str), usize> = HashMap::new();
+        for (i, hunk) in self.hunks.iter().enumerate() {
+            for symbol in &hunk.symbols {
+                let first = *first_by_symbol
+                    .entry((hunk.file, symbol.name.as_str()))
+                    .or_insert(i);
+                forest.link(i, first);
+            }
+            if let Some(context) = &hunk.func_context {
+                let first = *first_by_context
+                    .entry((hunk.file, context.as_str()))
+                    .or_insert(i);
+                forest.link(i, first);
             }
         }
         let mut clusters: Vec<Vec<HunkId>> = Vec::new();
         let mut by_root: HashMap<usize, usize> = HashMap::new();
         for (i, hunk) in self.hunks.iter().enumerate() {
-            let root = find_cluster_root(&mut parent, i);
+            let root = forest.root(i);
             let slot = *by_root.entry(root).or_insert_with(|| {
                 clusters.push(Vec::new());
                 clusters.len() - 1
             });
             clusters[slot].push(hunk.id);
         }
-        // Present clusters and their hunks in dependency order —
-        // foundations first — so the model sees what builds on what
-        // before it has to decide the grouping.
         let edges: Vec<(usize, usize)> = self
             .hunks
             .iter()
@@ -547,7 +1043,11 @@ impl DiffArranger {
             cluster.sort_by_key(|id| rank[id.0 as usize]);
         }
         clusters.sort_by_key(|c| c.first().map_or(usize::MAX, |id| rank[id.0 as usize]));
+        clusters
+    }
 
+    pub fn summary(&self) -> String {
+        let clusters = self.candidates();
         // Mechanical files have no hunks to group; they are listed,
         // not clustered.
         let mechanical = self.mechanical_files();
@@ -566,21 +1066,8 @@ impl DiffArranger {
             for &id in cluster {
                 let hunk = &self.hunks[id.0 as usize];
                 let file = &self.files[hunk.file];
-                // Show the side that has lines: a deleted file has no
-                // new path and a zero-length new range (`<deleted>:0-0`
-                // told the model nothing), and a pure deletion in a
-                // modified file likewise has no new lines. Prefer the
-                // new side when it has content, else the old.
-                let (path, range) = if hunk.new_range.len > 0 {
-                    (file.new_path.as_deref().unwrap_or("?"), hunk.new_range)
-                } else if hunk.old_range.len > 0 {
-                    (file.old_path.as_deref().unwrap_or("?"), hunk.old_range)
-                } else if file.new_path.is_some() {
-                    (file.new_path.as_deref().unwrap_or("?"), hunk.new_range)
-                } else {
-                    (file.old_path.as_deref().unwrap_or("?"), hunk.old_range)
-                };
-                out.push_str(&format!("  #{} {path}:{}", id.0, format_range(range)));
+                let (path, range) = hunk.display(file);
+                out.push_str(&format!("  #{} {path}:{}", id.0, range.format()));
                 if let Some(ctx) = &hunk.func_context {
                     out.push_str(&format!(" {ctx}"));
                 }
@@ -588,20 +1075,7 @@ impl DiffArranger {
                     let rendered: Vec<String> = hunk
                         .symbols
                         .iter()
-                        .map(|symbol| {
-                            // A symbol on a created/deleted file is
-                            // added/deleted by definition, whatever
-                            // classification it was stored with.
-                            match file.kind {
-                                FileKind::Created => {
-                                    format!("+{}", symbol.name)
-                                }
-                                FileKind::Deleted => {
-                                    format!("-{}", symbol.name)
-                                }
-                                _ => symbol.render(),
-                            }
-                        })
+                        .map(|symbol| symbol.render_for(file.kind))
                         .collect();
                     out.push_str(&format!(" [symbols: {}]", rendered.join(", ")));
                 }
@@ -654,12 +1128,7 @@ impl DiffArranger {
         if !order_issues.is_empty() {
             return Err(order_issues);
         }
-        let mut chunks = assembled.chunks;
-        let mechanical = self.mechanical_files();
-        if !mechanical.is_empty() {
-            chunks.push(Chunk::Mechanical { files: mechanical });
-        }
-        Ok(chunks)
+        Ok(self.with_mechanical(assembled.chunks))
     }
 
     /// Last resort after [`validate`](Self::validate) has failed
@@ -688,15 +1157,11 @@ impl DiffArranger {
                 }
             }
         }
-        let mut ordered: Vec<Chunk> = topological_order(assembled.chunks.len(), &edges)
+        let ordered: Vec<Chunk> = topological_order(assembled.chunks.len(), &edges)
             .into_iter()
             .map(|i| assembled.chunks[i].clone())
             .collect();
-        let mechanical = self.mechanical_files();
-        if !mechanical.is_empty() {
-            ordered.push(Chunk::Mechanical { files: mechanical });
-        }
-        ordered
+        self.with_mechanical(ordered)
     }
 
     /// Turn proposed patches into chunks, recording coverage issues
@@ -778,15 +1243,20 @@ impl DiffArranger {
             .collect()
     }
 
+    /// Append the single mechanical chunk (files with no code hunks)
+    /// when there are any.
+    fn with_mechanical(&self, mut chunks: Vec<Chunk>) -> Vec<Chunk> {
+        let mechanical = self.mechanical_files();
+        if !mechanical.is_empty() {
+            chunks.push(Chunk::Mechanical { files: mechanical });
+        }
+        chunks
+    }
+
     /// The stack for a diff with no code hunks at all: a single
     /// mechanical chunk, or empty when there are no files either.
     pub(crate) fn mechanical_stack(&self) -> Vec<Chunk> {
-        let mechanical = self.mechanical_files();
-        if mechanical.is_empty() {
-            Vec::new()
-        } else {
-            vec![Chunk::Mechanical { files: mechanical }]
-        }
+        self.with_mechanical(Vec::new())
     }
 
     /// Render `stack` with the metadata the UI needs to drive the
@@ -822,166 +1292,78 @@ impl DiffArranger {
         stack
             .iter()
             .map(|chunk| match chunk {
-                Chunk::Group { hunks, .. } => {
-                    let mut out = String::new();
-                    for file in &self.files {
-                        let selected: Vec<&Hunk> = self
-                            .hunks
-                            .iter()
-                            .filter(|h| file.hunks.contains(&h.id) && hunks.contains(&h.id))
-                            .collect();
-                        if selected.is_empty() {
-                            continue;
-                        }
-                        out.push_str(&file.header);
-                        if !file.header.ends_with('\n') {
-                            out.push('\n');
-                        }
-                        for hunk in selected {
-                            out.push_str(&hunk.raw);
-                            if !hunk.raw.ends_with('\n') {
-                                out.push('\n');
-                            }
-                        }
-                    }
-                    out
-                }
-                Chunk::Mechanical { files } => {
-                    let mut out = String::new();
-                    for &index in files {
-                        out.push_str(&self.files[index].section);
-                        if !self.files[index].section.ends_with('\n') {
-                            out.push('\n');
-                        }
-                    }
-                    out
-                }
+                Chunk::Group { hunks, .. } => self.render_group(hunks),
+                Chunk::Mechanical { files } => self.render_mechanical(files),
             })
             .collect()
     }
-}
 
-/// `start-end` (1-based, inclusive) for a range with lines; a
-/// zero-length range is a single insertion/deletion point, shown as
-/// just its start.
-fn format_range(range: LineRange) -> String {
-    if range.len == 0 {
-        range.start.to_string()
-    } else {
-        format!("{}-{}", range.start, range.start + range.len - 1)
-    }
-}
-
-/// A hunk's body walked once, in 1-based line numbers: which new lines
-/// are context vs insertions, which old lines are deleted, and how
-/// context lines pair old and new numbers.
-#[derive(Debug, Default)]
-struct HunkScan {
-    new_kind: HashMap<usize, char>, // ' ' context, '+' inserted
-    changed_new: HashSet<usize>,
-    changed_old: HashSet<usize>,
-    new_to_old: HashMap<usize, usize>,
-}
-
-fn scan_hunk_lines(hunk: &Hunk) -> HunkScan {
-    let mut scan = HunkScan::default();
-    let mut old_line = hunk.old_range.start;
-    let mut new_line = hunk.new_range.start;
-    for line in hunk.raw.lines().skip(1) {
-        // `\\ No newline at end of file` markers carry no line.
-        if line.starts_with('\\') {
-            continue;
-        }
-        match line.as_bytes().first() {
-            Some(b'+') => {
-                scan.new_kind.insert(new_line, '+');
-                scan.changed_new.insert(new_line);
-                new_line += 1;
-            }
-            Some(b'-') => {
-                scan.changed_old.insert(old_line);
-                old_line += 1;
-            }
-            // Context lines, including bare empty lines (the
-            // regenerated form of a lone-space context prefix).
-            _ => {
-                scan.new_kind.insert(new_line, ' ');
-                scan.new_to_old.insert(new_line, old_line);
-                old_line += 1;
-                new_line += 1;
-            }
-        }
-    }
-    scan
-}
-
-/// 1-based, inclusive span of an LSP definition range. An end at
-/// column 0 belongs to the preceding line, not this one.
-fn def_span(def: &crate::lsp::Definition) -> (usize, usize) {
-    let start = def.range.start.line as usize + 1;
-    let mut end = def.range.end.line as usize + 1;
-    if end > start && def.range.end.character == 0 {
-        end -= 1;
-    }
-    (start, end)
-}
-
-/// Classify a definition that still exists in the new file against
-/// one hunk: an inserted definition line is an addition; a change
-/// inside a surviving definition's span is a modification; a hunk
-/// that only touches context around the definition is not a touch.
-fn classify_new_symbol(
-    hunk: &Hunk,
-    scan: &HunkScan,
-    def: &crate::lsp::Definition,
-) -> Option<SymbolChange> {
-    let (start, end) = def_span(def);
-    if scan.new_kind.get(&start) == Some(&'+') {
-        return Some(SymbolChange::Added);
-    }
-    if scan
-        .changed_new
-        .iter()
-        .any(|line| *line >= start && *line <= end)
-    {
-        return Some(SymbolChange::Modified);
-    }
-    if let Some(old_start) = scan.new_to_old.get(&start) {
-        let old_end = old_start + (end - start);
-        if scan
-            .changed_old
-            .iter()
-            .any(|line| line >= old_start && line <= &old_end)
-        {
-            return Some(SymbolChange::Modified);
-        }
-    } else {
-        // Definition starts outside this hunk: fall back to the
-        // header's old/new offset to place its old span.
-        let offset = hunk.old_range.start as isize - hunk.new_range.start as isize;
-        let old_start = start as isize + offset;
-        if old_start > 0 {
-            let old_start = old_start as usize;
-            let old_end = old_start + (end - start);
-            if scan
-                .changed_old
+    /// Render a group: one expansion per parent hunk, keeping the
+    /// whole file's context and only the selected clusters' changes.
+    fn render_group(&self, hunks: &[HunkId]) -> String {
+        let selected_ids: HashSet<HunkId> = hunks.iter().copied().collect();
+        let mut out = String::new();
+        for (file_index, file) in self.files.iter().enumerate() {
+            let mut header_written = false;
+            for (full_index, full) in self
+                .full_hunks
                 .iter()
-                .any(|line| line >= &old_start && line <= &old_end)
+                .enumerate()
+                .filter(|(_, full)| full.file == file_index)
             {
-                return Some(SymbolChange::Modified);
+                let selected: Vec<&Hunk> = self
+                    .hunks
+                    .iter()
+                    .filter(|h| h.parent == full_index && selected_ids.contains(&h.id))
+                    .collect();
+                if selected.is_empty() {
+                    continue;
+                }
+                if !header_written {
+                    file.push_header(&mut out);
+                    header_written = true;
+                }
+                let changed_old: HashSet<usize> = selected
+                    .iter()
+                    .flat_map(|h| h.changed_old.iter().copied())
+                    .collect();
+                let changed_new: HashSet<usize> = selected
+                    .iter()
+                    .flat_map(|h| h.changed_new.iter().copied())
+                    .collect();
+                out.push_str(&full.expand(&changed_old, &changed_new));
             }
         }
+        out
     }
-    None
+
+    /// Render a mechanical chunk: the sections verbatim.
+    fn render_mechanical(&self, files: &[usize]) -> String {
+        let mut out = String::new();
+        for &index in files {
+            self.files[index].push_section(&mut out);
+        }
+        out
+    }
 }
 
-/// Whether a definition from the old file is touched by this hunk:
-/// some deleted line falls inside its old span.
-fn touches_old_span(scan: &HunkScan, def: &crate::lsp::Definition) -> bool {
-    let (start, end) = def_span(def);
-    scan.changed_old
-        .iter()
-        .any(|line| *line >= start && *line <= end)
+/// Context lines kept on each side of a change cluster when a hunk
+/// is split; changes further apart than twice this are separate
+/// clusters, mirroring git's `-U3` hunk separation.
+const SPLIT_CONTEXT: usize = 3;
+const SPLIT_GAP: usize = 2 * SPLIT_CONTEXT;
+
+/// One change cluster cut from a full hunk by `FullHunk::split`.
+#[derive(Debug, Clone)]
+struct HunkSegment {
+    /// Indices into the parent hunk's line slice.
+    range: std::ops::Range<usize>,
+    old_start: usize,
+    old_len: usize,
+    new_start: usize,
+    new_len: usize,
+    changed_old: Vec<usize>,
+    changed_new: Vec<usize>,
 }
 
 fn topological_order(count: usize, edges: &[(usize, usize)]) -> Vec<usize> {
@@ -1013,12 +1395,32 @@ fn topological_order(count: usize, edges: &[(usize, usize)]) -> Vec<usize> {
     ordered
 }
 
-const fn find_cluster_root(parent: &mut [usize], mut x: usize) -> usize {
-    while parent[x] != x {
-        parent[x] = parent[parent[x]];
-        x = parent[x];
+/// Union-find over hunk indices, grouping hunks into clusters.
+struct ClusterForest {
+    parent: Vec<usize>,
+}
+
+impl ClusterForest {
+    fn new(count: usize) -> Self {
+        Self {
+            parent: (0..count).collect(),
+        }
     }
-    x
+
+    fn root(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn link(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.root(a), self.root(b));
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
 }
 
 fn strip_git_prefix(path: &str) -> String {
@@ -1253,7 +1655,6 @@ mod tests {
         // its regenerated raw form must carry no prefix either.
         let diff = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n ctx\n \n-old\n+new\n";
         let arranger = DiffArranger::parse(diff).unwrap();
-        assert!(arranger.hunks[0].raw.contains("ctx\n\n-old\n"));
         let stack = arranger
             .validate(&GroupResponse {
                 patches: vec![group(vec![0], "only")],
@@ -1495,12 +1896,7 @@ mod tests {
     }
 
     fn first_hunk(diff: &str) -> Hunk {
-        DiffArranger::parse(diff)
-            .unwrap()
-            .hunks
-            .into_iter()
-            .next()
-            .unwrap()
+        DiffArranger::parse(diff).unwrap().hunks.into_iter().next().unwrap()
     }
 
     #[test]
@@ -1510,35 +1906,35 @@ mod tests {
         let hunk = first_hunk(
             "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1 +1,2 @@\n-old\n+fn foo() {\n+}\n",
         );
-        let scan = scan_hunk_lines(&hunk);
+        let scan = hunk.scan();
         assert_eq!(
-            classify_new_symbol(&hunk, &scan, &test_def(1, 2)),
+            hunk.classify_symbol(&scan, &test_def(1, 2)),
             Some(SymbolChange::Added)
         );
         // Context definition, body line replaced: modified.
         let hunk = first_hunk(
             "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,3 +1,3 @@\n fn foo() {\n-old\n+new\n }\n",
         );
-        let scan = scan_hunk_lines(&hunk);
+        let scan = hunk.scan();
         assert_eq!(
-            classify_new_symbol(&hunk, &scan, &test_def(1, 3)),
+            hunk.classify_symbol(&scan, &test_def(1, 3)),
             Some(SymbolChange::Modified)
         );
         // Context definition, only its old body deleted: modified.
         let hunk = first_hunk(
             "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,3 +1,2 @@\n fn foo() {\n-old\n }\n",
         );
-        let scan = scan_hunk_lines(&hunk);
+        let scan = hunk.scan();
         assert_eq!(
-            classify_new_symbol(&hunk, &scan, &test_def(1, 2)),
+            hunk.classify_symbol(&scan, &test_def(1, 2)),
             Some(SymbolChange::Modified)
         );
         // Changes fall outside the definition's span: not touched.
         let hunk = first_hunk(
             "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,3 +1,3 @@\n fn foo() {\n }\n-old\n+new\n",
         );
-        let scan = scan_hunk_lines(&hunk);
-        assert_eq!(classify_new_symbol(&hunk, &scan, &test_def(1, 2)), None);
+        let scan = hunk.scan();
+        assert_eq!(hunk.classify_symbol(&scan, &test_def(1, 2)), None);
     }
 
     #[test]
@@ -1546,9 +1942,9 @@ mod tests {
         let hunk = first_hunk(
             "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,3 +1 @@\n fn foo() {\n-body\n-more\n",
         );
-        let scan = scan_hunk_lines(&hunk);
-        assert!(touches_old_span(&scan, &test_def(2, 3)));
-        assert!(!touches_old_span(&scan, &test_def(1, 1)));
+        let scan = hunk.scan();
+        assert!(scan.touches_old_span(&test_def(2, 3)));
+        assert!(!scan.touches_old_span(&test_def(1, 1)));
     }
 
     #[test]
@@ -1659,8 +2055,7 @@ mod tests {
                 old_path: None,
                 new_path: Some("f.txt".into()),
                 kind: FileKind::Modified,
-                header: "diff --git a/f.txt b/f.txt".into(),
-                section: String::new(),
+                section: "diff --git a/f.txt b/f.txt".into(),
                 hunks: vec![HunkId(0)],
             }],
             hunks: vec![Hunk {
@@ -1671,20 +2066,116 @@ mod tests {
                 func_context: None,
                 symbols: vec![],
                 depends_on: vec![],
-                raw: "@@ -1 +1 @@\n-x\n+y".into(),
+                parent: 0,
+                lines: vec![DiffLine::Delete("x\n".into()), DiffLine::Insert("y".into())],
+                changed_old: vec![1],
+                changed_new: vec![1],
+            }],
+            full_hunks: vec![FullHunk {
+                file: 0,
+                old_range: LineRange { start: 1, len: 1 },
+                new_range: LineRange { start: 1, len: 1 },
+                func_context: None,
+                lines: vec![DiffLine::Delete("x\n".into()), DiffLine::Insert("y".into())],
             }],
         };
+        // The inserted line has no trailing newline, so render
+        // marks it the way a parsed diff would.
         assert_eq!(
             arranger.render(&[Chunk::Group {
                 title: "t".into(),
                 hunks: vec![HunkId(0)],
                 test_hunks: vec![],
             }]),
-            vec!["diff --git a/f.txt b/f.txt\n@@ -1 +1 @@\n-x\n+y\n".to_string()]
+            vec!["diff --git a/f.txt b/f.txt\n@@ -1 +1 @@\n-x\n+y\n\\ No newline at end of file\n".to_string()]
         );
         assert_eq!(
             arranger.render(&[Chunk::Mechanical { files: vec![0] }]),
-            vec!["\n".to_string()]
+            vec!["diff --git a/f.txt b/f.txt\n".to_string()]
+        );
+    }
+
+    fn mega_hunk_diff() -> String {
+        let mut diff = String::from(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,10 +1,10 @@\n-old1\n+new1\n",
+        );
+        for i in 2..=9 {
+            diff.push_str(&format!(" ctx{i}\n"));
+        }
+        diff.push_str("-old10\n+new10\n");
+        diff
+    }
+
+    #[test]
+    fn parse_splits_a_mega_hunk_into_change_clusters() {
+        let arranger = DiffArranger::parse(&mega_hunk_diff()).unwrap();
+        // One `@@` hunk from the diff, two grouping units.
+        assert_eq!(arranger.full_hunks.len(), 1);
+        assert_eq!(arranger.hunks.len(), 2);
+        assert_eq!(arranger.files[0].hunks, vec![HunkId(0), HunkId(1)]);
+        assert!(arranger.hunks.iter().all(|h| h.parent == 0));
+        assert_eq!(arranger.hunks[0].changed_old, vec![1]);
+        assert_eq!(arranger.hunks[0].changed_new, vec![1]);
+        assert_eq!(arranger.hunks[1].changed_old, vec![10]);
+        assert_eq!(arranger.hunks[1].changed_new, vec![10]);
+        // Each cluster carries up to three padding context lines.
+        assert_eq!(
+            (arranger.hunks[0].old_range.start, arranger.hunks[0].old_range.len),
+            (1, 4)
+        );
+        assert_eq!(
+            (arranger.hunks[1].old_range.start, arranger.hunks[1].old_range.len),
+            (7, 4)
+        );
+        let text = arranger.summary();
+        assert!(text.contains("1 files, 2 code hunks in 2 cluster(s)"), "{text}");
+        assert!(text.contains("#0 f.txt:1-4") && text.contains("#1 f.txt:7-10"), "{text}");
+    }
+
+    #[test]
+    fn parse_keeps_changes_separated_by_six_context_lines_together() {
+        // Six context lines between changes is one cluster (git's
+        // -U3 merge rule); seven separates them.
+        let diff = |gap: usize| {
+            let mut diff = format!(
+                "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,{n} +1,{n} @@\n-old1\n+new1\n",
+                n = gap + 2
+            );
+            for i in 0..gap {
+                diff.push_str(&format!(" ctx{i}\n"));
+            }
+            diff.push_str("-old9\n+new9\n");
+            diff
+        };
+        assert_eq!(DiffArranger::parse(&diff(6)).unwrap().hunks.len(), 1);
+        assert_eq!(DiffArranger::parse(&diff(7)).unwrap().hunks.len(), 2);
+    }
+
+    #[test]
+    fn render_selected_cluster_keeps_full_context_but_only_its_change() {
+        let raw = mega_hunk_diff();
+        let arranger = DiffArranger::parse(&raw).unwrap();
+        let rendered = arranger.render(&[Chunk::Group {
+            title: "second only".into(),
+            hunks: vec![HunkId(1)],
+            test_hunks: vec![],
+        }]);
+        let mut expected = String::from(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -2,9 +2,9 @@\n",
+        );
+        for i in 2..=9 {
+            expected.push_str(&format!(" ctx{i}\n"));
+        }
+        expected.push_str("-old10\n+new10\n");
+        assert_eq!(rendered, vec![expected]);
+        // Selecting both clusters reproduces the input exactly.
+        assert_eq!(
+            arranger.render(&[Chunk::Group {
+                title: "both".into(),
+                hunks: vec![HunkId(0), HunkId(1)],
+                test_hunks: vec![],
+            }]),
+            vec![raw]
         );
     }
 

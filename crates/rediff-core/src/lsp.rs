@@ -54,6 +54,17 @@ pub struct Definition {
 }
 
 impl Definition {
+    /// 1-based, inclusive span of this definition's range. An end at
+    /// column 0 belongs to the preceding line, not this one.
+    pub fn span(&self) -> (usize, usize) {
+        let start = self.range.start.line as usize + 1;
+        let mut end = self.range.end.line as usize + 1;
+        if end > start && self.range.end.character == 0 {
+            end -= 1;
+        }
+        (start, end)
+    }
+
     fn from_location(server: &str, location: &Location) -> Self {
         Self {
             server: server.to_string(),
