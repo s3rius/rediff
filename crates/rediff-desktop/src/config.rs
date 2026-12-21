@@ -77,7 +77,11 @@ pub fn load() -> Result<(RediffConfig, PathBuf), ConfigError> {
         Err(source) => return Err(ConfigError::Read { path, source }),
     };
     let mut config = match raw {
-        Some(raw) => match toml::from_str(&raw) {
+        // The user's file overrides the embedded defaults, field by
+        // field: a minimal `[llm]`-only config still gets every
+        // default language server, and a partial `[lsp.<name>]`
+        // entry keeps the rest of its default table.
+        Some(raw) => match merge_config(&raw) {
             Ok(config) => config,
             Err(source) => return Err(ConfigError::Parse { path, source }),
         },
@@ -95,6 +99,37 @@ pub fn load() -> Result<(RediffConfig, PathBuf), ConfigError> {
         env::var("REDIFF_LLM_MODEL").ok(),
     );
     Ok((config, path))
+}
+
+/// The user's config merged over the embedded defaults: tables
+/// merge recursively (so a partial `[llm]` or `[lsp.<name>]` keeps
+/// the default values it does not mention), everything else —
+/// scalars and arrays — is replaced by the user's value. The
+/// merged document is what gets deserialized, so a config that
+/// only sets an API key still carries every default server.
+fn merge_config(user_raw: &str) -> Result<RediffConfig, toml::de::Error> {
+    let raw = std::str::from_utf8(DEFAULT_CONFIG_TEMPLATE)
+        .expect("the embedded default config is UTF-8");
+    let mut base: toml::Table = toml::from_str(raw).expect("the embedded default config parses as a table");
+    let overlay: toml::Table = toml::from_str(user_raw)?;
+    merge_table(&mut base, overlay);
+    let merged = toml::to_string(&base).expect("the merged config serializes");
+    toml::from_str(&merged)
+}
+
+/// Recursively merge `overlay` into `base`: nested tables merge,
+/// every other value replaces.
+fn merge_table(base: &mut toml::Table, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base_table)), toml::Value::Table(overlay_table)) => {
+                merge_table(base_table, overlay_table);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
 }
 
 /// The stand-in for a first run whose template was just written: the
@@ -288,6 +323,90 @@ mod tests {
         assert_eq!(config.llm.api_key.expose_secret(), "env-key");
         assert_eq!(config.llm.base_url, "https://env.example/v1");
         assert_eq!(config.llm.model, "env-model");
+    }
+
+    #[test]
+    fn a_minimal_user_config_inherits_the_default_servers() {
+        let config = merge_config(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://chat.example.stream/v1"
+            reasoning = "low"
+            api_key = "secret"
+            model = "any-lol"
+            "#,
+        )
+        .expect("the minimal config merges");
+        // The user's LLM wins…
+        assert_eq!(config.llm.model, "any-lol");
+        assert_eq!(config.llm.base_url, "https://chat.example.stream/v1");
+        assert_eq!(config.llm.reasoning, Reasoning::Low);
+        // …and every default language server comes along.
+        assert!(
+            !config.lsp.is_empty(),
+            "the defaults must supply the servers"
+        );
+        assert_eq!(
+            config.lsp["rust-analyzer"].cmd,
+            ["rust-analyzer".to_owned()]
+        );
+        assert_eq!(
+            config.lsp["rust-analyzer"].file_extensions,
+            ["rs".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_partial_server_entry_keeps_its_default_fields() {
+        let config = merge_config(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://example.test/v1"
+            reasoning = "low"
+            api_key = "secret"
+            model = "m"
+
+            [lsp.rust-analyzer]
+            cmd = ["/opt/custom/rust-analyzer"]
+            "#,
+        )
+        .expect("the partial config merges");
+        let rust = &config.lsp["rust-analyzer"];
+        assert_eq!(rust.cmd, ["/opt/custom/rust-analyzer".to_owned()]);
+        // The fields the user did not mention stay default.
+        assert_eq!(rust.file_extensions, ["rs".to_owned()]);
+        assert!(rust.root_markers.contains(&"Cargo.toml".to_owned()));
+        // Untouched servers ride along too.
+        assert!(config.lsp.contains_key("gopls"));
+    }
+
+    #[test]
+    fn a_new_server_entry_is_added_alongside_the_defaults() {
+        let config = merge_config(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://example.test/v1"
+            reasoning = "low"
+            api_key = "secret"
+            model = "m"
+
+            [lsp.my-server]
+            cmd = ["my-server", "--stdio"]
+            file_extensions = ["foo"]
+            root_markers = [".git"]
+            language_ids = {}
+            "#,
+        )
+        .expect("the config with a new server merges");
+        assert_eq!(
+            config.lsp["my-server"].cmd,
+            ["my-server".to_owned(), "--stdio".to_owned()]
+        );
+        assert_eq!(config.lsp["my-server"].file_extensions, ["foo".to_owned()]);
+        assert!(config.lsp.contains_key("rust-analyzer"));
     }
 
     #[test]
