@@ -755,12 +755,12 @@ impl RediffApp {
     }
 
     /// The window's actions on the root element: quit, the topbar
-    /// search's `/` and ESC, and the diff viewer's find bar and change
-    /// jumps — the root only knows which page is on top. The
-    /// bare-character bindings (`/`, `n`, `p`) let a character through
-    /// while a text input holds the caret — see [`text_input_focused`].
-    /// The listeners receive the root as their dispatch-time parameter,
-    /// so nothing here captures it.
+    /// search's `/` and ESC, the diff viewer's find bar and change
+    /// jumps, and the running split's cancel — the root only knows
+    /// which page is on top. The bare-character bindings (`/`, `n`,
+    /// `p`) let a character through while a text input holds the caret
+    /// — see [`text_input_focused`]. The listeners receive the root as
+    /// their dispatch-time parameter, so nothing here captures it.
     fn window_actions(root: gpui_kit::Div, cx: &Context<Self>) -> gpui_kit::Div {
         root.on_action(cx.listener(|_, _: &Quit, _window, cx| {
             cx.quit();
@@ -806,6 +806,35 @@ impl RediffApp {
                     review.escape_find(window, cx);
                 });
             }
+        }))
+        .on_action(cx.listener(|this, _: &review::CancelSplit, window, cx| {
+            // ESC inside a text input is the input's furniture first:
+            // its own Escape handling (blur, clear, dismiss) owns the
+            // stroke — the same discipline the `/` and `n`/`p`
+            // bindings keep.
+            if text_input_focused(window) {
+                cx.propagate();
+                return;
+            }
+            // A running split answers the cancel: the worker aborts the
+            // dispatch's future and the page goes home to the project.
+            let cancelled = this.current_page::<ReviewScreen>(cx).is_some_and(|review| {
+                review.update(cx, |review, cx| {
+                    if review.loading {
+                        review.cancel_split(cx);
+                        true
+                    } else {
+                        false
+                    }
+                })
+            });
+            if cancelled {
+                return;
+            }
+            // Nothing took it: the escape bindings with lower
+            // precedence — a dialog's own close-on-escape — still get
+            // their turn.
+            cx.propagate();
         }))
         .on_action(cx.listener(|this, _: &review::FindInDiff, window, cx| {
             // Ctrl/Cmd+F opens the diff viewer's find bar — the binding
@@ -1419,6 +1448,82 @@ mod tests {
             cx.update(|window, cx| window.focused(cx)),
             Some(search_focus),
             "the focus stays in the search"
+        );
+    }
+
+    /// ESC over a running split cancels it and takes the page home:
+    /// the root's global binding reaches the loading review — no input
+    /// holds the caret — the dispatch's trip-back pop runs, and the
+    /// picker stands where the review was.
+    #[gpui_kit::test]
+    fn escape_cancels_a_running_split(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("escape", review::CancelSplit, None)]);
+        });
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak, window, cx));
+        });
+        // Lift the gate and land on Recent, as the slash test does.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+            if app.read(cx).current_page::<RecentScreen>(cx).is_none() {
+                let recent = app.read(cx).recent.clone();
+                let stack = app.read(cx).stack.clone();
+                stack.update(cx, |stack, cx| {
+                    stack.push(recent, NavMotion::Immediate, cx);
+                });
+            }
+        });
+        settle(cx);
+
+        // A review with a dispatch in flight, over the picker: the
+        // loading state `start` leaves it in until the worker answers.
+        let review = cx.update(|window, cx| {
+            let worker = crate::worker::spawn();
+            let stack = app.read(cx).stack.clone();
+            let window_handle = window.window_handle();
+            let review = cx.new(|cx| {
+                ReviewScreen::new(
+                    None,
+                    stack,
+                    window_handle,
+                    worker,
+                    PathBuf::from("."),
+                    crate::worker::ReviewTarget::WorkingTree,
+                    gpui_kit::component::diff::DiffMode::Unified,
+                    cx,
+                )
+            });
+            let weak_review = review.downgrade();
+            review.update(cx, |review, _| review.set_weak_self(weak_review));
+            review.update(cx, |review, _| review.loading = true);
+            review
+        });
+        cx.update(|_window, cx| {
+            let stack = app.read(cx).stack.clone();
+            stack.update(cx, |stack, cx| {
+                stack.push(review.clone(), NavMotion::Immediate, cx);
+            });
+        });
+        settle(cx);
+
+        // The root handle holds focus — no input claims the stroke.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        let on_recent = cx.update(|_window, cx| {
+            app.read(cx)
+                .stack
+                .read(cx)
+                .current()
+                .cloned()
+                .is_some_and(|view| view.downcast::<RecentScreen>().is_ok())
+        });
+        assert!(
+            on_recent,
+            "ESC cancelled the running split and took the page home"
         );
     }
 }
