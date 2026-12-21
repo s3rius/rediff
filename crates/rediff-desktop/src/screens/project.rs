@@ -28,10 +28,11 @@ use gpui_kit::{
     prelude::*,
 };
 
+use rediff_core::git::WorkingTreeStats;
+
 use crate::{
     app::{RediffApp, Toast},
     entity,
-    git::WorkingTreeStats,
     screens::review::ReviewScreen,
     settings::DiffModePref,
     worker::{self, Outcome, ProjectInfo, ReviewTarget, WorkerHandle},

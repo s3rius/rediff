@@ -1,9 +1,9 @@
 pub mod config;
+pub mod git;
 pub mod observer;
 
 pub(crate) mod arranger;
 pub(crate) mod error;
-pub(crate) mod git;
 pub(crate) mod llm;
 pub(crate) mod lsp;
 pub(crate) mod splitter;

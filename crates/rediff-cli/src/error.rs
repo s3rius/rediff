@@ -10,8 +10,6 @@ pub enum CliError {
     #[error(transparent)]
     Config(#[from] crate::config::ConfigError),
     #[error(transparent)]
-    Git(#[from] crate::git::GitError),
-    #[error(transparent)]
     Core(#[from] RediffError),
     #[error(transparent)]
     Io(#[from] std::io::Error),

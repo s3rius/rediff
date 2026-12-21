@@ -109,9 +109,9 @@ impl Splitter {
         // With no `from_ref` the working tree already stands post-change
         // and must not be disturbed.
         if from_ref.is_some() {
-            git::detached_checkout(&self.repo, to_ref).await?;
+            git::detached_checkout(&self.repo, to_ref)?;
         }
-        let diff = git::get_diff(&self.repo, from_ref, to_ref).await?;
+        let diff = git::get_diff(&self.repo, from_ref, to_ref)?;
         observer::report(observer, &SplitEvent::ParsingDiff);
         let mut arranger = DiffArranger::parse(&diff)?;
         // Old-side file contents, for reporting symbols the change
@@ -125,7 +125,7 @@ impl Splitter {
                 continue;
             }
             if let Some(old_path) = &file.old_path
-                && let Some(content) = git::show_file(&self.repo, old_ref, old_path).await
+                && let Some(content) = git::show_file(&self.repo, old_ref, old_path)
             {
                 old_contents.insert(old_path.clone(), content);
             }

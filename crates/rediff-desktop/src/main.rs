@@ -12,7 +12,6 @@ mod chunk_display;
 mod comments;
 mod config;
 mod entity;
-mod git;
 mod recent;
 mod screens;
 mod settings;

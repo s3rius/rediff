@@ -12,7 +12,6 @@
 mod args;
 mod config;
 mod error;
-mod git;
 mod output;
 mod xdg;
 
@@ -21,7 +20,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use rediff_core::{
-    Splitter,
+    Splitter, git,
     observer::{SplitEvent, SplitObserver},
 };
 
@@ -197,6 +196,8 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+
+    use rediff_core::RediffError;
 
     use super::*;
     use crate::args;
@@ -386,7 +387,10 @@ mod tests {
         // The base resolves against the main repo before the worktree
         // exists: a bad ref fails without leaving anything behind.
         let err = run_in(repo.path(), &args).expect_err("unknown ref");
-        assert!(matches!(err, CliError::Git(_)), "got {err}");
+        assert!(
+            matches!(err, CliError::Core(RediffError::Git(_))),
+            "got {err}"
+        );
         assert_eq!(worktree_count(repo.path()), 1);
     }
 

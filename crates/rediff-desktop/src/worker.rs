@@ -29,10 +29,11 @@ use futures::channel::oneshot;
 use rediff_core::{
     SplitChunk, Splitter,
     config::RediffConfig,
+    git,
     observer::{SplitEvent, SplitObserver},
 };
 
-use crate::{autodownload::Notice, git};
+use crate::autodownload::Notice;
 
 /// The repo watcher's polling period: how often each visible
 /// page re-reads the git state behind it — the branch list on the project
@@ -445,7 +446,7 @@ fn teardown_session(runtime: &tokio::runtime::Runtime, mut session: ProjectSessi
 /// repo root. An empty branch list is a failure: the app stays put and
 /// notifies rather than rendering an empty Project view.
 fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
-    let branches = git::list_branches(repo).map_err(|err| err.to_string())?;
+    let branches = git::list_branches(repo, false).map_err(|err| err.to_string())?;
     if branches.is_empty() {
         return Err(format!(
             "`{}` has no local branches — commit something first",
@@ -478,7 +479,7 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
     };
     // Remote branches are decoration like the labels above: a failure
     // hides the section rather than blocking the open.
-    let remote_branches = git::list_remote_branches(repo).unwrap_or_else(|err| {
+    let remote_branches = git::list_branches(repo, true).unwrap_or_else(|err| {
         tracing::warn!(
             "cannot list the remote branches of `{}`: {err}",
             repo.display()
