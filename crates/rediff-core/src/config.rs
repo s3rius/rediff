@@ -32,3 +32,56 @@ pub struct RediffConfig {
     pub llm: LLMConfig,
     pub lsp: HashMap<String, LSPConfig>,
 }
+
+#[cfg(test)]
+mod tests {
+    use secrecy::ExposeSecret;
+
+    use super::*;
+
+    const SAMPLE: &str = r#"
+        [llm]
+        api_type = "openai"
+        base_url = "https://api.example.test/v1"
+        reasoning = "medium"
+        api_key = "sk-test"
+        model = "some-model"
+        temperature = 0.2
+
+        [lsp.rust]
+        cmd = ["rust-analyzer"]
+        file_extensions = ["rs"]
+        root_markers = ["Cargo.toml", ".git"]
+        language_ids = { rs = "rust" }
+    "#;
+
+    #[test]
+    fn parses_a_full_config_file() {
+        let config: RediffConfig = toml::from_str(SAMPLE).unwrap();
+        assert!(matches!(config.llm.api_type, LLMApiType::OpenAI));
+        assert_eq!(config.llm.base_url, "https://api.example.test/v1");
+        assert_eq!(config.llm.model, "some-model");
+        assert_eq!(config.llm.temperature, Some(0.2));
+        assert_eq!(config.llm.api_key.expose_secret(), "sk-test");
+        let rust = &config.lsp["rust"];
+        assert_eq!(rust.cmd, vec!["rust-analyzer".to_string()]);
+        assert_eq!(rust.file_extensions, vec!["rs".to_string()]);
+        assert_eq!(rust.language_ids.get("rs").map(String::as_str), Some("rust"));
+    }
+
+    #[test]
+    fn temperature_is_optional_and_antropic_spelling_is_accepted() {
+        let config: RediffConfig =
+            toml::from_str(&SAMPLE.replace("temperature = 0.2", "").replace("\"openai\"", "\"antropic\""))
+                .unwrap();
+        assert!(matches!(config.llm.api_type, LLMApiType::Antropic));
+        assert_eq!(config.llm.temperature, None);
+    }
+
+    #[test]
+    fn unknown_api_type_is_rejected() {
+        let result: Result<RediffConfig, _> =
+            toml::from_str(&SAMPLE.replace("\"openai\"", "\"gemini\""));
+        assert!(result.is_err());
+    }
+}

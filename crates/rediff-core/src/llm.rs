@@ -98,3 +98,69 @@ impl LLMClient {
         Ok(resp.output)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use secrecy::SecretString;
+
+    use super::*;
+    use crate::config::{LLMApiType, LLMConfig};
+
+    fn config(api_type: LLMApiType, temperature: Option<f64>) -> LLMConfig {
+        LLMConfig {
+            api_type,
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            reasoning: rig::completion::Effort::Low,
+            api_key: SecretString::from("test-key"),
+            model: "test-model".to_string(),
+            temperature,
+        }
+    }
+
+    #[test]
+    fn new_builds_agents_for_both_providers_with_or_without_temperature() {
+        // Construction only: no network is touched until `group_hunks`.
+        for (api_type, temperature) in [
+            (LLMApiType::OpenAI, None),
+            (LLMApiType::OpenAI, Some(0.2)),
+            (LLMApiType::Antropic, None),
+            (LLMApiType::Antropic, Some(0.0)),
+        ] {
+            let client = LLMClient::new(config(api_type, temperature));
+            assert_eq!(client.config.temperature, temperature);
+            assert!(client.messages.is_empty());
+        }
+    }
+
+    #[test]
+    fn group_response_round_trips_through_json() {
+        let json = r#"{"patches":[{"hunks":[0,1],"test_hunks":[1],"title":"core"},
+            {"hunks":[2],"test_hunks":[],"title":"tests"}]}"#;
+        let response: GroupResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(response.patches.len(), 2);
+        assert_eq!(response.patches[0].hunks, vec![0, 1]);
+        assert_eq!(response.patches[0].test_hunks, vec![1]);
+        assert_eq!(response.patches[1].title, "tests");
+        let again: GroupResponse =
+            serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&response).unwrap());
+    }
+
+    #[test]
+    fn group_response_schema_describes_the_patches_array() {
+        // The schema is what the model is asked to produce, so its
+        // shape is part of the contract.
+        let schema = serde_json::to_value(schemars::schema_for!(GroupResponse)).unwrap();
+        assert_eq!(schema["properties"]["patches"]["type"], "array");
+        assert!(schema["required"].as_array().unwrap().iter().any(|v| v == "patches"));
+        let patch_schema = serde_json::to_value(schemars::schema_for!(GroupedPatch)).unwrap();
+        for field in ["hunks", "test_hunks", "title"] {
+            assert!(patch_schema["properties"].get(field).is_some(), "{field} missing");
+            assert!(patch_schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == field));
+        }
+    }
+}

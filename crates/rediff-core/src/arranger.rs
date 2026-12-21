@@ -152,6 +152,16 @@ impl DiffArranger {
             }
         }
 
+        // Blank input reaches here only when there is no `diff --git`
+        // section at all (non-blank preambles errored out above): an
+        // empty diff is a valid, empty arranger, not a parse error.
+        if sections.is_empty() {
+            return Ok(Self {
+                files: Vec::new(),
+                hunks: Vec::new(),
+            });
+        }
+
         let mut files: Vec<FileChange> = Vec::new();
         let mut hunks: Vec<Hunk> = Vec::new();
         let mut next_id = 0u32;
@@ -200,8 +210,14 @@ impl DiffArranger {
                     // blank context lines carry no prefix, and a line
                     // without a trailing newline is followed by the
                     // `\\ No newline at end of file` marker.
+                    // diffy's `function_context` keeps the header line's
+                    // trailing newline; strip it so `raw` (which adds its
+                    // own) and `func_context` stay single-line.
+                    let func_context = hunk
+                        .function_context()
+                        .map(|ctx| ctx.trim_end_matches('\n').to_string());
                     let mut raw = format!("@@ -{} +{} @@", hunk.old_range(), hunk.new_range());
-                    if let Some(ctx) = hunk.function_context() {
+                    if let Some(ctx) = &func_context {
                         raw.push_str(&format!(" {ctx}"));
                     }
                     raw.push('\n');
@@ -230,7 +246,7 @@ impl DiffArranger {
                             start: hunk.new_range().start(),
                             len: hunk.new_range().len(),
                         },
-                        func_context: hunk.function_context().map(ToString::to_string),
+                        func_context,
                         symbols: Vec::new(),
                         depends_on: Vec::new(),
                         raw,
@@ -913,6 +929,8 @@ mod tests {
         assert_eq!(topological_order(4, &[]), vec![0, 1, 2, 3]);
         // A cycle falls back to original order rather than dropping items.
         assert_eq!(topological_order(2, &[(0, 1), (1, 0)]), vec![0, 1]);
+        // A self-dependency is ignored, not a cycle.
+        assert_eq!(topological_order(2, &[(0, 0), (0, 1)]), vec![0, 1]);
     }
 
     #[test]
@@ -944,6 +962,342 @@ mod tests {
         fn on_event(&self, event: &SplitEvent) {
             self.events.lock().unwrap().push(event.clone());
         }
+    }
+
+    #[test]
+    fn parse_rejects_content_before_the_first_diff_header() {
+        assert!(matches!(
+            DiffArranger::parse("some preamble\n\ndiff --git a/f.txt b/f.txt\n"),
+            Err(RearrangeError::Parse(_))
+        ));
+        // A blank preamble is fine.
+        let arranger = DiffArranger::parse("\n").unwrap();
+        assert!(arranger.files.is_empty());
+    }
+
+    #[test]
+    fn parse_round_trips_a_blank_context_line() {
+        // A context line for an empty file line is a lone ` ` prefix;
+        // its regenerated raw form must carry no prefix either.
+        let diff = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n ctx\n \n-old\n+new\n";
+        let arranger = DiffArranger::parse(diff).unwrap();
+        assert!(arranger.hunks[0].raw.contains("ctx\n\n-old\n"));
+        let stack = arranger
+            .validate(&GroupResponse {
+                patches: vec![group(vec![0], "only")],
+            })
+            .unwrap();
+        // Rendering normalizes the lone-space context line to a
+        // bare empty line; everything else is byte-identical.
+        assert_eq!(
+            arranger.render(&stack).join(""),
+            diff.replace(" ctx\n \n", " ctx\n\n")
+        );
+    }
+
+    #[test]
+    fn parse_rejects_a_malformed_hunk() {
+        let diff = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ bogus @@\n-a\n+b\n";
+        assert!(matches!(
+            DiffArranger::parse(diff),
+            Err(RearrangeError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parse_empty_diff_is_an_empty_arranger() {
+        let arranger = DiffArranger::parse("").unwrap();
+        assert!(arranger.files.is_empty() && arranger.hunks.is_empty());
+        assert!(arranger.summary().contains("0 files, 0 code hunks in 0 cluster(s)"));
+        assert_eq!(arranger.validate(&GroupResponse { patches: vec![] }).unwrap(), vec![]);
+        assert!(arranger.repair(GroupResponse { patches: vec![] }).is_empty());
+    }
+
+    #[test]
+    fn parse_reports_kind_and_paths_for_every_fixture_shape() {
+        let arranger = parse_fixture("new-file.diff");
+        assert_eq!(arranger.files[0].kind, FileKind::Created);
+        assert_eq!(arranger.files[0].old_path, None);
+        assert_eq!(arranger.files[0].new_path.as_deref(), Some("new.txt"));
+
+        let arranger = parse_fixture("delete.diff");
+        assert_eq!(arranger.files[0].kind, FileKind::Deleted);
+        assert_eq!(arranger.files[0].new_path, None);
+        assert_eq!(arranger.files[0].old_path.as_deref(), Some("gone.txt"));
+
+        let arranger = parse_fixture("binary-new.diff");
+        assert_eq!(arranger.files[0].kind, FileKind::Binary);
+        assert!(arranger.hunks.is_empty());
+
+        let arranger = parse_fixture("binary-modify.diff");
+        assert_eq!(arranger.files[0].kind, FileKind::Binary);
+        assert_eq!(arranger.files[0].old_path.as_deref(), Some("b.dat"));
+        assert_eq!(arranger.files[0].new_path.as_deref(), Some("b.dat"));
+
+        // A mode-only change is a modification with no hunks.
+        let arranger = parse_fixture("mode-change.diff");
+        assert_eq!(arranger.files[0].kind, FileKind::Modified);
+        assert!(arranger.hunks.is_empty());
+
+        let arranger = parse_fixture("space-path.diff");
+        assert_eq!(arranger.files[0].new_path.as_deref(), Some("my file.txt"));
+        assert_eq!(arranger.files[0].hunks.len(), 1);
+    }
+
+    #[test]
+    fn parse_copy_keeps_both_paths_unprefixed() {
+        let diff = "diff --git a/orig.txt b/copy.txt\nsimilarity index 90%\ncopy from orig.txt\ncopy to copy.txt\nindex 1111111..2222222 100644\n--- a/orig.txt\n+++ b/copy.txt\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";
+        let arranger = DiffArranger::parse(diff).unwrap();
+        assert_eq!(arranger.files[0].kind, FileKind::Copied);
+        assert_eq!(arranger.files[0].old_path.as_deref(), Some("orig.txt"));
+        assert_eq!(arranger.files[0].new_path.as_deref(), Some("copy.txt"));
+    }
+
+    #[test]
+    fn identity_grouping_round_trips_every_fixture() {
+        for name in [
+            "modify.diff",
+            "new-file.diff",
+            "delete.diff",
+            "rename.diff",
+            "space-path.diff",
+            "no-newline-modify.diff",
+            "no-trailing-newline.diff",
+            "empty-new-file.diff",
+            "mode-change.diff",
+            "binary-new.diff",
+            "binary-modify.diff",
+        ] {
+            let raw = std::fs::read_to_string(format!(
+                "{}/tests/fixtures/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let arranger = DiffArranger::parse(&raw).unwrap();
+            let response = GroupResponse {
+                patches: arranger
+                    .files
+                    .iter()
+                    .filter(|f| !f.hunks.is_empty())
+                    .map(|f| {
+                        group(
+                            f.hunks.iter().map(|id| id.0).collect(),
+                            &f.new_path.clone().or_else(|| f.old_path.clone()).unwrap(),
+                        )
+                    })
+                    .collect(),
+            };
+            let stack = arranger
+                .validate(&response)
+                .unwrap_or_else(|issues| panic!("{name}: {issues:?}"));
+            assert_eq!(arranger.render(&stack).join(""), raw, "{name}");
+        }
+    }
+
+    #[test]
+    fn hunk_id_displays_with_a_hash_prefix() {
+        assert_eq!(HunkId(7).to_string(), "#7");
+        assert_eq!(HunkId(0).to_string(), "#0");
+    }
+
+    #[test]
+    fn line_range_contains_uses_half_open_bounds_and_zero_length_is_a_point() {
+        let range = LineRange { start: 3, len: 4 };
+        assert!(!range.contains(2));
+        assert!(range.contains(3) && range.contains(6));
+        assert!(!range.contains(7));
+        let point = LineRange { start: 5, len: 0 };
+        assert!(point.contains(5) && !point.contains(4) && !point.contains(6));
+    }
+
+    #[test]
+    fn summary_clusters_same_file_hunks_by_func_context_or_shared_symbol() {
+        let diff = "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1 +1 @@\n-a\n+b\n@@ -10 +10 @@\n-c\n+d\n\
+                    diff --git a/g.rs b/g.rs\n--- a/g.rs\n+++ b/g.rs\n@@ -1 +1 @@\n-e\n+f\n@@ -10 +10 @@\n-g\n+h\n";
+        let mut arranger = DiffArranger::parse(diff).unwrap();
+        // f.rs hunks share a function; g.rs hunks share a symbol.
+        arranger.hunks[0].func_context = Some("do_thing".into());
+        arranger.hunks[1].func_context = Some("do_thing".into());
+        arranger.hunks[2].symbols = vec!["shared".into()];
+        arranger.hunks[3].symbols = vec!["shared".into()];
+        let text = arranger.summary();
+        assert!(text.contains("2 files, 4 code hunks in 2 cluster(s)"), "{text}");
+        let candidates: Vec<&str> = text.split("\nCandidate ").skip(1).collect();
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0].starts_with("0:") && candidates[0].contains("#0 ") && candidates[0].contains("#1 ") && !candidates[0].contains("#2 "), "{text}");
+        assert!(candidates[1].starts_with("1:") && candidates[1].contains("#2 ") && candidates[1].contains("#3 "), "{text}");
+        assert!(text.contains("[symbols: shared]"));
+    }
+
+    #[test]
+    fn summary_renders_deleted_files_and_symbols() {
+        let mut arranger = parse_fixture("combined.diff");
+        arranger.hunks[0].symbols = vec!["alpha".into(), "beta".into()];
+        let text = arranger.summary();
+        // Hunk #1 deleted gone.txt: no new path, zero-length new range.
+        assert!(text.contains("  #1 <deleted>:0-0"), "{text}");
+        assert!(text.contains("[symbols: alpha, beta]"), "{text}");
+    }
+
+    #[test]
+    fn validate_reports_empty_and_unknown_only_patches() {
+        let arranger = parse_fixture("combined.diff");
+        let issues = arranger
+            .validate(&GroupResponse {
+                patches: vec![group(vec![], "empty"), group(vec![77], "unknown")],
+            })
+            .unwrap_err();
+        assert!(issues.contains(&GroupingIssue::EmptyPatch(0)));
+        assert!(issues.contains(&GroupingIssue::UnknownHunk(77)));
+        assert_eq!(
+            issues.iter().filter(|i| matches!(i, GroupingIssue::MissingHunk(_))).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn validate_keeps_only_test_hunks_belonging_to_their_chunk() {
+        let arranger = parse_fixture("combined.diff");
+        let stack = arranger
+            .validate(&GroupResponse {
+                patches: vec![
+                    GroupedPatch {
+                        hunks: vec![0, 1],
+                        test_hunks: vec![1, 1, 2, 99], // 2 is in another chunk, 99 unknown
+                        title: "first".into(),
+                    },
+                    group(vec![2], "second"),
+                ],
+            })
+            .unwrap();
+        assert!(matches!(&stack[0], Chunk::Group { test_hunks, .. } if test_hunks == &[HunkId(1)]));
+    }
+
+    #[test]
+    fn validate_allows_dependency_in_the_same_chunk_and_appends_mechanical() {
+        let mut arranger = parse_fixture("combined.diff");
+        arranger.hunks[2].depends_on = vec![HunkId(0)];
+        let stack = arranger
+            .validate(&GroupResponse {
+                patches: vec![group(vec![0, 2], "together"), group(vec![1], "alone")],
+            })
+            .unwrap();
+        assert_eq!(stack.len(), 3);
+        assert!(matches!(&stack[2], Chunk::Mechanical { files } if files == &[3, 4]));
+    }
+
+    #[test]
+    fn repair_drops_unknown_duplicates_and_empty_patches() {
+        let arranger = parse_fixture("combined.diff");
+        let stack = arranger.repair(GroupResponse {
+            patches: vec![
+                group(vec![], "empty"),
+                group(vec![0, 99, 0], "first"),
+                group(vec![1, 2], "second"),
+            ],
+        });
+        let mut seen: Vec<u32> = stack
+            .iter()
+            .flat_map(|chunk| match chunk {
+                Chunk::Group { hunks, .. } => hunks.iter().map(|id| id.0).collect(),
+                Chunk::Mechanical { .. } => vec![],
+            })
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2]);
+        assert!(stack.iter().all(|chunk| !matches!(chunk, Chunk::Group { hunks, .. } if hunks.is_empty())));
+    }
+
+    #[test]
+    fn repair_terminates_on_a_dependency_cycle_with_every_hunk_once() {
+        let mut arranger = parse_fixture("combined.diff");
+        arranger.hunks[0].depends_on = vec![HunkId(2)];
+        arranger.hunks[2].depends_on = vec![HunkId(0)];
+        let stack = arranger.repair(GroupResponse {
+            patches: vec![group(vec![0], "a"), group(vec![2], "b"), group(vec![1], "c")],
+        });
+        let mut seen: Vec<u32> = stack
+            .iter()
+            .flat_map(|chunk| match chunk {
+                Chunk::Group { hunks, .. } => hunks.iter().map(|id| id.0).collect(),
+                Chunk::Mechanical { .. } => vec![],
+            })
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn render_terminates_headers_and_hunks_without_newlines() {
+        // Parsed hunks always end with `\n`; render still normalizes
+        // hand-built ones rather than gluing lines together.
+        let arranger = DiffArranger {
+            files: vec![FileChange {
+                old_path: None,
+                new_path: Some("f.txt".into()),
+                kind: FileKind::Modified,
+                header: "diff --git a/f.txt b/f.txt".into(),
+                section: String::new(),
+                hunks: vec![HunkId(0)],
+            }],
+            hunks: vec![Hunk {
+                id: HunkId(0),
+                file: 0,
+                old_range: LineRange { start: 1, len: 1 },
+                new_range: LineRange { start: 1, len: 1 },
+                func_context: None,
+                symbols: vec![],
+                depends_on: vec![],
+                raw: "@@ -1 +1 @@\n-x\n+y".into(),
+            }],
+        };
+        assert_eq!(
+            arranger.render(&[Chunk::Group {
+                title: "t".into(),
+                hunks: vec![HunkId(0)],
+                test_hunks: vec![],
+            }]),
+            vec!["diff --git a/f.txt b/f.txt\n@@ -1 +1 @@\n-x\n+y\n".to_string()]
+        );
+        assert_eq!(
+            arranger.render(&[Chunk::Mechanical { files: vec![0] }]),
+            vec!["\n".to_string()]
+        );
+    }
+
+    #[test]
+    fn render_selects_only_the_requested_hunks_of_a_file() {
+        let diff = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+b\n@@ -10 +10 @@\n-c\n+d\n";
+        let arranger = DiffArranger::parse(diff).unwrap();
+        let rendered = arranger.render(&[Chunk::Group {
+            title: "second only".into(),
+            hunks: vec![HunkId(1)],
+            test_hunks: vec![],
+        }]);
+        assert_eq!(
+            rendered,
+            vec!["diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -10 +10 @@\n-c\n+d\n".to_string()]
+        );
+        assert!(arranger.render(&[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn enrich_with_a_dead_server_leaves_hunks_unenriched() {
+        let mut arranger = parse_fixture("combined.diff");
+        let mut config: std::collections::HashMap<String, crate::config::LSPConfig> =
+            std::collections::HashMap::new();
+        config.insert(
+            "dead".to_string(),
+            crate::config::LSPConfig {
+                cmd: vec!["rediff-no-such-lsp-binary".to_string()],
+                file_extensions: vec!["txt".to_string()],
+                root_markers: vec![],
+                language_ids: std::collections::HashMap::new(),
+            },
+        );
+        let mut lsp = LSPClient::new(config, Path::new("/tmp"));
+        arranger.enrich(&mut lsp, None).await;
+        assert!(arranger.hunks.iter().all(|h| h.symbols.is_empty() && h.depends_on.is_empty()));
     }
 
     #[tokio::test]

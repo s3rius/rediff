@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/rediff-core"]
+members = ["crates/rediff-core", "crates/rediff-desktop/"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,14 +16,12 @@ directories = "6"
 # document sync); the `definitions`/`document-symbols` features gate exactly
 # the two requests rediff makes. urlencoding builds file URIs for paths.
 lsp-bridge = { version = "0.4", features = ["definitions", "document-symbols"] }
-topological-sort = "0.3.1"
 lsp-types = "0.97"
-urlencoding = "2"
 ratatui = "0.30"
 # The re-prompt popup's editor widget: visible cursor, Emacs-like bindings,
 # soft wrap. Built on the same ratatui 0.30 sub-crates — no version skew.
 ratatui-textarea = "0.9"
-rig = { version = "0.47", default-features = false, features = ["reqwest", "rustls", "agent", "derive"] }
+rig = { version = "0.47", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
 schemars = { version = "1", features = ["derive"] }
 # Core: the LLM API key rides as a SecretString — redacted Debug, no
 # plaintext Serialize, zeroized on drop.
@@ -50,8 +48,10 @@ tokio = {
   ]
 }
 toml = "1"
+topological-sort = "0.3.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+urlencoding = "2"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -690,4 +690,215 @@ mod tests {
             "unknown"
         );
     }
+
+    #[test]
+    fn server_names_are_sorted_and_language_id_falls_back() {
+        let mk = |cmd: &str, exts: &[&str]| LSPConfig {
+            cmd: vec![cmd.to_string()],
+            file_extensions: exts.iter().map(ToString::to_string).collect(),
+            root_markers: vec![],
+            language_ids: HashMap::new(),
+        };
+        let config: HashMap<String, LSPConfig> = [
+            ("zeta".to_string(), mk("zeta-ls", &["txt"])),
+            ("alpha".to_string(), mk("alpha-ls", &[".txt"])),
+            ("other".to_string(), mk("other-ls", &["rs"])),
+        ]
+        .into();
+        let client = LSPClient::new(config, Path::new("."));
+        // Both `.txt` spellings match; results come back name-sorted.
+        assert_eq!(
+            client.server_names_for_file(Path::new("a.txt")),
+            vec!["alpha".to_string(), "zeta".to_string()]
+        );
+        // Unknown server name / extension-less file: fall back to the
+        // extension, then to the empty string.
+        assert_eq!(client.language_id("missing", Path::new("a.txt")), "txt");
+        assert_eq!(client.language_id("alpha", Path::new("Makefile")), "");
+    }
+
+    #[test]
+    fn find_root_without_parent_falls_back_to_project() {
+        let root = find_root(Path::new("file.rs"), Path::new("/fallback"), &[".git".to_string()]);
+        assert_eq!(root, PathBuf::from("/fallback"));
+    }
+
+    #[test]
+    fn file_uri_encodes_reserved_characters_per_segment() {
+        let uri = file_uri(Path::new("/home/user/a+b#c/d e.rs")).unwrap();
+        assert_eq!(uri.as_str(), "file:///home/user/a%2Bb%23c/d%20e.rs");
+    }
+
+    #[test]
+    fn definition_constructors_copy_uri_and_range_without_a_name() {
+        let uri = file_uri(Path::new("/proj/a.txt")).unwrap();
+        let location = Location {
+            uri: uri.clone(),
+            range: Range {
+                start: Position { line: 0, character: 3 },
+                end: Position { line: 0, character: 8 },
+            },
+        };
+        let def = Definition::from_location("fake", &location);
+        assert_eq!((def.server.as_str(), def.uri, def.range), ("fake", uri.clone(), location.range));
+        assert_eq!((def.name, def.kind), (None, None));
+
+        let link = LocationLink {
+            target_uri: uri.clone(),
+            target_range: Range {
+                start: Position { line: 0, character: 0 },
+                end: Position { line: 2, character: 1 },
+            },
+            target_selection_range: location.range,
+            origin_selection_range: None,
+        };
+        let def = Definition::from_location_link("fake", &link);
+        assert_eq!(def.range, location.range);
+        assert_eq!(def.uri, uri);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settling_retries_content_modified_then_succeeds() {
+        let client = LSPClient::new(HashMap::new(), Path::new("."));
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let value = client
+            .settling(|| {
+                let attempts = std::sync::Arc::clone(&attempts);
+                async move {
+                    let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if attempt < 3 {
+                        Err(RediffError::LSPBridge(LspBridgeError::Lsp(
+                            LspError::ContentModified {
+                                message: "settling".into(),
+                            },
+                        )))
+                    } else {
+                        Ok(42)
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settling_gives_up_after_query_attempts_and_never_retries_other_errors() {
+        let client = LSPClient::new(HashMap::new(), Path::new("."));
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let err = client
+            .settling(|| {
+                let attempts = std::sync::Arc::clone(&attempts);
+                async move {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err::<(), _>(RediffError::LSPBridge(LspBridgeError::Lsp(
+                        LspError::ContentModified {
+                            message: "settling".into(),
+                        },
+                    )))
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RediffError::LSPBridge(LspBridgeError::Lsp(LspError::ContentModified { .. }))
+        ));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), QUERY_ATTEMPTS);
+
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let err = client
+            .settling(|| {
+                let attempts = std::sync::Arc::clone(&attempts);
+                async move {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err::<(), _>(RediffError::LSPError("boom".into()))
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "LSP error: boom");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn server_for_rejects_missing_config_and_empty_command() {
+        let mut client = LSPClient::new(HashMap::new(), Path::new("."));
+        let err = client
+            .server_for("nope", Path::new("/proj/a.txt"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RediffError::LSPError(_)), "got {err}");
+
+        let config: HashMap<String, LSPConfig> = [(
+            "empty".to_string(),
+            LSPConfig {
+                cmd: vec![],
+                file_extensions: vec!["txt".to_string()],
+                root_markers: vec![],
+                language_ids: HashMap::new(),
+            },
+        )]
+        .into();
+        let mut client = LSPClient::new(config, Path::new("."));
+        let err = client
+            .server_for("empty", Path::new("/proj/a.txt"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RediffError::IncorrectLSPCommand(_)), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn queries_without_a_matching_server_are_empty_not_errors() {
+        let mut client = LSPClient::new(HashMap::new(), Path::new("."));
+        assert!(client.definitions_in_file(Path::new("a.txt")).await.unwrap().is_empty());
+        assert!(
+            client
+                .go_to_definition(Path::new("a.txt"), Position { line: 0, character: 0 })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            client
+                .find_references(Path::new("a.txt"), Position { line: 0, character: 0 })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_fails_to_start_contributes_nothing() {
+        let config: HashMap<String, LSPConfig> = [(
+            "dead".to_string(),
+            LSPConfig {
+                cmd: vec!["rediff-no-such-lsp-binary".to_string()],
+                file_extensions: vec!["txt".to_string()],
+                root_markers: vec![],
+                language_ids: HashMap::new(),
+            },
+        )]
+        .into();
+        let mut client = LSPClient::new(config, Path::new("."));
+        assert!(client.definitions_in_file(Path::new("a.txt")).await.unwrap().is_empty());
+        // The same failure is swallowed, with a warning, by the other
+        // two query entry points.
+        assert!(
+            client
+                .go_to_definition(Path::new("a.txt"), Position { line: 0, character: 0 })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            client
+                .find_references(Path::new("a.txt"), Position { line: 0, character: 0 })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
 }

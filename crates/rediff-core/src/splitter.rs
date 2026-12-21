@@ -32,8 +32,8 @@ impl Splitter {
         self.repo.to_string_lossy()
     }
 
-    pub fn lsp(&self) -> &crate::lsp::LSPClient {
-        &self.lsp
+    pub fn lsp(&mut self) -> &mut crate::lsp::LSPClient {
+        &mut self.lsp
     }
 
     pub fn llm(&self) -> &crate::llm::LLMClient {
@@ -113,5 +113,157 @@ impl Splitter {
             }
         }
         unreachable!("the loop returns on every path");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    use secrecy::SecretString;
+
+    use super::*;
+    use crate::{
+        RediffError,
+        config::{LLMApiType, LLMConfig, RediffConfig},
+        observer::{SplitEvent, SplitObserver},
+    };
+
+    fn dummy_config() -> RediffConfig {
+        RediffConfig {
+            llm: LLMConfig {
+                api_type: LLMApiType::OpenAI,
+                base_url: "http://127.0.0.1:9/v1".to_string(),
+                reasoning: rig::completion::Effort::Low,
+                api_key: SecretString::from("test-key"),
+                model: "test-model".to_string(),
+                temperature: None,
+            },
+            lsp: HashMap::new(),
+        }
+    }
+
+    struct RecordingObserver {
+        events: std::sync::Mutex<Vec<SplitEvent>>,
+    }
+
+    impl SplitObserver for RecordingObserver {
+        fn on_event(&self, event: &SplitEvent) {
+            self.events.lock().unwrap().push(event.clone());
+        }
+    }
+
+    /// Every test git invocation runs with empty global and system
+    /// config: host settings (signing, aliases, `init.defaultBranch`,
+    /// `core.fileMode`, ...) must never leak into a test repo.
+    fn git_cmd(dir: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(dir);
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
+        cmd
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = git_cmd(dir).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        git(dir.path(), &["config", "user.email", "test@example.com"]);
+        git(dir.path(), &["config", "user.name", "Test"]);
+        dir
+    }
+
+    fn head(dir: &Path) -> String {
+        String::from_utf8(
+            git_cmd(dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn split_mechanical_only_diff_never_prompts_the_model() {
+        let dir = init_repo();
+        std::fs::write(dir.path().join("script.sh"), "#!/bin/sh\n").unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-qm", "script"]);
+        let first = head(dir.path());
+        // Mode-only change: the diff has no hunks at all.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path().join("script.sh"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-qm", "chmod"]);
+        let second = head(dir.path());
+
+        let mut splitter = Splitter::new(&dir.path().to_path_buf(), dummy_config());
+        let observer = RecordingObserver {
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+        let stack = splitter.split(&first, &second, 3, Some(&observer)).await.unwrap();
+        assert_eq!(stack.len(), 1);
+        assert!(stack[0].contains("old mode 100644"), "{}", stack[0]);
+        assert!(stack[0].contains("new mode 100755"), "{}", stack[0]);
+        assert_eq!(
+            *observer.events.lock().unwrap(),
+            vec![
+                SplitEvent::GettingDiff,
+                SplitEvent::ParsingDiff,
+                SplitEvent::Completed
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn split_identical_refs_returns_an_empty_stack() {
+        let dir = init_repo();
+        std::fs::write(dir.path().join("f.txt"), "a\n").unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-qm", "only"]);
+        let head = head(dir.path());
+
+        let mut splitter = Splitter::new(&dir.path().to_path_buf(), dummy_config());
+        let observer = RecordingObserver {
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+        assert!(splitter.split(&head, &head, 1, Some(&observer)).await.unwrap().is_empty());
+        assert_eq!(
+            *observer.events.lock().unwrap(),
+            vec![
+                SplitEvent::GettingDiff,
+                SplitEvent::ParsingDiff,
+                SplitEvent::Completed
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn split_reports_git_errors_before_parsing() {
+        let dir = init_repo();
+        std::fs::write(dir.path().join("f.txt"), "a\n").unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-qm", "only"]);
+        let head = head(dir.path());
+
+        let mut splitter = Splitter::new(&dir.path().to_path_buf(), dummy_config());
+        let observer = RecordingObserver {
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+        let err = splitter.split("no-such-ref", &head, 1, Some(&observer)).await.unwrap_err();
+        assert!(matches!(err, RediffError::Git(_)), "got {err}");
+        assert_eq!(*observer.events.lock().unwrap(), vec![SplitEvent::GettingDiff]);
     }
 }
