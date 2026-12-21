@@ -101,7 +101,7 @@ language_ids = {}
 # Kotlin.
 [lsp.intellij-server]
 cmd = ["intellij-server", "--stdio"]
-file_extensions = ["kt", "kts", "ktm"]
+file_extensions = ["kt"]
 root_markers = ["settings.gradle", "settings.gradle.kts", "pom.xml", "build.gradle", "build.gradle.kts", "workspace.json", ".git"]
 language_ids = {}
 
@@ -388,4 +388,3 @@ cmd = ["vscode-css-language-server", "--stdio"]
 file_extensions = ["css"]
 root_markers = [".git"]
 language_ids = {}
-

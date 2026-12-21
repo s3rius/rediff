@@ -25,6 +25,10 @@
 //! version of every managed install: when a newer rediff pins a newer
 //! release, the drift is detected and the server reinstalled.
 //!
+//! Tree extraction preserves the unix permission bits the archives
+//! declare: whole-tree servers execute binaries beside their launcher,
+//! and a flat default mode would leave them unrunnable.
+//!
 //! [`ensure_for_diff`] runs on the review worker thread (it is driven
 //! by that thread's tokio runtime); its blocking file work stays on
 //! that dedicated thread, and its failures are notices, never review
@@ -62,6 +66,10 @@ const CANONICAL_KEYS: [&str; 6] = [
     "windows-x86_64",
     "windows-aarch64",
 ];
+
+/// The one placeholder a link URL and a `bin` candidate may carry —
+/// expanded from the entry's own version pin.
+const VERSION_PLACEHOLDER: &str = "{version}";
 
 /// A message the worker sends the review screen about an install: the
 /// screen toasts it. Errors are the sticky kind; infos fade.
@@ -127,9 +135,35 @@ pub struct BinEntry {
     /// `binary` (default) or `tree`.
     #[serde(default)]
     pub layout: Layout,
-    /// Tree layout: the executable's path inside the extracted tree.
+    /// Tree layout: where the executable may live inside the extracted
+    /// tree.
     #[serde(default)]
-    pub bin: Option<String>,
+    pub bin: Option<TreeBin>,
+}
+
+/// Tree layout's `bin`: one path, or several candidates tried in
+/// order. One release's archives differ in shape per platform — some
+/// nest the whole tree under a versioned directory, some ship it
+/// flat — so a single entry lists every shape its releases come in;
+/// each candidate may carry `{version}`, expanded from the entry's own
+/// pin.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum TreeBin {
+    /// A single path inside the tree.
+    One(String),
+    /// Several candidate paths, tried in order.
+    Many(Vec<String>),
+}
+
+impl TreeBin {
+    /// The candidates, in order.
+    pub fn candidates(&self) -> &[String] {
+        match self {
+            Self::One(path) => std::slice::from_ref(path),
+            Self::Many(paths) => paths,
+        }
+    }
 }
 
 /// One npm-package entry: the package, the exact version, and the
@@ -224,7 +258,7 @@ impl Registry {
                 }
                 // `{version}` is the one placeholder a link may carry —
                 // anything else with braces is a typo waiting to happen.
-                if url.replace("{version}", "").contains(['{', '}']) {
+                if url.replace(VERSION_PLACEHOLDER, "").contains(['{', '}']) {
                     return Err(format!(
                         "binary entry `{}`: the link for `{key}` carries a \
                          placeholder other than `{{version}}`: {url}",
@@ -232,11 +266,39 @@ impl Registry {
                     ));
                 }
             }
-            if entry.layout == Layout::Tree && entry.bin.as_deref().is_none_or(str::is_empty) {
-                return Err(format!(
-                    "tree-layout entry `{}` carries no `bin`",
-                    entry.name
-                ));
+            if entry.layout == Layout::Tree {
+                let Some(bin) = &entry.bin else {
+                    return Err(format!(
+                        "tree-layout entry `{}` carries no `bin`",
+                        entry.name
+                    ));
+                };
+                if bin.candidates().is_empty() {
+                    return Err(format!(
+                        "tree-layout entry `{}` carries no `bin` candidate",
+                        entry.name
+                    ));
+                }
+                for candidate in bin.candidates() {
+                    if candidate.is_empty() {
+                        return Err(format!(
+                            "tree-layout entry `{}` carries an empty `bin` candidate",
+                            entry.name
+                        ));
+                    }
+                    // The placeholder rule a link's URL follows.
+                    if candidate
+                        .replace(VERSION_PLACEHOLDER, "")
+                        .contains(['{', '}'])
+                    {
+                        return Err(format!(
+                            "tree-layout entry `{}`: the `bin` candidate \
+                             `{candidate}` carries a placeholder other than \
+                             `{{version}}`",
+                            entry.name
+                        ));
+                    }
+                }
             }
             if !names.insert(entry.name.clone()) {
                 return Err(format!("duplicate registry entry `{}`", entry.name));
@@ -419,7 +481,10 @@ impl Archive {
             Self::TarGz
         } else if path.ends_with(".tar.xz") {
             Self::TarXz
-        } else if path.ends_with(".zip") {
+        } else if path.ends_with(".zip") || path.ends_with(".sit") {
+            // JetBrains ships the kotlin-server macOS assets as zips
+            // wearing a `.sit` extension — their own unpacker treats
+            // them as zips, and so does the suffix rule here.
             Self::Zip
         } else if path.ends_with(".gz") {
             Self::Gz
@@ -585,30 +650,53 @@ fn extract_tree(bytes: &[u8], archive: Archive, dest: &Path) -> Result<(), Insta
 }
 
 /// Write every regular file of a tar archive under `dest`, sanitizing
-/// each member path.
+/// each member path and preserving the mode the member declares.
+/// Directory entries are created implicitly by their files; symlinks
+/// and other special members are skipped — counted, not silent — the
+/// archives' links are license deduplication, and a link target off
+/// the network is another door the member sanitizer would have to
+/// police.
 fn unpack_tar<R: Read>(mut archive: tar::Archive<R>, dest: &Path) -> Result<(), InstallError> {
+    let mut skipped = 0;
     for item in archive.entries()? {
         let mut item = item?;
         let member = item.path()?.into_owned();
-        if !matches!(item.header().entry_type(), tar::EntryType::Regular) {
+        let entry_type = item.header().entry_type();
+        if !matches!(entry_type, tar::EntryType::Regular) {
+            if !matches!(entry_type, tar::EntryType::Directory) {
+                skipped += 1;
+            }
             continue;
         }
         let Some(target) = sanitize_member(dest, &member) else {
             tracing::warn!("skipping unsafe archive member `{}`", member.display());
             continue;
         };
-        write_member(&mut item, &target)?;
+        let mode = item.header().mode().ok();
+        write_member(&mut item, &target, mode)?;
+    }
+    if skipped > 0 {
+        tracing::warn!("skipped {skipped} symlink or special archive members");
     }
     Ok(())
 }
 
 /// Write every file of a zip archive under `dest`, sanitizing each
-/// member path.
+/// member path and preserving the unix mode the member declares, when
+/// it carries one. Non-file members — directory entries and symlinks —
+/// are skipped; symlinks are counted, not silent, as in `unpack_tar`.
 fn unpack_zip(bytes: &[u8], dest: &Path) -> Result<(), InstallError> {
     let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes))?;
+    let mut skipped = 0;
     for index in 0..archive.len() {
         let mut file = archive.by_index(index)?;
+        let mode = file.unix_mode();
         if !file.is_file() {
+            // `S_IFLNK` without pulling in libc: the mode's file-type
+            // bits mark a symlink.
+            if mode.is_some_and(|m| (m & 0o170_000) == 0o120_000) {
+                skipped += 1;
+            }
             continue;
         }
         let member = Path::new(file.name()).to_path_buf();
@@ -616,20 +704,50 @@ fn unpack_zip(bytes: &[u8], dest: &Path) -> Result<(), InstallError> {
             tracing::warn!("skipping unsafe archive member `{}`", member.display());
             continue;
         };
-        write_member(&mut file, &target)?;
+        write_member(&mut file, &target, mode)?;
+    }
+    if skipped > 0 {
+        tracing::warn!("skipped {skipped} symlink archive members");
     }
     Ok(())
 }
 
 /// Read `reader` to the end and write it to `target`, creating the
-/// parent directories on the way.
-fn write_member<R: Read>(mut reader: R, target: &Path) -> Result<(), InstallError> {
+/// parent directories on the way. The member's declared unix mode —
+/// when the archive carries one — lands on the file as permission
+/// bits: tree servers execute binaries beside their launcher (the
+/// kotlin-server tree runs helpers of its bundled JBR), and the flat
+/// mode `fs::write` defaults to would leave them unrunnable.
+fn write_member<R: Read>(
+    mut reader: R,
+    target: &Path,
+    mode: Option<u32>,
+) -> Result<(), InstallError> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut out = Vec::new();
     reader.read_to_end(&mut out)?;
     fs::write(target, out)?;
+    set_member_mode(target, mode)?;
+    Ok(())
+}
+
+/// Apply the permission bits of the mode a member declared. Only the
+/// permission bits travel: an archive off the network must not be able
+/// to hand the app's cache setuid, setgid or sticky bits.
+#[cfg(unix)]
+fn set_member_mode(target: &Path, mode: Option<u32>) -> Result<(), InstallError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(mode) = mode else {
+        return Ok(());
+    };
+    fs::set_permissions(target, fs::Permissions::from_mode(mode & 0o777))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_member_mode(_target: &Path, _mode: Option<u32>) -> Result<(), InstallError> {
     Ok(())
 }
 
@@ -651,18 +769,22 @@ fn sanitize_member(dest: &Path, member: &Path) -> Option<PathBuf> {
     pushed.then_some(out)
 }
 
-/// The tree-layout server's executable inside `dest`: the `bin` path,
-/// with a `.exe` fallback on windows, where the archive's member
+/// The tree-layout server's executable inside `dest`: the first
+/// candidate that exists, each expanded from the entry's `{version}`
+/// pin, with a `.exe` fallback on windows, where the archive's member
 /// carries the suffix and the registry does not.
-fn resolve_tree_bin(dest: &Path, bin: &str) -> Option<PathBuf> {
-    let direct = dest.join(bin);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    if cfg!(windows) {
-        let executable = dest.join(format!("{bin}.exe"));
-        if executable.is_file() {
-            return Some(executable);
+fn resolve_tree_bin(dest: &Path, bin: &TreeBin, version: &str) -> Option<PathBuf> {
+    for candidate in bin.candidates() {
+        let candidate = candidate.replace(VERSION_PLACEHOLDER, version);
+        let direct = dest.join(&candidate);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if cfg!(windows) {
+            let executable = dest.join(format!("{candidate}.exe"));
+            if executable.is_file() {
+                return Some(executable);
+            }
         }
     }
     None
@@ -806,7 +928,7 @@ async fn install_npm(entry: &NpmEntry, root: &Path) -> Result<Placement, Install
 /// the only placeholder a link can carry, so a plain replace is all
 /// the templating there is.
 fn expand_version(entry: &BinEntry, url: &str) -> String {
-    url.replace("{version}", &entry.version)
+    url.replace(VERSION_PLACEHOLDER, &entry.version)
 }
 
 /// Install one binary entry: fetch this platform's link, unpack,
@@ -838,14 +960,15 @@ async fn install_binary(entry: &BinEntry, root: &Path) -> Result<Placement, Inst
             Ok(Placement::Binary(target))
         }
         Layout::Tree => {
-            let bin = entry.bin.as_deref().ok_or_else(|| InstallError::NoMember {
+            let bin = entry.bin.as_ref().ok_or_else(|| InstallError::NoMember {
                 name: entry.name.clone(),
             })?;
             let dest = tree_root(root, &entry.name);
             extract_tree(&bytes, archive, &dest)?;
-            let target = resolve_tree_bin(&dest, bin).ok_or(InstallError::NoMember {
-                name: entry.name.clone(),
-            })?;
+            let target =
+                resolve_tree_bin(&dest, bin, &entry.version).ok_or(InstallError::NoMember {
+                    name: entry.name.clone(),
+                })?;
             make_executable(&target)?;
             Ok(Placement::Binary(target))
         }
@@ -870,10 +993,9 @@ fn managed_current(entry: &Entry, root: &Path, installed: &Installed) -> bool {
     match entry {
         Entry::Bin(bin) => match bin.layout {
             Layout::Binary => installed_binary(root, &bin.name).is_file(),
-            Layout::Tree => bin
-                .bin
-                .as_deref()
-                .is_some_and(|exe| resolve_tree_bin(&tree_root(root, &bin.name), exe).is_some()),
+            Layout::Tree => bin.bin.as_ref().is_some_and(|paths| {
+                resolve_tree_bin(&tree_root(root, &bin.name), paths, &bin.version).is_some()
+            }),
         },
         Entry::Npm(npm) => npm_root(root)
             .join("node_modules")
@@ -891,8 +1013,10 @@ fn placement_of_current(entry: &Entry, root: &Path) -> Option<Placement> {
             Layout::Binary => Some(Placement::Binary(installed_binary(root, &bin.name))),
             Layout::Tree => bin
                 .bin
-                .as_deref()
-                .and_then(|exe| resolve_tree_bin(&tree_root(root, &bin.name), exe))
+                .as_ref()
+                .and_then(|paths| {
+                    resolve_tree_bin(&tree_root(root, &bin.name), paths, &bin.version)
+                })
                 .map(Placement::Binary),
         },
         Entry::Npm(npm) => {
@@ -1240,6 +1364,25 @@ mod tests {
         )
         .expect_err("an empty version is rejected");
         assert!(err.contains("version"), "{err}");
+
+        // A tree layout whose candidate list is empty.
+        let err = Registry::from_str(
+            "[[lsp_autodownload.bin]]\nname = \"t\"\nversion = \"1\"\nlayout = \"tree\"\n\
+             bin = []\n\
+             [lsp_autodownload.bin.links]\n\"linux-x86_64\" = \"https://x\"\n",
+        )
+        .expect_err("an empty candidate list is rejected");
+        assert!(err.contains("bin"), "{err}");
+
+        // A placeholder other than `{version}` in a `bin` candidate —
+        // the same typo class a link's URL guards against.
+        let err = Registry::from_str(
+            "[[lsp_autodownload.bin]]\nname = \"t\"\nversion = \"1\"\nlayout = \"tree\"\n\
+             bin = [\"{platform}/tool\"]\n\
+             [lsp_autodownload.bin.links]\n\"linux-x86_64\" = \"https://x\"\n",
+        )
+        .expect_err("a foreign placeholder in `bin` is rejected");
+        assert!(err.contains("placeholder"), "{err}");
     }
 
     #[test]
@@ -1254,6 +1397,60 @@ mod tests {
         };
         let link = entry.links.get("linux-x86_64").expect("the key");
         assert_eq!(expand_version(entry, link), "https://x/v9.9/t-9.9.tar.gz");
+    }
+
+    #[test]
+    fn the_archive_container_is_read_off_the_url_suffix() {
+        assert_eq!(Archive::of_url("https://x/tool-1.0.zip"), Archive::Zip);
+        // The kotlin-server macOS assets are zips wearing a `.sit`
+        // extension.
+        assert_eq!(
+            Archive::of_url("https://x/kotlin-server-1.0.sit"),
+            Archive::Zip
+        );
+        assert_eq!(Archive::of_url("https://x/tool.tar.gz"), Archive::TarGz);
+        assert_eq!(Archive::of_url("https://x/tool.tgz"), Archive::TarGz);
+        assert_eq!(Archive::of_url("https://x/tool.tar.xz"), Archive::TarXz);
+        assert_eq!(Archive::of_url("https://x/tool.gz"), Archive::Gz);
+        assert_eq!(Archive::of_url("https://x/tool"), Archive::Raw);
+    }
+
+    #[test]
+    fn the_tree_bin_resolves_either_archive_shape() {
+        let fixtures = Fixtures::new();
+        let root = fixtures.dir.path();
+
+        // The nested shape — an archive carrying everything under a
+        // versioned top directory; the candidate's `{version}` expands
+        // from the entry's pin.
+        let nested = root.join("nested");
+        fixtures.write("nested/kotlin-server-9.9/bin/tool", b"x");
+        let candidates = TreeBin::Many(vec![
+            "kotlin-server-{version}/bin/tool".to_owned(),
+            "bin/tool".to_owned(),
+        ]);
+        assert_eq!(
+            resolve_tree_bin(&nested, &candidates, "9.9"),
+            Some(nested.join("kotlin-server-9.9/bin/tool"))
+        );
+
+        // The flat shape — the first candidate misses, the second hits.
+        let flat = root.join("flat");
+        fixtures.write("flat/bin/tool", b"x");
+        assert_eq!(
+            resolve_tree_bin(&flat, &candidates, "9.9"),
+            Some(flat.join("bin/tool"))
+        );
+
+        // A single path is one candidate.
+        let single = TreeBin::One("bin/tool".to_owned());
+        assert_eq!(
+            resolve_tree_bin(&flat, &single, "9.9"),
+            Some(flat.join("bin/tool"))
+        );
+
+        // Nothing matches: no executable, not a wrong file.
+        assert_eq!(resolve_tree_bin(root, &single, "9.9"), None);
     }
 
     /// A fixture tree for the extraction tests: one file per kind.
@@ -1286,6 +1483,25 @@ mod tests {
                 // through untouched.
                 for (name, contents) in members {
                     let path = self.write(name, contents);
+                    builder.append_path_with_name(path, name).expect("append");
+                }
+                builder.finish().expect("finish");
+            }
+            encoder.finish().expect("finish")
+        }
+
+        /// A tar.gz whose members carry the given unix modes — the
+        /// modes `append_path_with_name` reads off the files on disk.
+        #[cfg(unix)]
+        fn tar_gz_with_modes(&self, members: &[(&str, &[u8], u32)]) -> Vec<u8> {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            {
+                let mut builder = tar::Builder::new(&mut encoder);
+                for (name, contents, mode) in members {
+                    let path = self.write(name, contents);
+                    fs::set_permissions(&path, fs::Permissions::from_mode(*mode)).expect("mode");
                     builder.append_path_with_name(path, name).expect("append");
                 }
                 builder.finish().expect("finish");
@@ -1403,6 +1619,30 @@ mod tests {
             sanitize_member(&dest, Path::new("ok/file.txt")),
             Some(dest.join("ok/file.txt"))
         );
+    }
+
+    /// Tree servers execute binaries beside their launcher — the
+    /// kotlin-server tree runs helpers of its bundled JBR — so the
+    /// exec bits the archive declares have to survive extraction; the
+    /// flat mode `fs::write` defaults to would leave them unrunnable.
+    #[test]
+    #[cfg(unix)]
+    fn the_tree_extraction_preserves_member_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixtures = Fixtures::new();
+        let dest = fixtures.dir.path().join("tree");
+        let raw = fixtures
+            .tar_gz_with_modes(&[("payload.txt", b"docs", 0o644), ("bin/tool", b"#!", 0o755)]);
+        extract_tree(&raw, Archive::TarGz, &dest).expect("tree extracts");
+        let mode_of = |rel: &str| {
+            fs::metadata(dest.join(rel))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode_of("payload.txt"), 0o644);
+        assert_eq!(mode_of("bin/tool"), 0o755);
     }
 
     #[test]
