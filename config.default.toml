@@ -54,10 +54,10 @@ root_markers = ["Cargo.toml", ".git"]
 language_ids = {}
 
 # Python.
-[lsp.pyright-langserver]
-cmd = ["pyright-langserver", "--stdio"]
+[lsp.ty]
+cmd = ["ty", "server"]
 file_extensions = ["py", "py3", "pyi"]
-root_markers = ["pyrightconfig.json", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", ".git"]
+root_markers = ["ty.toml", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", ".git"]
 language_ids = {}
 
 # Go.
@@ -72,7 +72,10 @@ language_ids = {}
 cmd = ["typescript-language-server", "--stdio"]
 file_extensions = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"]
 root_markers = ["package.json", "jsconfig.json", "tsconfig.json", ".git"]
-language_ids = {}
+# The server identifies a file's dialect by languageId, not extension:
+# the raw extensions (tsx, jsx, …) are not valid ids, so each maps to
+# the one the server expects.
+language_ids = { js = "javascript", mjs = "javascript", cjs = "javascript", jsx = "javascriptreact", ts = "typescript", mts = "typescript", cts = "typescript", tsx = "typescriptreact" }
 
 # C, C++, CUDA, Arduino, Objective-C.
 [lsp.clangd]

@@ -299,6 +299,41 @@ mod tests {
     }
 
     #[test]
+    fn typescript_dialects_carry_their_language_ids() {
+        // TSServer identifies a file's dialect by the languageId of the
+        // opened document, not its extension: the raw extensions (tsx,
+        // jsx, …) are not valid ids, and an unmapped one draws an
+        // "Invalid languageId … Correcting to …" warning per file.
+        let config = defaults();
+        let entry = config
+            .lsp
+            .values()
+            .find(|entry| {
+                entry
+                    .cmd
+                    .first()
+                    .is_some_and(|cmd| cmd == "typescript-language-server")
+            })
+            .expect("no built-in entry for typescript-language-server");
+        for (filetype, language_id) in [
+            ("js", "javascript"),
+            ("mjs", "javascript"),
+            ("cjs", "javascript"),
+            ("jsx", "javascriptreact"),
+            ("ts", "typescript"),
+            ("mts", "typescript"),
+            ("cts", "typescript"),
+            ("tsx", "typescriptreact"),
+        ] {
+            assert_eq!(
+                entry.language_ids.get(filetype),
+                Some(&language_id.to_string()),
+                "typescript-language-server is missing the {filetype} languageId"
+            );
+        }
+    }
+
+    #[test]
     fn generate_default_writes_the_template() {
         let dir = tempfile::tempdir().expect("tempdir");
         // A nested path: the parent directory is created on the way.
