@@ -1028,8 +1028,8 @@ impl ReviewScreen {
                         // inside travels deeper still.
                         .on_text_click({
                             let weak = weak_review.clone();
-                            move |hit, event, window, cx| {
-                                peek::symbol_click(weak.as_ref(), hit, event, window, cx)
+                            move |hit, event, _window, cx| {
+                                peek::symbol_click(weak.as_ref(), hit, event, cx)
                             }
                         })
                         // Ctrl/Cmd+hover on a symbol: the docs card —
@@ -1809,7 +1809,9 @@ fn render_comment_card(
         .gap_2()
         // The jump's flash: a wash behind the card for a moment. No
         // padding — the wash must not shift the diff's lines.
-        .when(flashing, |this| this.bg(flash_bg).rounded(cx.theme().radius))
+        .when(flashing, |this| {
+            this.bg(flash_bg).rounded(cx.theme().radius)
+        })
         // A press here must not start a line selection — the controls
         // own their presses.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

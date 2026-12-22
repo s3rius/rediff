@@ -12,6 +12,11 @@
 //! the unwind. Each sheet's body is an entity view: the layer only
 //! re-renders when the window state changes, so a query's answer lands
 //! through the view's own notification.
+//!
+//! A query's open rides deferred: the click pushes the loading sheet and
+//! dispatches, but the window stays clean until the answer decides — a
+//! same-file jump or an empty answer never opens a sheet, and only an
+//! answer carrying data slides the sheet in, its rows already drawn.
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -638,8 +643,8 @@ fn file_pane(
                         .span_highlights(highlights)
                         // Ctrl/Cmd+click inside the file travels further:
                         // the next sheet stacks on this one.
-                        .on_text_click(move |hit, event, window, cx| {
-                            symbol_click(weak.as_ref(), hit, event, window, cx)
+                        .on_text_click(move |hit, event, _window, cx| {
+                            symbol_click(weak.as_ref(), hit, event, cx)
                         })
                         // Ctrl/Cmd+hover inside the file: the docs card
                         // and the underline — the gesture's home is this
@@ -738,12 +743,6 @@ fn peek_sheet_builder(
     })
 }
 
-/// Slide the stack's top sheet in — the first sheet of a query.
-fn show_top_sheet(window: &mut Window, cx: &mut App, weak: Option<&WeakEntity<ReviewScreen>>) {
-    let Some(weak) = weak else { return };
-    window.open_sheet(cx, peek_sheet_builder(weak.clone()));
-}
-
 /// Swap the sheet out for the stack's new top: going deeper closes the
 /// sheet beneath and slides the next in. The close is programmatic — it
 /// does not fire the unwind callback, so the stack stands.
@@ -764,7 +763,6 @@ pub(super) fn symbol_click(
     weak: Option<&WeakEntity<ReviewScreen>>,
     hit: &DiffTextPosition,
     event: &ClickEvent,
-    window: &mut Window,
     cx: &mut App,
 ) -> bool {
     // The gesture: Ctrl (Cmd on macOS) held.
@@ -794,15 +792,12 @@ pub(super) fn symbol_click(
     let character = utf16_offset(hit.text(), start);
     let path = hit.position().path().to_string();
     // The screen pushes the loading sheet and dispatches the query; the
-    // window shows it — closing the sheet beneath when a click inside a
-    // sheet travels deeper.
-    match entity::with_weak(weak, cx, |screen, cx| {
-        screen.peek_begin_query(&path, line, character, &word, cx)
-    }) {
-        Some(Some(true)) => replace_top_sheet(window, cx, weak),
-        Some(Some(false)) => show_top_sheet(window, cx, weak),
-        _ => {}
-    }
+    // window stays clean until the answer decides — a same-file jump or
+    // an empty answer never opens a sheet, and an answer carrying data
+    // slides the sheet in through the watcher, its rows already drawn.
+    entity::with_weak(weak, cx, |screen, cx| {
+        screen.peek_begin_query(&path, line, character, &word, cx);
+    });
     true
 }
 
@@ -810,11 +805,25 @@ pub(super) fn symbol_click(
 // The screen's peek side
 // ----------------------------------------------------------------------
 
+/// What a query's answer leaves for the window. The click deferred the
+/// sheet's open until the data arrived: an answer the sheet keeps owes
+/// the window that open, and everything else — a close, a jump in
+/// place, a superseding query — leaves it clean, the loading sheet never
+/// having stood in it.
+enum PeekOutcomeAction {
+    /// The window owes nothing: the sheet closed, jumped in place, or a
+    /// newer query superseded it.
+    Quiet,
+    /// The sheet stands with its answer — the window owes it the open.
+    Open,
+}
+
 impl ReviewScreen {
     /// The click's query: push the loading sheet and dispatch it. The
     /// answer lands through [`on_peek_outcome`](Self::on_peek_outcome);
     /// `None` when the worker is gone, otherwise whether a sheet stood
-    /// beneath — the caller swaps it out or slides the new one in.
+    /// beneath. The window does not show the loading sheet — the answer
+    /// decides: only data slides the sheet in, through the watcher.
     pub(super) fn peek_begin_query(
         &mut self,
         file: &str,
@@ -923,12 +932,13 @@ impl ReviewScreen {
         .detach();
     }
 
-    /// Watch a query's answer: the outcome lands on its sheet, and a
-    /// close the sheet decides on (nothing answered, the query failed)
-    /// takes the stack with it — the window then follows: the sheet
-    /// beneath slides back in, or the window stands clean. The window
-    /// rides the handle from a spawned tick: key dispatch holds the
-    /// window, a spawned tick is free to take it.
+    /// Watch a query's answer: the outcome lands on its sheet, and the
+    /// window follows only when the sheet stands with its answer — the
+    /// open the click deferred until the data arrived. A close (nothing
+    /// answered, the query failed), a jump in place, or a superseding
+    /// query leaves the window clean: the loading sheet never stood in
+    /// it. The window rides the handle from a spawned tick: key dispatch
+    /// holds the window, a spawned tick is free to take it.
     fn spawn_peek_watch(
         &self,
         id: u64,
@@ -941,26 +951,20 @@ impl ReviewScreen {
             let Some(screen) = this.upgrade() else {
                 return;
             };
-            // What the window does after a close: reopen the sheet
-            // beneath, or stand clean. `None` — nothing closed.
-            let mut follow: Option<Option<WeakEntity<Self>>> = None;
+            // What the window owes after the answer: the sheet's open,
+            // when the sheet stands with data. `None` — nothing owed.
+            let mut open: Option<WeakEntity<Self>> = None;
             screen.update(cx, |screen, cx| {
-                if screen.on_peek_outcome(id, outcome, cx) {
-                    follow = Some(if screen.peek_sheets.is_empty() {
-                        None
-                    } else {
-                        screen.weak_self.clone()
-                    });
+                if matches!(
+                    screen.on_peek_outcome(id, outcome, cx),
+                    PeekOutcomeAction::Open
+                ) {
+                    open.clone_from(&screen.weak_self);
                 }
             });
-            if let Some(follow) = follow {
-                let _ = window_handle.update(cx, |_, window, cx| match follow {
-                    Some(weak) => window.open_sheet(cx, peek_sheet_builder(weak)),
-                    None => {
-                        if window.has_active_sheet(cx) {
-                            window.close_sheet(cx);
-                        }
-                    }
+            if let Some(weak) = open {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    window.open_sheet(cx, peek_sheet_builder(weak));
                 });
             }
         })
@@ -969,32 +973,33 @@ impl ReviewScreen {
 
     /// A query's answer: it belongs to the sheet that asked — and only
     /// while that sheet stands on top, a newer sheet having superseded
-    /// it. A close (nothing answered, the query failed) leaves the
-    /// stack: the sheet is out, and the watcher's window follow-up
-    /// reopens whatever stands beneath. Returns whether the sheet
-    /// closed.
+    /// it. What the answer leaves for the window: [`PeekOutcomeAction::Open`]
+    /// when the sheet stands with its data — the open the click deferred
+    /// until now — and [`PeekOutcomeAction::Quiet`] for everything else:
+    /// a close (nothing answered, the query failed), a jump in place, or
+    /// a supersession. A loading sheet never stood in the window, so a
+    /// quiet answer owes the window nothing.
     fn on_peek_outcome(
         &mut self,
         id: u64,
         outcome: Option<worker::Outcome>,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> PeekOutcomeAction {
         let Some(ix) = self
             .peek_sheets
             .iter()
             .position(|view| view.read(cx).request == id)
         else {
-            return false;
+            return PeekOutcomeAction::Quiet;
         };
         if ix + 1 != self.peek_sheets.len() {
-            return false;
+            return PeekOutcomeAction::Quiet;
         }
         let view = self.peek_sheets[ix].clone();
         // A same-file definition jumps in place: no sheet stands
         // between the reviewer and the spot — the view the click came
-        // from scrolls to it and marks it, and the loading sheet
-        // leaves the stack as any close does, the window following
-        // with whatever stands beneath.
+        // from scrolls to it and marks it, and the loading sheet leaves
+        // the stack without ever having stood in the window.
         if let Some(worker::Outcome::Peek(Ok(result))) = outcome.as_ref() {
             let jumps = result.locations.len() == 1
                 && result.kind == PeekKind::Definition
@@ -1015,7 +1020,10 @@ impl ReviewScreen {
                 } else {
                     self.jump_in_diff(location, cx);
                 }
-                return true;
+                // The jump leaves the window clean: the loading sheet
+                // never stood in it, and the pane beneath — when one
+                // stands — is already the window's active sheet.
+                return PeekOutcomeAction::Quiet;
             }
         }
         let close = match outcome {
@@ -1088,10 +1096,15 @@ impl ReviewScreen {
             }
         };
         if close {
-            // The sheet leaves the stack with its close.
+            // The sheet leaves the stack with its close. The window owes
+            // nothing: the loading sheet never stood in it.
             self.peek_sheets.remove(ix);
+            PeekOutcomeAction::Quiet
+        } else {
+            // The sheet stands with its answer — the window owes it the
+            // open the click deferred until the data arrived.
+            PeekOutcomeAction::Open
         }
-        close
     }
 
     /// A same-file definition's jump over the review diff: the spot
@@ -1885,36 +1898,172 @@ mod tests {
         );
     }
 
-    /// A query the worker cannot answer — no project is open — closes
-    /// its sheet and leaves the window clean: the loading pane does not
-    /// stand forever on a failed lookup.
+    /// A query the worker cannot answer — no project is open — leaves
+    /// the window clean and its sheet off the stack: the click deferred
+    /// the open until the data arrived, and a failed lookup brings no
+    /// data, so no loading pane ever stands.
     #[gpui_kit::test]
     fn a_query_the_worker_cannot_answer_closes_its_sheet(cx: &mut gpui_kit::TestAppContext) {
         let (screen, cx) = peek_over(cx);
         // The worker is a real thread, its answer's wake allowed as in
         // the pick test above.
         cx.cx.dispatcher.allow_parking();
-        cx.update(|window, cx| {
+        cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
                 let began = screen.peek_begin_query("a.rs", 1, 0, "thing", cx);
                 assert_eq!(began, Some(false), "no sheet stood beneath");
-                show_top_sheet(window, cx, screen.weak_self.as_ref());
             });
         });
-        // The sheet stands the moment it opens — the close is what the
-        // worker's failure drives, and that answer races the draws below.
-        assert!(sheet_open(cx), "the loading sheet slid in");
+        // The query stands pending: the window stays clean while the
+        // lookup runs — the loading pane never slides in.
+        settle(cx);
+        assert!(!sheet_open(cx), "the pending query opened no sheet");
 
-        // The worker answers its failure; the sheet closes itself.
-        let closed =
-            |cx: &mut gpui_kit::VisualTestContext| !sheet_open(cx) && sheet_count(&screen, cx) == 0;
-        wait_for(cx, closed);
+        // The worker answers its failure; the sheet leaves the stack.
+        let failed = |cx: &mut gpui_kit::VisualTestContext| sheet_count(&screen, cx) == 0;
+        wait_for(cx, failed);
+        assert!(!sheet_open(cx), "the window stands clean");
+    }
+
+    /// The click defers the sheet's open until the answer: a pending
+    /// query shows nothing in the window, and an answer carrying data
+    /// slides the sheet in through the watcher — its rows drawn, never
+    /// a loading pane first.
+    #[gpui_kit::test]
+    fn the_answer_defers_the_sheets_open_until_data_arrives(cx: &mut gpui_kit::TestAppContext) {
+        let (screen, cx) = peek_over(cx);
+        // The query rides a fake reply channel: the test feeds the
+        // answer, the watcher carries it to the window.
+        let (tx, rx) = oneshot::channel();
+        cx.update(|_window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.peek_sheets.clear();
+                screen.peek_generation += 1;
+                let id = screen.peek_generation;
+                let view = cx.new(|_| {
+                    PeekSheetView::new(
+                        screen.weak_self.clone(),
+                        id,
+                        PeekBody::Loading {
+                            word: "thing".to_owned(),
+                            file: PathBuf::from("elsewhere.rs"),
+                            from_sheet: false,
+                        },
+                    )
+                });
+                screen.peek_sheets.push(view);
+                screen.spawn_peek_watch(id, rx, cx);
+            });
+        });
+        // The query stands pending: the window stays clean until the
+        // answer arrives.
+        settle(cx);
+        assert!(!sheet_open(cx), "the pending query opened no sheet");
+
+        // The answer carries data: the watcher slides the sheet in.
+        let location = |path: &str, line: usize| PeekLocation {
+            path: PathBuf::from(path),
+            line,
+            name: Some("alpha".to_owned()),
+            range: None,
+            context: None,
+        };
+        assert!(
+            tx.send(worker::Outcome::Peek(Ok(worker::PeekOutcome {
+                kind: PeekKind::References,
+                locations: vec![location("a.rs", 3), location("b.rs", 7)],
+                outside_project: false,
+            })))
+            .is_ok(),
+            "the watch takes the answer"
+        );
+        let opened = |cx: &mut gpui_kit::VisualTestContext| sheet_open(cx);
+        wait_for(cx, opened);
+        settle(cx);
+        assert!(sheet_open(cx), "the answer opened the sheet");
+        assert!(
+            cx.debug_bounds("peek-location-0").is_some(),
+            "the picker's first row draws — no loading pane stood first"
+        );
+    }
+
+    /// A same-file definition's answer never opens a sheet: the jump
+    /// lands in place over the diff and the window stays clean — the
+    /// sheet the click deferred has no reason to stand.
+    #[gpui_kit::test]
+    fn a_jumped_answer_never_opens_a_sheet(cx: &mut gpui_kit::TestAppContext) {
+        let (screen, cx) = peek_over(cx);
+        // The installed diff carries the file the jump lands in.
+        let patch = file_patch("a.rs", "fn alpha() {}\nlet x = alpha();\n");
+        cx.update(|_window, cx| {
+            screen.update(cx, |screen, cx| {
+                let files = DiffFile::parse(&patch).expect("the patch parses");
+                screen
+                    .diff_state
+                    .update(cx, |state, cx| state.set_files(files, cx));
+            });
+        });
+        // The query rides a fake reply channel: the test feeds the
+        // answer, the watcher carries it.
+        let (tx, rx) = oneshot::channel();
+        cx.update(|_window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.peek_sheets.clear();
+                screen.peek_generation += 1;
+                let id = screen.peek_generation;
+                let view = cx.new(|_| {
+                    PeekSheetView::new(
+                        screen.weak_self.clone(),
+                        id,
+                        PeekBody::Loading {
+                            word: "alpha".to_owned(),
+                            file: PathBuf::from("a.rs"),
+                            from_sheet: false,
+                        },
+                    )
+                });
+                screen.peek_sheets.push(view);
+                screen.spawn_peek_watch(id, rx, cx);
+            });
+        });
+        settle(cx);
+        assert!(!sheet_open(cx), "the pending query opened no sheet");
+
+        // The answer: `alpha` defined on line 1, bytes 3..8 — the click's
+        // own file. The jump lands; the sheet never stands.
+        assert!(
+            tx.send(worker::Outcome::Peek(Ok(worker::PeekOutcome {
+                kind: PeekKind::Definition,
+                locations: vec![PeekLocation {
+                    path: PathBuf::from("a.rs"),
+                    line: 1,
+                    name: Some("alpha".to_owned()),
+                    range: Some((0, 3, 0, 8)),
+                    context: Some(PeekContext {
+                        lines: vec!["fn alpha() {}".to_owned(), "let x = alpha();".to_owned()],
+                        index: 0,
+                    }),
+                }],
+                outside_project: false,
+            })))
+            .is_ok(),
+            "the watch takes the answer"
+        );
+        let jumped = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_window, cx| screen.read(cx).jump_highlight.is_some())
+        };
+        wait_for(cx, jumped);
+        settle(cx);
+        assert!(
+            cx.update(|_window, cx| screen.read(cx).jump_highlight.is_some()),
+            "the jump landed in place"
+        );
+        assert!(!sheet_open(cx), "the jump opened no sheet");
         assert_eq!(
             sheet_count(&screen, cx),
             0,
-            "the failed sheet left the stack"
+            "the loading sheet left the stack"
         );
-        assert!(!sheet_open(cx), "the window stands clean");
     }
 
     /// A loading sheet's answers, applied straight: one location takes
@@ -1964,8 +2113,12 @@ mod tests {
                     )
                 });
                 screen.peek_sheets.push(view);
-                let close = screen.on_peek_outcome(id, outcome(vec![location(3, Some("alpha"))]), cx);
-                assert!(!close, "one location keeps the sheet");
+                let action =
+                    screen.on_peek_outcome(id, outcome(vec![location(3, Some("alpha"))]), cx);
+                assert!(
+                    matches!(action, PeekOutcomeAction::Open),
+                    "one location keeps the sheet — the window owes its open"
+                );
                 matches!(
                     &screen.peek_sheets[0].read(cx).body,
                     PeekBody::File(file)
@@ -1996,12 +2149,15 @@ mod tests {
                     )
                 });
                 screen.peek_sheets.push(view);
-                let close = screen.on_peek_outcome(
+                let action = screen.on_peek_outcome(
                     id,
                     outcome(vec![location(3, None), location(7, None)]),
                     cx,
                 );
-                assert!(!close, "the picker keeps the sheet");
+                assert!(
+                    matches!(action, PeekOutcomeAction::Open),
+                    "the picker keeps the sheet — the window owes its open"
+                );
                 matches!(
                     &screen.peek_sheets[0].read(cx).body,
                     PeekBody::Picker { kind, word, rows }
@@ -2015,7 +2171,8 @@ mod tests {
     }
 
     /// An empty answer closes the sheet and takes it off the stack —
-    /// the toast carries the emptiness, the window follows.
+    /// the toast carries the emptiness; the window stays clean, the
+    /// loading sheet never having stood in it.
     #[gpui_kit::test]
     fn an_empty_answer_closes_its_sheet(cx: &mut gpui_kit::TestAppContext) {
         let (screen, cx) = peek_over(cx);
@@ -2047,7 +2204,10 @@ mod tests {
                 )
             })
         });
-        assert!(closed, "an empty answer closes the sheet");
+        assert!(
+            matches!(closed, PeekOutcomeAction::Quiet),
+            "an empty answer closes the sheet — the window owes nothing"
+        );
         assert_eq!(
             cx.update(|_window, cx| screen.read(cx).peek_sheets.len()),
             0,
@@ -2091,7 +2251,10 @@ mod tests {
                 )
             })
         });
-        assert!(outside, "an outside-project answer closes the sheet");
+        assert!(
+            matches!(outside, PeekOutcomeAction::Quiet),
+            "an outside-project answer closes the sheet — the window owes nothing"
+        );
         assert_eq!(
             cx.update(|_window, cx| screen.read(cx).peek_sheets.len()),
             0,
@@ -2144,7 +2307,7 @@ mod tests {
                         index: 0,
                     }),
                 };
-                let close = screen.on_peek_outcome(
+                let action = screen.on_peek_outcome(
                     id,
                     Some(worker::Outcome::Peek(Ok(worker::PeekOutcome {
                         kind: PeekKind::Definition,
@@ -2153,7 +2316,10 @@ mod tests {
                     }))),
                     cx,
                 );
-                assert!(close, "the loading sheet leaves with the jump");
+                assert!(
+                    matches!(action, PeekOutcomeAction::Quiet),
+                    "the loading sheet leaves with the jump — the window owes nothing"
+                );
                 assert!(
                     screen.peek_sheets.is_empty(),
                     "no file pane stands up for an in-place jump"
@@ -2206,7 +2372,7 @@ mod tests {
                     range: Some((1, 4, 1, 8)),
                     context: None,
                 };
-                let close = screen.on_peek_outcome(
+                let action = screen.on_peek_outcome(
                     id,
                     Some(worker::Outcome::Peek(Ok(worker::PeekOutcome {
                         kind: PeekKind::Definition,
@@ -2215,7 +2381,10 @@ mod tests {
                     }))),
                     cx,
                 );
-                assert!(close, "the loading sheet leaves with the jump");
+                assert!(
+                    matches!(action, PeekOutcomeAction::Quiet),
+                    "the loading sheet leaves with the jump — the window owes nothing"
+                );
                 assert_eq!(screen.peek_sheets.len(), 1, "the pane beneath stands");
                 matches!(
                     &screen.peek_sheets[0].read(cx).body,
