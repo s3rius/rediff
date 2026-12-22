@@ -17,15 +17,13 @@ model = ""
 # temperature = 0.2
 
 # GitHub integration: the project's open pull requests join its branch
-# picker when rediff can read them. A personal access token unlocks the
-# list — a read-only one is enough, rediff only ever reads. The token
-# comes from, in order of precedence: the `REDIFF_GITHUB_TOKEN` env
-# var, or the inline `token` below. Without one, the picker shows
+# picker when rediff can read them. The sign-in runs through GitHub's
+# OAuth device flow — Settings → GitHub — and the token it issues is
+# kept in its own file under the config directory, never in this one;
+# no credential lives here. Without a sign-in, the picker shows
 # branches alone. The origin remote decides whether a repository is a
 # GitHub one at all — a non-GitHub origin never lists pull requests,
-# token or not.
-[github]
-# token = ""
+# signed in or not.
 
 # Timeouts (seconds) of the language-server lifecycle, applied to every
 # server. `startup_secs` covers the process spawn and the `initialize`

@@ -18,11 +18,12 @@ lsp-bridge = { git = "https://github.com/s3rius/lsp-bridge.git", branch = "featu
 lsp-types = "0.97"
 rig = { version = "0.47", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
 schemars = { version = "1", features = ["derive"] }
-# HTTP: the GitHub API client (core) and the LSP auto-download (desktop).
-# Pinned to 0.13 so it unifies with rig's copy in the tree (rustls TLS,
-# the workspace's stack; the system certificate store verifies GitHub's
-# chains).
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs"] }
+# HTTP: the GitHub API client and the OAuth device flow's form posts
+# (core) and the LSP auto-download (desktop). Pinned to 0.13 so it
+# unifies with rig's copy in the tree (rustls TLS, the workspace's
+# stack; the system certificate store verifies GitHub's chains). The
+# `form` feature carries the device flow's urlencoded posts.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs", "form"] }
 # Core: the LLM API key rides as a SecretString — redacted Debug, no
 # plaintext Serialize, zeroized on drop.
 secrecy = { version = "0.10", features = ["serde"] }

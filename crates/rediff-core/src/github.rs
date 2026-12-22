@@ -2,11 +2,16 @@
 //! the GitHub API, and the git side of getting one onto the reviewer's
 //! screen — the head commit of a fork included.
 //!
-//! Two halves live here and in [`crate::git`]:
+//! Three halves live here and in [`crate::git`]:
 //!
 //! * [`GithubClient`] lists a repository's open pull requests over the
-//!   REST API, authenticated with the configured personal access token
-//!   (a read-only one is enough — rediff only ever reads).
+//!   REST API, authenticated with the signed-in user's OAuth token.
+//! * The OAuth device flow — [`request_device_code`] and
+//!   [`await_device_authorization`], with [`refresh_access_token`]
+//!   renewing the token when it expires — signs the user in. No
+//!   credential is typed or kept in the config file: rediff asks
+//!   GitHub for a device code, the user authorizes at the verification
+//!   URI, and the poll lands an access token.
 //! * [`parse_github_remote`] tells whether a git remote is a GitHub
 //!   repository at all, and which one — the origin URL decides whether
 //!   the pull-request list appears.
@@ -16,6 +21,8 @@
 //! repository — the fork's commit included — which [`crate::git`]
 //! fetches into rediff's own ref namespace.
 
+use std::time::Duration;
+
 use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::{RediffError, error::RediffResult};
@@ -23,6 +30,21 @@ use crate::{RediffError, error::RediffResult};
 /// The API the client talks to: GitHub's REST API, versioned through
 /// the request header rather than the URL path.
 const API_BASE: &str = "https://api.github.com";
+/// Where a device + user code pair is requested: the OAuth device
+/// flow's first step.
+const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
+/// Where the device flow polls for the access token — the endpoint
+/// the web flow's code exchange also uses.
+const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+/// The grant type the device flow's polls carry.
+const DEVICE_FLOW_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+/// rediff's registered OAuth app — the client ID the device flow
+/// requests codes with. Public by nature: a client ID identifies the
+/// app, it does not authenticate it.
+pub const DEFAULT_CLIENT_ID: &str = "Ov23li7zSvbIDliMGLme";
+/// The scope the sign-in asks for: `repo` is what reads private
+/// repositories' pull requests — the whole point of signing in.
+pub const DEVICE_FLOW_SCOPE: &str = "repo";
 /// One page of the pull-request list: the newest hundred open
 /// requests — a repository past that trims its list at the fetch, the
 /// picker shows what it was given.
@@ -134,6 +156,16 @@ fn split_host_path(rest: &str) -> Option<(&str, &str)> {
     Some((host, path))
 }
 
+/// The HTTP stack every GitHub call rides: the workspace's — rustls
+/// over the system certificate store — with rediff's user agent. A
+/// client that cannot build is an environment failure, surfaced as one.
+fn http_client() -> RediffResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("rediff/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| RediffError::GitHub(format!("cannot build the GitHub client: {err}")))
+}
+
 /// The GitHub API client: one token, one HTTP stack, every call
 /// authenticated with it.
 pub struct GithubClient {
@@ -142,15 +174,13 @@ pub struct GithubClient {
 }
 
 impl GithubClient {
-    /// The client for `token`. The TLS stack is the workspace's —
-    /// rustls over the system certificate store — and a client that
-    /// cannot build is an environment failure, surfaced as one.
+    /// The client for `token` — the access token the device flow
+    /// issued (or [`refresh_access_token`] renewed).
     pub fn try_new(token: SecretString) -> RediffResult<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("rediff/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|err| RediffError::GitHub(format!("cannot build the GitHub client: {err}")))?;
-        Ok(Self { token, http })
+        Ok(Self {
+            token,
+            http: http_client()?,
+        })
     }
 
     /// The open pull requests of `repo`, newest first. A failure —
@@ -178,6 +208,14 @@ impl GithubClient {
         let body = response.text().await.map_err(|err| {
             RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
         })?;
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            // A rejected bearer token: the stored sign-in is dead —
+            // expired, revoked, or renewed elsewhere — and only a fresh
+            // sign-in brings it back.
+            return Err(RediffError::GitHub(
+                "the GitHub API rejected the stored sign-in (401) — sign in again from Settings → GitHub".to_owned(),
+            ));
+        }
         if !status.is_success() {
             return Err(RediffError::GitHub(format!(
                 "the GitHub API returned {status}: {}",
@@ -190,6 +228,306 @@ impl GithubClient {
             ))
         })?;
         Ok(pulls.iter().map(to_pull_request).collect())
+    }
+}
+
+// ----------------------------------------------------------------------
+// The OAuth device flow
+// ----------------------------------------------------------------------
+
+/// The device and user verification codes GitHub issued for one
+/// sign-in, with the timings the poll obeys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCode {
+    /// The device-side code: 40 characters, carried by every poll.
+    pub device_code: String,
+    /// The user-side code: what the reviewer types at the
+    /// verification URI (`WDJB-MJHT`-shaped).
+    pub user_code: String,
+    /// Where the reviewer enters the user code.
+    pub verification_uri: String,
+    /// The minimum pause between polls: GitHub rate-limits faster ones
+    /// with `slow_down`.
+    pub interval: Duration,
+    /// How long the codes stay valid.
+    pub expires_in: Duration,
+}
+
+/// The access token a completed device flow — or a refresh — issued.
+#[derive(Debug, Clone)]
+pub struct DeviceToken {
+    /// The API credential itself.
+    pub access_token: SecretString,
+    /// The companion refresh token — `None` when the app issues
+    /// non-expiring tokens, which never rotate one.
+    pub refresh_token: Option<SecretString>,
+    /// How long the access token lives, in seconds — `None` for a
+    /// non-expiring token.
+    pub expires_in: Option<u64>,
+}
+
+/// Request a device + user code pair from GitHub: the device flow's
+/// first step. `scope` is the space-separated list rediff asks for
+/// ([`DEVICE_FLOW_SCOPE`]).
+pub async fn request_device_code(client_id: &str, scope: &str) -> RediffResult<DeviceCode> {
+    let http = http_client()?;
+    let response = http
+        .post(DEVICE_CODE_URL)
+        .header("Accept", "application/json")
+        .form(&[("client_id", client_id), ("scope", scope)])
+        .send()
+        .await
+        .map_err(|err| RediffError::GitHub(format!("cannot reach GitHub's device flow: {err}")))?;
+    let status = response.status();
+    let body = response.text().await.map_err(|err| {
+        RediffError::GitHub(format!(
+            "the GitHub device flow's answer could not be read: {err}"
+        ))
+    })?;
+    if !status.is_success() {
+        return Err(RediffError::GitHub(format!(
+            "the GitHub device flow returned {status}: {}",
+            excerpt(&body)
+        )));
+    }
+    parse_device_codes(&body)
+}
+
+/// The device-code answer as a [`DeviceCode`]. GitHub's documented
+/// answer carries both codes and the two timings; a missing timing
+/// stands at GitHub's documented default rather than spinning (or
+/// instantly expiring) the poll.
+fn parse_device_codes(body: &str) -> RediffResult<DeviceCode> {
+    #[derive(serde::Deserialize)]
+    struct DeviceCodeResponse {
+        device_code: String,
+        user_code: String,
+        verification_uri: String,
+        #[serde(default = "default_expires_in")]
+        expires_in: u64,
+        #[serde(default = "default_interval")]
+        interval: u64,
+    }
+
+    const fn default_expires_in() -> u64 {
+        900
+    }
+    const fn default_interval() -> u64 {
+        5
+    }
+
+    let codes: DeviceCodeResponse = serde_json::from_str(body).map_err(|err| {
+        RediffError::GitHub(format!(
+            "the GitHub device flow's answer is not a device code: {err}"
+        ))
+    })?;
+    Ok(DeviceCode {
+        device_code: codes.device_code,
+        user_code: codes.user_code,
+        verification_uri: codes.verification_uri,
+        // A zero interval would spin the poll; one second is the polite
+        // floor either way.
+        interval: Duration::from_secs(codes.interval.max(1)),
+        expires_in: Duration::from_secs(codes.expires_in.max(1)),
+    })
+}
+
+/// Poll GitHub for the access token that completes the device flow:
+/// every `interval` seconds until the reviewer authorizes (the token
+/// comes back), denies, or the codes expire — whichever lands first.
+///
+/// A `slow_down` answer stretches the interval as GitHub commands; the
+/// deadline is the codes' own expiry, kept locally so a poll never
+/// outlives them.
+pub async fn await_device_authorization(
+    client_id: &str,
+    device_code: &str,
+    mut interval: Duration,
+    deadline: std::time::Instant,
+) -> RediffResult<DeviceToken> {
+    let http = http_client()?;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(RediffError::GitHub(
+                "the device code expired — start the sign-in again".to_owned(),
+            ));
+        }
+        let response = http
+            .post(TOKEN_URL)
+            .header("Accept", "application/json")
+            .form(&[
+                ("client_id", client_id),
+                ("device_code", device_code),
+                ("grant_type", DEVICE_FLOW_GRANT),
+            ])
+            .send()
+            .await
+            .map_err(|err| {
+                RediffError::GitHub(format!("cannot reach GitHub's token endpoint: {err}"))
+            })?;
+        let body = response.text().await.map_err(|err| {
+            RediffError::GitHub(format!(
+                "the GitHub token endpoint's answer could not be read: {err}"
+            ))
+        })?;
+        match classify_token_answer(&body) {
+            TokenAnswer::Authorized(token) => return Ok(token),
+            // The reviewer has not entered the code yet: keep polling
+            // at the standing pace.
+            TokenAnswer::Pending => tokio::time::sleep(interval).await,
+            // Too fast: GitHub's answer carries the new minimum pace —
+            // five seconds more when it does not.
+            TokenAnswer::SlowDown(new_interval) => {
+                interval = new_interval.unwrap_or_else(|| interval + Duration::from_secs(5));
+                tokio::time::sleep(interval).await;
+            }
+            TokenAnswer::Failed(message) => {
+                return Err(RediffError::GitHub(format!(
+                    "the GitHub sign-in failed: {message}"
+                )));
+            }
+        }
+    }
+}
+
+/// Renew an expiring access token with its refresh token: the device
+/// flow's tokens rotate, and a renewed pair replaces the stored one.
+///
+/// The client ID alone suffices — a device-flow token needs no client
+/// secret to refresh.
+pub async fn refresh_access_token(
+    client_id: &str,
+    refresh_token: &str,
+) -> RediffResult<DeviceToken> {
+    let http = http_client()?;
+    let response = http
+        .post(TOKEN_URL)
+        .header("Accept", "application/json")
+        .form(&[
+            ("client_id", client_id),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+        ])
+        .send()
+        .await
+        .map_err(|err| {
+            RediffError::GitHub(format!("cannot reach GitHub's token endpoint: {err}"))
+        })?;
+    let body = response.text().await.map_err(|err| {
+        RediffError::GitHub(format!(
+            "the GitHub token endpoint's answer could not be read: {err}"
+        ))
+    })?;
+    match classify_token_answer(&body) {
+        TokenAnswer::Authorized(token) => Ok(token),
+        TokenAnswer::Failed(message) => Err(RediffError::GitHub(format!(
+            "the GitHub sign-in could not be refreshed: {message}"
+        ))),
+        // A refresh is a one-shot exchange: pending or slow-down are
+        // not states it answers with.
+        _ => Err(RediffError::GitHub(format!(
+            "the GitHub token endpoint refused the refresh: {}",
+            excerpt(&body)
+        ))),
+    }
+}
+
+/// The login of the account the token belongs to — the sign-in's face
+/// in the Settings page. Best-effort by contract: a token that cannot
+/// name its account is still a token.
+pub async fn fetch_login(token: &SecretString) -> RediffResult<String> {
+    let http = http_client()?;
+    let response = http
+        .get(format!("{API_BASE}/user"))
+        .bearer_auth(token.expose_secret())
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
+    let status = response.status();
+    let body = response.text().await.map_err(|err| {
+        RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
+    })?;
+    if !status.is_success() {
+        return Err(RediffError::GitHub(format!(
+            "the GitHub API returned {status}: {}",
+            excerpt(&body)
+        )));
+    }
+    let user: ApiUser = serde_json::from_str(&body).map_err(|err| {
+        RediffError::GitHub(format!("the GitHub API's answer carries no account: {err}"))
+    })?;
+    Ok(user.login.trim().to_owned())
+}
+
+/// One token-endpoint answer during a device-flow poll, sorted into
+/// what the loop does next.
+#[derive(Debug)]
+enum TokenAnswer {
+    /// The reviewer authorized: the token is here.
+    Authorized(DeviceToken),
+    /// The reviewer has not entered the code yet: keep polling.
+    Pending,
+    /// The poll ran too fast: GitHub's new minimum interval, when the
+    /// answer carries one.
+    SlowDown(Option<Duration>),
+    /// The flow ended without a token — the reason, for the toast.
+    Failed(String),
+}
+
+/// One token-endpoint answer as a [`TokenAnswer`]. GitHub answers both
+/// the success and the error cases with JSON (the HTTP status varies
+/// between them), so the body decides: an `access_token` authorizes,
+/// an `error` names the waiting state or the failure.
+fn classify_token_answer(body: &str) -> TokenAnswer {
+    #[derive(serde::Deserialize)]
+    struct TokenResponse {
+        #[serde(default)]
+        access_token: Option<String>,
+        #[serde(default)]
+        refresh_token: Option<String>,
+        #[serde(default)]
+        expires_in: Option<u64>,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        interval: Option<u64>,
+    }
+
+    let answer: TokenResponse = match serde_json::from_str(body) {
+        Ok(answer) => answer,
+        Err(err) => {
+            return TokenAnswer::Failed(format!(
+                "the answer could not be read: {err} — {}",
+                excerpt(body)
+            ));
+        }
+    };
+    if let Some(token) = answer.access_token.filter(|token| !token.trim().is_empty()) {
+        return TokenAnswer::Authorized(DeviceToken {
+            access_token: SecretString::from(token),
+            refresh_token: answer
+                .refresh_token
+                .filter(|token| !token.trim().is_empty())
+                .map(SecretString::from),
+            expires_in: answer.expires_in,
+        });
+    }
+    match answer.error.as_deref() {
+        Some("authorization_pending") => TokenAnswer::Pending,
+        Some("slow_down") => {
+            TokenAnswer::SlowDown(answer.interval.map(|secs| Duration::from_secs(secs.max(1))))
+        }
+        Some("access_denied") => TokenAnswer::Failed(
+            "the authorization was denied — the code cannot be reused; start the sign-in again"
+                .to_owned(),
+        ),
+        Some("expired_token") => {
+            TokenAnswer::Failed("the device code expired — start the sign-in again".to_owned())
+        }
+        Some(other) => TokenAnswer::Failed(format!("GitHub answered `{other}`")),
+        None => TokenAnswer::Failed("the answer carried neither a token nor an error".to_owned()),
     }
 }
 
@@ -439,6 +777,139 @@ mod tests {
         assert_eq!(excerpt("\n  first line\nsecond\n"), "first line");
         assert_eq!(excerpt("   "), "");
         assert_eq!(excerpt(""), "");
+    }
+
+    #[test]
+    fn the_device_codes_parse_with_their_timings() {
+        // The shape GitHub's documentation carries.
+        let codes = parse_device_codes(
+            r#"{
+                "device_code": "3584d83530557fdd1f46af8289938c8ef79f9dc5",
+                "user_code": "WDJB-MJHT",
+                "verification_uri": "https://github.com/login/device",
+                "expires_in": 900,
+                "interval": 5
+            }"#,
+        )
+        .expect("the codes parse");
+        assert_eq!(
+            codes.device_code,
+            "3584d83530557fdd1f46af8289938c8ef79f9dc5"
+        );
+        assert_eq!(codes.user_code, "WDJB-MJHT");
+        assert_eq!(codes.verification_uri, "https://github.com/login/device");
+        assert_eq!(codes.interval, Duration::from_secs(5));
+        assert_eq!(codes.expires_in, Duration::from_mins(15));
+    }
+
+    #[test]
+    fn missing_device_code_timings_stand_at_githubs_defaults() {
+        let codes = parse_device_codes(
+            r#"{
+                "device_code": "dc",
+                "user_code": "ABCD-EFGH",
+                "verification_uri": "https://github.com/login/device"
+            }"#,
+        )
+        .expect("the codes parse");
+        assert_eq!(codes.interval, Duration::from_secs(5));
+        assert_eq!(codes.expires_in, Duration::from_mins(15));
+        // A malformed answer names itself.
+        assert!(parse_device_codes("not json at all").is_err());
+    }
+
+    #[test]
+    fn an_authorized_answer_carries_the_token() {
+        match classify_token_answer(
+            r#"{"access_token": "gho_16C7e42F292c6912E7710c838347Ae178B4a", "token_type": "bearer", "scope": "repo"}"#,
+        ) {
+            TokenAnswer::Authorized(token) => {
+                assert_eq!(
+                    token.access_token.expose_secret(),
+                    "gho_16C7e42F292c6912E7710c838347Ae178B4a"
+                );
+                assert!(token.refresh_token.is_none());
+                assert_eq!(token.expires_in, None);
+            }
+            _ => panic!("the answer authorizes"),
+        }
+    }
+
+    #[test]
+    fn an_expiring_answer_carries_its_companion_and_lifetime() {
+        match classify_token_answer(
+            r#"{
+                "access_token": "gho_short",
+                "refresh_token": "ghr_long",
+                "expires_in": 28800
+            }"#,
+        ) {
+            TokenAnswer::Authorized(token) => {
+                assert_eq!(token.access_token.expose_secret(), "gho_short");
+                assert_eq!(
+                    token
+                        .refresh_token
+                        .as_ref()
+                        .map(SecretString::expose_secret),
+                    Some("ghr_long")
+                );
+                assert_eq!(token.expires_in, Some(28800));
+            }
+            _ => panic!("the answer authorizes"),
+        }
+    }
+
+    #[test]
+    fn a_pending_answer_keeps_the_poll_going() {
+        assert!(matches!(
+            classify_token_answer(r#"{"error": "authorization_pending"}"#),
+            TokenAnswer::Pending
+        ));
+    }
+
+    #[test]
+    fn a_slow_down_answer_stretches_the_interval() {
+        // GitHub's answer carries the new minimum pace…
+        match classify_token_answer(r#"{"error": "slow_down", "interval": 10}"#) {
+            TokenAnswer::SlowDown(Some(interval)) => {
+                assert_eq!(interval, Duration::from_secs(10));
+            }
+            _ => panic!("the answer slows the poll down"),
+        }
+        // …and without one the caller adds five seconds itself.
+        assert!(matches!(
+            classify_token_answer(r#"{"error": "slow_down"}"#),
+            TokenAnswer::SlowDown(None)
+        ));
+    }
+
+    #[test]
+    fn the_fatal_answers_name_themselves() {
+        match classify_token_answer(r#"{"error": "access_denied"}"#) {
+            TokenAnswer::Failed(message) => assert!(message.contains("denied"), "{message}"),
+            _ => panic!("the denial fails the flow"),
+        }
+        match classify_token_answer(r#"{"error": "expired_token"}"#) {
+            TokenAnswer::Failed(message) => assert!(message.contains("expired"), "{message}"),
+            _ => panic!("the expiry fails the flow"),
+        }
+        // An error rediff does not know names itself verbatim.
+        match classify_token_answer(r#"{"error": "device_flow_disabled"}"#) {
+            TokenAnswer::Failed(message) => {
+                assert!(message.contains("device_flow_disabled"), "{message}");
+            }
+            _ => panic!("the unknown error fails the flow"),
+        }
+        // A JSON answer with neither a token nor an error says so.
+        assert!(matches!(
+            classify_token_answer(r#"{"token_type": "bearer"}"#),
+            TokenAnswer::Failed(_)
+        ));
+        // Garbage is a failure carrying its own excerpt.
+        match classify_token_answer("<html>gateway</html>") {
+            TokenAnswer::Failed(message) => assert!(message.contains("gateway"), "{message}"),
+            _ => panic!("the garbage fails the flow"),
+        }
     }
 
     /// The live API: the real GitHub, a real token, a repository with

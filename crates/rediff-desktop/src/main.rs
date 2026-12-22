@@ -13,6 +13,7 @@ mod chunk_display;
 mod comments;
 mod config;
 mod entity;
+mod github_auth;
 mod pr_cache;
 mod recent;
 mod screens;
