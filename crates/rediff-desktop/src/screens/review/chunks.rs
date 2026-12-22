@@ -213,11 +213,12 @@ impl ReviewScreen {
         (total, self.visible_chunk_indices(cx).len())
     }
 
-    /// The Options menu changed the Tests filter: recompute the visible
-    /// chunks and move the selection onto a visible one when the current
-    /// chunk is filtered out. The installed chunk's hunks are sliced by
-    /// the filter too, so the diff re-installs even when the selection
-    /// survives; the sidebar's rows derive from the new set at render.
+    /// The Tests filter changed — in the sidebar's View section or in
+    /// Settings: recompute the visible chunks and move the selection
+    /// onto a visible one when the current chunk is filtered out. The
+    /// installed chunk's hunks are sliced by the filter too, so the diff
+    /// re-installs even when the selection survives; the sidebar's rows
+    /// derive from the new set at render.
     pub fn apply_tests_filter(&mut self, cx: &mut Context<Self>) {
         let visible = self.visible_chunk_indices(cx);
         if !visible.is_empty() {
@@ -329,6 +330,7 @@ impl ReviewScreen {
             SidebarSection::Patches => &mut self.patches_open,
             SidebarSection::Files => &mut self.files_open,
             SidebarSection::Comments => &mut self.comments_open,
+            SidebarSection::View => &mut self.view_open,
         };
         *open = !*open;
         cx.notify();

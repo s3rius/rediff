@@ -1,6 +1,6 @@
 //! UI settings: `settings.json` under
 //! `dirs::cache_dir()/rediff-desktop/` — theme, diff view mode, syntax
-//! highlighting, the Options menu's Tests filter, and line wrapping.
+//! highlighting, the Tests filter, and line wrapping.
 //! Defaults: system/default theme, Unified, highlighting on, every chunk
 //! shown, no wrapping.
 
@@ -93,7 +93,7 @@ pub struct UiSettings {
     pub theme: Option<String>,
     pub diff_mode: DiffModePref,
     pub syntax_highlight: bool,
-    /// The Options menu's Tests filter over the review stack.
+    /// The Tests filter over the review stack.
     pub tests_filter: TestsFilter,
     /// Wrap long diff lines at the pane width instead of scrolling
     /// them horizontally.
@@ -179,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn the_options_menu_settings_round_trip() {
+    fn the_diff_viewer_settings_round_trip() {
         let raw = r#"{"tests_filter": "only", "wrap": true}"#;
         let parsed: UiSettings = serde_json::from_str(raw).expect("parses");
         assert_eq!(parsed.tests_filter, TestsFilter::Only);

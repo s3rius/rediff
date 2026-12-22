@@ -1,5 +1,6 @@
-//! Shared UI pieces: the navigation sidebar, the topbar, the review
-//! page's Options menu, and the notification helpers.
+//! Shared UI pieces: the navigation sidebar, the topbar, the diff
+//! viewer's settings controls for the review sidebar, and the
+//! notification helpers.
 
 pub mod menu;
 pub mod notify;

@@ -367,7 +367,7 @@ impl ReviewScreen {
     }
 
     /// The style Dynamic resolves to for the files standing in the state
-    /// now: the Options menu's View row lands it on click; the explicit
+    /// now: the sidebar's layout dropdown lands it on click; the explicit
     /// styles never need it.
     pub fn dynamic_diff_mode(&self, cx: &gpui_kit::App) -> gpui_kit::component::diff::DiffMode {
         super::resolve_diff_style(DiffModePref::Dynamic, self.diff_state.read(cx).files())

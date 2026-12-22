@@ -94,7 +94,7 @@ impl ServerAdapter for RustAnalyzer {
                         if symbols.is_some() {
                             symbolless += 1;
                             if symbolless >= warmup.symbolless_rounds() {
-                                tracing::info!(
+                                tracing::debug!(
                                     "rust-analyzer: no symbols to probe on {} — treating the server as ready",
                                     file.display()
                                 );
@@ -114,7 +114,7 @@ impl ServerAdapter for RustAnalyzer {
                     .await;
                     match answer.ok().and_then(Result::ok) {
                         Some(value) if answered(&value) => {
-                            tracing::info!(
+                            tracing::debug!(
                                 "rust-analyzer ready: the workspace-symbol probe for {name:?} on {} answered after {:.1}s",
                                 file.display(),
                                 started.elapsed().as_secs_f64(),

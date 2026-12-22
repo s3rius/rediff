@@ -18,7 +18,7 @@ pub fn write_chunks(dir: &Path, chunks: &[SplitChunk]) -> Result<(), CliError> {
         let slug = if slug.is_empty() { "chunk" } else { &slug };
         let path = dir.join(format!("{index}-{slug}.diff"));
         fs::write(&path, &chunk.diff)?;
-        tracing::info!("wrote {}", path.display());
+        tracing::debug!("wrote {}", path.display());
     }
     tracing::info!("wrote {} chunks to {}", chunks.len(), dir.display());
     Ok(())

@@ -141,6 +141,7 @@ impl Drop for Workspace {
 
 /// The split's progress to the log: every stage the core reports becomes
 /// one line on stderr — a non-interactive run has no other window.
+/// Per-file progress sits at debug: a large diff would drown the stages.
 struct ProgressObserver;
 
 impl SplitObserver for ProgressObserver {
@@ -156,7 +157,7 @@ impl SplitObserver for ProgressObserver {
                 processed,
                 total,
             } => {
-                tracing::info!("enriching hunks: {processed}/{total} files ({current})");
+                tracing::debug!("enriching hunks: {processed}/{total} files ({current})");
             }
             SplitEvent::PromptingModel => {
                 tracing::info!("asking the model to group the hunks...");

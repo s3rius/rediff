@@ -1017,7 +1017,7 @@ async fn peek(
         PeekKind::Definition
     };
     attach_peek_context(&root, &mut locations).await;
-    tracing::info!(
+    tracing::debug!(
         "peek {}:{}:{} → {kind:?} — {} location(s), outside_project={outside_project} in {:.1}s",
         file.display(),
         line,
@@ -1155,7 +1155,7 @@ async fn hover(
             false
         }
     };
-    tracing::info!(
+    tracing::debug!(
         "hover {}:{}:{} — defined={defined} in {:.1}s",
         file.display(),
         line,

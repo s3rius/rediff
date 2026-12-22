@@ -42,7 +42,7 @@ use crate::{
     comments::{DiffComment, comment_id, side_name},
     entity,
     settings::{DiffModePref, TestsFilter, UiSettings},
-    ui::menu::options_menu,
+    ui::menu::{layout_dropdown, tests_dropdown, wrap_switch},
     worker::ReviewTarget,
 };
 
@@ -52,7 +52,7 @@ use super::{ReviewScreen, SaveComment, SidebarSection, hover, peek};
 pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::AnyElement {
     v_flex()
         .size_full()
-        .child(screen.header(cx))
+        .child(screen.header())
         // The outdated banner: the repository moved under the session
         // since the split ran — it stands between the header and the
         // panes until the reviewer re-splits or leaves.
@@ -90,8 +90,8 @@ pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_
 
 /// The global UI settings the view reads at render time: highlighting,
 /// the Tests filter, the diff style preference, and wrapping — written
-/// from Settings and the Options menu alike. The defaults stand in while
-/// the root is gone.
+/// from Settings and the sidebar's View section alike. The defaults stand
+/// in while the root is gone.
 struct ViewSettings {
     highlight: bool,
     tests: TestsFilter,
@@ -128,15 +128,14 @@ impl ViewSettings {
 // ----------------------------------------------------------------------
 
 impl ReviewScreen {
-    /// The header row: back to the picker + what is being reviewed, with
-    /// the Options menu right-aligned — directly above the sidebar. The
-    /// copy-all control rides the sidebar's top strip now: it belongs to
-    /// the comments, and the sidebar is where they live.
-    fn header(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-        let settings = ViewSettings::read(self.weak.as_ref(), cx);
+    /// The header row: back to the picker + what is being reviewed —
+    /// directly above the sidebar. The diff viewer's settings live in
+    /// the sidebar's View section now: they belong beside the review's
+    /// own panels, not in a corner icon far from them.
+    fn header(&self) -> gpui_kit::AnyElement {
         // The handler outlives the render — own the handle.
         let weak_back = self.weak_self.clone();
-        let mut row = h_flex()
+        h_flex()
             .flex_none()
             .gap_2()
             .items_center()
@@ -156,19 +155,8 @@ impl ReviewScreen {
                 div()
                     .font_weight(FontWeight::MEDIUM)
                     .child(reviewing_title(&self.target, self.description.as_ref())),
-            );
-        // The menu rides the right edge — it needs this page's handle and
-        // writes the settings through the root's.
-        if let (Some(root), Some(review)) = (self.weak.as_ref(), self.weak_self.as_ref()) {
-            row = row.child(div().ml_auto().child(options_menu(
-                root,
-                review,
-                settings.tests,
-                settings.mode,
-                settings.wrap,
-            )));
-        }
-        row.into_any_element()
+            )
+            .into_any_element()
     }
 
     /// The outdated banner: a warning strip between the header and the
@@ -258,15 +246,17 @@ fn reviewing_title(
 
 impl ReviewScreen {
     /// The review screen's one sidebar, down the window's left edge: the
-    /// fold toggle on the top strip and the three collapsible sections —
-    /// patches, files, comments. Each section carries its own actions:
-    /// the re-generate control closes the patches list, the copy control
-    /// heads the comments. It rides in the flex row beside the diff: it
+    /// fold toggle on the top strip and the four collapsible sections —
+    /// patches, files, comments, view. Each section carries its own
+    /// actions: the re-generate control closes the patches list, the copy
+    /// control heads the comments, and the view section carries the diff
+    /// viewer's settings. It rides in the flex row beside the diff: it
     /// never overlays the diff, the diff takes the width that is left,
     /// and every section stays open until its own button closes it. The
-    /// patches list starts open; files and comments start closed. Folded
-    /// — the top strip's toggle — it shrinks to a slim rail whose one
-    /// button unfolds it, and the diff takes the window's whole width.
+    /// patches list starts open; files, comments, and the view settings
+    /// start closed. Folded — the top strip's toggle — it shrinks to a
+    /// slim rail whose one button unfolds it, and the diff takes the
+    /// window's whole width.
     fn sidebar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let weak = self.weak_self.clone();
         if self.sidebar_collapsed {
@@ -293,7 +283,7 @@ impl ReviewScreen {
             .child(section_header(
                 SidebarSection::Patches,
                 "Patches",
-                patches_count,
+                Some(patches_count),
                 self.patches_open,
                 weak.clone(),
                 cx,
@@ -308,7 +298,7 @@ impl ReviewScreen {
             .child(section_header(
                 SidebarSection::Files,
                 "Files",
-                files_count,
+                Some(files_count),
                 self.files_open,
                 weak.clone(),
                 cx,
@@ -320,26 +310,39 @@ impl ReviewScreen {
             .child(section_header(
                 SidebarSection::Comments,
                 "Comments",
-                comments_count,
+                Some(comments_count),
                 self.comments_open,
-                weak,
+                weak.clone(),
                 cx,
             ))
             .when(self.comments_open, |this| {
                 this.child(copy_comments_strip(self.weak_self.as_ref()))
                     .child(comment_rows(self, cx))
             })
+            // View: the diff viewer's settings — Tests, layout, wrap.
+            .child(section_header(
+                SidebarSection::View,
+                "View",
+                None,
+                self.view_open,
+                weak,
+                cx,
+            ))
+            .when(self.view_open, |this| {
+                this.child(view_settings_rows(self, cx))
+            })
             .into_any_element()
     }
 }
 
 /// A sidebar section's toggle button: the disclosure chevron, the title,
-/// and the row count on the right. Clicking it opens or closes the
-/// section's list — one section's toggle never touches another's state.
+/// and — for the sections that hold a list — the row count on the right.
+/// Clicking it opens or closes the section's list — one section's toggle
+/// never touches another's state.
 fn section_header(
     section: SidebarSection,
     title: &'static str,
-    count: usize,
+    count: Option<usize>,
     open: bool,
     weak: Option<WeakEntity<ReviewScreen>>,
     cx: &gpui_kit::App,
@@ -348,10 +351,11 @@ fn section_header(
         SidebarSection::Patches => "sidebar-patches-toggle",
         SidebarSection::Files => "sidebar-files-toggle",
         SidebarSection::Comments => "sidebar-comments-toggle",
+        SidebarSection::View => "sidebar-view-toggle",
     };
     let muted = cx.theme().muted_foreground;
     let verb = if open { "Hide" } else { "Show" };
-    Button::new(id)
+    let mut button = Button::new(id)
         .debug_selector(|| id.to_owned())
         .ghost()
         .small()
@@ -363,20 +367,23 @@ fn section_header(
             IconName::ChevronRight
         })
         .label(title)
-        .child(
-            div()
-                .ml_auto()
-                .text_sm()
-                .text_color(muted)
-                .child(count.to_string()),
-        )
         .accessibility_label(format!("{verb} the {title} section"))
         .tooltip(format!("{verb} the {title} list"))
         .on_click(move |_, _, cx| {
             entity::with_weak(weak.as_ref(), cx, move |screen, cx| {
                 screen.toggle_sidebar_section(section, cx);
             });
-        })
+        });
+    if let Some(count) = count {
+        button = button.child(
+            div()
+                .ml_auto()
+                .text_sm()
+                .text_color(muted)
+                .child(count.to_string()),
+        );
+    }
+    button
 }
 
 /// One file of the current chunk, as the files sidebar's row reads it:
@@ -669,6 +676,59 @@ fn outdated_tag() -> gpui_kit::Div {
     div()
         .debug_selector(|| "comment-outdated-tag".to_owned())
         .child(Tag::warning().outline().small().child("outdated"))
+}
+
+/// The View section's rows: the diff viewer's settings — the Tests
+/// filter, the layout (diff style), and line wrapping. Each row reads
+/// as its label over its control: a dropdown carrying the current value
+/// for the two choices, a switch for the flag. Every control writes the
+/// global UI settings through the root and applies to this review on the
+/// spot — the same write path the Settings page uses.
+fn view_settings_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let settings = ViewSettings::read(screen.weak.as_ref(), cx);
+    // The controls need the root to write the settings through and this
+    // page's handle to apply them; without the root the rows still draw
+    // — their clicks simply have nowhere to write.
+    let root = screen.weak.clone();
+    let review = screen.weak_self.clone();
+    v_flex()
+        .debug_selector(|| "view-settings-rows".to_owned())
+        .flex_none()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .pb_2()
+        .child(view_setting_row(
+            "Tests",
+            tests_dropdown(root.as_ref(), review.as_ref(), settings.tests),
+        ))
+        .child(view_setting_row(
+            "Layout",
+            layout_dropdown(root.as_ref(), review.as_ref(), settings.mode),
+        ))
+        .child(view_setting_row(
+            "Wrap lines",
+            // The switch carries no selector of its own — the wrapper
+            // gives the test hook.
+            div()
+                .debug_selector(|| "view-wrap-switch".to_owned())
+                .child(wrap_switch(root.as_ref(), review.as_ref(), settings.wrap)),
+        ))
+        .into_any_element()
+}
+
+/// One View-section row: the setting's label on the left, its control
+/// right-aligned — the same reading the sidebar's other rows carry, at
+/// the settings' scale.
+fn view_setting_row(label: &'static str, control: impl IntoElement) -> gpui_kit::AnyElement {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .min_w_0()
+        .child(div().text_sm().child(label))
+        .child(control)
+        .into_any_element()
 }
 
 /// The sidebar's top strip: the fold toggle on the right edge. It folds
@@ -1773,9 +1833,12 @@ fn render_comment_card(
     let (side, start, end) = (comment.side, comment.start, comment.end);
     let text = comment.text.clone();
     let is_outdated = outdated.contains(annotation_id);
-    // A jump just landed here: wash the card so the eye catches it.
+    // A jump just landed here: the card's border lights up so the eye
+    // catches it. The warning tint — the app's own "look here" colour,
+    // worn by the search hits and the definition jumps — reads against
+    // every surface the card sits on, in both themes.
     let flashing = flash.is_some_and(|id| id == annotation_id);
-    let flash_bg = cx.theme().accent.opacity(0.28);
+    let flash_border = cx.theme().warning;
     let weak_edit = weak.cloned();
     let path_edit = path.clone();
     // Labeled, not iconed: the embedded icon bundle carries neither a
@@ -1807,11 +1870,17 @@ fn render_comment_card(
         .debug_selector(|| "comment-card".to_owned())
         .items_start()
         .gap_2()
-        // The jump's flash: a wash behind the card for a moment. No
-        // padding — the wash must not shift the diff's lines.
-        .when(flashing, |this| {
-            this.bg(flash_bg).rounded(cx.theme().radius)
+        // The jump's flash: the border lights up for a moment. It stands
+        // reserved — transparent at rest — so lighting it changes the
+        // card's colour and nothing else: no shift, the diff's lines
+        // stay put.
+        .border_2()
+        .border_color(if flashing {
+            flash_border
+        } else {
+            gpui_kit::transparent_black()
         })
+        .rounded(cx.theme().radius)
         // A press here must not start a line selection — the controls
         // own their presses.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2025,5 +2094,50 @@ mod tests {
             comment_id("f.txt", DiffSide::Modified, 8, 10)
         );
         assert_eq!(annotation.id().to_string(), "comment-f.txt-modified-8-10");
+    }
+
+    /// A color from its RGBA bytes — the theme's own spelling, channel
+    /// by channel.
+    const fn color(r: u8, g: u8, b: u8, a: u8) -> gpui_kit::Rgba {
+        gpui_kit::Rgba {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: a as f32 / 255.0,
+        }
+    }
+
+    /// The flash border must read against the surfaces it rings: the
+    /// annotation card's own muted wash over the window background, in
+    /// both default themes. The warning tint — the app's own "look
+    /// here" colour — clears the bar by a wide margin; a grey-on-grey
+    /// token would not.
+    #[test]
+    fn the_flash_border_reads_against_the_default_theme_surfaces() {
+        // The visible delta: the opaque border against the wrapper it
+        // rings, summed over the RGB channels (0.0–1.0 each).
+        let delta = |background: gpui_kit::Rgba, muted: gpui_kit::Rgba, border: gpui_kit::Rgba| {
+            let wrapper = background.blend(muted.alpha(0.18));
+            (border.r - wrapper.r).abs()
+                + (border.g - wrapper.g).abs()
+                + (border.b - wrapper.b).abs()
+        };
+        // Light: white background, neutral-100 muted, warning yellow-500.
+        let light = delta(
+            color(0xff, 0xff, 0xff, 0xff),
+            color(0xf5, 0xf5, 0xf5, 0xff),
+            color(0xea, 0xb3, 0x08, 0xff),
+        );
+        // Dark: neutral-950 background, neutral-800 muted, warning yellow-400.
+        let dark = delta(
+            color(0x0a, 0x0a, 0x0a, 0xff),
+            color(0x26, 0x26, 0x26, 0xff),
+            color(0xfa, 0xcc, 0x15, 0xff),
+        );
+        // The bar: a grey-on-grey token sums under 0.1; the warning ring
+        // sums to ~1.3 light and ~1.7 dark — an opaque saturated ring
+        // against the greys it sits on.
+        assert!(light > 0.5, "the light-mode border reads: {light}");
+        assert!(dark > 0.5, "the dark-mode border reads: {dark}");
     }
 }
