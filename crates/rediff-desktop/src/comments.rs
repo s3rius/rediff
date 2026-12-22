@@ -1,16 +1,25 @@
 //! Review comments on disk: one JSON file per review — the repo
 //! and the target — under `dirs::data_dir()/rediff-desktop/comments/`.
-//! The review page reads its file when the session starts and writes it
-//! on every change, so a comment outlives the app: closing and reopening
-//! the same diff reads the same comments back. Comments are the
-//! reviewer's work, not a convenience, so they live under the data
-//! directory — a cache clean must never take them. Every disk problem
-//! is non-fatal: a missing file is an empty review, a broken one warns
-//! and reads empty — the same rules the split cache and the recents
-//! follow.
+//! Comments are scoped to one review (one change set: a branch or the
+//! working tree) and never cross it — opening a branch reads back the
+//! comments left on that branch alone. The review page reads its file
+//! when the session starts and writes it on every change, so a comment
+//! outlives the app: closing and reopening the same diff reads the same
+//! comments back. Comments are the reviewer's work, not a convenience,
+//! so they live under the data directory — a cache clean must never
+//! take them. Every disk problem is non-fatal: a missing file is an
+//! empty review, a broken one warns and reads empty — the same rules
+//! the split cache and the recents follow.
 //!
-//! The comment's shape and its clipboard formatting live here too —
-//! beside the store, so the storage never reaches up into a screen.
+//! A comment also carries the content of the lines it covers as it
+//! stood when it was written ([`DiffComment::line_content`]): when the
+//! split moves on and the lines at the comment's position read
+//! differently, the screen marks the comment outdated — the content is
+//! what the judgement compares.
+//!
+//! The comment's shape, its identity, and its clipboard formatting live
+//! here too — beside the store, so the storage never reaches up into a
+//! screen.
 
 use std::{
     fmt::Write as _,
@@ -27,10 +36,12 @@ use gpui_kit::component::diff::DiffSide;
 
 /// A reviewer's comment on one diff range: the file path, the side, the
 /// one-based source lines it covers (inclusive — a single line is a
-/// range of one), and the text. The card and the composer ride the
-/// range's last line, and the copy control lists every range. The store
-/// spans every chunk of the split: a comment shows in whichever chunk's
-/// view carries its lines.
+/// range of one), the text, and the content of the covered lines as it
+/// stood when the comment was written. The card and the composer ride
+/// the range's last line, and the copy control lists every range. The
+/// store spans every chunk of the review's split: a comment shows in
+/// whichever chunk's view carries its lines — the lines are the same
+/// lines wherever the split renders them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffComment {
     pub path: String,
@@ -38,6 +49,13 @@ pub struct DiffComment {
     pub start: usize,
     pub end: usize,
     pub text: String,
+    /// The covered lines' content when the comment was written — each
+    /// line's text without its ending, joined by newlines (`start`
+    /// through `end` on [`DiffComment::side`], inclusive). The screen
+    /// re-resolves the range against the split and marks the comment
+    /// outdated when the content no longer matches; an empty string
+    /// stands for "not resolved at write time".
+    pub line_content: String,
 }
 
 impl DiffComment {
@@ -46,6 +64,26 @@ impl DiffComment {
     pub fn covers(&self, path: &str, side: DiffSide, start: usize, end: usize) -> bool {
         self.path == path && self.side == side && self.start == start && self.end == end
     }
+}
+
+/// A comment's identity everywhere downstream: the range spelled out —
+/// the annotation id the diff's cards and composer are found by, the
+/// sidebar's row keys, and the outdated set's entries. The id names the
+/// whole range, so two comments ending on one line never cross wires.
+pub fn comment_id(path: &str, side: DiffSide, start: usize, end: usize) -> String {
+    format!("comment-{}-{}-{start}-{end}", path, side_name(side))
+}
+
+/// The content of a range's lines as one string: each line's text
+/// without its ending, joined by newlines — the shape
+/// [`DiffComment::line_content`] stores and the outdated judgement
+/// compares against.
+pub fn lines_content(lines: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    lines
+        .into_iter()
+        .map(|line| line.as_ref().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A side's name as the clipboard and annotation ids spell it.
@@ -59,7 +97,10 @@ pub const fn side_name(side: DiffSide) -> &'static str {
 /// Every comment as clipboard text with its position: the path, line and
 /// side on one line, the comment's lines under it, a blank line between
 /// comments.
-pub fn comments_clipboard(comments: &[DiffComment]) -> String {
+pub fn comments_clipboard<'a, I>(comments: I) -> String
+where
+    I: IntoIterator<Item = &'a DiffComment>,
+{
     let mut out = String::new();
     for comment in comments {
         let position = if comment.start == comment.end {
@@ -88,8 +129,9 @@ pub fn comments_clipboard(comments: &[DiffComment]) -> String {
 }
 
 /// The filename digest's version: a future shape gets a new version and
-/// never reads an old file.
-const KEY_VERSION: &[u8] = b"rediff-comments-v1\n";
+/// never reads an old file. v2 carries [`DiffComment::line_content`] —
+/// the line content the outdated judgement compares against.
+const KEY_VERSION: &[u8] = b"rediff-comments-v2\n";
 
 /// The on-disk shape: the side as the clipboard spells it.
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,6 +141,7 @@ struct StoredComment {
     start: usize,
     end: usize,
     text: String,
+    line_content: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -226,6 +269,7 @@ fn comment_to_stored(comment: &DiffComment) -> StoredComment {
         start: comment.start,
         end: comment.end,
         text: comment.text.clone(),
+        line_content: comment.line_content.clone(),
     }
 }
 
@@ -244,6 +288,7 @@ fn stored_to_comment(stored: StoredComment) -> Option<DiffComment> {
         start: stored.start,
         end: stored.end,
         text: stored.text,
+        line_content: stored.line_content,
     })
 }
 
@@ -258,7 +303,33 @@ mod tests {
             start,
             end,
             text: text.to_owned(),
+            // The covered lines' content as it stood at write time — the
+            // fixtures comment on lines that read as their number.
+            line_content: lines_content((start..=end).map(|n| format!("line {n}"))),
         }
+    }
+
+    #[test]
+    fn the_comment_id_names_the_whole_range() {
+        // The id spells the range out — the identity the annotation, the
+        // sidebar row, and the outdated set share.
+        assert_eq!(
+            comment_id("f.txt", DiffSide::Modified, 8, 10),
+            "comment-f.txt-modified-8-10"
+        );
+        assert_eq!(
+            comment_id("src/a.rs", DiffSide::Original, 3, 3),
+            "comment-src/a.rs-original-3-3"
+        );
+    }
+
+    #[test]
+    fn line_content_joins_the_covered_lines() {
+        // A single line is its content alone; a range joins with
+        // newlines — the shape the outdated judgement compares.
+        assert_eq!(lines_content(["line 10"]), "line 10");
+        assert_eq!(lines_content(["a", "b", "c"]), "a\nb\nc");
+        assert_eq!(lines_content(Vec::<String>::new()), "");
     }
 
     #[test]
@@ -329,7 +400,7 @@ mod tests {
         let future = dir.path().join("future.json");
         fs::write(
             &future,
-            r#"{"comments":[{"path":"f","side":"third","start":1,"end":1,"text":"t"}]}"#,
+            r#"{"comments":[{"path":"f","side":"third","start":1,"end":1,"text":"t","line_content":"x"}]}"#,
         )
         .expect("writes");
         assert!(

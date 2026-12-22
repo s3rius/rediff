@@ -249,7 +249,10 @@ impl ReviewScreen {
                 let visible = self.visible_chunk_indices(cx);
                 self.selected_chunk = visible.first().copied().unwrap_or(0);
                 self.install_chunk(cx);
-                self.rebuild_chunks_list(cx);
+                // The split is new: judge the stored comments against it —
+                // lines that moved or read differently mark their comments
+                // outdated.
+                self.refresh_comment_outdated(cx);
             }
             Some(Outcome::Review(Err(err))) => {
                 // The failure pane carries the message with its retry;
