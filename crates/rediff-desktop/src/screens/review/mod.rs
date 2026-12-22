@@ -17,6 +17,12 @@
 //!   diff's lines, its matches and their highlights;
 //! - [`comments`] — the reviewer's comments: the store, its persistence,
 //!   and the inline composer;
+//! - [`peek`] — the peek sheets: Ctrl/Cmd+click on a symbol resolves it
+//!   through the language servers and slides the answer in from the
+//!   right, sheet stacking as the reviewer travels deeper;
+//! - [`hover`] — the hover docs card: Ctrl/Cmd+hover over a symbol asks
+//!   the language servers for its docs, and the root raises a card
+//!   beside the mouse with them;
 //! - [`view`] — the elements: header, banner, panes, diff annotations;
 //! - [`delegates`] — the sidebar lists' delegates and row types.
 
@@ -24,6 +30,8 @@ mod chunks;
 mod comments;
 mod delegates;
 mod find;
+mod hover;
+mod peek;
 mod session;
 mod view;
 
@@ -34,7 +42,7 @@ use gpui_kit::{
     Subscription, WeakEntity, Window,
     base::{NavMotion, NavStackState},
     component::{
-        diff::{DiffFile, DiffMode, DiffState},
+        diff::{DiffFile, DiffMode, DiffSpanHighlight, DiffState},
         input::{InputEvent, InputState},
         list::ListState,
     },
@@ -136,6 +144,10 @@ pub struct ReviewScreen {
     /// The file whose whole contents currently replace the chunk diff,
     /// unfolded; `None` while the folded diff shows.
     revealed_file: Option<String>,
+    /// The span a same-file go-to-definition jumped to and marked —
+    /// the definition's own bytes on its line, until the next jump
+    /// replaces it or a new chunk installs. See [`peek`].
+    jump_highlight: Option<DiffSpanHighlight>,
     /// The file whose copy control is showing the "Copied" bubble: the
     /// control's click sets it, a timer clears it — a newer copy
     /// supersedes it.
@@ -181,6 +193,37 @@ pub struct ReviewScreen {
     /// The open find bar over the installed diff, if any — `None` while
     /// the bar is closed. See [`find`].
     find: Option<Find>,
+    /// The peek sheets stacked on the window, top sheet last — the
+    /// Ctrl/Cmd+click answers the reviewer travels through. See
+    /// [`peek`].
+    peek_sheets: Vec<Entity<peek::PeekSheetView>>,
+    /// Stamps the peek dispatches; an answer lands only on the sheet
+    /// whose request it carries, and only while that sheet stands on top.
+    peek_generation: u64,
+    /// Stamps the hover dispatches; an answer lands only while its stamp
+    /// stands — a newer hover supersedes the query that raised it. See
+    /// [`hover`].
+    hover_generation: u64,
+    /// The word the standing hover query asks for — file, one-based
+    /// line, and the word itself — `None` while no query stands. The
+    /// same word again neither re-dispatches nor re-stamps.
+    hover_query: Option<(String, usize, String)>,
+    /// The mouse's spot at the last hover dispatch, in the window's
+    /// coordinates: the root's card lands beside it when the answer
+    /// arrives.
+    hover_anchor: gpui_kit::Point<gpui_kit::Pixels>,
+    /// The span the standing hover query would underline — the word
+    /// the pointer stands on, held back until the servers answer
+    /// whether the symbol has a definition. See [`hover`].
+    hover_pending_underline: Option<DiffSpanHighlight>,
+    /// The underline the diff draws for the hovered symbol — the
+    /// standing gesture's proof that the symbol is clickable. See
+    /// [`hover`].
+    hover_underline: Option<DiffSpanHighlight>,
+    /// The peek sheet the standing hover gesture stands in — `None`
+    /// while the gesture stands over the diff: the answer's underline
+    /// routes to the home the query dispatched from. See [`hover`].
+    hover_sheet: Option<Entity<peek::PeekSheetView>>,
 }
 
 impl ReviewScreen {
@@ -251,6 +294,7 @@ impl ReviewScreen {
             fingerprint: None,
             outdated: false,
             revealed_file: None,
+            jump_highlight: None,
             copied_file: None,
             diff_state,
             comments: Vec::new(),
@@ -267,6 +311,14 @@ impl ReviewScreen {
             chunk_query: String::new(),
             search_sub,
             find: None,
+            peek_sheets: Vec::new(),
+            peek_generation: 0,
+            hover_generation: 0,
+            hover_query: None,
+            hover_anchor: gpui_kit::Point::new(gpui_kit::px(0.), gpui_kit::px(0.)),
+            hover_pending_underline: None,
+            hover_underline: None,
+            hover_sheet: None,
         }
     }
 
@@ -297,6 +349,10 @@ impl ReviewScreen {
     /// project. The page underneath refreshes: the tree may have
     /// moved outside the app while this page was covered.
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
+        // The peek sheets are the review's — they go with the page.
+        self.close_peek_sheets(cx);
+        // So does the hover docs card standing over the diff.
+        crate::app::clear_hover_card(self.weak.as_ref(), cx);
         // Fire-and-forget: the worker processes it in order, after any
         // split still in flight, and the servers restart lazily on
         // the next review.

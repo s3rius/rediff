@@ -20,13 +20,15 @@ use gpui_kit::{
         ActiveTheme as _, WindowExt as _, h_flex,
         input::{Enter, Escape, MoveDown, MoveUp},
         notification::Notification,
+        scroll::ScrollableElement as _,
         spinner::Spinner,
+        text::TextView,
         v_flex,
     },
-    div,
+    deferred, div,
     prelude::*,
 };
-use rediff_core::config::RediffConfig;
+use rediff_core::{HoverDocs, config::RediffConfig};
 
 use crate::{
     config, entity,
@@ -61,6 +63,15 @@ pub enum Toast {
     Error,
     Info,
     Success,
+}
+
+/// The hover docs card the review page's Ctrl/Cmd+hover raises: the
+/// docs to show, and the mouse's spot — in window coordinates — where
+/// the card stands. The root renders the card offset from that spot;
+/// the root spans the whole window, so the coordinates place it true.
+pub struct HoverCard {
+    pub docs: HoverDocs,
+    pub anchor: gpui_kit::Point<gpui_kit::Pixels>,
 }
 
 /// The root view.
@@ -117,6 +128,20 @@ pub struct RediffApp {
     /// Notifications queued outside a render (worker replies land in async
     /// contexts with no `Window`) — drained at the top of every render.
     notifications: VecDeque<Notification>,
+    /// The hover docs card the review page's Ctrl/Cmd+hover raised —
+    /// `None` while no card stands. The card rides the root rather than
+    /// the page: the page's coordinate space is not the window's, and
+    /// the card anchors at the mouse.
+    hover_card: Option<HoverCard>,
+    /// The card's measured size, cached per raise: the docs stand still
+    /// while the card does, so one measurement serves every redraw
+    /// until the next answer replaces the card.
+    hover_card_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
+    /// The card's keep-open region — the reach that holds the card up
+    /// while the pointer travels from the word to it and rests inside
+    /// ([`hover_card_holds`]). Set as the card renders, lowered with it.
+    /// Crate-visible: the review's hover tests shape it directly.
+    pub(crate) hover_card_region: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
 }
 
 impl RediffApp {
@@ -165,6 +190,9 @@ impl RediffApp {
             worker,
             generation: 0,
             notifications: VecDeque::new(),
+            hover_card: None,
+            hover_card_size: None,
+            hover_card_region: None,
         };
 
         // The stack emits on every change; the host re-renders on it.
@@ -940,6 +968,52 @@ pub fn toast(
     entity::with_weak(weak, cx, |app, cx| app.notify(toast, message, cx));
 }
 
+/// Raise the hover docs card at the mouse's spot — the review page's
+/// hover watcher rides it, replacing whatever card stood. The root
+/// renders the card; the page itself stays out of the way.
+pub fn show_hover_card(
+    weak: Option<&WeakEntity<RediffApp>>,
+    docs: HoverDocs,
+    anchor: gpui_kit::Point<gpui_kit::Pixels>,
+    cx: &mut impl AppContext,
+) {
+    entity::with_weak(weak, cx, |app, cx| {
+        app.hover_card = Some(HoverCard { docs, anchor });
+        cx.notify();
+    });
+}
+
+/// Lower the hover docs card — the pointer left the text and the card's
+/// reach, the modifier let go, or the review page went away. A card that
+/// does not stand is no news.
+pub fn clear_hover_card(weak: Option<&WeakEntity<RediffApp>>, cx: &mut impl AppContext) {
+    entity::with_weak(weak, cx, |app, cx| {
+        if app.hover_card.take().is_some() {
+            app.hover_card_size = None;
+            app.hover_card_region = None;
+            cx.notify();
+        }
+    });
+}
+
+/// Whether the standing card holds the pointer at `point`: inside the
+/// card's keep-open region — the reach from the gesture's word to the
+/// card as it stands, the travel between them included. The review's
+/// hover watcher asks before it stands anything down: a pointer resting
+/// over the card is reading, not gesturing — the card stands until the
+/// pointer leaves the reach, and the word rules take over from there.
+pub fn hover_card_holds(
+    weak: Option<&WeakEntity<RediffApp>>,
+    point: gpui_kit::Point<gpui_kit::Pixels>,
+    cx: &mut impl AppContext,
+) -> bool {
+    entity::with_weak(weak, cx, |app, _| {
+        app.hover_card_region
+            .is_some_and(|region| region.contains(&point))
+    })
+    .unwrap_or(false)
+}
+
 /// Whether the window's focus is in `search` — the only state in which
 /// the root's arrow/Enter capture may take those keys off the input.
 fn search_focused(
@@ -1014,7 +1088,7 @@ impl Render for RediffApp {
             &self.focus_handle,
         );
         let root = Self::window_actions(root, cx);
-        root.child(topbar).child(
+        let root = root.child(topbar).child(
             h_flex()
                 .flex_1()
                 .min_h_0()
@@ -1036,8 +1110,322 @@ impl Render for RediffApp {
                         )
                     }
                 }),
-        )
+        );
+        // The hover docs card rides the root — last, over every page —
+        // anchored at the mouse's window coordinates. Deferred so it
+        // paints above the component's sheet layer: a card raised
+        // inside a peek sheet must stand over the sheet, not under it.
+        // The render pairs the card with its keep-open region — the
+        // reach that holds it while the pointer travels to it — and
+        // lowers both together when no card stands.
+        if let Some(card) = self.hover_card.as_ref() {
+            let (element, region) = hover_card_element(card, &mut self.hover_card_size, window, cx);
+            self.hover_card_region = Some(region);
+            let screen = self
+                .current_page::<ReviewScreen>(cx)
+                .map(|screen| screen.downgrade());
+            root.child(
+                deferred(HoverCardLayer {
+                    element,
+                    region,
+                    screen,
+                    app: self.weak.clone(),
+                })
+                .with_priority(HOVER_CARD_PRIORITY),
+            )
+        } else {
+            self.hover_card_size = None;
+            self.hover_card_region = None;
+            root
+        }
     }
+}
+
+/// The hover card's deferred priority: above everything the component
+/// does not defer — the sheet layer among them — and below the dialogs
+/// (deferred at 10 + their index) and the notifications (11 + their
+/// count): a modal stroke outranks a transient hover hint.
+const HOVER_CARD_PRIORITY: usize = 9;
+
+/// The offset the card stands at from the mouse: far enough that the
+/// pointer never rests on the card unbidden — a card under the cursor
+/// would steal the hover that raised it — close enough to read as
+/// belonging to the symbol under the pointer. The pointer may travel
+/// to the card all the same: the card's keep-open reach (see
+/// [`hover_card_holds`]) holds it once it does.
+const HOVER_CARD_OFFSET: gpui_kit::Pixels = gpui_kit::px(16.);
+/// The card's width cap: hover docs are prose and signatures; longer
+/// lines wrap rather than stretch across the window.
+const HOVER_CARD_MAX_WIDTH: gpui_kit::Pixels = gpui_kit::px(460.);
+/// The breathing room the card keeps from the window's edges.
+const HOVER_CARD_EDGE: gpui_kit::Pixels = gpui_kit::px(8.);
+/// The docs' height cap inside the card: a long answer scrolls within
+/// the card instead of stretching it — the card stays a card, and every
+/// line stays reachable by the pointer.
+const HOVER_CARD_BODY_MAX_HEIGHT: gpui_kit::Pixels = gpui_kit::px(360.);
+/// The card's worst-case stand — body cap, wash, and border — for the
+/// bottom-edge clamp: a raised card never reaches past it, whatever
+/// the docs hold.
+const HOVER_CARD_MAX_HEIGHT: f32 = 386.;
+/// The reach around the card's keep-open region: the slop that lets a
+/// pointer travel to the card and settle inside it without the edges
+/// of the reach deciding the card's fate on their own.
+const HOVER_CARD_REACH: gpui_kit::Pixels = gpui_kit::px(16.);
+
+/// The hover docs card: the docs beside the mouse, popover-washed like
+/// the copy bubble, clamped inside the window so a hover near an edge
+/// still shows the answer. The render pairs it with its keep-open
+/// region — the reach that holds the card while the pointer travels
+/// from the word to it and rests inside ([`hover_card_holds`]).
+fn hover_card_element(
+    card: &HoverCard,
+    size_cache: &mut Option<gpui_kit::Size<gpui_kit::Pixels>>,
+    window: &mut Window,
+    cx: &mut Context<RediffApp>,
+) -> (gpui_kit::AnyElement, gpui_kit::Bounds<gpui_kit::Pixels>) {
+    let bounds = window.bounds().size;
+    let max_left = (bounds.width - HOVER_CARD_MAX_WIDTH - HOVER_CARD_EDGE).max(HOVER_CARD_EDGE);
+    let max_top = (bounds.height - gpui_kit::px(HOVER_CARD_MAX_HEIGHT) - HOVER_CARD_EDGE)
+        .max(HOVER_CARD_EDGE);
+    let left = (card.anchor.x + HOVER_CARD_OFFSET).min(max_left);
+    let top = (card.anchor.y + HOVER_CARD_OFFSET).min(max_top);
+    // The card's stand as it measures, taken once per raise: the docs
+    // stand still while the card does, so the first render's
+    // measurement serves every redraw after it.
+    let size = if let Some(size) = size_cache {
+        *size
+    } else {
+        let size = measure_hover_card(&card.docs, window, cx);
+        *size_cache = Some(size);
+        size
+    };
+    let region = keep_open_region(card.anchor, gpui_kit::point(left, top), size);
+    let element = div()
+        .debug_selector(|| "hover-card".to_owned())
+        .absolute()
+        .left(left)
+        .top(top)
+        .max_w(HOVER_CARD_MAX_WIDTH)
+        // The card shields what stands behind it: the diff's scroll and
+        // hover listeners gate on their hitbox entering the hit test,
+        // and an occluding hitbox ends that walk. The wheel over the
+        // card therefore scrolls the card and never the diff beneath,
+        // and the pointer resting here reads the docs instead of
+        // gesturing at the text they cover.
+        .occlude()
+        .bg(cx.theme().popover)
+        .text_color(cx.theme().popover_foreground)
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(cx.theme().radius)
+        .p_3()
+        .child(hover_docs_body(&card.docs))
+        .into_any_element();
+    (element, region)
+}
+
+/// The card's stand as it will measure: the docs laid out at the
+/// card's width cap, wrapped and capped to the body's height, with the
+/// wash of padding and border added around them. Two measuring passes,
+/// once per raise — so the keep-open region holds the card as it
+/// stands, not as it could.
+fn measure_hover_card(
+    docs: &HoverDocs,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::Size<gpui_kit::Pixels> {
+    // The wash the card adds around the body: its padding and border.
+    let wash = gpui_kit::px(26.);
+    let body_max_width = (HOVER_CARD_MAX_WIDTH - wash).max(gpui_kit::px(0.));
+    // The body's natural width, unwrapped: the card shrinks to short
+    // answers and wraps long ones at its cap.
+    let width = hover_docs_body(docs)
+        .layout_as_root(
+            gpui_kit::size(
+                gpui_kit::AvailableSpace::MaxContent,
+                gpui_kit::AvailableSpace::MaxContent,
+            ),
+            window,
+            cx,
+        )
+        .width
+        .ceil()
+        .max(gpui_kit::px(1.))
+        .min(body_max_width);
+    // The body's height at that width — wrapped, capped by the scroll.
+    let height = div()
+        .w(width)
+        .child(hover_docs_body(docs))
+        .into_any_element()
+        .layout_as_root(
+            gpui_kit::size(
+                gpui_kit::AvailableSpace::Definite(width),
+                gpui_kit::AvailableSpace::MaxContent,
+            ),
+            window,
+            cx,
+        )
+        .height
+        .min(HOVER_CARD_BODY_MAX_HEIGHT);
+    gpui_kit::Size::new(width + wash, height + wash)
+}
+
+/// The card's keep-open region: the reach around the travel from the
+/// gesture's word — the anchor's spot — to the card as it stands, and
+/// the card itself. The pointer anywhere inside holds the card up;
+/// outside it, the word rules take over again.
+fn keep_open_region(
+    anchor: gpui_kit::Point<gpui_kit::Pixels>,
+    origin: gpui_kit::Point<gpui_kit::Pixels>,
+    size: gpui_kit::Size<gpui_kit::Pixels>,
+) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    let travel = gpui_kit::Bounds::new(anchor, gpui_kit::Size::default());
+    let card = gpui_kit::Bounds::new(origin, size);
+    let region = travel.union(&card);
+    gpui_kit::Bounds::new(
+        gpui_kit::point(
+            region.origin.x - HOVER_CARD_REACH,
+            region.origin.y - HOVER_CARD_REACH,
+        ),
+        gpui_kit::Size::new(
+            region.size.width + HOVER_CARD_REACH * 2.,
+            region.size.height + HOVER_CARD_REACH * 2.,
+        ),
+    )
+}
+
+/// The card's paint-side companion. The card rides the root's deferred
+/// layer, but the diff's hover watcher hears only when the pointer's
+/// word or the modifiers change — a pointer that leaves the card's
+/// reach over bare text would leave the card standing on nothing. The
+/// layer registers window-level listeners for the frame it paints in:
+/// the pointer outside the reach, or out of the window altogether,
+/// stands the gesture down — the way the reach holds it while the
+/// pointer travels in.
+struct HoverCardLayer {
+    element: gpui_kit::AnyElement,
+    region: gpui_kit::Bounds<gpui_kit::Pixels>,
+    /// The screen that raised the card, while it lives — the stand-down
+    /// rides it, the underline and the query in flight with it.
+    screen: Option<WeakEntity<ReviewScreen>>,
+    /// The root, for the card-alone close once the screen is gone.
+    app: Option<WeakEntity<RediffApp>>,
+}
+
+impl Element for HoverCardLayer {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui_kit::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui_kit::LayoutId, Self::RequestLayoutState) {
+        let layout_id = self.element.request_layout(window, cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        _: gpui_kit::Bounds<gpui_kit::Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.element.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        _: gpui_kit::Bounds<gpui_kit::Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.element.paint(window, cx);
+        let region = self.region;
+        // The pointer outside the reach has left the gesture: the card
+        // stands down with it. The word rules wait until it returns.
+        let screen = self.screen.clone();
+        let app = self.app.clone();
+        window.on_mouse_event(move |event: &gpui_kit::MouseMoveEvent, phase, _, cx| {
+            if phase.bubble() && !region.contains(&event.position) {
+                hover_card_close(screen.as_ref(), app.as_ref(), cx);
+            }
+        });
+        // So does the pointer leaving the window — no move inside it
+        // follows, and the card would stand on nothing.
+        let screen = self.screen.clone();
+        let app = self.app.clone();
+        window.on_mouse_event(move |_event: &gpui_kit::MouseExitEvent, _phase, _, cx| {
+            hover_card_close(screen.as_ref(), app.as_ref(), cx);
+        });
+    }
+}
+
+/// The card's close: the gesture has left its reach — the stand-down
+/// rides the screen that raised the card while it lives, the underline
+/// and the query in flight with it, and the card stands alone once it
+/// does not.
+fn hover_card_close(
+    screen: Option<&WeakEntity<ReviewScreen>>,
+    app: Option<&WeakEntity<RediffApp>>,
+    cx: &mut App,
+) {
+    let stood_down = entity::with_weak(screen, cx, ReviewScreen::hover_stand_down);
+    if stood_down.is_none() {
+        clear_hover_card(app, cx);
+    }
+}
+
+/// The docs inside the card, in a scroll that owns the wheel: a long
+/// answer scrolls within the card instead of stretching it — every
+/// line stays reachable by the pointer — and a scroll that fits stays
+/// put rather than driving the diff beneath. A markdown answer rides
+/// the rich text view: headings stand over the prose, emphasis and
+/// inline code render as written, fenced blocks take the app's syntax
+/// highlighter, and lists keep their markers — the installed component
+/// defaults wash the view in the surface's text color. A plain answer
+/// stands verbatim, line for line: its asterisks are the author's, not
+/// markup.
+fn hover_docs_body(docs: &HoverDocs) -> gpui_kit::AnyElement {
+    let body = if docs.markdown {
+        TextView::markdown("hover-docs", docs.text.as_str())
+            .selectable(false)
+            .text_sm()
+            .into_any_element()
+    } else {
+        v_flex()
+            .gap_1()
+            .children(
+                docs.text
+                    .lines()
+                    .map(|line| div().text_sm().child(line.to_owned())),
+            )
+            .into_any_element()
+    };
+    div()
+        .debug_selector(|| "hover-body-scroll".to_owned())
+        .max_h(HOVER_CARD_BODY_MAX_HEIGHT)
+        .overflow_y_scrollbar()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(body)
+        .into_any_element()
 }
 
 /// The centered loading pane: spinner + a line of text.
@@ -1524,6 +1912,279 @@ mod tests {
         assert!(
             on_recent,
             "ESC cancelled the running split and took the page home"
+        );
+    }
+
+    /// The hover docs card rides the root: raised by the review page's
+    /// watcher, it stands at the mouse's spot, drawn over every page.
+    /// The markdown answer rides the rich text view — the card draws
+    /// over the page with the docs parsed and laid out.
+    #[gpui_kit::test]
+    fn the_hover_card_rides_the_root(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        // The card the review's hover watcher would raise.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.hover_card = Some(HoverCard {
+                    docs: HoverDocs {
+                        markdown: true,
+                        text: "The **symbol**.\n\n```\nfn code() {}\n```".to_owned(),
+                    },
+                    anchor: gpui_kit::Point::new(gpui_kit::px(100.), gpui_kit::px(100.)),
+                });
+                cx.notify();
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("hover-card").is_some(),
+            "the card draws over the page"
+        );
+    }
+
+    /// A plain answer stands verbatim beside the mouse: no markdown
+    /// reader touches it, its asterisks and all — the card still
+    /// raises and draws.
+    #[gpui_kit::test]
+    fn the_plain_hover_card_rides_the_root(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.hover_card = Some(HoverCard {
+                    docs: HoverDocs {
+                        markdown: false,
+                        text: "plain *text*\nsecond line".to_owned(),
+                    },
+                    anchor: gpui_kit::Point::new(gpui_kit::px(100.), gpui_kit::px(100.)),
+                });
+                cx.notify();
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("hover-card").is_some(),
+            "the plain answer draws a card too"
+        );
+    }
+
+    /// The card's keep-open reach: the region from the word's spot to
+    /// the card as it stands — the travel between them included —
+    /// holds the pointer, so it can reach the card to read and scroll
+    /// it; away from the reach, the card holds nothing.
+    #[gpui_kit::test]
+    fn the_hover_cards_reach_holds_the_travel(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        let anchor = gpui_kit::Point::new(gpui_kit::px(100.), gpui_kit::px(100.));
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.hover_card = Some(HoverCard {
+                    docs: HoverDocs {
+                        markdown: true,
+                        text: "The **symbol**.\n\n```\nfn code() {}\n```".to_owned(),
+                    },
+                    anchor,
+                });
+                cx.notify();
+            });
+        });
+        settle(cx);
+        let region = cx
+            .update(|_window, cx| app.read(cx).hover_card_region)
+            .expect("the raised card carries a reach");
+        assert!(
+            region.contains(&anchor),
+            "the word's spot stands in the reach"
+        );
+        // The travel: a spot between the word and the card's corner —
+        // inside the union, though no card covers it yet.
+        let midway = gpui_kit::Point::new(
+            anchor.x + HOVER_CARD_OFFSET / 2.,
+            anchor.y + HOVER_CARD_OFFSET / 2.,
+        );
+        assert!(
+            region.contains(&midway),
+            "the travel to the card stands in the reach"
+        );
+        let holds = cx.update(|_window, cx| crate::app::hover_card_holds(Some(&weak), midway, cx));
+        assert!(holds, "the pointer inside the reach holds the card");
+        let far = gpui_kit::Point::new(gpui_kit::px(5000.), gpui_kit::px(5000.));
+        let holds_far = cx.update(|_window, cx| crate::app::hover_card_holds(Some(&weak), far, cx));
+        assert!(!holds_far, "away from the reach, the card holds nothing");
+    }
+
+    /// The reach closes behind the pointer: the card's layer listens
+    /// for the frame it paints in — a move inside the reach leaves the
+    /// card standing, a move outside it stands the card down.
+    #[gpui_kit::test]
+    fn the_reach_closes_when_the_pointer_leaves(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        // The root's own weak handle, as the opener's initialize sets
+        // it — the card's close rides it when no screen stands behind.
+        let weak_self = app.downgrade();
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.weak = Some(weak_self);
+                app.hover_card = Some(HoverCard {
+                    docs: HoverDocs {
+                        markdown: false,
+                        text: "docs".to_owned(),
+                    },
+                    anchor: gpui_kit::Point::new(gpui_kit::px(100.), gpui_kit::px(100.)),
+                });
+                cx.notify();
+            });
+        });
+        settle(cx);
+        // A move inside the reach: the card stands on.
+        cx.simulate_mouse_move(
+            gpui_kit::point(gpui_kit::px(120.), gpui_kit::px(120.)),
+            None,
+            gpui_kit::Modifiers::default(),
+        );
+        settle(cx);
+        let stands = cx.update(|_window, cx| app.read(cx).hover_card.is_some());
+        assert!(stands, "a move inside the reach leaves the card standing");
+        // A move outside it: the card stands down.
+        cx.simulate_mouse_move(
+            gpui_kit::point(gpui_kit::px(2000.), gpui_kit::px(2000.)),
+            None,
+            gpui_kit::Modifiers::default(),
+        );
+        settle(cx);
+        let stands = cx.update(|_window, cx| app.read(cx).hover_card.is_some());
+        assert!(!stands, "a move outside the reach stands the card down");
+    }
+
+    /// The window's door: the pointer leaving the window stands the
+    /// card down too — no move inside the window follows to tell the
+    /// story, and the card would stand on nothing.
+    #[gpui_kit::test]
+    fn the_card_falls_when_the_pointer_leaves_the_window(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak_self = app.downgrade();
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.weak = Some(weak_self);
+                app.hover_card = Some(HoverCard {
+                    docs: HoverDocs {
+                        markdown: false,
+                        text: "docs".to_owned(),
+                    },
+                    anchor: gpui_kit::Point::new(gpui_kit::px(100.), gpui_kit::px(100.)),
+                });
+                cx.notify();
+            });
+        });
+        settle(cx);
+        cx.simulate_event(gpui_kit::MouseExitEvent {
+            position: gpui_kit::point(gpui_kit::px(120.), gpui_kit::px(120.)),
+            pressed_button: None,
+            modifiers: gpui_kit::Modifiers::default(),
+        });
+        settle(cx);
+        let stands = cx.update(|_window, cx| app.read(cx).hover_card.is_some());
+        assert!(!stands, "the pointer gone, the card goes with it");
+    }
+
+    /// The wheel over the card scrolls the docs, not the page under
+    /// them: the card's hitbox occludes, so the diff's scroll listeners
+    /// never enter the hit test and cannot claim the gesture. The card's
+    /// own scroll takes it — a long answer scrolls inside its capped
+    /// body while the card stands still.
+    #[gpui_kit::test]
+    fn the_wheel_over_the_card_scrolls_its_docs(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let tall: Vec<String> = (0..60)
+            .map(|i| format!("Line {i} carries a sentence of prose to wrap."))
+            .collect();
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.hover_card = Some(HoverCard {
+                    docs: HoverDocs {
+                        markdown: false,
+                        text: tall.join("\n"),
+                    },
+                    anchor: gpui_kit::Point::new(gpui_kit::px(100.), gpui_kit::px(100.)),
+                });
+                cx.notify();
+            });
+        });
+        settle(cx);
+        let card_before = cx.debug_bounds("hover-card").expect("the card draws");
+        let body_before = cx
+            .debug_bounds("hover-body-scroll")
+            .expect("the card's scroll stands");
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: card_before.center(),
+            delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -3.)),
+            ..Default::default()
+        });
+        settle(cx);
+        let card_after = cx.debug_bounds("hover-card").expect("the card still draws");
+        let body_after = cx
+            .debug_bounds("hover-body-scroll")
+            .expect("the card's scroll stands");
+        assert_eq!(
+            card_after.origin, card_before.origin,
+            "the wheel over the card leaves the card standing"
+        );
+        assert!(
+            body_after.origin.y < body_before.origin.y,
+            "the docs scroll within the card: {body_before:?} -> {body_after:?}"
+        );
+    }
+
+    /// The markdown answer scrolls the same way: the rich view's
+    /// paragraphs ride the card's capped body, and the wheel over the
+    /// card moves them, not the page beneath.
+    #[gpui_kit::test]
+    fn the_wheel_over_the_card_scrolls_the_markdown_docs(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let tall: Vec<String> = (0..40)
+            .map(|i| format!("Paragraph {i} carries a sentence of prose to wrap."))
+            .collect();
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.hover_card = Some(HoverCard {
+                    docs: HoverDocs {
+                        markdown: true,
+                        text: tall.join("\n\n"),
+                    },
+                    anchor: gpui_kit::Point::new(gpui_kit::px(100.), gpui_kit::px(100.)),
+                });
+                cx.notify();
+            });
+        });
+        settle(cx);
+        let card_before = cx.debug_bounds("hover-card").expect("the card draws");
+        let body_before = cx
+            .debug_bounds("hover-body-scroll")
+            .expect("the card's scroll stands");
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: card_before.center(),
+            delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0., -3.)),
+            ..Default::default()
+        });
+        settle(cx);
+        let card_after = cx.debug_bounds("hover-card").expect("the card still draws");
+        let body_after = cx
+            .debug_bounds("hover-body-scroll")
+            .expect("the card's scroll stands");
+        assert_eq!(
+            card_after.origin, card_before.origin,
+            "the wheel over the card leaves the card standing"
+        );
+        assert!(
+            body_after.origin.y < body_before.origin.y,
+            "the markdown scrolls within the card: {body_before:?} -> {body_after:?}"
         );
     }
 }

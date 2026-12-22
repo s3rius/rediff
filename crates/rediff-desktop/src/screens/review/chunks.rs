@@ -75,8 +75,11 @@ impl ReviewScreen {
             }
         };
         // Installing a chunk always lands on the diff view: a revealed
-        // file belongs to the chunk that was on screen when it opened.
+        // file belongs to the chunk that was on screen when it opened,
+        // and so does the spot a same-file jump marked — the new diff
+        // carries no mark of its own yet.
         self.revealed_file = None;
+        self.jump_highlight = None;
         // The style resolves against the chunk's own files: Dynamic reads
         // them, the explicit styles stand as they are. With the root
         // gone, the last applied mode stands.

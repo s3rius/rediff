@@ -15,9 +15,15 @@ use crate::{
 /// One reviewable chunk of a split: the rendered unified diff plus the
 /// metadata a UI needs to label and filter it.
 ///
-/// `hunk_ids` are ascending and align positionally with the diff's
-/// `@@` sections; `test_hunks` is the subset the model classified as
-/// test changes.
+/// The diff renders one `@@` section per parent hunk the chunk
+/// touches — the whole file in its modified state, only the chunk's
+/// own edits marked. `hunk_ids` are ascending, one per cluster the
+/// chunk carries, so they align positionally with the sections only
+/// while the chunk carries one cluster per parent hunk; a diff whose
+/// section count does not match the id count is not the shape the
+/// ids promise, and consumers that map ids positionally pass it
+/// through untouched. `test_hunks` is the subset the model classified
+/// as test changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitChunk {
     pub title: String,

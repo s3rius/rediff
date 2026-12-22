@@ -9184,6 +9184,7 @@ dependencies = [
  "rediff-core",
  "reqwest 0.13.1",
  "rig",
+ "ropey",
  "secrecy",
  "serde",
  "serde_json",
