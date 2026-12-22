@@ -667,8 +667,8 @@ fn open_project(
         Err(err) => return Outcome::Project(Err(err.to_string())),
     };
     let built = ProjectSession {
-        main: Splitter::new(&repo.clone(), config.clone()),
-        branch: Splitter::new(&worktree.clone(), config.clone()),
+        main: Splitter::new(&repo, config.clone()).with_checkout(repo.clone()),
+        branch: Splitter::new(&worktree, config.clone()).with_checkout(repo.clone()),
         repo,
         worktree,
         config,
@@ -696,8 +696,8 @@ fn reconfigure(
         session.main.lsp().shutdown().await;
         session.branch.lsp().shutdown().await;
     });
-    session.main = Splitter::new(&session.repo.clone(), config.clone());
-    session.branch = Splitter::new(&session.worktree.clone(), config);
+    session.main = Splitter::new(&session.repo, config.clone()).with_checkout(session.repo.clone());
+    session.branch = Splitter::new(&session.worktree, config).with_checkout(session.repo.clone());
 }
 
 /// Stop every language server the session's splitters started. The
@@ -925,8 +925,10 @@ async fn review(
     if cmds_changed(&session.config, &config) {
         session.main.lsp().shutdown().await;
         session.branch.lsp().shutdown().await;
-        session.main = Splitter::new(&session.repo.clone(), config.clone());
-        session.branch = Splitter::new(&session.worktree.clone(), config.clone());
+        session.main =
+            Splitter::new(&session.repo, config.clone()).with_checkout(session.repo.clone());
+        session.branch =
+            Splitter::new(&session.worktree, config.clone()).with_checkout(session.repo.clone());
         session.config = config;
     }
 

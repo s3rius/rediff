@@ -86,7 +86,10 @@ fn run_in(cwd: &Path, args: &args::Args) -> Result<(), CliError> {
     let chunks = runtime.block_on(async {
         // The LLM client rides inside the splitter; construction is
         // offline. The comment, when given, steers the grouping prompt.
-        let mut splitter = Splitter::new(&workspace.path, config);
+        // The worktree holds the reviewed tree, but the language
+        // servers resolve the project's dependencies from the
+        // checkout's virtualenv — the worktree never carries one.
+        let mut splitter = Splitter::new(&workspace.path, config).with_checkout(repo.clone());
         let result = splitter
             .split(
                 Some(from.as_str()),

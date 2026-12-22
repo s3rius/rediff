@@ -70,6 +70,33 @@ fn rust_analyzer_client(project: &std::path::Path) -> LSPClient {
     LSPClient::new(config, timeouts, project)
 }
 
+/// The warmup starts the server and waits for its index, so the first
+/// definition query — which without it can land on a server still
+/// loading and come back empty — is answered right away.
+#[tokio::test]
+#[ignore = "requires rust-analyzer on PATH"]
+async fn prewarm_warms_the_server_for_an_immediate_answer() {
+    let (_dir, main_rs, _lib_rs) = scratch_project();
+    let mut client = rust_analyzer_client(&main_rs);
+
+    client.prewarm(&[main_rs.as_path()], None).await;
+    let definitions = client
+        .go_to_definition(
+            main_rs.as_path(),
+            Position {
+                line: 0,
+                character: 3,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !definitions.is_empty(),
+        "the first query after a warmup must reach an indexed server"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires rust-analyzer on PATH"]
 async fn definitions_in_file_reuses_one_server_across_files() {

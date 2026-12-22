@@ -55,6 +55,19 @@ impl Splitter {
         }
     }
 
+    /// Point the session's language servers at `checkout` — the user's
+    /// checkout the review tree was materialized from. Every server
+    /// started from here is spawned with `VIRTUAL_ENV` naming the
+    /// virtualenv closest to the directory it roots at — a monorepo's
+    /// per-app `.venv`, a plain project's root one — so the project's
+    /// dependencies resolve from the checkout instead of the review
+    /// tree, which never carries any.
+    #[must_use]
+    pub fn with_checkout(mut self, checkout: PathBuf) -> Self {
+        self.lsp.set_checkout(Some(checkout));
+        self
+    }
+
     #[must_use]
     pub fn repo(&self) -> Cow<'_, str> {
         self.repo.to_string_lossy()
@@ -124,6 +137,17 @@ impl Splitter {
                 old_contents.insert(old_path.clone(), content);
             }
         }
+        // The warmup: every server the diff's files need is started
+        // and its readiness awaited before enrichment asks anything of
+        // them — a server still loading its project would answer the
+        // enrichment, and the first clicks, with silence.
+        let files: Vec<&Path> = arranger
+            .files
+            .iter()
+            .filter_map(|file| file.new_path.as_deref())
+            .map(Path::new)
+            .collect();
+        self.lsp.prewarm(&files, observer).await;
         arranger
             .enrich(&mut self.lsp, observer, &old_contents)
             .await;
@@ -267,6 +291,20 @@ mod tests {
 
     struct RecordingObserver {
         events: std::sync::Mutex<Vec<SplitEvent>>,
+    }
+
+    /// The checkout rides through to the language servers: the splitter
+    /// hands it to its LSP client, which is what points every server it
+    /// starts at the checkout's `.venv`.
+    #[test]
+    fn with_checkout_reaches_the_language_servers() {
+        let mut splitter = Splitter::new(Path::new("/repo"), dummy_config())
+            .with_checkout(PathBuf::from("/checkout"));
+        assert_eq!(
+            splitter.lsp().checkout(),
+            Some(Path::new("/checkout")),
+            "the checkout must reach the LSP client"
+        );
     }
 
     impl SplitObserver for RecordingObserver {

@@ -32,12 +32,12 @@ pub struct LSPConfig {
 pub const DEFAULT_LSP_STARTUP_SECS: f64 = 30.0;
 /// Request-timeout fallback, in seconds.
 ///
-/// Some servers never answer a query at all — they wait on a
-/// server→client request (e.g. `workspace/configuration`) that
-/// lsp-bridge drops — so a long request timeout turns one bad server
-/// into a per-file stall; a timed-out server is blacklisted for the
-/// session instead of being retried.
-pub const DEFAULT_LSP_REQUEST_SECS: f64 = 10.0;
+/// A cold server can block a single query for the better part of a
+/// minute — rust-analyzer answers an analysis request only once its
+/// index of a few-GB workspace is ready, and under memory pressure
+/// that takes a while — so the default leaves that headroom instead
+/// of failing queries that would have answered.
+pub const DEFAULT_LSP_REQUEST_SECS: f64 = 60.0;
 
 /// Timeouts (seconds) of the language-server lifecycle, applied to
 /// every server. Configurable per deployment — tests can drop them to
@@ -48,8 +48,8 @@ pub struct LspTimeouts {
     /// `initialize` handshake.
     #[serde(default = "default_lsp_startup_secs")]
     pub startup_secs: f64,
-    /// Seconds every request after startup gets before the server
-    /// counts as unresponsive for the session.
+    /// Seconds every request after startup gets before it counts as
+    /// failed.
     #[serde(default = "default_lsp_request_secs")]
     pub request_secs: f64,
 }
@@ -195,7 +195,7 @@ mod tests {
         );
         assert_eq!(
             config.lsp_timeouts.request_timeout(),
-            Duration::from_secs(10)
+            Duration::from_secs_f64(DEFAULT_LSP_REQUEST_SECS)
         );
     }
 
@@ -255,7 +255,10 @@ mod tests {
                 request_secs: bad,
             };
             assert_eq!(timeouts.startup_timeout(), Duration::from_secs(30));
-            assert_eq!(timeouts.request_timeout(), Duration::from_secs(10));
+            assert_eq!(
+                timeouts.request_timeout(),
+                Duration::from_secs_f64(DEFAULT_LSP_REQUEST_SECS)
+            );
         }
         let timeouts = LspTimeouts {
             startup_secs: 0.5,
