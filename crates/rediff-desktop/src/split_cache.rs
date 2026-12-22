@@ -207,6 +207,14 @@ mod tests {
         }
     }
 
+    fn pull_request(number: u64) -> ReviewTarget {
+        ReviewTarget::PullRequest {
+            number,
+            title: "Add a thing".to_owned(),
+            base: "main".to_owned(),
+        }
+    }
+
     fn chunks(name: &str) -> Vec<SplitChunk> {
         vec![SplitChunk {
             title: name.to_owned(),
@@ -368,6 +376,25 @@ mod tests {
         }];
         store(Some(&path), repo, &staged(), "hash", &tricky);
         assert_eq!(lookup(Some(&path), repo, &staged(), "hash"), Some(tricky));
+    }
+
+    #[test]
+    fn a_pull_request_split_round_trips_through_the_cache() {
+        // The PR target rides the cache's serde: the stored entry
+        // names the request it was split for, and the lookup finds
+        // it again under the same diff hash.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("splits.json");
+        let repo = Path::new("/repos/alpha");
+        let target = pull_request(42);
+
+        store(Some(&path), repo, &target, "hash-pr", &chunks("pr-change"));
+        assert_eq!(
+            lookup(Some(&path), repo, &target, "hash-pr"),
+            Some(chunks("pr-change"))
+        );
+        // Another request of the same repository: not the entry.
+        assert!(lookup(Some(&path), repo, &pull_request(43), "hash-pr").is_none());
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub enum RediffError {
     IOError(#[from] std::io::Error),
     #[error("Git error: {0}")]
     Git(String),
+    #[error("GitHub error: {0}")]
+    GitHub(String),
     #[error("cannot parse diff: {0}")]
     DiffParse(#[from] diffy::patch_set::PatchSetParseError),
     #[error("LLM grouping is invalid: {0}")]
@@ -56,6 +58,10 @@ mod tests {
         assert_eq!(
             RediffError::Git("boom".into()).to_string(),
             "Git error: boom"
+        );
+        assert_eq!(
+            RediffError::GitHub("boom".into()).to_string(),
+            "GitHub error: boom"
         );
         assert_eq!(
             RediffError::IncorrectLSPCommand("empty cmd".into()).to_string(),

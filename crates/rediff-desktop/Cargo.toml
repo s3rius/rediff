@@ -32,13 +32,12 @@ gpui = { version = "0.3.0", features = ["hot-reload"] }
 ropey = "=2.0.0-beta.1"
 # App-owned data (recent projects, UI settings) under dirs::cache_dir().
 dirs = "6"
-# The language-server auto-download: reqwest fetches the release assets,
-# pinned to 0.13 so it unifies with rig's copy in the tree (rustls TLS,
-# the workspace's stack; the system certificate store verifies GitHub's
-# chains). tar/flate2/zip unpack them; xz2 decodes the `tar.xz` assets —
-# unix-only, both because the windows releases ship zips and because
-# liblzma is not a windows dependency.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs"] }
+# The language-server auto-download: reqwest fetches the release assets
+# (the workspace pins the version so it unifies with rig's and the core's
+# copies in the tree). tar/flate2/zip unpack them; xz2 decodes the
+# `tar.xz` assets — unix-only, both because the windows releases ship
+# zips and because liblzma is not a windows dependency.
+reqwest.workspace = true
 tar = "0.4"
 flate2 = "1"
 zip = "2"

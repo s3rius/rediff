@@ -11,6 +11,10 @@ const REF_FORMAT: &str = "%(refname:short)%09%(symref)%09%(committerdate:raw)";
 /// The prefix every rediff worktree directory carries — the prune keys on it.
 const WORKTREE_PREFIX: &str = "rediff-";
 
+/// The remote the GitHub integration reads the origin URL from and
+/// fetches pull requests from.
+pub const GITHUB_REMOTE: &str = "origin";
+
 /// The names [`default_branch_ref`] tries when the repository has no
 /// answer of its own.
 const DEFAULT_BRANCH_CANDIDATES: [&str; 6] =
@@ -110,6 +114,39 @@ fn diff_refs<'a>(from: Option<&'a str>, to: &'a str) -> Vec<&'a str> {
 /// The repository root of `dir`; failure doubles as the not-a-repo check.
 pub fn repo_root(dir: &Path) -> RediffResult<PathBuf> {
     Ok(PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"])?))
+}
+
+/// The URL `remote` is configured with, `None` when the repository
+/// carries no such remote. Read-only: the URL decides whether the
+/// GitHub integration applies at all.
+#[must_use]
+pub fn remote_url(repo: &Path, remote: &str) -> Option<String> {
+    git_quiet(repo, &["remote", "get-url", remote]).filter(|url| !url.is_empty())
+}
+
+/// The rediff-owned ref a GitHub pull request's head is fetched into.
+///
+/// Its own namespace under `refs/rediff`, never colliding with the
+/// user's refs, stable across fetches — the watcher fingerprints it
+/// without touching the network.
+#[must_use]
+pub fn pull_ref(number: u64) -> String {
+    format!("refs/rediff/pr/{number}")
+}
+
+/// Fetch GitHub's head ref for pull request `number` from `remote`
+/// into [`pull_ref`] — and answer with the commit it names.
+///
+/// GitHub mirrors every pull request's head into
+/// `refs/pull/<number>/head` on the base repository, the fork's
+/// commit included, so one fetch lands the head whether the PR comes
+/// from a fork or not. The `+` forces the update: a force-pushed PR
+/// moves its head backwards as readily as forwards.
+pub fn fetch_pull_ref(repo: &Path, remote: &str, number: u64) -> RediffResult<String> {
+    ensure_ref(remote)?;
+    let refspec = format!("+refs/pull/{number}/head:{}", pull_ref(number));
+    git(repo, &["fetch", remote, &refspec])?;
+    resolve_ref(repo, &pull_ref(number))
 }
 
 /// A `-`-opening name would be read as one of git's own options; refuse it.
@@ -1064,5 +1101,100 @@ mod tests {
         let dir = repo_with_branches();
         prune_temp_worktrees(dir.path()).expect("prune");
         assert_eq!(worktree_list(dir.path()).expect("list").len(), 1);
+    }
+
+    /// A clone carrying a GitHub-style pull ref: the origin holds
+    /// `refs/pull/1/head` at the tip of its `feature` branch — the
+    /// shape GitHub mirrors every pull request's head into. Returns
+    /// the origin, the clone, and the tip the pull ref names.
+    fn repo_with_pull_ref() -> (tempfile::TempDir, tempfile::TempDir, String) {
+        let origin = tempfile::tempdir().expect("tempdir");
+        let origin_repo = origin.path();
+        run_git(origin_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin_repo.join("base.txt"), "base\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        run_git(origin_repo, &["commit", "-qm", "base"]);
+        run_git(origin_repo, &["checkout", "-qb", "feature"]);
+        std::fs::write(origin_repo.join("feature.txt"), "feature\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        run_git(origin_repo, &["commit", "-qm", "feature work"]);
+        let tip = head(origin_repo);
+        run_git(origin_repo, &["update-ref", "refs/pull/1/head", &tip]);
+        // Back on `main`: the clone follows the origin's HEAD, and the
+        // test reads the clone's checkout as `main`.
+        run_git(origin_repo, &["checkout", "-q", "main"]);
+
+        let work = tempfile::tempdir().expect("tempdir");
+        run_git(
+            work.path(),
+            &["clone", "-q", origin_repo.to_str().expect("utf8 path"), "."],
+        );
+        (origin, work, tip)
+    }
+
+    #[test]
+    fn a_pull_ref_fetches_the_heads_commit_into_its_own_ref() {
+        let (origin, work, tip) = repo_with_pull_ref();
+        let repo = work.path();
+
+        let sha = fetch_pull_ref(repo, "origin", 1).expect("the fetch");
+        assert_eq!(sha, tip);
+        // The commit stands in rediff's own ref; the user's refs —
+        // the clone's branches, its HEAD — stand untouched.
+        assert_eq!(
+            rev_parse_commit(repo, &pull_ref(1))
+                .expect("git runs")
+                .as_deref(),
+            Some(tip.as_str())
+        );
+        assert_eq!(current_branch(repo).as_deref(), Some("main"));
+        assert_eq!(head(repo), git(repo, &["rev-parse", "main"]).unwrap());
+        // The origin's URL reads back for the GitHub check.
+        assert_eq!(
+            remote_url(repo, "origin").as_deref(),
+            Some(origin.path().to_str().expect("utf8 path"))
+        );
+    }
+
+    #[test]
+    fn a_force_pushed_pull_ref_moves_the_fetched_commit() {
+        let (origin, work, _tip) = repo_with_pull_ref();
+        let repo = work.path();
+        fetch_pull_ref(repo, "origin", 1).expect("the first fetch");
+
+        // The PR is force-pushed: the branch rewinds and a different
+        // commit takes its place — the pull ref cannot fast-forward
+        // onto it, the fetch has to force.
+        run_git(origin.path(), &["checkout", "-q", "feature"]);
+        run_git(origin.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+        std::fs::write(origin.path().join("rewritten.txt"), "rewritten\n").expect("write");
+        run_git(origin.path(), &["add", "-A"]);
+        run_git(origin.path(), &["commit", "-qm", "rewritten"]);
+        let rewritten = head(origin.path());
+        run_git(
+            origin.path(),
+            &["update-ref", "refs/pull/1/head", &rewritten],
+        );
+
+        let sha = fetch_pull_ref(repo, "origin", 1).expect("the re-fetch");
+        assert_eq!(sha, rewritten);
+    }
+
+    #[test]
+    fn fetching_a_pull_request_that_has_no_head_ref_fails() {
+        let (_origin, work, _tip) = repo_with_pull_ref();
+        let err = fetch_pull_ref(work.path(), "origin", 99).expect_err("no such PR");
+        assert!(err.to_string().contains("refs/pull/99/head"), "{err}");
+    }
+
+    #[test]
+    fn the_pull_ref_namespaces_under_rediff() {
+        assert_eq!(pull_ref(12), "refs/rediff/pr/12");
+    }
+
+    #[test]
+    fn a_missing_remote_has_no_url() {
+        let dir = repo_with_branches();
+        assert_eq!(remote_url(dir.path(), "origin"), None);
     }
 }

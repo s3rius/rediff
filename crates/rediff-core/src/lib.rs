@@ -1,5 +1,6 @@
 pub mod config;
 pub mod git;
+pub mod github;
 pub mod observer;
 
 pub(crate) mod arranger;

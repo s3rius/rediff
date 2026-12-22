@@ -174,6 +174,12 @@ fn file_name(repo: &Path, target: &ReviewTarget) -> String {
             hasher.update(b"branch:");
             hasher.update(branch.as_bytes());
         }
+        ReviewTarget::PullRequest { number, .. } => {
+            // The number alone: a retitled pull request keeps the
+            // comments left on it.
+            hasher.update(b"pull-request:");
+            hasher.update(number.to_string().as_bytes());
+        }
     }
     let mut hex = String::with_capacity(64);
     for byte in hasher.finalize() {
@@ -447,6 +453,34 @@ mod tests {
                 }
             ),
             "one branch does not share another's file"
+        );
+    }
+
+    #[test]
+    fn a_pull_request_review_keeps_its_file_across_retitles() {
+        let repo = Path::new("/repos/demo");
+        let pr = |number: u64, title: &str| ReviewTarget::PullRequest {
+            number,
+            title: title.to_owned(),
+            base: "main".to_owned(),
+        };
+        // The title is display, not identity: a retitled pull request
+        // reads back the comments left on it.
+        assert_eq!(
+            file_name(repo, &pr(12, "Add a thing")),
+            file_name(repo, &pr(12, "Add a different thing")),
+        );
+        // The number is: one pull request does not share another's
+        // file, and neither does a branch of the same name.
+        assert_ne!(file_name(repo, &pr(12, "x")), file_name(repo, &pr(13, "x")),);
+        assert_ne!(
+            file_name(repo, &pr(12, "x")),
+            file_name(
+                repo,
+                &ReviewTarget::Branch {
+                    branch: "12".to_owned()
+                }
+            ),
         );
     }
 }

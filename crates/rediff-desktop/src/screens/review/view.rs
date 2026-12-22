@@ -174,6 +174,10 @@ impl ReviewScreen {
                 "Re-split changes",
                 "The repository changed since these changes were split — the diff on screen is outdated.",
             ),
+            ReviewTarget::PullRequest { .. } => (
+                "Re-split pull request",
+                "The pull request's head moved since it was split — the diff on screen is outdated.",
+            ),
         };
         // The handler outlives the render — own the handle.
         let weak = self.weak_self.clone();
@@ -210,11 +214,12 @@ impl ReviewScreen {
 }
 
 /// The name the review goes by before its result names it: the branch,
-/// or the working tree.
+/// the pull request, or the working tree.
 fn source_label(target: &ReviewTarget) -> String {
     match target {
         ReviewTarget::Branch { branch } => branch.clone(),
         ReviewTarget::WorkingTree => "uncommitted changes".to_owned(),
+        ReviewTarget::PullRequest { number, .. } => format!("pull request #{number}"),
     }
 }
 
@@ -230,8 +235,14 @@ fn reviewing_title(
         |description| (description.source.clone(), description.comparison.clone()),
     );
     match comparison {
-        // A branch review weighs against its base: `feature → main @ 4a2f1c9`.
-        Some(comparison) if matches!(target, ReviewTarget::Branch { .. }) => {
+        // A branch or pull-request review weighs against its base:
+        // `feature → main @ 4a2f1c9`.
+        Some(comparison)
+            if matches!(
+                target,
+                ReviewTarget::Branch { .. } | ReviewTarget::PullRequest { .. }
+            ) =>
+        {
             format!("Reviewing {source} → {comparison}")
         }
         // The working tree sits on a branch: `uncommitted changes on main`.
@@ -928,6 +939,9 @@ fn open_regen_dialog(
     let changes = match target {
         ReviewTarget::Branch { .. } => "The split runs again over this branch's changes.",
         ReviewTarget::WorkingTree => "The split runs again over your uncommitted changes.",
+        ReviewTarget::PullRequest { .. } => {
+            "The split runs again over this pull request's changes."
+        }
     };
     let weak = weak.cloned();
     // The dialog's id arrives with `open_dialog`'s return; the buttons
@@ -1020,6 +1034,9 @@ impl ReviewScreen {
                     "This branch has no diff against its branching point."
                 }
                 ReviewTarget::WorkingTree => "There are no uncommitted changes to review.",
+                ReviewTarget::PullRequest { .. } => {
+                    "This pull request has no diff against its branching point."
+                }
             };
             return pane
                 .child(empty_state("No changes to review", description))

@@ -6,6 +6,8 @@
 //! cross-screen effects travel to the root: the theme swap, the config
 //! reload + gate re-check, and the toasts.
 
+use std::collections::HashMap;
+
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, Render, SharedString, WeakEntity, Window,
     component::{
@@ -23,13 +25,14 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
-use rediff_core::config::{LLMApiType, RediffConfig};
+use rediff_core::config::{LLMApiType, LSPConfig, RediffConfig};
 use rig::completion::Effort as Reasoning;
 use secrecy::ExposeSecret as _;
 
 use crate::{
     app::{RediffApp, Toast},
-    config, entity,
+    config::{self, LspServerDraft},
+    entity,
     settings::{DiffModePref, TestsFilter},
 };
 
@@ -121,6 +124,137 @@ impl LspTimeoutsForm {
     }
 }
 
+/// The readiness-warmup form's pending values: the probe timings the
+/// Language servers page edits, held until Save writes the
+/// `[lsp_warmup]` section. Same lifecycle as [`LlmForm`].
+pub struct LspWarmupForm {
+    pub timeout_secs: f64,
+    pub probe_timeout_secs: f64,
+    pub probe_delay_secs: f64,
+    pub symbolless_rounds: usize,
+}
+
+impl LspWarmupForm {
+    const fn from_config(config: &RediffConfig) -> Self {
+        Self {
+            timeout_secs: config.lsp_warmup.timeout_secs,
+            probe_timeout_secs: config.lsp_warmup.probe_timeout_secs,
+            probe_delay_secs: config.lsp_warmup.probe_delay_secs,
+            symbolless_rounds: config.lsp_warmup.symbolless_rounds,
+        }
+    }
+}
+
+/// One language server's editable fields as plain strings — the
+/// source of truth the Servers editor saves from. Each field's text is
+/// a flat spelling of its list or map: `cmd` space-separated, the
+/// extension and marker lists comma-separated, `language_ids` a comma
+/// separated list of `extension=language` pairs.
+struct ServerDraft {
+    name: String,
+    cmd: String,
+    file_extensions: String,
+    root_markers: String,
+    language_ids: String,
+    /// Whether this server's section is open in the editor.
+    expanded: bool,
+    /// The five input widgets, materialized the first time the section
+    /// opens and dropped (after flushing back into the strings) when it
+    /// closes — a collapsed server holds no entities.
+    inputs: Option<ServerInputs>,
+}
+
+/// The five input widgets of one [`ServerDraft`], materialized on
+/// expand. The entities outlive the section's collapse only until the
+/// next flush; the draft's strings stay the source of truth.
+#[derive(Clone)]
+struct ServerInputs {
+    name: Entity<InputState>,
+    cmd: Entity<InputState>,
+    file_extensions: Entity<InputState>,
+    root_markers: Entity<InputState>,
+    language_ids: Entity<InputState>,
+}
+
+impl ServerInputs {
+    /// Build the five widgets seeded from a draft's flat strings.
+    fn materialize(
+        name: &str,
+        cmd: &str,
+        file_extensions: &str,
+        root_markers: &str,
+        language_ids: &str,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> Self {
+        Self {
+            name: new_input(window, cx, name),
+            cmd: new_input(window, cx, cmd),
+            file_extensions: new_input(window, cx, file_extensions),
+            root_markers: new_input(window, cx, root_markers),
+            language_ids: new_input(window, cx, language_ids),
+        }
+    }
+}
+
+/// A plain input entity seeded with `value` — the server editor's
+/// building block.
+fn new_input(window: &mut Window, cx: &mut gpui_kit::App, value: &str) -> Entity<InputState> {
+    cx.new(|cx| {
+        let mut input = InputState::new(window, cx);
+        input.set_value(value.to_owned(), window, cx);
+        input
+    })
+}
+
+impl ServerDraft {
+    /// A draft seeded from a config entry, its fields spelled flat.
+    fn from_config(name: &str, config: &LSPConfig) -> Self {
+        Self {
+            name: name.to_owned(),
+            cmd: config.cmd.join(" "),
+            file_extensions: config.file_extensions.join(", "),
+            root_markers: config.root_markers.join(", "),
+            language_ids: {
+                let mut pairs: Vec<String> = config
+                    .language_ids
+                    .iter()
+                    .map(|(ext, lang)| format!("{ext}={lang}"))
+                    .collect();
+                pairs.sort();
+                pairs.join(", ")
+            },
+            expanded: false,
+            inputs: None,
+        }
+    }
+
+    /// A blank draft for the Add-server row.
+    const fn blank() -> Self {
+        Self {
+            name: String::new(),
+            cmd: String::new(),
+            file_extensions: String::new(),
+            root_markers: String::new(),
+            language_ids: String::new(),
+            expanded: true,
+            inputs: None,
+        }
+    }
+
+    /// Read the materialized widgets back into the strings — a draft's
+    /// text always mirrors what its inputs hold while they exist.
+    fn flush_inputs(&mut self, cx: &gpui_kit::App) {
+        if let Some(inputs) = &self.inputs {
+            self.name = inputs.name.read(cx).value().to_string();
+            self.cmd = inputs.cmd.read(cx).value().to_string();
+            self.file_extensions = inputs.file_extensions.read(cx).value().to_string();
+            self.root_markers = inputs.root_markers.read(cx).value().to_string();
+            self.language_ids = inputs.language_ids.read(cx).value().to_string();
+        }
+    }
+}
+
 pub struct SettingsScreen {
     /// Set by the root right after construction; the config save and the
     /// toasts travel through it.
@@ -132,9 +266,17 @@ pub struct SettingsScreen {
     llm_form: LlmForm,
     /// The LSP timeouts form's pending values: Save persists them.
     timeouts_form: LspTimeoutsForm,
+    /// The readiness-warmup form's pending values: Save persists them.
+    warmup_form: LspWarmupForm,
+    /// The server editor's drafts: the effective server list (the
+    /// built-in defaults merged with the user's config), sorted by name.
+    /// Each draft materializes its input widgets when its section opens.
+    servers: Vec<ServerDraft>,
     /// The API-key input — its own entity because the settings component's
     /// built-in input field cannot mask; Save reads it.
     api_key: Entity<InputState>,
+    /// The GitHub token input — masked for the same reason.
+    github_token: Entity<InputState>,
 }
 
 impl SettingsScreen {
@@ -146,17 +288,38 @@ impl SettingsScreen {
     ) -> Self {
         let llm_form = LlmForm::from_config(config);
         let timeouts_form = LspTimeoutsForm::from_config(config);
+        let warmup_form = LspWarmupForm::from_config(config);
         let api_key = cx.new(|cx| {
             let mut input = InputState::new(window, cx).masked(true);
             input.set_value(config.llm.api_key.expose_secret().to_owned(), window, cx);
             input
         });
+        let github_token = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).masked(true);
+            if let Some(token) = &config.github.token {
+                input.set_value(token.expose_secret().to_owned(), window, cx);
+            }
+            input
+        });
+        // The effective list: the merge already folded the defaults in —
+        // the editor shows exactly what the app would run with. Sorted by
+        // name so the rows do not shuffle between opens (the map's
+        // iteration order is random).
+        let mut servers: Vec<ServerDraft> = config
+            .lsp
+            .iter()
+            .map(|(name, server)| ServerDraft::from_config(name, server))
+            .collect();
+        servers.sort_by(|a, b| a.name.cmp(&b.name));
         Self {
             weak,
             weak_self: None,
             llm_form,
             timeouts_form,
+            warmup_form,
+            servers,
             api_key,
+            github_token,
         }
     }
 
@@ -238,6 +401,113 @@ impl SettingsScreen {
         });
         cx.notify();
     }
+
+    /// Save the GitHub token: write the `[github]` section — a blank
+    /// field drops its key, so clearing it genuinely turns the token
+    /// off — then let the root reload the config; the pull-request list
+    /// reappears (or disappears) with the new token.
+    pub fn save_github(&self, cx: &mut Context<Self>) {
+        let token = self.github_token.read(cx).value().to_string();
+
+        entity::with_weak(self.weak.as_ref(), cx, |root, cx| {
+            if let Err(err) = config::save_github(&root.config_path, &token) {
+                root.notify(Toast::Error, format!("cannot save the config: {err}"), cx);
+                return;
+            }
+            root.config_saved(cx);
+        });
+        cx.notify();
+    }
+
+    /// Save the warmup form: validate (the timings finite and not
+    /// negative, the rounds at least one), write the `[lsp_warmup]`
+    /// section, then let the root reload the config — the open sessions'
+    /// probes pick up the new timings on the next query.
+    pub fn save_lsp_warmup(&self, cx: &mut Context<Self>) {
+        let warmup = &self.warmup_form;
+        let valid = warmup.timeout_secs.is_finite()
+            && warmup.timeout_secs >= 0.0
+            && warmup.probe_timeout_secs.is_finite()
+            && warmup.probe_timeout_secs >= 0.0
+            && warmup.probe_delay_secs.is_finite()
+            && warmup.probe_delay_secs >= 0.0
+            && warmup.symbolless_rounds >= 1;
+        if !valid {
+            self.toast_error(
+                "the warmup timings must be non-negative numbers of seconds, \
+                 and the symbol-less rounds at least one",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        entity::with_weak(self.weak.as_ref(), cx, |root, cx| {
+            if let Err(err) = config::save_lsp_warmup(
+                &root.config_path,
+                warmup.timeout_secs,
+                warmup.probe_timeout_secs,
+                warmup.probe_delay_secs,
+                warmup.symbolless_rounds,
+            ) {
+                root.notify(Toast::Error, format!("cannot save the config: {err}"), cx);
+                return;
+            }
+            root.config_saved(cx);
+        });
+        cx.notify();
+    }
+
+    /// Save the server editor: flush every open section's widgets back
+    /// into its draft, parse and validate all drafts, write the whole
+    /// `[lsp]` table (marked `lsp_managed`, so the built-in defaults do
+    /// not merge back into it), then let the root reload the config —
+    /// the open sessions rebuild their servers on the next review.
+    pub fn save_servers(&mut self, cx: &mut Context<Self>) {
+        // The inputs are the live source while a section is open: flush
+        // them back into the drafts' strings first.
+        for draft in &mut self.servers {
+            draft.flush_inputs(cx);
+        }
+
+        let mut drafts = Vec::with_capacity(self.servers.len());
+        for draft in &self.servers {
+            match server_draft(draft) {
+                Ok(parsed) => {
+                    if drafts
+                        .iter()
+                        .any(|other: &LspServerDraft| other.name == parsed.name)
+                    {
+                        self.toast_error(
+                            format!("two servers are both named `{}`", parsed.name),
+                            cx,
+                        );
+                        return;
+                    }
+                    drafts.push(parsed);
+                }
+                Err(message) => {
+                    self.toast_error(message, cx);
+                    return;
+                }
+            }
+        }
+
+        entity::with_weak(self.weak.as_ref(), cx, |root, cx| {
+            if let Err(err) = config::save_lsp_servers(&root.config_path, &drafts) {
+                root.notify(Toast::Error, format!("cannot save the config: {err}"), cx);
+                return;
+            }
+            root.config_saved(cx);
+        });
+        cx.notify();
+    }
+
+    /// A toast through the root's handle — the screens' shared complaint
+    /// channel.
+    fn toast_error(&self, message: impl Into<String>, cx: &mut Context<Self>) {
+        crate::app::toast(self.weak.as_ref(), Toast::Error, message, cx);
+    }
 }
 
 impl Render for SettingsScreen {
@@ -271,7 +541,7 @@ impl Render for SettingsScreen {
                         .child("Settings"),
                 ),
             )
-            // Four pages: the search box would match a handful of
+            // Five pages: the search box would match a handful of
             // settings — leave it out (the component's own guidance for
             // small sets).
             .child(
@@ -286,7 +556,8 @@ impl Render for SettingsScreen {
                                 gate_status,
                                 cx,
                             ),
-                            lsp_timeouts_page(self.weak_self.as_ref(), cx),
+                            github_page(self.weak_self.as_ref(), &self.github_token, cx),
+                            language_servers_page(self.weak_self.as_ref(), cx),
                             ui_page(self.weak.as_ref(), cx),
                             about_page(cx),
                         ]),
@@ -356,7 +627,7 @@ fn llm_page(
                         ),
                     )
                     .description("The model to run reviews with."),
-                    SettingItem::new("API key", api_key_field(api_key))
+                    SettingItem::new("API key", masked_field(api_key))
                         .description("The credential sent to the endpoint."),
                 ])
                 .footer(move |_window, _cx| {
@@ -374,16 +645,20 @@ fn llm_page(
         ])
 }
 
-/// The language-servers page: the LSP timeouts — how long a server may
-/// take to start and how long each request may take — and the Save row.
-/// The values stay pending until Save writes them to the config file.
-fn lsp_timeouts_page(
+/// The language-servers page: the timeouts, the readiness-warmup knobs,
+/// the server editor, and each section's Save row. The values stay
+/// pending until Save writes them to the config file.
+fn language_servers_page(
     weak_self: Option<&WeakEntity<SettingsScreen>>,
-    _cx: &Context<SettingsScreen>,
+    cx: &Context<SettingsScreen>,
 ) -> SettingPage {
+    let muted = cx.theme().muted_foreground;
     SettingPage::new("Language servers")
         .icon(IconName::Cpu)
-        .description("How long rediff waits for language servers to start and answer.")
+        .description(
+            "How long rediff waits for language servers to start and answer, \
+             and which servers it knows.",
+        )
         .groups(vec![
             SettingGroup::new().title("Timeouts").items(vec![
                 SettingItem::new(
@@ -412,6 +687,115 @@ fn lsp_timeouts_page(
                 ),
             ]),
             SettingGroup::new().item(save_timeouts_item(weak_self)),
+            warmup_group(weak_self),
+            SettingGroup::new().item(save_warmup_item(weak_self)),
+            servers_group(weak_self, muted),
+            SettingGroup::new().item(save_servers_item(weak_self)),
+        ])
+}
+
+/// The readiness-warmup group: the probe's four timings — how long the
+/// whole probe gets, how long one request within it gets, the pause
+/// between probes, and how many clean-but-symbol-less rounds convince
+/// the probe the file defines nothing.
+fn warmup_group(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingGroup {
+    SettingGroup::new().title("Readiness warmup").items(vec![
+        SettingItem::new(
+            "Probe timeout (seconds)",
+            warmup_number_field(
+                weak_self,
+                NumberFieldOptions {
+                    min: 0.0,
+                    max: 3600.0,
+                    step: 0.5,
+                },
+                |form| form.timeout_secs,
+                |form, val| form.timeout_secs = val,
+            ),
+        )
+        .description(
+            "Time the whole readiness probe gets before rediff stops holding \
+             queries and lets them through to a possibly-empty answer.",
+        ),
+        SettingItem::new(
+            "Per-probe timeout (seconds)",
+            warmup_number_field(
+                weak_self,
+                NumberFieldOptions {
+                    min: 0.0,
+                    max: 300.0,
+                    step: 0.5,
+                },
+                |form| form.probe_timeout_secs,
+                |form, val| form.probe_timeout_secs = val,
+            ),
+        )
+        .description(
+            "Time a single probe request gets before it counts as \"not yet\" \
+             rather than a failure — a server busy indexing may not answer.",
+        ),
+        SettingItem::new(
+            "Probe delay (seconds)",
+            warmup_number_field(
+                weak_self,
+                NumberFieldOptions {
+                    min: 0.0,
+                    max: 60.0,
+                    step: 0.1,
+                },
+                |form| form.probe_delay_secs,
+                |form, val| form.probe_delay_secs = val,
+            ),
+        )
+        .description("Pause between probes — an index does not arrive between microseconds."),
+        SettingItem::new(
+            "Symbol-less rounds",
+            warmup_number_field(
+                weak_self,
+                NumberFieldOptions {
+                    min: 1.0,
+                    max: 100.0,
+                    step: 1.0,
+                },
+                |form| rounds_as_f64(form.symbolless_rounds),
+                |form, val| form.symbolless_rounds = rounds_from_f64(val),
+            ),
+        )
+        .description(
+            "How many clean-but-symbol-less rounds in a row convince the probe \
+             the file defines nothing to ask about.",
+        ),
+    ])
+}
+
+/// The GitHub page: the pull-request list's token (masked) and the Save
+/// row. The environment variable outranks it (the footer says so);
+/// blanking the field drops its key on save, so the token genuinely
+/// turns off.
+fn github_page(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    token: &Entity<InputState>,
+    cx: &Context<SettingsScreen>,
+) -> SettingPage {
+    let muted = cx.theme().muted_foreground;
+    SettingPage::new("GitHub")
+        .icon(IconName::Github)
+        .description("The token that unlocks the pull-request list on GitHub repositories.")
+        .groups(vec![
+            SettingGroup::new()
+                .title("Access token")
+                .item(SettingItem::new("Token", masked_field(token)).description(
+                    "A read-only personal access token. Blank leaves the token unset.",
+                ))
+                .footer(move |_window, _cx| {
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_sm().text_color(muted).child(
+                            "Precedence: the REDIFF_GITHUB_TOKEN environment variable \
+                                 wins over the token above.",
+                        ))
+                }),
+            SettingGroup::new().item(save_github_item(weak_self)),
         ])
 }
 
@@ -463,6 +847,396 @@ fn save_timeouts_item(weak_self: Option<&WeakEntity<SettingsScreen>>) -> Setting
                 }),
         )
     })
+}
+
+/// A number input over one of the warmup form's fields: the value and
+/// set closures travel through the screen's handle. The rounds field is
+/// a usize underneath; its read/write closures do the casting. The set
+/// notifies — the field reads the value at render time.
+fn warmup_number_field(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    options: NumberFieldOptions,
+    read: fn(&LspWarmupForm) -> f64,
+    write: fn(&mut LspWarmupForm, f64),
+) -> SettingField<f64> {
+    let weak_read = weak_self.cloned();
+    let weak_write = weak_self.cloned();
+    SettingField::number_input(
+        options,
+        move |cx: &gpui_kit::App| {
+            entity::read_weak(weak_read.as_ref(), cx, |screen| read(&screen.warmup_form))
+                .unwrap_or_default()
+        },
+        move |val: f64, cx: &mut gpui_kit::App| {
+            entity::with_weak(weak_write.as_ref(), cx, |screen, cx| {
+                write(&mut screen.warmup_form, val);
+                cx.notify();
+            });
+        },
+    )
+}
+
+/// The number input's f64 into the form's usize round count. The field's
+/// own bounds (1..=100) keep the value in range, so the cast can neither
+/// truncate a meaningful amount nor flip the sign; the clamp stands in
+/// for the bounds check the number field already performs.
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+fn rounds_from_f64(val: f64) -> usize {
+    let rounds = val as usize;
+    rounds.max(1)
+}
+
+/// The form's usize round count as the number input's f64. A round
+/// count never comes close to the precision f64 loses (its mantissa
+/// covers 2^53), so the cast is exact in practice.
+#[allow(clippy::cast_precision_loss)]
+const fn rounds_as_f64(rounds: usize) -> f64 {
+    rounds as f64
+}
+
+/// The warmup group's Save row: reads the form, writes the config file,
+/// lets the root reload it.
+fn save_warmup_item(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingItem {
+    let weak = weak_self.cloned();
+    SettingItem::render(move |options, _window, _cx| {
+        let weak = weak.clone();
+        h_flex().w_full().justify_end().child(
+            Button::new("save-lsp-warmup")
+                .label("Save")
+                .with_size(options.size())
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        screen.save_lsp_warmup(cx);
+                    });
+                }),
+        )
+    })
+}
+
+/// The GitHub page's Save row: reads the form, writes the config file,
+/// lets the root reload it.
+fn save_github_item(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingItem {
+    let weak = weak_self.cloned();
+    SettingItem::render(move |options, _window, _cx| {
+        let weak = weak.clone();
+        h_flex().w_full().justify_end().child(
+            Button::new("save-github")
+                .label("Save")
+                .with_size(options.size())
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        screen.save_github(cx);
+                    });
+                }),
+        )
+    })
+}
+
+/// The servers group's Save row: flushes the open widgets, parses and
+/// validates every draft, writes the whole `[lsp]` table, lets the root
+/// reload it and rebuild the open sessions.
+fn save_servers_item(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingItem {
+    let weak = weak_self.cloned();
+    SettingItem::render(move |options, _window, _cx| {
+        let weak = weak.clone();
+        h_flex().w_full().justify_end().child(
+            Button::new("save-servers")
+                .label("Save servers")
+                .with_size(options.size())
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        screen.save_servers(cx);
+                    });
+                }),
+        )
+    })
+}
+
+/// One server row's render-time snapshot: everything the row's element
+/// needs, owned so the click handlers can be 'static. The inputs travel
+/// as entity clones — cheap handles; the entities themselves stay on the
+/// draft.
+struct ServerRow {
+    index: usize,
+    name: String,
+    expanded: bool,
+    inputs: Option<ServerInputs>,
+}
+
+/// The servers group: every effective server (the built-in defaults
+/// merged with the user's config), each a collapsed row that opens into
+/// its five editable fields, plus the Add-server row. The footer spells
+/// out the managed-list tradeoff.
+fn servers_group(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    muted: gpui_kit::Hsla,
+) -> SettingGroup {
+    let weak = weak_self.cloned();
+    SettingGroup::new()
+        .title("Servers")
+        .item(SettingItem::render(move |_options, _window, cx| {
+            // Snapshot the list once per frame: the rows' click handlers
+            // are 'static, so they travel through weak handles and row
+            // indices.
+            let rows: Vec<ServerRow> = entity::read_weak(weak.as_ref(), cx, |screen| {
+                screen
+                    .servers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, draft)| ServerRow {
+                        index,
+                        name: draft.name.clone(),
+                        expanded: draft.expanded,
+                        inputs: draft.inputs.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+            let mut list = v_flex().gap_2();
+            for row in rows {
+                // The widgets materialize in the toggle and add handlers;
+                // rendering only reads what exists. A row that is open
+                // without widgets (never in practice) renders its header
+                // alone.
+                list = list.child(server_row(
+                    row.index,
+                    &row.name,
+                    row.expanded,
+                    row.inputs.as_ref(),
+                    muted,
+                    weak.clone(),
+                ));
+            }
+            list.child(add_server_row(weak.clone()))
+        }))
+        .footer(move |_window, _cx| {
+            v_flex()
+                .gap_1()
+                .child(div().text_sm().text_color(muted).child(
+                    "The list above is the effective configuration: the built-in \
+                         defaults merged with your config file. Saving writes every \
+                         server shown into the file and marks it managed, so the \
+                         defaults no longer merge into it — a server removed here \
+                         stays removed.",
+                ))
+        })
+}
+
+/// One server's row: a clickable header (chevron + name) that toggles
+/// the section, a Remove button, and — while open — the five fields.
+/// Collapsing flushes the widgets back into the draft's strings and
+/// drops them.
+fn server_row(
+    index: usize,
+    name: &str,
+    expanded: bool,
+    inputs: Option<&ServerInputs>,
+    muted: gpui_kit::Hsla,
+    weak: Option<WeakEntity<SettingsScreen>>,
+) -> impl IntoElement {
+    // The header: a button whose icon is the chevron and whose label is
+    // the server's name. Click toggles the section; opening it
+    // materializes the widgets, closing it flushes them back into the
+    // draft's strings and drops them.
+    let toggle = weak.clone();
+    let header = h_flex()
+        .items_center()
+        .gap_2()
+        .w_full()
+        .child(
+            Button::new(format!("toggle-server-{index}"))
+                .flex_1()
+                .icon(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .label(name.to_owned())
+                .on_click(move |_, window, cx| {
+                    entity::with_weak(toggle.as_ref(), cx, |screen, cx| {
+                        if let Some(draft) = screen.servers.get_mut(index) {
+                            if draft.expanded {
+                                draft.flush_inputs(cx);
+                                draft.inputs = None;
+                                draft.expanded = false;
+                            } else {
+                                draft.expanded = true;
+                                if draft.inputs.is_none() {
+                                    draft.inputs = Some(ServerInputs::materialize(
+                                        &draft.name,
+                                        &draft.cmd,
+                                        &draft.file_extensions,
+                                        &draft.root_markers,
+                                        &draft.language_ids,
+                                        window,
+                                        cx,
+                                    ));
+                                }
+                            }
+                            cx.notify();
+                        }
+                    });
+                }),
+        )
+        .child(remove_server_button(index, weak));
+
+    let mut row = v_flex().gap_1().child(header);
+    if let Some(inputs) = inputs {
+        row = row.child(server_fields(inputs, muted));
+    }
+    row
+}
+
+/// The row's Remove button: drops the draft — its widgets go with it.
+fn remove_server_button(index: usize, weak: Option<WeakEntity<SettingsScreen>>) -> Button {
+    let weak_remove = weak;
+    Button::new(format!("remove-server-{index}"))
+        .label("Remove")
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak_remove.as_ref(), cx, |screen, cx| {
+                if index < screen.servers.len() {
+                    screen.servers.remove(index);
+                    cx.notify();
+                }
+            });
+        })
+}
+
+/// The Add-server row: pushes a blank, already-open draft with its
+/// widgets materialized.
+fn add_server_row(weak: Option<WeakEntity<SettingsScreen>>) -> impl IntoElement {
+    h_flex()
+        .justify_end()
+        .child(
+            Button::new("add-server")
+                .label("Add server")
+                .on_click(move |_, window, cx| {
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        let mut draft = ServerDraft::blank();
+                        draft.inputs = Some(ServerInputs::materialize(
+                            &draft.name,
+                            &draft.cmd,
+                            &draft.file_extensions,
+                            &draft.root_markers,
+                            &draft.language_ids,
+                            window,
+                            cx,
+                        ));
+                        screen.servers.push(draft);
+                        cx.notify();
+                    });
+                }),
+        )
+}
+
+/// The five fields of an open server section, each a labeled input whose
+/// label spells out the flat format it expects.
+fn server_fields(inputs: &ServerInputs, muted: gpui_kit::Hsla) -> impl IntoElement {
+    v_flex()
+        .gap_2()
+        .pt_1()
+        .child(server_field("Name", &inputs.name, muted))
+        .child(server_field(
+            "Command (space-separated)",
+            &inputs.cmd,
+            muted,
+        ))
+        .child(server_field(
+            "File extensions (comma-separated)",
+            &inputs.file_extensions,
+            muted,
+        ))
+        .child(server_field(
+            "Root markers (comma-separated)",
+            &inputs.root_markers,
+            muted,
+        ))
+        .child(server_field(
+            "Language IDs (`ext=lang`, comma-separated)",
+            &inputs.language_ids,
+            muted,
+        ))
+}
+
+/// One labeled input of a server section.
+fn server_field(
+    label: &str,
+    input: &Entity<InputState>,
+    muted: gpui_kit::Hsla,
+) -> impl IntoElement {
+    v_flex()
+        .gap_1()
+        .child(div().text_sm().text_color(muted).child(label.to_owned()))
+        .child(Input::new(input).w_full())
+}
+
+// ----------------------------------------------------------------------
+// The flat spellings, parsed
+// ----------------------------------------------------------------------
+
+/// The server editor's flat spellings, parsed into the config layer's
+/// serializable form. A draft that cannot be written back — a blank or
+/// whitespace-bearing name, an empty command, a malformed language-id
+/// pair — comes back as an `Err` with a message fit for a toast.
+fn server_draft(draft: &ServerDraft) -> Result<LspServerDraft, String> {
+    let name = draft.name.trim();
+    if name.is_empty() {
+        return Err("a server needs a name".to_owned());
+    }
+    if name.contains(char::is_whitespace) {
+        return Err(format!("the server name `{name}` cannot contain spaces"));
+    }
+    let cmd = split_cmd(&draft.cmd);
+    if cmd.is_empty() {
+        return Err(format!("the server `{name}` needs a command"));
+    }
+    Ok(LspServerDraft {
+        name: name.to_owned(),
+        cmd,
+        file_extensions: split_list(&draft.file_extensions),
+        root_markers: split_list(&draft.root_markers),
+        language_ids: parse_language_ids(&draft.language_ids)?,
+    })
+}
+
+/// A command's words: split on any whitespace, dropping the empties.
+fn split_cmd(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(std::borrow::ToOwned::to_owned)
+        .collect()
+}
+
+/// A comma-separated list: trim each item, drop the empties.
+fn split_list(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(std::borrow::ToOwned::to_owned)
+        .collect()
+}
+
+/// `extension=language` pairs: comma-separated, each with a non-empty
+/// half on both sides of the `=`. A malformed pair names itself in the
+/// error so the user can find it.
+fn parse_language_ids(text: &str) -> Result<HashMap<String, String>, String> {
+    let mut pairs = HashMap::new();
+    for item in text
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    {
+        let Some((extension, language_id)) = item.split_once('=') else {
+            return Err(format!("the language-id pair `{item}` is missing an `=`"));
+        };
+        let extension = extension.trim();
+        let language_id = language_id.trim();
+        if extension.is_empty() || language_id.is_empty() {
+            return Err(format!("the language-id pair `{item}` has an empty half"));
+        }
+        pairs.insert(extension.to_owned(), language_id.to_owned());
+    }
+    Ok(pairs)
 }
 
 /// The UI settings page: theme, the diff viewer's style, line wrapping,
@@ -578,12 +1352,13 @@ fn form_input(
     )
 }
 
-/// The API-key field: the built-in input cannot mask, so it renders the
-/// screen's masked input entity directly.
-fn api_key_field(api_key: &Entity<InputState>) -> SettingField<SharedString> {
-    let input = api_key.clone();
+/// A masked input field: the built-in input cannot mask, so it renders
+/// the screen's input entity directly. Shared by the API key and the
+/// GitHub token.
+fn masked_field(input: &Entity<InputState>) -> SettingField<SharedString> {
+    let entity = input.clone();
     SettingField::render(move |_options, _window, _cx| {
-        Input::new(&input).w(rems(16.)).mask_toggle()
+        Input::new(&entity).w(rems(16.)).mask_toggle()
     })
 }
 
@@ -765,5 +1540,207 @@ mod tests {
             );
             assert_eq!(reasoning_from(spelled), reasoning);
         }
+    }
+
+    /// A draft with every field filled, for the parse tests.
+    fn full_draft() -> ServerDraft {
+        ServerDraft {
+            name: "my-server".to_owned(),
+            cmd: "my-server --stdio".to_owned(),
+            file_extensions: "rs, rust".to_owned(),
+            root_markers: "Cargo.toml".to_owned(),
+            language_ids: "rs=rust, ry=rat".to_owned(),
+            expanded: false,
+            inputs: None,
+        }
+    }
+
+    #[test]
+    fn a_full_draft_parses_into_the_serializable_form() {
+        let draft = full_draft();
+        let parsed = server_draft(&draft).expect("parses");
+        assert_eq!(parsed.name, "my-server");
+        assert_eq!(parsed.cmd, ["my-server", "--stdio"]);
+        assert_eq!(parsed.file_extensions, ["rs", "rust"]);
+        assert_eq!(parsed.root_markers, ["Cargo.toml"]);
+        assert_eq!(parsed.language_ids.get("rs"), Some(&"rust".to_owned()));
+        assert_eq!(parsed.language_ids.get("ry"), Some(&"rat".to_owned()));
+    }
+
+    #[test]
+    fn a_blank_or_whitespace_carrying_name_is_rejected() {
+        let mut draft = full_draft();
+        draft.name = "   ".to_owned();
+        assert!(server_draft(&draft).is_err(), "blank name");
+        draft.name = "my server".to_owned();
+        assert!(server_draft(&draft).is_err(), "space in name");
+    }
+
+    #[test]
+    fn an_empty_command_is_rejected() {
+        let mut draft = full_draft();
+        draft.cmd = "   ".to_owned();
+        let err = server_draft(&draft).expect_err("empty command");
+        assert!(
+            err.contains("my-server"),
+            "the error names the server: {err}"
+        );
+    }
+
+    #[test]
+    fn the_flat_spellings_split_as_documented() {
+        assert_eq!(split_cmd("  a   b\tc "), ["a", "b", "c"]);
+        assert_eq!(split_list(" rs , rust ,, "), ["rs", "rust"]);
+        assert_eq!(split_list(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn language_id_pairs_parse_and_malformed_ones_name_themselves() {
+        let pairs = parse_language_ids(" rs = rust ").expect("parses");
+        assert_eq!(pairs.get("rs"), Some(&"rust".to_owned()));
+
+        let err = parse_language_ids("rs").expect_err("missing =");
+        assert!(err.contains("rs"), "the error names the pair: {err}");
+        let err = parse_language_ids("rs=").expect_err("empty half");
+        assert!(err.contains("rs="), "the error names the pair: {err}");
+    }
+
+    /// The screen seeds the server editor from the effective config:
+    /// every server of the merged map, sorted by name (the map's
+    /// iteration order is random), its fields spelled flat the way the
+    /// inputs and the parser expect.
+    #[gpui_kit::test]
+    fn the_server_editor_seeds_from_the_effective_config(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let config = screen_test_config();
+        let (screen, cx) =
+            cx.add_window_view(|window, cx| SettingsScreen::new(&config, None, window, cx));
+
+        let seeded = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .servers
+                .iter()
+                .map(|draft| {
+                    (
+                        draft.name.clone(),
+                        draft.cmd.clone(),
+                        draft.file_extensions.clone(),
+                        draft.language_ids.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            seeded,
+            [
+                (
+                    "alpha".to_owned(),
+                    "alpha --stdio".to_owned(),
+                    "rs, rust".to_owned(),
+                    "rs=rust".to_owned()
+                ),
+                (
+                    "beta".to_owned(),
+                    "beta".to_owned(),
+                    "bt".to_owned(),
+                    String::new()
+                ),
+            ]
+        );
+    }
+
+    /// The whole screen draws: every page's tree builds each frame —
+    /// the page builders all run, so a panic in any of them (a field
+    /// helper, the servers group, the warmup knobs) surfaces here.
+    #[gpui_kit::test]
+    fn the_settings_screen_draws(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let config = screen_test_config();
+        let (_screen, cx) =
+            cx.add_window_view(|window, cx| SettingsScreen::new(&config, None, window, cx));
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        }
+    }
+
+    /// The widgets materialize seeded with the draft's strings, and
+    /// [`ServerDraft::flush_inputs`] reads them back — the round trip
+    /// the editor's collapse and Save both rely on.
+    #[gpui_kit::test]
+    fn a_draft_materializes_its_widgets_and_flushes_them_back(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The window view carries the window the widgets need; the
+        // screen itself stays idle here.
+        let config = screen_test_config();
+        let (_screen, cx) =
+            cx.add_window_view(|window, cx| SettingsScreen::new(&config, None, window, cx));
+        let mut draft = ServerDraft {
+            name: "alpha".to_owned(),
+            cmd: "alpha --stdio".to_owned(),
+            file_extensions: "rs, rust".to_owned(),
+            root_markers: "Cargo.toml".to_owned(),
+            language_ids: "rs=rust".to_owned(),
+            expanded: false,
+            inputs: None,
+        };
+        cx.update(|window, cx| {
+            draft.inputs = Some(ServerInputs::materialize(
+                &draft.name,
+                &draft.cmd,
+                &draft.file_extensions,
+                &draft.root_markers,
+                &draft.language_ids,
+                window,
+                cx,
+            ));
+            let inputs = draft.inputs.as_ref().expect("materialized");
+            assert_eq!(inputs.name.read(cx).value(), "alpha");
+            assert_eq!(inputs.cmd.read(cx).value(), "alpha --stdio");
+            assert_eq!(inputs.file_extensions.read(cx).value(), "rs, rust");
+            assert_eq!(inputs.root_markers.read(cx).value(), "Cargo.toml");
+            assert_eq!(inputs.language_ids.read(cx).value(), "rs=rust");
+
+            // Typing moves the widget, not the string: the flush is what
+            // carries the edit back into the draft.
+            inputs.cmd.update(cx, |input, cx| {
+                input.set_value("gopls".to_owned(), window, cx);
+            });
+            assert_eq!(draft.cmd, "alpha --stdio", "the string lags the widget");
+            draft.flush_inputs(cx);
+        });
+        assert_eq!(draft.cmd, "gopls", "the flush carried the edit back");
+    }
+
+    /// A small config for the screen tests: an LLM section and two
+    /// servers — `beta` listed first in the document, to prove the
+    /// editor sorts the rows by name.
+    fn screen_test_config() -> RediffConfig {
+        toml::from_str(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://api.example.test/v1"
+            reasoning = "medium"
+            api_key = "sk-test"
+            model = "some-model"
+
+            [lsp.beta]
+            cmd = ["beta"]
+            file_extensions = ["bt"]
+            root_markers = []
+            language_ids = {}
+
+            [lsp.alpha]
+            cmd = ["alpha", "--stdio"]
+            file_extensions = ["rs", "rust"]
+            root_markers = ["Cargo.toml"]
+            language_ids = { rs = "rust" }
+            "#,
+        )
+        .expect("the config parses")
     }
 }

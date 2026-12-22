@@ -9152,6 +9152,7 @@ dependencies = [
  "diffy",
  "lsp-bridge",
  "lsp-types",
+ "reqwest 0.13.1",
  "rig",
  "schemars 1.2.3",
  "secrecy",
