@@ -8,7 +8,9 @@
 mod client;
 pub mod definitions;
 pub mod hover;
+mod process;
 mod servers;
 mod traits;
 
 pub use client::LSPClient;
+pub use process::{LspProcess, LspProcessConfig};

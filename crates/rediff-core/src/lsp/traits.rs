@@ -1,9 +1,8 @@
-use std::{future::Future, path::Path, pin::Pin, sync::Arc};
+use std::{future::Future, path::Path, pin::Pin};
 
-use lsp_bridge::{LspNotification, LspServer};
-use tokio::sync::RwLock;
+use async_lsp::AnyNotification;
 
-use crate::config::LspWarmup;
+use crate::{config::LspWarmup, lsp::process::LspProcess};
 
 /// What one server implementation knows that the generic client does
 /// not: the environment its process needs, and the private
@@ -24,13 +23,13 @@ pub trait ServerAdapter {
     /// ride here. The default ignores everything.
     fn notify<'a>(
         &'a self,
-        _notification: &'a LspNotification,
-        _server: &'a Arc<RwLock<LspServer>>,
+        _notification: &'a AnyNotification,
+        _process: &'a LspProcess,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})
     }
 
-    /// Wait until `server` is ready to answer analysis queries about
+    /// Wait until `process` is ready to answer analysis queries about
     /// `file`. Some servers answer a query with an empty result while
     /// they are still loading their project — rust-analyzer's index,
     /// for one — and a caller that asks once reads that silence as
@@ -41,7 +40,7 @@ pub trait ServerAdapter {
     /// completed, which starting the server already awaited.
     fn wait_ready<'a>(
         &'a self,
-        _server: &'a Arc<RwLock<LspServer>>,
+        _process: &'a LspProcess,
         _file: &'a Path,
         _warmup: &'a LspWarmup,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {

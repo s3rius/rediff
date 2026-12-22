@@ -4,21 +4,21 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Arc,
     time::Duration,
 };
 
-use lsp_bridge::protocol::ServerCapabilities;
-use lsp_bridge::{
-    LspClient, LspServer, LspServerConfig,
-    error::{LspBridgeError, LspError},
-    server::ServerId,
+use lsp_types::{
+    DocumentSymbol, GotoDefinitionResponse, Hover, Location, Position, ServerCapabilities,
+    SymbolInformation, SymbolTag, Uri,
 };
-use lsp_types::{DocumentSymbol, GotoDefinitionResponse, Position, Uri};
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 
 use super::{
     definitions::Definition,
     hover::HoverDocs,
+    process::{LspProcess, LspProcessConfig},
     servers::{rust_analyzer::RustAnalyzer, ty::Ty, vue::Vue},
     traits::{ServerAdapter, ServerContext},
 };
@@ -29,6 +29,10 @@ use crate::{
     observer::{self, SplitEvent, SplitObserver},
 };
 
+/// A started server process's identifier: `"<config name>-<n>"`, unique
+/// per start so a restarted server is never confused with its predecessor.
+type ServerId = String;
+
 /// Pause between attempts when a server answers `ContentModified` — the
 /// document is still settling after a sync.
 const RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -36,7 +40,7 @@ const RETRY_DELAY: Duration = Duration::from_millis(250);
 const QUERY_ATTEMPTS: usize = 3;
 
 /// Collects definitions from files by talking to language servers through
-/// [`lsp_bridge`].
+/// [`LspProcess`].
 ///
 /// One server process is kept per `(server name, root)` pair and shared by
 /// every file that maps to it; see [`LSPClient::definitions_in_file`],
@@ -55,8 +59,8 @@ pub struct LSPClient {
     /// Timings of the readiness probe the warmup runs; see
     /// [`LspWarmup`]. Set through [`Self::set_warmup`], default until then.
     warmup: LspWarmup,
-    /// The lsp-bridge client owning every server process.
-    bridge: LspClient,
+    /// The running server processes, by id.
+    processes: HashMap<ServerId, Arc<LspProcess>>,
     /// Started servers, keyed by (server name, root).
     servers: HashMap<(String, PathBuf), ServerId>,
     /// Capabilities reported by each started server, fetched once
@@ -67,9 +71,10 @@ pub struct LSPClient {
     /// files are never pushed to a server twice.
     doc_states: HashMap<(ServerId, Uri), Vec<u8>>,
     /// The responder tasks of the started servers — server-specific
-    /// round-trips the bridge cannot answer itself (the tsserver one for
-    /// now). Each holds its server alive, so [`LSPClient::shutdown`]
-    /// aborts them alongside the servers they answer for.
+    /// round-trips the generic plumbing cannot answer itself (the
+    /// tsserver one for now). Each holds its server alive, so
+    /// [`LSPClient::shutdown`] aborts them alongside the servers they
+    /// answer for.
     responders: Vec<tokio::task::JoinHandle<()>>,
     next_server_id: usize,
 }
@@ -81,7 +86,7 @@ impl LSPClient {
             config,
             timeouts,
             warmup: LspWarmup::default(),
-            bridge: LspClient::new(),
+            processes: HashMap::new(),
             servers: HashMap::new(),
             capabilities: HashMap::new(),
             doc_states: HashMap::new(),
@@ -186,12 +191,14 @@ impl LSPClient {
             let Some(adapter) = adapter_for(name.as_str()) else {
                 continue;
             };
-            let Some(server) = self.bridge.get_server(&server_id) else {
+            // The probe outlives this loop's borrow of the client: the
+            // process it waits on is kept alive by the clone.
+            let Some(process) = self.processes.get(&server_id).map(Arc::clone) else {
                 continue;
             };
             let warmup = self.warmup;
             waiting.spawn(async move {
-                adapter.wait_ready(&server, &probe, &warmup).await;
+                adapter.wait_ready(&process, &probe, &warmup).await;
             });
         }
         while let Some(outcome) = waiting.join_next().await {
@@ -268,7 +275,7 @@ impl LSPClient {
         // poison the server. A modified or copied file's old path is a real
         // file the new side re-syncs from disk, so it is left to heal itself.
         if self.resolve_path(file).is_ok_and(|path| !path.exists()) {
-            self.close_document_everywhere(file).await;
+            self.close_document_everywhere(file);
         }
         Ok(definitions)
     }
@@ -369,16 +376,20 @@ impl LSPClient {
     /// The client itself keeps working: later calls simply start the servers
     /// again, and every document is re-sent to the fresh processes.
     pub async fn shutdown(&mut self) {
-        for (_, server_id) in std::mem::take(&mut self.servers) {
-            // Unregistering stops the server gracefully and drops the
-            // process; failures must not keep the remaining servers alive.
-            if let Err(err) = self.bridge.unregister_server(&server_id).await {
+        for (server_id, process) in std::mem::take(&mut self.processes) {
+            // The handshake stops the server gracefully; dropping the
+            // process afterwards kills and reaps the child — insurance
+            // for a server that ignored it. Failures must not keep the
+            // remaining servers alive.
+            if let Err(err) = process.shutdown().await {
                 tracing::warn!("cannot stop LSP server '{server_id}': {err}");
             }
         }
-        // The responder tasks hold their server alive, so unregistering
-        // alone would leave each parked on a channel that never closes.
-        // Aborting reclaims them; a task that already ended ignores this.
+        self.servers.clear();
+        // The responder tasks hold their servers alive, so dropping the
+        // map alone would leave each parked on a channel that never
+        // closes. Aborting reclaims them; a task that already ended
+        // ignores this.
         for responder in std::mem::take(&mut self.responders) {
             responder.abort();
         }
@@ -454,16 +465,18 @@ impl LSPClient {
         // notifications it expects answers to.
         let adapter = adapter_for(name);
 
-        let mut server_config = build_server_config(name, config, &root, &self.timeouts)?;
+        let server_id = format!("{name}-{}", self.next_server_id);
+        self.next_server_id += 1;
+        let mut process_config = build_process_config(&server_id, config, &root, &self.timeouts)?;
+
         // Only a server an adapter claims speaks a private protocol the
-        // bridge cannot answer itself: its notifications ride a channel
-        // rediff owns, and the responder below feeds them to the adapter
-        // — Volar-based servers (vue-language-server and friends) proxy
-        // tsserver commands as `tsserver/request` notifications and block
-        // every query until a `tsserver/response` comes back. A server
-        // nobody claims forwards nothing: the bridge handles the
-        // notifications it knows and drops the rest.
-        let notifications = if let Some(adapter) = adapter {
+        // generic plumbing cannot answer itself: its notifications ride a
+        // channel rediff owns, and the responder below feeds them to the
+        // adapter — Volar-based servers (vue-language-server and friends)
+        // proxy tsserver commands as `tsserver/request` notifications and
+        // block every query until a `tsserver/response` comes back. A
+        // server nobody claims forwards nothing.
+        let (notification_tx, notification_rx) = if let Some(adapter) = adapter {
             // The review tree is a temporary worktree that never carries
             // the checkout's virtualenvs: the adapter is told where the
             // server roots, so it can point the process at the
@@ -476,52 +489,48 @@ impl LSPClient {
                     .unwrap_or_else(|_| Path::new("")),
             };
             for (env_key, env_value) in adapter.environment(&context) {
-                server_config = server_config.env(env_key, env_value);
+                process_config.environment.push((env_key, env_value));
             }
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            server_config = server_config.notification_channel(tx);
-            Some(rx)
+            let (tx, rx) = mpsc::unbounded_channel();
+            (Some(tx), Some(rx))
         } else {
-            None
+            (None, None)
         };
 
-        let server_id = format!("{name}-{}", self.next_server_id);
-        self.next_server_id += 1;
-
-        // Spawns the process and runs the `initialize` handshake; a failure
-        // drops the (kill-on-drop) child along with it.
-        let mut server = LspServer::new(server_id.clone(), server_config);
-        server.start().await?;
-        self.bridge
-            .register_server(server_id.clone(), server)
+        // Spawns the process and runs the `initialize` handshake; a
+        // failure drops the process along with it — its `Drop` kills and
+        // reaps the child.
+        let process = LspProcess::spawn(process_config, notification_tx)?;
+        let capabilities = process
+            .initialize(&root, std::slice::from_ref(&root))
             .await?;
+        let process = Arc::new(process);
 
         // Feed the adapter every notification its server sends: the
         // adapter answers what the server blocks on. A failing notify
         // simply means the server is gone and nothing arrives anymore.
-        if let Some(mut notifications_rx) = notifications
-            && let Some(adapter) = adapter
-            && let Some(server) = self.bridge.get_server(&server_id)
-        {
+        if let (Some(adapter), Some(mut notification_rx)) = (adapter, notification_rx) {
+            let process = Arc::clone(&process);
             let responder = tokio::spawn(async move {
-                while let Some(notification) = notifications_rx.recv().await {
-                    adapter.notify(&notification, &server).await;
+                while let Some(notification) = notification_rx.recv().await {
+                    adapter.notify(&notification, &process).await;
                 }
             });
             self.responders.push(responder);
         }
 
         // Remember what the server advertised so unsupported queries
-        // are skipped instead of sent. Unknown capabilities stay
-        // permissive.
-        let capabilities = match self.bridge.get_server(&server_id) {
-            Some(server) => server.read().await.capabilities().await,
-            None => None,
-        };
-        if let Some(capabilities) = capabilities {
-            self.capabilities.insert(server_id.clone(), capabilities);
-        } else {
-            tracing::debug!("capabilities of {name} unavailable, querying permissively");
+        // are skipped instead of sent. An unreadable capability set
+        // stays permissive.
+        match serde_json::from_value::<ServerCapabilities>(capabilities) {
+            Ok(capabilities) => {
+                self.capabilities.insert(server_id.clone(), capabilities);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    "cannot read the capabilities of {name}: {err} — querying permissively"
+                );
+            }
         }
 
         observer::report(
@@ -531,8 +540,18 @@ impl LSPClient {
                 root,
             },
         );
+        self.processes
+            .insert(server_id.clone(), Arc::clone(&process));
         self.servers.insert(key, server_id.clone());
         Ok(server_id)
+    }
+
+    /// The running process `server_id` names.
+    fn process(&self, server_id: &str) -> RediffResult<&LspProcess> {
+        self.processes
+            .get(server_id)
+            .map(Arc::as_ref)
+            .ok_or_else(|| missing_server(server_id))
     }
 
     /// Whether `server_id` may be asked `check`: a query the server
@@ -587,25 +606,23 @@ impl LSPClient {
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
-        if !self.may_ask(&server_id, ServerCapabilities::supports_document_symbol) {
+        if !self.may_ask(&server_id, |caps| caps.document_symbol_provider.is_some()) {
             return Ok(Vec::new());
         }
         let language_id = self.language_id(name, &file);
-        self.sync_text(&server_id, &file, &language_id, text)
-            .await?;
+        self.sync_text(&server_id, &file, &language_id, text)?;
         let uri = file_uri(&file)?;
 
-        let symbols = self
+        let answer = self
             .settling(|| async {
-                self.bridge
-                    .get_document_symbols(&server_id, uri.as_str())
+                self.process(&server_id)?
+                    .document_symbol(uri.as_str())
                     .await
-                    .map_err(RediffError::from)
             })
             .await?;
 
         let mut definitions = Vec::new();
-        flatten_document_symbols(name, &uri, &symbols, &mut definitions);
+        flatten_document_symbols(name, &uri, &document_symbols(answer), &mut definitions);
         Ok(definitions)
     }
 
@@ -620,7 +637,7 @@ impl LSPClient {
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
-        if !self.may_ask(&server_id, ServerCapabilities::supports_definition) {
+        if !self.may_ask(&server_id, |caps| caps.definition_provider.is_some()) {
             tracing::debug!(
                 "definition at {}:{}:{} — '{name}' ({server_id}) does not advertise definitions; skipping",
                 file.display(),
@@ -633,17 +650,16 @@ impl LSPClient {
         self.sync_document(&server_id, &file, &language_id).await?;
         let uri = file_uri(&file)?;
 
-        let response = self
+        let answer = self
             .settling(|| async {
-                self.bridge
-                    .go_to_definition(&server_id, uri.as_str(), position)
+                self.process(&server_id)?
+                    .definition(uri.as_str(), position.line, position.character)
                     .await
-                    .map_err(RediffError::from)
             })
             .await?;
 
         // The server found nothing at this position.
-        let Some(response) = response else {
+        if answer.is_null() {
             tracing::debug!(
                 "'{name}' ({server_id}) answered nothing at {}:{}:{}",
                 file.display(),
@@ -651,7 +667,10 @@ impl LSPClient {
                 position.character
             );
             return Ok(Vec::new());
-        };
+        }
+        let response: GotoDefinitionResponse = serde_json::from_value(answer).map_err(|err| {
+            RediffError::LSPError(format!("'{name}' answered an unreadable definition: {err}"))
+        })?;
         let found = match response {
             GotoDefinitionResponse::Scalar(location) => {
                 vec![Definition::from_location(name, &location)]
@@ -686,7 +705,7 @@ impl LSPClient {
     ) -> RediffResult<Vec<Definition>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
-        if !self.may_ask(&server_id, ServerCapabilities::supports_references) {
+        if !self.may_ask(&server_id, |caps| caps.references_provider.is_some()) {
             tracing::debug!(
                 "references at {}:{}:{} — '{name}' ({server_id}) does not advertise references; skipping",
                 file.display(),
@@ -701,14 +720,16 @@ impl LSPClient {
 
         // `include_declaration` stays off: the declaration itself is not a
         // reference.
-        let locations = self
+        let answer = self
             .settling(|| async {
-                self.bridge
-                    .find_references(&server_id, uri.as_str(), position, false)
+                self.process(&server_id)?
+                    .references(uri.as_str(), position.line, position.character, false)
                     .await
-                    .map_err(RediffError::from)
             })
             .await?;
+        let locations: Vec<Location> = serde_json::from_value(answer).map_err(|err| {
+            RediffError::LSPError(format!("'{name}' answered unreadable references: {err}"))
+        })?;
 
         let found: Vec<Definition> = locations
             .iter()
@@ -736,7 +757,7 @@ impl LSPClient {
     ) -> RediffResult<Option<HoverDocs>> {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
-        if !self.may_ask(&server_id, ServerCapabilities::supports_hover) {
+        if !self.may_ask(&server_id, |caps| caps.hover_provider.is_some()) {
             tracing::debug!(
                 "hover at {}:{}:{} — '{name}' ({server_id}) does not advertise hover; skipping",
                 file.display(),
@@ -749,15 +770,21 @@ impl LSPClient {
         self.sync_document(&server_id, &file, &language_id).await?;
         let uri = file_uri(&file)?;
 
-        let hover = self
+        let answer = self
             .settling(|| async {
-                self.bridge
-                    .get_hover(&server_id, uri.as_str(), position)
+                self.process(&server_id)?
+                    .hover(uri.as_str(), position.line, position.character)
                     .await
-                    .map_err(RediffError::from)
             })
             .await?;
 
+        let hover = if answer.is_null() {
+            None
+        } else {
+            Some(serde_json::from_value::<Hover>(answer).map_err(|err| {
+                RediffError::LSPError(format!("'{name}' answered an unreadable hover: {err}"))
+            })?)
+        };
         let docs = hover.map(|hover| HoverDocs::from_contents(&hover.contents));
         tracing::debug!(
             "'{name}' ({server_id}) {} at {}:{}:{} (hover)",
@@ -797,12 +824,12 @@ impl LSPClient {
         language_id: &str,
     ) -> RediffResult<()> {
         let text = String::from_utf8_lossy(&tokio::fs::read(path).await?).into_owned();
-        self.sync_text(server_id, path, language_id, &text).await
+        self.sync_text(server_id, path, language_id, &text)
     }
 
     /// Push `text` for `path` to server `server_id` unless it is
     /// unchanged since the last sync.
-    async fn sync_text(
+    fn sync_text(
         &mut self,
         server_id: &str,
         path: &Path,
@@ -813,7 +840,7 @@ impl LSPClient {
         let digest = Sha256::digest(text.as_bytes()).to_vec();
         let uri_str = uri.as_str().to_string();
 
-        let state_key = (server_id.to_string(), uri.clone());
+        let state_key = (server_id.to_string(), uri);
         if self
             .doc_states
             .get(&state_key)
@@ -829,14 +856,11 @@ impl LSPClient {
 
         if synced_before {
             tracing::debug!("pushed changed {} to {server_id}", path.display());
-            self.bridge
-                .update_document(server_id, &uri_str, text)
-                .await?;
+            self.process(server_id)?.did_change(&uri_str, text)?;
         } else {
             tracing::debug!("opened {} on {server_id}", path.display());
-            self.bridge
-                .open_document(server_id, &uri_str, text, language_id)
-                .await?;
+            self.process(server_id)?
+                .did_open(&uri_str, language_id, text)?;
         }
         Ok(())
     }
@@ -844,7 +868,7 @@ impl LSPClient {
     /// Close `file`'s document on every server that currently holds it and
     /// forget the sync state. Best effort: a failure here only lets a stale
     /// document linger, exactly as it would have before.
-    async fn close_document_everywhere(&mut self, file: &Path) {
+    fn close_document_everywhere(&mut self, file: &Path) {
         let Ok(resolved) = self.resolve_path(file) else {
             return;
         };
@@ -858,7 +882,10 @@ impl LSPClient {
             .cloned()
             .collect();
         for (server_id, held) in held_on {
-            match self.bridge.close_document(&server_id, held.as_str()).await {
+            let closed = self
+                .process(&server_id)
+                .and_then(|process| process.did_close(held.as_str()));
+            match closed {
                 Ok(()) => {
                     tracing::debug!(
                         "closed {} on {server_id} — old-side text must not linger",
@@ -884,17 +911,10 @@ impl LSPClient {
         loop {
             attempt += 1;
             match operation().await {
-                // lsp-bridge relays the server's `ContentModified` (-32801)
-                // answer as this variant: pause and try again.
-                Err(err)
-                    if attempt < QUERY_ATTEMPTS
-                        && matches!(
-                            err,
-                            RediffError::LSPBridge(LspBridgeError::Lsp(
-                                LspError::ContentModified { .. }
-                            ))
-                        ) =>
-                {
+                // The server's `ContentModified` (-32801) answer, which
+                // [`LspProcess`] relays as this variant: pause and try
+                // again once the document has settled.
+                Err(RediffError::LSPContentModified(_)) if attempt < QUERY_ATTEMPTS => {
                     tokio::time::sleep(RETRY_DELAY).await;
                 }
                 result => return result,
@@ -916,32 +936,82 @@ fn adapter_for(name: &str) -> Option<&'static (dyn ServerAdapter + Sync)> {
     }
 }
 
-/// Build the lsp-bridge configuration for server `name` working on `root`.
+/// Build the [`LspProcess`] configuration for server `server_id` working on
+/// `root`.
 ///
-/// The root is also advertised as the workspace folder: some servers
-/// only prepare their per-workspace settings for folders listed in
-/// `initialize`, and without one they treat every document as excluded.
-/// The timeouts come from the client's [`LspTimeouts`].
-fn build_server_config(
-    name: &str,
+/// The root is also advertised as the workspace folder (inside
+/// `initialize`): some servers only prepare their per-workspace settings
+/// for folders listed there, and without one they treat every document as
+/// excluded. The timeouts come from the client's [`LspTimeouts`].
+fn build_process_config(
+    server_id: &str,
     config: &LSPConfig,
     root: &Path,
     timeouts: &LspTimeouts,
-) -> RediffResult<LspServerConfig> {
+) -> RediffResult<LspProcessConfig> {
     let Some(program) = config.cmd.first() else {
         return Err(RediffError::IncorrectLSPCommand(format!(
-            "{name} LSP server command is incorrect"
+            "{server_id} LSP server command is incorrect"
         )));
     };
 
-    Ok(LspServerConfig::new()
-        .command(program)
-        .args(config.cmd.iter().skip(1))
-        .root_path(root)
-        .working_directory(root)
-        .workspace_folder(root)
-        .startup_timeout(timeouts.startup_timeout())
-        .request_timeout(timeouts.request_timeout()))
+    Ok(LspProcessConfig {
+        server_id: server_id.to_string(),
+        command: program.clone(),
+        args: config.cmd.iter().skip(1).cloned().collect(),
+        // The process runs in the root: servers resolve relative paths
+        // and their own discovery from there.
+        working_directory: Some(root.to_path_buf()),
+        environment: Vec::new(),
+        timeouts: timeouts.clone(),
+    })
+}
+
+/// The symbols a `documentSymbol` answer carries, in the nested
+/// `DocumentSymbol` shape [`flatten_document_symbols`] reads. A server
+/// answers either `DocumentSymbol[]` or — when the client advertised no
+/// hierarchical document symbols, which rediff does not — the flat
+/// `SymbolInformation[]`; the flat ones convert by taking their
+/// location's range as both their ranges. An answer that is neither
+/// carries no symbols.
+#[allow(deprecated)] // The spec-deprecated `deprecated` fields are still the structs' fields.
+fn document_symbols(answer: serde_json::Value) -> Vec<DocumentSymbol> {
+    if answer.is_null() {
+        return Vec::new();
+    }
+    if let Ok(symbols) = serde_json::from_value::<Vec<DocumentSymbol>>(answer.clone()) {
+        return symbols;
+    }
+    let Ok(infos) = serde_json::from_value::<Vec<SymbolInformation>>(answer) else {
+        return Vec::new();
+    };
+    infos
+        .into_iter()
+        .map(|info| {
+            // A deprecated flag becomes the DEPRECATED tag:
+            // `DocumentSymbol`'s own field is deprecated by the
+            // spec, the tag is its replacement.
+            let mut tags = info.tags.unwrap_or_default();
+            if info.deprecated.unwrap_or(false) {
+                tags.push(SymbolTag::DEPRECATED);
+            }
+            DocumentSymbol {
+                name: info.name,
+                detail: None,
+                kind: info.kind,
+                tags: Some(tags),
+                deprecated: None,
+                range: info.location.range,
+                selection_range: info.location.range,
+                children: None,
+            }
+        })
+        .collect()
+}
+
+/// The error for a query aimed at a server that is no longer running.
+fn missing_server(server_id: &str) -> RediffError {
+    RediffError::LSPError(format!("'{server_id}' is not running"))
 }
 
 /// Walk up from `file` until a directory contains any of `markers`; fall back
@@ -1229,11 +1299,7 @@ mod tests {
                 async move {
                     let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     if attempt < 3 {
-                        Err(RediffError::LSPBridge(LspBridgeError::Lsp(
-                            LspError::ContentModified {
-                                message: "settling".into(),
-                            },
-                        )))
+                        Err(RediffError::LSPContentModified("settling".into()))
                     } else {
                         Ok(42)
                     }
@@ -1254,19 +1320,12 @@ mod tests {
                 let attempts = std::sync::Arc::clone(&attempts);
                 async move {
                     attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Err::<(), _>(RediffError::LSPBridge(LspBridgeError::Lsp(
-                        LspError::ContentModified {
-                            message: "settling".into(),
-                        },
-                    )))
+                    Err::<(), _>(RediffError::LSPContentModified("settling".into()))
                 }
             })
             .await
             .unwrap_err();
-        assert!(matches!(
-            err,
-            RediffError::LSPBridge(LspBridgeError::Lsp(LspError::ContentModified { .. }))
-        ));
+        assert!(matches!(err, RediffError::LSPContentModified(_)));
         assert_eq!(
             attempts.load(std::sync::atomic::Ordering::SeqCst),
             QUERY_ATTEMPTS
@@ -1288,9 +1347,9 @@ mod tests {
     }
 
     #[test]
-    fn server_config_advertises_the_root_as_workspace_folder() {
+    fn process_config_runs_the_server_in_its_root() {
         let config = LSPConfig {
-            cmd: vec!["rust-analyzer".to_string()],
+            cmd: vec!["rust-analyzer".to_string(), "--lsp".to_string()],
             file_extensions: vec!["rs".to_string()],
             root_markers: vec!["Cargo.toml".to_string()],
             language_ids: HashMap::new(),
@@ -1300,15 +1359,20 @@ mod tests {
             startup_secs: 7.0,
             request_secs: 0.2,
         };
-        let cfg =
-            build_server_config("rust-analyzer", &config, Path::new("/repo"), &timeouts).unwrap();
-        assert_eq!(cfg.workspace_folders, vec![PathBuf::from("/repo")]);
+        let cfg = build_process_config("rust-analyzer-0", &config, Path::new("/repo"), &timeouts)
+            .unwrap();
+        assert_eq!(cfg.server_id, "rust-analyzer-0");
         assert_eq!(cfg.command, "rust-analyzer");
-        assert_eq!(cfg.args, Vec::<String>::new());
-        assert_eq!(cfg.root_path, Some(PathBuf::from("/repo")));
+        // Everything past the command rides as arguments.
+        assert_eq!(cfg.args, vec!["--lsp".to_string()]);
+        // The process runs in the root; the root is advertised as the
+        // workspace folder inside `initialize` (covered by
+        // `process.rs`'s `initialize_params` test).
+        assert_eq!(cfg.working_directory, Some(PathBuf::from("/repo")));
+        assert_eq!(cfg.environment, Vec::new());
         // The configured timeouts ride through, fractions included.
-        assert_eq!(cfg.startup_timeout, Duration::from_secs_f64(7.0));
-        assert_eq!(cfg.request_timeout, Duration::from_millis(200));
+        assert_eq!(cfg.timeouts.startup_timeout(), Duration::from_secs_f64(7.0));
+        assert_eq!(cfg.timeouts.request_timeout(), Duration::from_millis(200));
 
         // The empty-command guard still fires.
         let empty = LSPConfig {
@@ -1316,9 +1380,66 @@ mod tests {
             ..config
         };
         assert!(matches!(
-            build_server_config("rust-analyzer", &empty, Path::new("/repo"), &timeouts),
+            build_process_config("rust-analyzer-0", &empty, Path::new("/repo"), &timeouts),
             Err(RediffError::IncorrectLSPCommand(_))
         ));
+    }
+
+    /// The dual-shape `documentSymbol` answer: the nested `DocumentSymbol`
+    /// shape passes through, the flat `SymbolInformation` shape converts
+    /// (its location's range becomes both ranges, its deprecated flag
+    /// becomes the tag), and anything else carries no symbols.
+    #[test]
+    #[allow(deprecated)] // `DocumentSymbol::deprecated`/`SymbolInformation::deprecated` are spec-deprecated but still fields.
+    fn document_symbols_reads_both_answer_shapes() {
+        let uri = file_uri(Path::new("/tmp/example.rs")).unwrap();
+        let range = serde_json::json!({
+            "start": { "line": 1, "character": 4 },
+            "end": { "line": 1, "character": 9 }
+        });
+
+        // Nested: `DocumentSymbol[]`.
+        let nested = serde_json::json!([{
+            "name": "outer",
+            "kind": 23,
+            "range": range,
+            "selectionRange": range,
+            "children": [{
+                "name": "inner",
+                "kind": 6,
+                "range": range,
+                "selectionRange": range
+            }]
+        }]);
+        let symbols = document_symbols(nested);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "outer");
+        assert_eq!(symbols[0].children.as_ref().map(Vec::len), Some(1));
+
+        // Flat: `SymbolInformation[]` — the deprecated flag rides the tag.
+        let flat = serde_json::json!([{
+            "name": "OLD",
+            "kind": 14,
+            "deprecated": true,
+            "location": { "uri": uri.as_str(), "range": range }
+        }]);
+        let mut definitions = Vec::new();
+        flatten_document_symbols(
+            "rust-analyzer",
+            &uri,
+            &document_symbols(flat),
+            &mut definitions,
+        );
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].name.as_deref(), Some("OLD"));
+        assert_eq!(definitions[0].kind, Some(SymbolKind::CONSTANT));
+
+        // Neither shape — no symbols, and `null` is no symbols either.
+        assert_eq!(
+            document_symbols(serde_json::json!({"nope": true})),
+            Vec::new()
+        );
+        assert_eq!(document_symbols(serde_json::Value::Null), Vec::new());
     }
 
     /// The registry claims the servers rediff treats specially by their

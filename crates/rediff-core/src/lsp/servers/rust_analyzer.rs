@@ -15,15 +15,13 @@
 //! only the loaded index can answer it — and wait until the answer
 //! stops being empty.
 
-use std::{future::Future, path::Path, pin::Pin, sync::Arc};
-
-use lsp_bridge::LspServer;
-use tokio::sync::RwLock;
+use std::{future::Future, path::Path, pin::Pin};
 
 use crate::{
     config::LspWarmup,
     lsp::{
         client::file_uri,
+        process::LspProcess,
         traits::{ServerAdapter, ServerContext},
     },
 };
@@ -53,7 +51,7 @@ impl ServerAdapter for RustAnalyzer {
 
     fn wait_ready<'a>(
         &'a self,
-        server: &'a Arc<RwLock<LspServer>>,
+        process: &'a LspProcess,
         file: &'a Path,
         warmup: &'a LspWarmup,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
@@ -77,16 +75,11 @@ impl ServerAdapter for RustAnalyzer {
                     // The symbols are fetched fresh each round: a
                     // server milliseconds into its start answers
                     // nothing about a file it has not attached yet.
-                    let symbols = tokio::time::timeout(
-                        warmup.probe_timeout(),
-                        server.read().await.request(
-                            "textDocument/documentSymbol".to_string(),
-                            Some(serde_json::json!({ "textDocument": { "uri": uri } })),
-                        ),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
+                    let symbols =
+                        tokio::time::timeout(warmup.probe_timeout(), process.document_symbol(&uri))
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
                     let Some(name) = symbols.as_ref().and_then(first_name) else {
                         // A clean but symbol-less answer counts toward
                         // the file defining nothing; a failing one is
@@ -106,10 +99,7 @@ impl ServerAdapter for RustAnalyzer {
                     };
                     let answer = tokio::time::timeout(
                         warmup.probe_timeout(),
-                        server.read().await.request(
-                            "workspace/symbol".to_string(),
-                            Some(serde_json::json!({ "query": name })),
-                        ),
+                        process.workspace_symbol(name),
                     )
                     .await;
                     match answer.ok().and_then(Result::ok) {
