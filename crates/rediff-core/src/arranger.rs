@@ -911,8 +911,15 @@ impl DiffArranger {
         }
         self.enrich_symbols(lsp, file_index, &definitions, old_contents, observer)
             .await;
-        self.reference_edges(lsp, file_index, new_path, &definitions, observer)
-            .await
+        let edges = self
+            .reference_edges(lsp, file_index, new_path, &definitions, observer)
+            .await;
+        tracing::info!(
+            "enriched {new_path}: {} symbol(s), {} dependency edge(s)",
+            definitions.len(),
+            edges.len()
+        );
+        edges
     }
 
     /// Tag this file's hunks with the symbols they touch: definitions

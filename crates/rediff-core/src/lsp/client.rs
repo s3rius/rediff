@@ -118,6 +118,7 @@ impl LSPClient {
     /// of the others. A server that fails to start is logged and
     /// skipped: warmup improves the queries, it does not gate them.
     pub async fn prewarm(&mut self, files: &[&Path], observer: Option<&dyn SplitObserver>) {
+        let started = std::time::Instant::now();
         // One probe file per started server, in first-seen order: the
         // pair's first file is enough to ask about.
         let mut probes: Vec<(ServerId, String, PathBuf)> = Vec::new();
@@ -146,6 +147,11 @@ impl LSPClient {
             }
         }
 
+        tracing::info!(
+            "warmup: {} server(s) to bring ready for {} file(s)",
+            probes.len(),
+            files.len()
+        );
         // The probe document open on each server: the readiness probe
         // asks about a symbol the file defines, so the file has to be
         // there to ask about.
@@ -180,6 +186,10 @@ impl LSPClient {
                 tracing::warn!("a warmup probe did not finish: {err}");
             }
         }
+        tracing::info!(
+            "warmup: all servers ready in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
     }
 
     /// Collect every symbol `file` defines.
@@ -235,6 +245,17 @@ impl LSPClient {
                     file.display()
                 ),
             }
+        }
+        // A renamed or deleted file's old path is not a path the checkout
+        // holds, so nothing will ever re-sync the document just opened with
+        // the old text — and while it stays open there it shadows the real
+        // module tree: rust-analyzer resolves `mod foo;` to the open `foo.rs`
+        // document before the on-disk `foo/mod.rs`, orphaning every symbol
+        // inside it. Close it so a revision the tree has moved past cannot
+        // poison the server. A modified or copied file's old path is a real
+        // file the new side re-syncs from disk, so it is left to heal itself.
+        if self.resolve_path(file).is_ok_and(|path| !path.exists()) {
+            self.close_document_everywhere(file).await;
         }
         Ok(definitions)
     }
@@ -357,6 +378,7 @@ impl LSPClient {
     /// Configured server names handling `file`, sorted for determinism.
     fn server_names_for_file(&self, file: &Path) -> Vec<String> {
         let Some(extension) = file.extension().and_then(OsStr::to_str) else {
+            tracing::info!("no server can claim {}: no extension", file.display());
             return Vec::new();
         };
 
@@ -373,6 +395,12 @@ impl LSPClient {
             .map(|(name, _)| name.clone())
             .collect();
         names.sort();
+        if names.is_empty() {
+            tracing::info!(
+                "no configured server claims .{extension} — {} gets no answers",
+                file.display()
+            );
+        }
         names
     }
 
@@ -533,9 +561,10 @@ impl LSPClient {
 
     /// List the symbols defined in `text`, presented to the servers as
     /// `file`. This is how the old side of a diff is queried: its
-    /// contents come from the old ref, not the working tree. The
-    /// document state left behind is the old text; the next sync of
-    /// the file's on-disk text updates it, so nothing is disturbed.
+    /// contents come from the old ref, not the working tree. The document
+    /// is left holding this text; [`Self::definitions_in_content`] closes
+    /// it again when `file` is a path the checkout no longer holds, so a
+    /// stale old-side document never shadows the real module tree.
     async fn definitions_from_text(
         &mut self,
         name: &str,
@@ -579,6 +608,12 @@ impl LSPClient {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, ServerCapabilities::supports_definition) {
+            tracing::info!(
+                "definition at {}:{}:{} — '{name}' ({server_id}) does not advertise definitions; skipping",
+                file.display(),
+                position.line,
+                position.character
+            );
             return Ok(Vec::new());
         }
         let language_id = self.language_id(name, &file);
@@ -596,9 +631,15 @@ impl LSPClient {
 
         // The server found nothing at this position.
         let Some(response) = response else {
+            tracing::info!(
+                "'{name}' ({server_id}) answered nothing at {}:{}:{}",
+                file.display(),
+                position.line,
+                position.character
+            );
             return Ok(Vec::new());
         };
-        Ok(match response {
+        let found = match response {
             GotoDefinitionResponse::Scalar(location) => {
                 vec![Definition::from_location(name, &location)]
             }
@@ -610,7 +651,15 @@ impl LSPClient {
                 .iter()
                 .map(|link| Definition::from_location_link(name, link))
                 .collect(),
-        })
+        };
+        tracing::info!(
+            "'{name}' ({server_id}) answered {} definition(s) at {}:{}:{}",
+            found.len(),
+            file.display(),
+            position.line,
+            position.character
+        );
+        Ok(found)
     }
 
     /// Sync `file` onto server `name`'s process, then list the references to
@@ -625,6 +674,12 @@ impl LSPClient {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, ServerCapabilities::supports_references) {
+            tracing::info!(
+                "references at {}:{}:{} — '{name}' ({server_id}) does not advertise references; skipping",
+                file.display(),
+                position.line,
+                position.character
+            );
             return Ok(Vec::new());
         }
         let language_id = self.language_id(name, &file);
@@ -642,10 +697,18 @@ impl LSPClient {
             })
             .await?;
 
-        Ok(locations
+        let found: Vec<Definition> = locations
             .iter()
             .map(|location| Definition::from_location(name, location))
-            .collect())
+            .collect();
+        tracing::info!(
+            "'{name}' ({server_id}) answered {} reference(s) at {}:{}:{}",
+            found.len(),
+            file.display(),
+            position.line,
+            position.character
+        );
+        Ok(found)
     }
 
     /// Sync `file` onto server `name`'s process, then read the hover docs
@@ -661,6 +724,12 @@ impl LSPClient {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, ServerCapabilities::supports_hover) {
+            tracing::info!(
+                "hover at {}:{}:{} — '{name}' ({server_id}) does not advertise hover; skipping",
+                file.display(),
+                position.line,
+                position.character
+            );
             return Ok(None);
         }
         let language_id = self.language_id(name, &file);
@@ -676,7 +745,19 @@ impl LSPClient {
             })
             .await?;
 
-        Ok(hover.map(|hover| HoverDocs::from_contents(&hover.contents)))
+        let docs = hover.map(|hover| HoverDocs::from_contents(&hover.contents));
+        tracing::info!(
+            "'{name}' ({server_id}) {} at {}:{}:{} (hover)",
+            if docs.is_some() {
+                "answered"
+            } else {
+                "answered nothing"
+            },
+            file.display(),
+            position.line,
+            position.character
+        );
+        Ok(docs)
     }
 
     /// Repo-relative path for a `file://` URI returned by a server
@@ -725,20 +806,58 @@ impl LSPClient {
             .get(&state_key)
             .is_some_and(|known| *known == digest)
         {
+            tracing::info!(
+                "{} unchanged on {server_id} — not re-syncing",
+                path.display()
+            );
             return Ok(());
         }
         let synced_before = self.doc_states.insert(state_key, digest).is_some();
 
         if synced_before {
+            tracing::info!("pushed changed {} to {server_id}", path.display());
             self.bridge
                 .update_document(server_id, &uri_str, text)
                 .await?;
         } else {
+            tracing::info!("opened {} on {server_id}", path.display());
             self.bridge
                 .open_document(server_id, &uri_str, text, language_id)
                 .await?;
         }
         Ok(())
+    }
+
+    /// Close `file`'s document on every server that currently holds it and
+    /// forget the sync state. Best effort: a failure here only lets a stale
+    /// document linger, exactly as it would have before.
+    async fn close_document_everywhere(&mut self, file: &Path) {
+        let Ok(resolved) = self.resolve_path(file) else {
+            return;
+        };
+        let Ok(uri) = file_uri(&resolved) else {
+            return;
+        };
+        let held_on: Vec<(String, Uri)> = self
+            .doc_states
+            .keys()
+            .filter(|key| key.1.as_str() == uri.as_str())
+            .cloned()
+            .collect();
+        for (server_id, held) in held_on {
+            match self.bridge.close_document(&server_id, held.as_str()).await {
+                Ok(()) => {
+                    tracing::info!(
+                        "closed {} on {server_id} — old-side text must not linger",
+                        resolved.display()
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!("cannot close {} on {server_id}: {err}", resolved.display());
+                }
+            }
+            self.doc_states.remove(&(server_id, held));
+        }
     }
 
     /// Run `operation`, retrying while the server answers `ContentModified` —

@@ -979,6 +979,7 @@ async fn peek(
     let Some(session) = session else {
         return Err("no project is open".to_owned());
     };
+    let started = std::time::Instant::now();
     // The checkout the sheets open files at — the same root
     // [`peek_file`] reads from, so a preview shows what the sheet will.
     let root = match target {
@@ -1016,6 +1017,14 @@ async fn peek(
         PeekKind::Definition
     };
     attach_peek_context(&root, &mut locations).await;
+    tracing::info!(
+        "peek {}:{}:{} → {kind:?} — {} location(s), outside_project={outside_project} in {:.1}s",
+        file.display(),
+        line,
+        character,
+        locations.len(),
+        started.elapsed().as_secs_f64(),
+    );
     Ok(PeekOutcome {
         kind,
         locations,
@@ -1124,6 +1133,7 @@ async fn hover(
         ReviewTarget::Branch { .. } => session.branch.lsp(),
         ReviewTarget::WorkingTree => session.main.lsp(),
     };
+    let started = std::time::Instant::now();
     let position = rediff_core::Position { line, character };
     let docs = client
         .hover(file, position, None)
@@ -1145,6 +1155,13 @@ async fn hover(
             false
         }
     };
+    tracing::info!(
+        "hover {}:{}:{} — defined={defined} in {:.1}s",
+        file.display(),
+        line,
+        character,
+        started.elapsed().as_secs_f64(),
+    );
     Ok(HoverOutcome { docs, defined })
 }
 
