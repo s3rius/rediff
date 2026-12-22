@@ -3,7 +3,7 @@
 //! named by the hash of its path. Entering a project stands the stored
 //! list up at once and refreshes it in the background: the fresh
 //! answer replaces the file, a fetch that cannot run (no origin, no
-//! token) leaves it be — a cache remembers, it does not police.
+//! sign-in) leaves it be — a cache remembers, it does not police.
 //!
 //! Reading one project loads one file — a single monolith holding
 //! every repository's list would be big to parse and grow with every

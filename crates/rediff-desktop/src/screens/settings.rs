@@ -8,11 +8,13 @@
 
 use std::collections::HashMap;
 
+use futures::StreamExt as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, Render, SharedString, WeakEntity, Window,
+    AppContext as _, ClipboardItem, Context, Entity, IntoElement, Render, SharedString, WeakEntity,
+    Window,
     component::{
         ActiveTheme as _, IconName, Sizable as _,
-        button::Button,
+        button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputState},
         setting::{
@@ -32,7 +34,7 @@ use secrecy::ExposeSecret as _;
 use crate::{
     app::{RediffApp, Toast},
     config::{self, LspServerDraft},
-    entity,
+    entity, github_auth,
     settings::{DiffModePref, TestsFilter},
 };
 
@@ -255,6 +257,28 @@ impl ServerDraft {
     }
 }
 
+/// The GitHub sign-in state the page shows: signed out, a device flow
+/// mid-flight (the codes waiting to be typed), or signed in — carrying
+/// the login the account goes by. No credential is typed anywhere:
+/// the flow issues it and the store keeps it. The page snapshots the
+/// state per frame, so it clones.
+#[derive(Clone)]
+enum GithubAuthView {
+    /// No stored sign-in: the page offers the sign-in.
+    SignedOut,
+    /// The device-code request is on its way; the page waits for the
+    /// codes to land.
+    Starting,
+    /// GitHub issued the codes; the reviewer is typing them at the
+    /// verification URI while the poll runs.
+    Waiting {
+        user_code: String,
+        verification_uri: String,
+    },
+    /// A stored sign-in stands — the pull-request list reads with it.
+    SignedIn { login: Option<String> },
+}
+
 pub struct SettingsScreen {
     /// Set by the root right after construction; the config save and the
     /// toasts travel through it.
@@ -275,8 +299,9 @@ pub struct SettingsScreen {
     /// The API-key input — its own entity because the settings component's
     /// built-in input field cannot mask; Save reads it.
     api_key: Entity<InputState>,
-    /// The GitHub token input — masked for the same reason.
-    github_token: Entity<InputState>,
+    /// The GitHub sign-in state the page shows: seeded from the store
+    /// at construction, driven by the sign-in's events after.
+    github_auth: GithubAuthView,
 }
 
 impl SettingsScreen {
@@ -294,12 +319,10 @@ impl SettingsScreen {
             input.set_value(config.llm.api_key.expose_secret().to_owned(), window, cx);
             input
         });
-        let github_token = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).masked(true);
-            if let Some(token) = &config.github.token {
-                input.set_value(token.expose_secret().to_owned(), window, cx);
-            }
-            input
+        // The GitHub sign-in stands (or does not) in its own store —
+        // the config file holds no credential.
+        let github_auth = github_auth::load().map_or(GithubAuthView::SignedOut, |auth| {
+            GithubAuthView::SignedIn { login: auth.login }
         });
         // The effective list: the merge already folded the defaults in —
         // the editor shows exactly what the app would run with. Sorted by
@@ -319,7 +342,7 @@ impl SettingsScreen {
             warmup_form,
             servers,
             api_key,
-            github_token,
+            github_auth,
         }
     }
 
@@ -402,21 +425,97 @@ impl SettingsScreen {
         cx.notify();
     }
 
-    /// Save the GitHub token: write the `[github]` section — a blank
-    /// field drops its key, so clearing it genuinely turns the token
-    /// off — then let the root reload the config; the pull-request list
-    /// reappears (or disappears) with the new token.
-    pub fn save_github(&self, cx: &mut Context<Self>) {
-        let token = self.github_token.read(cx).value().to_string();
+    /// The sign-in button: start the device flow — the thread runs the
+    /// poll, its events drain into the page's state, and the root
+    /// re-fetches the open project's pull requests once the sign-in
+    /// stands. A sign-in already running speaks for itself.
+    pub fn start_github_sign_in(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.github_auth, GithubAuthView::SignedOut) {
+            return;
+        }
+        self.github_auth = GithubAuthView::Starting;
+        let events = github_auth::start_sign_in();
+        Self::drain_sign_in(events, cx);
+        cx.notify();
+    }
 
+    /// The sign-out button: forget the stored sign-in — the
+    /// pull-request list reads with no credential until the next
+    /// sign-in.
+    pub fn sign_out_github(&mut self, cx: &mut Context<Self>) {
+        github_auth::clear();
+        self.github_auth = GithubAuthView::SignedOut;
+        crate::app::toast(
+            self.weak.as_ref(),
+            Toast::Info,
+            "the GitHub sign-in is forgotten",
+            cx,
+        );
         entity::with_weak(self.weak.as_ref(), cx, |root, cx| {
-            if let Err(err) = config::save_github(&root.config_path, &token) {
-                root.notify(Toast::Error, format!("cannot save the config: {err}"), cx);
-                return;
-            }
-            root.config_saved(cx);
+            root.refresh_project_pull_requests(cx);
         });
         cx.notify();
+    }
+
+    /// Drain a sign-in attempt's events into the page's state: the
+    /// prompt lands the user code on the screen, the ending carries the
+    /// stored sign-in (or the reason there is none), and a sign-in
+    /// that stands lets the root refresh whatever it unlocks.
+    fn drain_sign_in(
+        mut events: futures::channel::mpsc::UnboundedReceiver<github_auth::SignInEvent>,
+        cx: &Context<Self>,
+    ) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Some(event) = events.next().await {
+                let Some(screen) = this.upgrade() else {
+                    break;
+                };
+                let live = screen.update(cx, |screen, cx| {
+                    match event {
+                        github_auth::SignInEvent::Prompt {
+                            user_code,
+                            verification_uri,
+                        } => {
+                            screen.github_auth = GithubAuthView::Waiting {
+                                user_code,
+                                verification_uri,
+                            };
+                            cx.notify();
+                        }
+                        github_auth::SignInEvent::Finished(result) => match result {
+                            Ok(auth) => {
+                                let login = auth.login.clone();
+                                screen.github_auth = GithubAuthView::SignedIn { login: auth.login };
+                                crate::app::toast(
+                                    screen.weak.as_ref(),
+                                    Toast::Success,
+                                    login.map_or_else(
+                                        || "signed in to GitHub".to_owned(),
+                                        |login| format!("signed in to GitHub as @{login}"),
+                                    ),
+                                    cx,
+                                );
+                                // The sign-in unlocks the pull-request
+                                // list: the open project re-fetches it
+                                // now.
+                                entity::with_weak(screen.weak.as_ref(), cx, |root, cx| {
+                                    root.refresh_project_pull_requests(cx);
+                                });
+                            }
+                            Err(message) => {
+                                screen.github_auth = GithubAuthView::SignedOut;
+                                crate::app::toast(screen.weak.as_ref(), Toast::Error, message, cx);
+                            }
+                        },
+                    }
+                    true
+                });
+                if !live {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Save the warmup form: validate (the timings finite and not
@@ -556,7 +655,7 @@ impl Render for SettingsScreen {
                                 gate_status,
                                 cx,
                             ),
-                            github_page(self.weak_self.as_ref(), &self.github_token, cx),
+                            github_page(self.weak_self.as_ref(), cx),
                             language_servers_page(self.weak_self.as_ref(), cx),
                             ui_page(self.weak.as_ref(), cx),
                             about_page(cx),
@@ -768,35 +867,162 @@ fn warmup_group(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingGroup 
     ])
 }
 
-/// The GitHub page: the pull-request list's token (masked) and the Save
-/// row. The environment variable outranks it (the footer says so);
-/// blanking the field drops its key on save, so the token genuinely
-/// turns off.
+/// The GitHub page: the sign-in's state and the button that drives it —
+/// signed out, the device flow's codes while they wait to be typed, or
+/// the stored sign-in. No credential is typed or kept in the config
+/// file: the flow issues it, the store keeps it.
 fn github_page(
     weak_self: Option<&WeakEntity<SettingsScreen>>,
-    token: &Entity<InputState>,
     cx: &Context<SettingsScreen>,
 ) -> SettingPage {
     let muted = cx.theme().muted_foreground;
     SettingPage::new("GitHub")
         .icon(IconName::Github)
-        .description("The token that unlocks the pull-request list on GitHub repositories.")
-        .groups(vec![
-            SettingGroup::new()
-                .title("Access token")
-                .item(SettingItem::new("Token", masked_field(token)).description(
-                    "A read-only personal access token. Blank leaves the token unset.",
+        .description(
+            "Sign in with GitHub to unlock the pull-request list on GitHub \
+             repositories. The sign-in runs through GitHub's OAuth device flow.",
+        )
+        .groups(vec![github_account_group(weak_self, muted)])
+}
+
+/// The account group: the sign-in's state and the controls that drive
+/// it — sign in while no sign-in stands, none while the device flow
+/// runs, sign out while one stands. While the codes wait to be typed,
+/// the verification URI and the user code stand on their own lines,
+/// each with a copy control: gpui's labels are no more selectable
+/// than this, so the buttons are how the reviewer carries the code to
+/// the browser.
+fn github_account_group(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    muted: gpui_kit::Hsla,
+) -> SettingGroup {
+    let weak = weak_self.cloned();
+    SettingGroup::new()
+        .title("Account")
+        .item(SettingItem::render(move |_options, _window, cx| {
+            // Snapshot the state once per frame — the element builds
+            // from owned data, so the handlers can be 'static.
+            let view = entity::read_weak(weak.as_ref(), cx, |screen| screen.github_auth.clone())
+                .unwrap_or(GithubAuthView::SignedOut);
+
+            match view {
+                GithubAuthView::SignedOut => v_flex().gap_2().child(account_line(
+                    "Not signed in",
+                    Some(sign_in_button(weak.clone())),
+                    muted,
+                )),
+                GithubAuthView::Starting => v_flex().gap_2().child(account_line(
+                    "Starting the GitHub sign-in…",
+                    None,
+                    muted,
+                )),
+                GithubAuthView::Waiting {
+                    user_code,
+                    verification_uri,
+                } => v_flex()
+                    .gap_2()
+                    .child(account_line(
+                        &format!("Visit {verification_uri} and enter the code"),
+                        Some(copy_button(
+                            verification_uri,
+                            "Copy the verification URL",
+                            "copy-github-uri",
+                        )),
+                        muted,
+                    ))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .child(user_code.clone()),
+                            )
+                            .child(copy_button(
+                                user_code,
+                                "Copy the code",
+                                "copy-github-user-code",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Waiting for you to authorize…"),
+                    ),
+                GithubAuthView::SignedIn { login } => {
+                    let status = login.map_or_else(
+                        || "Signed in".to_owned(),
+                        |login| format!("Signed in as @{login}"),
+                    );
+                    v_flex().gap_2().child(account_line(
+                        &status,
+                        Some(sign_out_button(weak.clone())),
+                        muted,
+                    ))
+                }
+            }
+        }))
+        .footer(move |_window, _cx| {
+            v_flex()
+                .gap_1()
+                .child(div().text_sm().text_color(muted).child(
+                    "The sign-in runs through GitHub's OAuth device flow: rediff asks \
+                     GitHub for a code, the browser opens the verification page, and \
+                     the poll lands an access token — kept in its own file under the \
+                     config directory, never in the config file itself.",
                 ))
-                .footer(move |_window, _cx| {
-                    v_flex()
-                        .gap_1()
-                        .child(div().text_sm().text_color(muted).child(
-                            "Precedence: the REDIFF_GITHUB_TOKEN environment variable \
-                                 wins over the token above.",
-                        ))
-                }),
-            SettingGroup::new().item(save_github_item(weak_self)),
-        ])
+        })
+}
+
+/// The account row's standing shape: the status text and, when one
+/// stands, the control beside it — status left, control right.
+fn account_line(status: &str, control: Option<Button>, muted: gpui_kit::Hsla) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(div().text_sm().text_color(muted).child(status.to_owned()))
+        .when_some(control, gpui_kit::ParentElement::child)
+}
+
+/// The sign-in button: starts the device flow through the screen's
+/// handle.
+fn sign_in_button(weak: Option<WeakEntity<SettingsScreen>>) -> Button {
+    Button::new("sign-in-github")
+        .label("Sign in with GitHub")
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                screen.start_github_sign_in(cx);
+            });
+        })
+}
+
+/// The sign-out button: forgets the stored sign-in.
+fn sign_out_button(weak: Option<WeakEntity<SettingsScreen>>) -> Button {
+    Button::new("sign-out-github")
+        .label("Sign out")
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                screen.sign_out_github(cx);
+            });
+        })
+}
+
+/// A copy control: `text` onto the clipboard at one click. The
+/// device flow's code and verification URL are labels gpui does not
+/// select — the button is how they reach the reviewer's paste.
+fn copy_button(text: String, tooltip: &'static str, id: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(IconName::Copy)
+        .tooltip(tooltip)
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        })
 }
 
 /// A number input over one of the timeouts form's fields: the value and
@@ -907,25 +1133,6 @@ fn save_warmup_item(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingIt
                 .on_click(move |_, _, cx| {
                     entity::with_weak(weak.as_ref(), cx, |screen, cx| {
                         screen.save_lsp_warmup(cx);
-                    });
-                }),
-        )
-    })
-}
-
-/// The GitHub page's Save row: reads the form, writes the config file,
-/// lets the root reload it.
-fn save_github_item(weak_self: Option<&WeakEntity<SettingsScreen>>) -> SettingItem {
-    let weak = weak_self.cloned();
-    SettingItem::render(move |options, _window, _cx| {
-        let weak = weak.clone();
-        h_flex().w_full().justify_end().child(
-            Button::new("save-github")
-                .label("Save")
-                .with_size(options.size())
-                .on_click(move |_, _, cx| {
-                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
-                        screen.save_github(cx);
                     });
                 }),
         )
@@ -1353,8 +1560,7 @@ fn form_input(
 }
 
 /// A masked input field: the built-in input cannot mask, so it renders
-/// the screen's input entity directly. Shared by the API key and the
-/// GitHub token.
+/// the screen's input entity directly. The API key rides it.
 fn masked_field(input: &Entity<InputState>) -> SettingField<SharedString> {
     let entity = input.clone();
     SettingField::render(move |_options, _window, _cx| {
@@ -1664,6 +1870,47 @@ mod tests {
             cx.update(|window, cx| {
                 _ = window.draw(cx);
             });
+        }
+    }
+
+    /// The GitHub page draws in every sign-in state — including the
+    /// codes' waiting shape, whose copy controls own their text: a
+    /// panic in any state branch surfaces here.
+    #[gpui_kit::test]
+    fn the_github_page_draws_in_every_sign_in_state(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let config = screen_test_config();
+        let (screen, cx) =
+            cx.add_window_view(|window, cx| SettingsScreen::new(&config, None, window, cx));
+        // The page reads the state through the screen's own handle —
+        // without it every render falls back to signed-out.
+        let weak_self = screen.downgrade();
+        screen.update(cx, |screen, _| screen.set_weak_self(weak_self));
+
+        let states = [
+            GithubAuthView::SignedOut,
+            GithubAuthView::Starting,
+            GithubAuthView::Waiting {
+                user_code: "WDJB-MJHT".to_owned(),
+                verification_uri: "https://github.com/login/device".to_owned(),
+            },
+            GithubAuthView::SignedIn {
+                login: Some("octocat".to_owned()),
+            },
+        ];
+        for state in states {
+            cx.update(|_window, cx| {
+                screen.update(cx, |screen, cx| {
+                    screen.github_auth = state.clone();
+                    cx.notify();
+                });
+            });
+            for _ in 0..2 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    _ = window.draw(cx);
+                });
+            }
         }
     }
 

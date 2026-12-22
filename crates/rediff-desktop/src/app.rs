@@ -576,8 +576,8 @@ impl RediffApp {
         let weak_self = project.downgrade();
         project.update(cx, |project, cx| project.set_weak_self(weak_self, cx));
         // The pull-request list rides the open: the worker reads the
-        // origin, and — when it is a GitHub one and a token is
-        // configured — the API's open requests land in the picker. The
+        // origin, and — when it is a GitHub one and a sign-in is
+        // stored — the API's open requests land in the picker. The
         // bar's entry is set here, on the root itself: this is the
         // root's own update, and the screen setting it through the
         // root's handle would nest into it.
@@ -638,6 +638,19 @@ impl RediffApp {
             }
         }
         cx.notify();
+    }
+
+    /// Re-fetch the open project's pull requests, if a project is open —
+    /// the GitHub sign-in changed (one stood or fell), and the picker's
+    /// pull-request section stands or falls with it. The status bar's
+    /// entry rides the fetch, the same way the project open stands it.
+    pub fn refresh_project_pull_requests(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.current_project.clone() else {
+            return;
+        };
+        if project.update(cx, |project, cx| project.fetch_pull_requests(cx)) {
+            self.set_busy(BUSY_PULL_REQUESTS, Some("Fetching pull requests…"), cx);
+        }
     }
 
     /// The UI settings — the write path every screen goes through. Each

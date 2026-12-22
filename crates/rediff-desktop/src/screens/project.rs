@@ -285,13 +285,13 @@ impl ProjectScreen {
     /// Ask the worker for the open pull requests of this project's
     /// GitHub origin — dispatched once, when the project opens. The
     /// answer lands in the picker's Pull Requests section; `Ok(None)` —
-    /// no GitHub origin or no token — leaves the rows as they stand (a
-    /// fetch that cannot run does not un-remember the stored list),
-    /// while a failed fetch toasts the reason. Returns whether the job
-    /// went out: the caller stands the status bar's entry up when it
-    /// did — this method runs while the project opens, inside the
-    /// root's own update, and updating the root from here would nest
-    /// into the very update that is standing.
+    /// no GitHub origin or no stored sign-in — clears the rows (a
+    /// failed fetch, by contrast, leaves them as they stand), while an
+    /// error toasts the reason. Returns whether the job went out: the
+    /// caller stands the status bar's entry up when it did — this
+    /// method runs while the project opens, inside the root's own
+    /// update, and updating the root from here would nest into the
+    /// very update that is standing.
     // GPUI's convention hands every method a `&mut Context`; this one
     // only spawns off it (`spawn` takes `&self`) — the same convention
     // clash the picker's other allow-bears carry.
@@ -425,11 +425,13 @@ impl ProjectScreen {
 /// Apply a pull-request answer to the standing list — the delivery both
 /// fetch paths share. The fetch is over whatever it brought: the status
 /// bar's entry goes first. Fresh requests swap in and replace the
-/// stored list; `Ok(None)` — no GitHub origin, no token — leaves the
-/// rows as they stand (the cache remembers; a fetch that cannot run
-/// does not un-remember it). A failed fetch toasts the reason and
-/// leaves the rows as they were; `None` — the worker is gone or the
-/// job was dropped — has nothing to apply.
+/// stored list; `Ok(None)` — no GitHub origin, no stored sign-in —
+/// clears the rows: a stored list stands only while a sign-in reads
+/// with it, and the cache itself remembers (the next sign-in stands
+/// the list up at once again). A failed fetch toasts the reason and
+/// leaves the rows as they were — a fetch that cannot run does not
+/// un-remember; `None` — the worker is gone or the job was dropped —
+/// has nothing to apply.
 fn apply_pull_outcome(
     screen: &ProjectScreen,
     outcome: Option<Outcome>,
@@ -446,6 +448,12 @@ fn apply_pull_outcome(
                 &screen.repo_root,
                 &pulls,
             );
+        }
+        Some(Outcome::PullRequests(Ok(None))) => {
+            // The integration does not apply — the rows go. A repo
+            // that is no GitHub one never stood any, so the clear is
+            // a no-op there; a signed-out repo's stored list falls.
+            screen.apply_pull_requests(&[], cx);
         }
         Some(Outcome::PullRequests(Err(err))) => {
             crate::app::toast(screen.weak.as_ref(), Toast::Error, err, cx);
@@ -531,7 +539,7 @@ struct PickerDelegate {
     remote_branches: Vec<BranchRow>,
     /// The open pull requests of the GitHub origin, newest first —
     /// empty when the integration does not apply (no GitHub origin, no
-    /// token) or the fetch has not landed.
+    /// stored sign-in) or the fetch has not landed.
     pull_requests: Vec<PrRow>,
     /// The query the search still holds: a row update re-filters with it,
     /// so the picker shows what the reviewer asked to see across every

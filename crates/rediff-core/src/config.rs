@@ -1,6 +1,6 @@
-use std::{collections::HashMap, env, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::SecretString;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -208,49 +208,6 @@ pub struct RediffConfig {
     /// stands at the defaults.
     #[serde(default)]
     pub lsp_warmup: LspWarmup,
-    /// The GitHub integration: a config without the `[github]`
-    /// section stands at no token — the pull-request list stays off.
-    #[serde(default)]
-    pub github: GithubConfig,
-}
-
-/// The GitHub integration's settings: the token that unlocks the
-/// pull-request list. A read-only personal access token is enough —
-/// rediff only ever reads.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct GithubConfig {
-    /// The token itself. Blank counts as unset.
-    #[serde(default)]
-    pub token: Option<SecretString>,
-}
-
-impl GithubConfig {
-    /// The environment variable that overrides the configured token:
-    /// a non-empty value wins over the inline `token`.
-    pub const TOKEN_ENV: &str = "REDIFF_GITHUB_TOKEN";
-
-    /// The token to use, `None` when no source holds one. The order of
-    /// precedence: [`TOKEN_ENV`](Self::TOKEN_ENV), then the inline
-    /// `token`. A blank value at any step counts as unset and falls
-    /// through to the next source.
-    #[must_use]
-    pub fn resolve_token(&self) -> Option<SecretString> {
-        Self::resolve_token_from(env::var(Self::TOKEN_ENV).ok(), self)
-    }
-
-    /// [`resolve_token`](Self::resolve_token) with the environment
-    /// value handed in — the pure shape the tests drive without
-    /// touching the process-wide environment.
-    fn resolve_token_from(from_env: Option<String>, config: &Self) -> Option<SecretString> {
-        if let Some(token) = from_env.filter(|value| !value.trim().is_empty()) {
-            return Some(SecretString::from(token));
-        }
-        let token = config.token.as_ref()?.expose_secret().trim();
-        if token.is_empty() {
-            return None;
-        }
-        Some(SecretString::from(token.to_owned()))
-    }
 }
 
 #[cfg(test)]
@@ -534,31 +491,12 @@ mod tests {
         assert_eq!(warmup.symbolless_rounds(), 4);
     }
 
-    /// A `GithubConfig` built from its inline token.
-    fn github(token: Option<&str>) -> GithubConfig {
-        GithubConfig {
-            token: token.map(SecretString::from),
-        }
-    }
-
     #[test]
-    fn a_config_without_a_github_section_stands_at_no_token() {
-        let config: RediffConfig = toml::from_str(
-            r#"
-            [llm]
-            api_type = "openai"
-            base_url = "https://api.example.test/v1"
-            reasoning = "medium"
-            api_key = "sk-test"
-            model = "some-model"
-            "#,
-        )
-        .expect("the minimal config parses");
-        assert!(config.github.token.is_none());
-    }
-
-    #[test]
-    fn the_github_section_parses_its_token() {
+    fn a_legacy_github_section_is_ignored() {
+        // The GitHub integration moved to the OAuth device flow: the
+        // config file holds no credential. A file still carrying the
+        // old `[github] token` section parses — the unknown keys are
+        // simply ignored, and the sign-in lives in its own store.
         let config: RediffConfig = toml::from_str(
             r#"
             [llm]
@@ -572,47 +510,7 @@ mod tests {
             token = "ghp_test"
             "#,
         )
-        .expect("the github section parses");
-        assert_eq!(
-            config
-                .github
-                .token
-                .as_ref()
-                .map(SecretString::expose_secret),
-            Some("ghp_test")
-        );
-    }
-
-    #[test]
-    fn the_env_token_wins_over_the_inline_one() {
-        let config = github(Some("inline-token"));
-
-        // The env value stands in for `REDIFF_GITHUB_TOKEN` — the pure
-        // shape the loader feeds it to.
-        let resolved =
-            GithubConfig::resolve_token_from(Some("env-token".to_owned()), &config).expect("token");
-        assert_eq!(resolved.expose_secret(), "env-token");
-        // Without one, the inline token answers.
-        let resolved = GithubConfig::resolve_token_from(None, &config).expect("token");
-        assert_eq!(resolved.expose_secret(), "inline-token");
-    }
-
-    #[test]
-    fn blank_sources_count_as_unset() {
-        // A blank env value falls through to the inline token…
-        let config = github(Some("inline-token"));
-        let resolved =
-            GithubConfig::resolve_token_from(Some(String::new()), &config).expect("token");
-        assert_eq!(resolved.expose_secret(), "inline-token");
-        // …and a blank inline token resolves to nothing at all.
-        assert!(GithubConfig::resolve_token_from(None, &github(Some("   "))).is_none());
-        assert!(GithubConfig::resolve_token_from(None, &github(None)).is_none());
-    }
-
-    #[test]
-    fn an_inline_token_resolves_trimmed() {
-        let resolved =
-            GithubConfig::resolve_token_from(None, &github(Some("  ghp_test  "))).expect("token");
-        assert_eq!(resolved.expose_secret(), "ghp_test");
+        .expect("the legacy config parses");
+        assert_eq!(config.llm.model, "some-model");
     }
 }

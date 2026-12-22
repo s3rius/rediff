@@ -447,52 +447,6 @@ fn string_array(values: &[String]) -> Vec<toml::Value> {
         .collect()
 }
 
-/// Persist the `[github]` section: parse the existing document, rewrite
-/// its `token` key, serialize the whole thing back — the same
-/// ride-through rule [`save_llm`] follows. A blank value removes the key
-/// rather than writing an empty string, so clearing the field in the
-/// Settings screen genuinely turns the token off. A missing file gets the
-/// embedded template first; the write is atomic.
-pub fn save_github(path: &Path, token: &str) -> Result<(), ConfigError> {
-    if !path.exists() {
-        generate_default(path);
-    }
-    let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut document: toml::Table = raw.parse().map_err(|source| ConfigError::Parse {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let github = document
-        .entry("github")
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    if !github.is_table() {
-        *github = toml::Value::Table(toml::Table::new());
-    }
-    let Some(github) = github.as_table_mut() else {
-        unreachable!("the entry was just normalized to a table")
-    };
-    set_or_remove(github, "token", token);
-
-    let serialized = toml::to_string(&document).map_err(|err| ConfigError::Write {
-        path: path.to_path_buf(),
-        source: io::Error::other(err),
-    })?;
-    write_atomic(path, &serialized)
-}
-
-/// Insert `key` with `value` when it is non-blank, remove it when blank.
-fn set_or_remove(table: &mut toml::Table, key: &str, value: &str) {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        table.remove(key);
-    } else {
-        table.insert(key.to_owned(), toml::Value::from(trimmed.to_owned()));
-    }
-}
-
 /// Serialize a config enum to its TOML value — the serde rename is the
 /// only spelling that matters, and a failure here would mean the derive
 /// and the loader disagree.
@@ -800,46 +754,6 @@ language_ids = {}
             config.lsp_timeouts,
             rediff_core::config::LspTimeouts::default()
         );
-    }
-
-    #[test]
-    fn save_github_rewrites_the_section_and_leaves_the_rest_alone() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
-        fs::write(&path, RIDES_THROUGH).expect("writes");
-
-        save_github(&path, "ghp_token").expect("saves");
-
-        let raw = fs::read_to_string(&path).expect("reads");
-        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
-        assert_eq!(
-            config
-                .github
-                .token
-                .as_ref()
-                .map(secrecy::ExposeSecret::expose_secret),
-            Some("ghp_token")
-        );
-        // Everything else rode through.
-        assert_eq!(config.llm.model, "old-model");
-        assert!(config.lsp.contains_key("rust-analyzer"));
-    }
-
-    #[test]
-    fn save_github_omits_a_blank_token_so_clearing_turns_it_off() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
-        fs::write(&path, RIDES_THROUGH).expect("writes");
-
-        save_github(&path, "ghp_token").expect("saves");
-        // Clearing the field removes the key — the file no longer
-        // carries a (blank) token.
-        save_github(&path, "").expect("saves again");
-
-        let raw = fs::read_to_string(&path).expect("reads");
-        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
-        assert!(config.github.token.is_none());
-        assert!(!raw.contains("token"), "the blank key is gone: {raw}");
     }
 
     /// A server draft for the save tests.

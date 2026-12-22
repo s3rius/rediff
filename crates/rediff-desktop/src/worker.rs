@@ -43,10 +43,15 @@ use rediff_core::{
     github::{self, PullRequest},
     observer::{SplitEvent, SplitObserver},
 };
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::{autodownload::Notice, split_cache};
+use crate::{
+    autodownload::Notice,
+    github_auth::{self, GithubAuth},
+    split_cache,
+};
 
 /// The repo watcher's polling period: how often each visible
 /// page re-reads the git state behind it — the branch list on the project
@@ -186,8 +191,8 @@ pub enum Job {
     },
     /// The loaded config changed in Settings: rebuild both splitters
     /// on their existing repos with the new config, and carry the new
-    /// config into the session — a pull-request fetch or an auto-install
-    /// reads it from there. Fire-and-forget.
+    /// config into the session — an auto-install reads it from there.
+    /// Fire-and-forget.
     Reconfigure { config: RediffConfig },
     /// Re-read the branch list and the current marker (the tree may have
     /// moved outside the app since the last read).
@@ -196,10 +201,12 @@ pub enum Job {
         reply: oneshot::Sender<Outcome>,
     },
     /// Fetch the open pull requests of `repo`'s GitHub origin: the
-    /// token from the session's config, the repository from the
-    /// origin URL. `Ok(None)` when neither a GitHub origin nor a token
-    /// is there — the picker hides the section then; `Err` when the
-    /// fetch itself failed.
+    /// repository from the origin URL, the sign-in from the stored
+    /// credential — refreshed ahead of its expiry when it carries the
+    /// companion. `Ok(None)` when neither a GitHub origin nor a stored
+    /// sign-in is there — the picker hides the section then; `Err`
+    /// when the fetch itself failed or the sign-in died and a new one
+    /// is owed.
     FetchPullRequests {
         repo: PathBuf,
         reply: oneshot::Sender<Outcome>,
@@ -476,9 +483,9 @@ pub enum Outcome {
     /// git failure the watcher ignores rather than surfaces.
     Fingerprint(Result<Option<String>, String>),
     /// The open pull requests of a GitHub origin: `Ok(None)` when the
-    /// repository is no GitHub one or no token is configured — the
+    /// repository is no GitHub one or no sign-in is stored — the
     /// picker hides the section then; `Err` when the fetch itself
-    /// failed.
+    /// failed or the sign-in died.
     PullRequests(Result<Option<Vec<PullRequest>>, String>),
     /// A peek query's locations — `Ok` with empty locations when no
     /// server answers the spot, `Err` when the query itself failed.
@@ -579,7 +586,11 @@ fn run(rx: &Receiver<Job>) {
                 let _ = reply.send(Outcome::Project(project_info(&repo)));
             }
             Job::FetchPullRequests { repo, reply } => {
-                let outcome = runtime.block_on(fetch_pull_requests(session.as_ref(), &repo));
+                let outcome = runtime.block_on(fetch_pull_requests(
+                    session.as_ref(),
+                    &repo,
+                    github_auth::default_path().as_deref(),
+                ));
                 let _ = reply.send(Outcome::PullRequests(outcome));
             }
             Job::RepoFingerprint {
@@ -755,10 +766,10 @@ fn open_project(
 
 /// The loaded config changed: rebuild both splitters on their
 /// existing repos with it. The servers restart lazily on the next
-/// split. The session's own config goes with them — a pull-request
-/// fetch or an auto-install reads it from there, and the old config
-/// must not stand under either. Fire-and-forget: the Settings save
-/// already reported its own outcome.
+/// split. The session's own config goes with them — an auto-install
+/// reads it from there, and the old config must not stand under it.
+/// Fire-and-forget: the Settings save already reported its own
+/// outcome.
 fn reconfigure(
     runtime: &tokio::runtime::Runtime,
     session: &mut Option<ProjectSession>,
@@ -865,18 +876,20 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
 }
 
 /// The open pull requests of `repo`'s GitHub origin: the repository
-/// from the origin URL, the token from the session's config — env var
-/// first, the inline token after. `Ok(None)` when the integration does
-/// not apply — an origin that is no GitHub repository, or no token to
-/// read the list with — and the picker hides the section; `Err` when
-/// the API itself failed.
+/// from the origin URL, the sign-in from the store at `auth_file` —
+/// refreshed ahead of its expiry when the store carries the companion.
+/// `Ok(None)` when the integration does not apply — an origin that is
+/// no GitHub repository, or no stored sign-in to read the list with —
+/// and the picker hides the section; `Err` when the fetch itself
+/// failed or the sign-in died and a new one is owed.
 async fn fetch_pull_requests(
     session: Option<&ProjectSession>,
     repo: &std::path::Path,
+    auth_file: Option<&std::path::Path>,
 ) -> Result<Option<Vec<PullRequest>>, String> {
-    let Some(session) = session else {
+    if session.is_none() {
         return Err("no project is open".to_owned());
-    };
+    }
     // Not a GitHub origin: the section stays hidden — not an error.
     let Some(url) = git::remote_url(repo, git::GITHUB_REMOTE) else {
         return Ok(None);
@@ -884,9 +897,45 @@ async fn fetch_pull_requests(
     let Some(github_repo) = github::parse_github_remote(&url) else {
         return Ok(None);
     };
-    // No token: the same silence — the list needs one to read.
-    let Some(token) = session.config.github.resolve_token() else {
+    // No stored sign-in: the same silence — the list needs one to read.
+    let Some(mut auth) = github_auth::load_at(auth_file) else {
         return Ok(None);
+    };
+    // The token's expiry: refresh ahead of it when the store carries
+    // the companion, and stand the renewed pair back in the store —
+    // the next fetch reads the fresh one. A sign-in that cannot be
+    // renewed is owed again: say so rather than hide silently.
+    let now = github_auth::unix_now();
+    let token = if auth.needs_refresh(now) {
+        let Some(refresh_token) = auth.refresh_token.as_ref().map(SecretString::expose_secret)
+        else {
+            return Err(
+                "the GitHub sign-in has expired — sign in again from Settings → GitHub".to_owned(),
+            );
+        };
+        match github::refresh_access_token(github::DEFAULT_CLIENT_ID, refresh_token).await {
+            Ok(fresh) => {
+                auth = GithubAuth {
+                    access_token: fresh.access_token,
+                    // The rotation replaces the companion: the old one
+                    // is dead once the new pair stands.
+                    refresh_token: fresh.refresh_token,
+                    expires_at: fresh
+                        .expires_in
+                        .map(|secs| now + i64::try_from(secs).unwrap_or(i64::MAX)),
+                    login: auth.login.take(),
+                };
+                github_auth::store_at(auth_file, &auth);
+                auth.access_token.clone()
+            }
+            Err(err) => {
+                return Err(format!(
+                    "the GitHub sign-in could not be refreshed — sign in again from Settings → GitHub ({err})"
+                ));
+            }
+        }
+    } else {
+        auth.access_token.clone()
     };
     let client = github::GithubClient::try_new(token).map_err(|err| err.to_string())?;
     tracing::debug!(
@@ -1452,7 +1501,7 @@ mod tests {
 
     use super::*;
     use crate::testutil::{head, raw_checkout, repo_with_branches, run_git};
-    use rediff_core::config::{GithubConfig, LLMApiType, LLMConfig, LspTimeouts, LspWarmup};
+    use rediff_core::config::{LLMApiType, LLMConfig, LspTimeouts, LspWarmup};
 
     /// A current-thread runtime for the session tests — the worker's
     /// own shape, minus the thread.
@@ -1478,7 +1527,6 @@ mod tests {
             lsp: HashMap::new(),
             lsp_timeouts: LspTimeouts::default(),
             lsp_warmup: LspWarmup::default(),
-            github: GithubConfig::default(),
         }
     }
 
@@ -1880,29 +1928,21 @@ mod tests {
         teardown_session(&runtime(), session);
     }
 
-    /// Reconfiguring carries the new config into the session: a
-    /// pull-request fetch or an auto-install reads the config from
-    /// there, and the old one must not stand under them.
+    /// Reconfiguring carries the new config into the session: an
+    /// auto-install reads the config from there, and the old one must
+    /// not stand under it.
     #[test]
     fn reconfiguring_carries_the_new_config_into_the_session() {
         let dir = repo_with_branches();
         let mut held = Some(open(dir.path()));
 
         let mut config = dummy_config();
-        config.github = GithubConfig {
-            token: Some(SecretString::from("ghp_test")),
-        };
+        config.llm.model = "new-model".to_owned();
         reconfigure(&runtime(), &mut held, config);
 
         let session = held.as_ref().expect("the session stands");
         assert_eq!(
-            session
-                .config
-                .github
-                .token
-                .as_ref()
-                .map(secrecy::ExposeSecret::expose_secret),
-            Some("ghp_test"),
+            session.config.llm.model, "new-model",
             "the session carries the config Settings just wrote"
         );
         teardown_session(&runtime(), held.expect("the session stands"));
@@ -2101,18 +2141,20 @@ mod tests {
     }
 
     #[test]
-    fn the_pull_request_list_needs_a_github_origin_and_a_token() {
-        // No session: the job has nothing to read a token from.
+    fn the_pull_request_list_needs_a_github_origin_and_a_sign_in() {
+        // No session: the job has nothing to read a sign-in from.
         let dir = repo_with_branches();
+        let auth_file = dir.path().join("github_token.json");
+        let auth_file = Some(auth_file.as_path());
         assert_eq!(
-            runtime().block_on(fetch_pull_requests(None, dir.path())),
+            runtime().block_on(fetch_pull_requests(None, dir.path(), auth_file)),
             Err("no project is open".to_owned())
         );
 
         // No origin at all: the section stays hidden, silently.
         let session = open(dir.path());
         assert_eq!(
-            runtime().block_on(fetch_pull_requests(Some(&session), dir.path())),
+            runtime().block_on(fetch_pull_requests(Some(&session), dir.path(), auth_file)),
             Ok(None)
         );
         teardown_session(&runtime(), session);
@@ -2129,14 +2171,14 @@ mod tests {
         );
         let session = open(dir.path());
         assert_eq!(
-            runtime().block_on(fetch_pull_requests(Some(&session), dir.path())),
+            runtime().block_on(fetch_pull_requests(Some(&session), dir.path(), auth_file)),
             Ok(None)
         );
         teardown_session(&runtime(), session);
 
-        // A GitHub origin but no token: the same silence — the list
-        // needs one to read. (The origin URL is never dialled here:
-        // the token check comes first.)
+        // A GitHub origin but no stored sign-in: the same silence —
+        // the list needs one to read. (The origin URL is never dialled
+        // here: the sign-in check comes first.)
         run_git(
             dir.path(),
             &[
@@ -2148,9 +2190,42 @@ mod tests {
         );
         let session = open(dir.path());
         assert_eq!(
-            runtime().block_on(fetch_pull_requests(Some(&session), dir.path())),
+            runtime().block_on(fetch_pull_requests(Some(&session), dir.path(), auth_file)),
             Ok(None)
         );
+        teardown_session(&runtime(), session);
+    }
+
+    #[test]
+    fn an_expired_sign_in_without_a_companion_says_so() {
+        let dir = repo_with_branches();
+        run_git(
+            dir.path(),
+            &["remote", "add", "origin", "git@github.com:owner/repo.git"],
+        );
+        let auth_file = dir.path().join("github_token.json");
+        // A sign-in whose token died and carries no refresh companion:
+        // nothing can renew it, and the fetch says so rather than
+        // hiding the failure behind a silent empty list.
+        github_auth::store_at(
+            Some(auth_file.as_path()),
+            &GithubAuth {
+                access_token: SecretString::from("gho_dead"),
+                refresh_token: None,
+                expires_at: Some(github_auth::unix_now() - 10),
+                login: None,
+            },
+        );
+        let session = open(dir.path());
+        let outcome = runtime().block_on(fetch_pull_requests(
+            Some(&session),
+            dir.path(),
+            Some(auth_file.as_path()),
+        ));
+        match outcome {
+            Err(message) => assert!(message.contains("sign in again"), "{message}"),
+            Ok(other) => panic!("the expired sign-in must be an error, not {other:?}"),
+        }
         teardown_session(&runtime(), session);
     }
 
