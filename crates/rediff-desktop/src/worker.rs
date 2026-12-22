@@ -184,17 +184,10 @@ pub enum Job {
         reply: oneshot::Sender<Outcome>,
     },
     /// The loaded config changed in Settings: rebuild both splitters
-    /// on their existing repos with the new config. `pulls` carries the
-    /// open project screen's channel for a fresh pull-request list, when
-    /// the config change may have altered the GitHub token: the worker
-    /// re-asks the list after rebuilding and answers on it — riding the
-    /// same job, because the drain can drop a second job queued in the
-    /// same breath. `None` where no re-ask is due (or no project is
-    /// open); the job is otherwise fire-and-forget.
-    Reconfigure {
-        config: RediffConfig,
-        pulls: Option<oneshot::Sender<Outcome>>,
-    },
+    /// on their existing repos with the new config, and carry the new
+    /// config into the session — a pull-request fetch or an auto-install
+    /// reads it from there. Fire-and-forget.
+    Reconfigure { config: RediffConfig },
     /// Re-read the branch list and the current marker (the tree may have
     /// moved outside the app since the last read).
     RefreshBranches {
@@ -579,9 +572,7 @@ fn run(rx: &Receiver<Job>) {
             } => {
                 let _ = reply.send(open_project(&runtime, &mut session, &folder, config));
             }
-            Job::Reconfigure { config, pulls } => {
-                reconfigure(&runtime, &mut session, config, pulls);
-            }
+            Job::Reconfigure { config } => reconfigure(&runtime, &mut session, config),
             Job::RefreshBranches { repo, reply } => {
                 let _ = reply.send(Outcome::Project(project_info(&repo)));
             }
@@ -762,28 +753,22 @@ fn open_project(
 
 /// The loaded config changed: rebuild both splitters on their
 /// existing repos with it. The servers restart lazily on the next
-/// split. A `pulls` channel — when the config change moved the GitHub
-/// token — receives a fresh pull-request list after the rebuild (see
-/// [`Job::Reconfigure`]); without one the job is fire-and-forget — the
-/// Settings save already reported its own outcome.
+/// split. The session's own config goes with them — a pull-request
+/// fetch or an auto-install reads it from there, and the old config
+/// must not stand under either. Fire-and-forget: the Settings save
+/// already reported its own outcome.
 fn reconfigure(
     runtime: &tokio::runtime::Runtime,
     session: &mut Option<ProjectSession>,
     config: RediffConfig,
-    pulls: Option<oneshot::Sender<Outcome>>,
 ) {
     let Some(session) = session.as_mut() else {
-        // No project stands: the pull-request channel (if any) drops —
-        // the screen resolves the answer to nothing.
         return;
     };
     runtime.block_on(async {
         session.main.lsp().shutdown().await;
         session.branch.lsp().shutdown().await;
     });
-    // The session's own config goes with the splitters': a pull-request
-    // re-fetch rides this very job and reads the token from here — the
-    // old config must not stand under it.
     session.config = config;
     session.main =
         Splitter::new(&session.repo, session.config.clone()).with_checkout(session.repo.clone());
@@ -793,10 +778,6 @@ fn reconfigure(
     // may group differently now. Drop them: the next review splits
     // fresh and the cache stands again.
     split_cache::drop_for(session.cache_path.as_deref(), &session.repo);
-    if let Some(reply) = pulls {
-        let outcome = runtime.block_on(fetch_pull_requests(Some(&*session), &session.repo));
-        let _ = reply.send(Outcome::PullRequests(outcome));
-    }
 }
 
 /// Stop every language server the session's splitters started. The
@@ -1879,7 +1860,7 @@ mod tests {
         // reconfigure takes the session by its Option — the standing
         // shape the worker's loop holds.
         let mut held = Some(session);
-        reconfigure(&runtime(), &mut held, dummy_config(), None);
+        reconfigure(&runtime(), &mut held, dummy_config());
         let session = held.expect("the session stands through a reconfigure");
 
         assert!(
@@ -1895,13 +1876,11 @@ mod tests {
         teardown_session(&runtime(), session);
     }
 
-    /// Reconfiguring carries the new config into the session — the
-    /// token a pull-request re-fetch reads is the one Settings just
-    /// wrote — and the re-fetch rides the job: with no GitHub origin
-    /// standing, the channel still answers, with the silence (`Ok(None)`)
-    /// that hides the section.
+    /// Reconfiguring carries the new config into the session: a
+    /// pull-request fetch or an auto-install reads the config from
+    /// there, and the old one must not stand under them.
     #[test]
-    fn reconfiguring_updates_the_session_config_and_answers_the_pull_ride() {
+    fn reconfiguring_carries_the_new_config_into_the_session() {
         let dir = repo_with_branches();
         let mut held = Some(open(dir.path()));
 
@@ -1909,8 +1888,7 @@ mod tests {
         config.github = GithubConfig {
             token: Some(SecretString::from("ghp_test")),
         };
-        let (tx, rx) = oneshot::channel();
-        reconfigure(&runtime(), &mut held, config, Some(tx));
+        reconfigure(&runtime(), &mut held, config);
 
         let session = held.as_ref().expect("the session stands");
         assert_eq!(
@@ -1923,13 +1901,6 @@ mod tests {
             Some("ghp_test"),
             "the session carries the config Settings just wrote"
         );
-        // The repo has no GitHub origin: the ride answers with the
-        // silence, never dialling anything.
-        let outcome = runtime().block_on(rx).expect("the channel answered");
-        match outcome {
-            Outcome::PullRequests(Ok(None)) => {}
-            _ => panic!("the ride answers with the pull-request silence"),
-        }
         teardown_session(&runtime(), held.expect("the session stands"));
     }
 

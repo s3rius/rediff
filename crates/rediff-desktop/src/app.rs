@@ -17,11 +17,12 @@ use gpui_kit::{
     Subscription, WeakEntity, Window,
     base::{NavMotion, NavStack, NavStackEvent, NavStackState},
     component::{
-        ActiveTheme as _, WindowExt as _, h_flex,
+        ActiveTheme as _, Sizable as _, Size, WindowExt as _, h_flex,
         input::{Enter, Escape, MoveDown, MoveUp},
         notification::Notification,
         scroll::ScrollableElement as _,
         spinner::Spinner,
+        status_bar::StatusBar,
         text::TextView,
         v_flex,
     },
@@ -29,7 +30,6 @@ use gpui_kit::{
     prelude::*,
 };
 use rediff_core::{HoverDocs, config::RediffConfig};
-use secrecy::ExposeSecret as _;
 
 use crate::{
     config, entity,
@@ -55,6 +55,12 @@ mod actions {
 }
 // Re-exported so `main.rs` can bind the keys.
 pub use actions::{FocusSearch, Quit};
+
+/// The status bar's entry keys: each ongoing activity owns one, and
+/// the bar shows every entry that stands. The pull-request fetch and
+/// the language-server downloads are the app's two busy-makers today.
+pub const BUSY_PULL_REQUESTS: &str = "pull-requests";
+pub const BUSY_LSP_DOWNLOADS: &str = "lsp-downloads";
 
 /// How a notification reads: errors stick with a Copy action — a long git
 /// stderr must not evaporate mid-read; hints and confirmations fade on
@@ -129,6 +135,13 @@ pub struct RediffApp {
     /// Notifications queued outside a render (worker replies land in async
     /// contexts with no `Window`) — drained at the top of every render.
     notifications: VecDeque<Notification>,
+    /// The status bar's entries: `(key, text)` per ongoing activity —
+    /// pull-request fetches, language-server downloads. Each reporter
+    /// owns its key: setting replaces its own entry, clearing removes
+    /// only it, and concurrent activities stand side by side. The bar
+    /// itself renders only while an entry does. Crate-visible so the
+    /// screens' tests can assert on what the bar carries.
+    pub(crate) busy: Vec<(String, String)>,
     /// The hover docs card the review page's Ctrl/Cmd+hover raised —
     /// `None` while no card stands. The card rides the root rather than
     /// the page: the page's coordinate space is not the window's, and
@@ -191,6 +204,7 @@ impl RediffApp {
             worker,
             generation: 0,
             notifications: VecDeque::new(),
+            busy: Vec::new(),
             hover_card: None,
             hover_card_size: None,
             hover_card_region: None,
@@ -308,6 +322,21 @@ impl RediffApp {
             Toast::Info => ui::notify::info(message),
             Toast::Success => ui::notify::success(message),
         });
+    }
+
+    /// Set or clear the status bar's entry under `key`: `Some(text)`
+    /// shows it (replacing any entry the key already holds), `None`
+    /// removes it. Concurrent activities stand under different keys;
+    /// the bar itself renders only while an entry does.
+    pub fn set_busy(&mut self, key: &str, text: Option<&str>, cx: &mut Context<Self>) {
+        match text {
+            Some(text) => match self.busy.iter_mut().find(|(k, _)| k == key) {
+                Some((_, slot)) => text.clone_into(slot),
+                None => self.busy.push((key.to_owned(), text.to_owned())),
+            },
+            None => self.busy.retain(|(k, _)| k != key),
+        }
+        cx.notify();
     }
 
     // ------------------------------------------------------------------
@@ -511,6 +540,11 @@ impl RediffApp {
         info: worker::ProjectInfo,
         cx: &mut Context<Self>,
     ) {
+        // The old project's page goes with the stack below: whatever it
+        // was busy with (a pull-request fetch in flight, a download's
+        // last word) is stale now — the bar starts clean, and the new
+        // page's own fetch sets its entry a moment later.
+        self.busy.clear();
         self.recent
             .update(cx, |recent, _| recent.remember(folder.clone()));
 
@@ -543,8 +577,13 @@ impl RediffApp {
         project.update(cx, |project, cx| project.set_weak_self(weak_self, cx));
         // The pull-request list rides the open: the worker reads the
         // origin, and — when it is a GitHub one and a token is
-        // configured — the API's open requests land in the picker.
-        project.update(cx, |project, cx| project.fetch_pull_requests(cx));
+        // configured — the API's open requests land in the picker. The
+        // bar's entry is set here, on the root itself: this is the
+        // root's own update, and the screen setting it through the
+        // root's handle would nest into it.
+        if project.update(cx, |project, cx| project.fetch_pull_requests(cx)) {
+            self.set_busy(BUSY_PULL_REQUESTS, Some("Fetching pull requests…"), cx);
+        }
         // The root keeps the page beyond the stack: the sidebar's
         // current-project item navigates back to it even after the
         // projects list replaced it on the stack.
@@ -567,16 +606,6 @@ impl RediffApp {
     /// what held the app on Settings, lift it and continue with the
     /// normal startup flow.
     pub fn config_saved(&mut self, cx: &mut Context<Self>) {
-        // The pull-request list rides on the GitHub token alone: the
-        // repo's origin decides whether a list exists at all, the token
-        // decides whether rediff may ask for it. Snapshot the resolved
-        // token — environment first — so a save that leaves it
-        // unchanged leaves the list as it stands.
-        let token_before = self
-            .config
-            .github
-            .resolve_token()
-            .map(|token| token.expose_secret().to_owned());
         match config::load() {
             Ok((config, path)) => {
                 self.config = config;
@@ -584,32 +613,15 @@ impl RediffApp {
             }
             Err(err) => self.notify(Toast::Error, format!("cannot reload the config: {err}"), cx),
         }
-        let token_changed = token_before
-            != self
-                .config
-                .github
-                .resolve_token()
-                .map(|token| token.expose_secret().to_owned());
         self.gate_missing = config::missing_fields(&self.config);
-        // A changed token re-asks the open project's pull-request list.
-        // The refresh rides the reconfigure job's reply slot rather than
-        // a second job: the worker's drain keeps one job per wake and
-        // drops the rest, and a second job queued in the same breath
-        // could have the reconfigure dropped — a config change silently
-        // lost.
-        let pulls = if token_changed {
-            self.current_project
-                .as_ref()
-                .map(|screen| screen.update(cx, |screen, cx| screen.request_pull_refresh(cx)))
-        } else {
-            None
-        };
         // The open project's splitters were built from the old config:
-        // rebuild them on their existing repos. The next split picks
-        // the new config up either way.
+        // rebuild them on their existing repos, and carry the new config
+        // into the session. Fire-and-forget — the next split picks the
+        // new config up either way. (The pull-request list does not ride
+        // along: it refreshes on the next project entry, cached until
+        // then.)
         if !self.worker.send(worker::Job::Reconfigure {
             config: self.config.clone(),
-            pulls,
         }) {
             tracing::warn!("the review worker is gone — the new config applies on reopen");
         }
@@ -1003,6 +1015,19 @@ pub fn toast(
     entity::with_weak(weak, cx, |app, cx| app.notify(toast, message, cx));
 }
 
+/// Set or clear a status-bar entry from anywhere holding the root's
+/// weak handle — the sibling of [`toast`]: a screen reports what it is
+/// busy with, and the bar at the window's bottom shows it until the
+/// work ends.
+pub fn busy(
+    weak: Option<&WeakEntity<RediffApp>>,
+    key: &str,
+    text: Option<&str>,
+    cx: &mut impl AppContext,
+) {
+    entity::with_weak(weak, cx, |app, cx| app.set_busy(key, text, cx));
+}
+
 /// Raise the hover docs card at the mouse's spot — the review page's
 /// hover watcher rides it, replacing whatever card stood. The root
 /// renders the card; the page itself stays out of the way.
@@ -1146,6 +1171,33 @@ impl Render for RediffApp {
                     }
                 }),
         );
+        // The status bar: what the app is busy with — a pull-request
+        // fetch, a language-server download — standing at the window's
+        // bottom. It exists only while an entry does: an idle bar is a
+        // bar taking space to say nothing.
+        let root = if self.busy.is_empty() {
+            root
+        } else {
+            let line = self
+                .busy
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            root.child(
+                StatusBar::new().left(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Spinner::new().with_size(Size::Small))
+                        .child(
+                            div()
+                                .debug_selector(|| "status-busy".to_owned())
+                                .child(line),
+                        ),
+                ),
+            )
+        };
         // The hover docs card rides the root — last, over every page —
         // anchored at the mouse's window coordinates. Deferred so it
         // paints above the component's sheet layer: a card raised
@@ -2220,6 +2272,64 @@ mod tests {
         assert!(
             body_after.origin.y < body_before.origin.y,
             "the markdown scrolls within the card: {body_before:?} -> {body_after:?}"
+        );
+    }
+
+    /// The status bar stands at the window's bottom while something is
+    /// busy and vanishes with it: the entry's text renders while it
+    /// stands, and the bar takes no space once its last entry does.
+    #[gpui_kit::test]
+    fn the_status_bar_shows_busy_work_and_vanishes_with_it(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        settle(cx);
+        // Idle: the bar takes no space to say nothing.
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "an idle app stands no status bar"
+        );
+        // Busy: the entry's text stands on the bar.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.set_busy(BUSY_PULL_REQUESTS, Some("Fetching pull requests…"), cx);
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the busy entry renders on the bar"
+        );
+        // A second activity stands beside the first.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.set_busy(BUSY_LSP_DOWNLOADS, Some("Downloading `rust-analyzer`…"), cx);
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the second entry joins the bar"
+        );
+        // Cleared one by one: the bar stands until the last entry goes.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.set_busy(BUSY_PULL_REQUESTS, None, cx);
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands while an entry does"
+        );
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.set_busy(BUSY_LSP_DOWNLOADS, None, cx);
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the bar vanishes with its last entry"
         );
     }
 }

@@ -37,7 +37,9 @@ pub struct GithubRepo {
 }
 
 /// One open pull request, as the review flow and the picker read it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The serde derives carry the picker's cache: the last fetched list
+/// stands on disk between entries (see the desktop's `pr_cache`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PullRequest {
     /// The repository-scoped number: `#123` on the screen.
     pub number: u64,

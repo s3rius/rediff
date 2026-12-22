@@ -8,7 +8,7 @@ use gpui_kit::{Context, WeakEntity};
 use rediff_core::observer::SplitEvent;
 
 use crate::{
-    app::Toast,
+    app::{self, RediffApp, Toast},
     autodownload::Notice,
     settings::DiffModePref,
     worker::{self, CancelToken, Outcome},
@@ -126,7 +126,7 @@ impl ReviewScreen {
 
     /// A dispatch is on its way: the spinner takes the page and the
     /// failure pane clears, the progress drain feeds the loading line,
-    /// the notice drain toasts the auto-download's installs, and the
+    /// the notice drain reports the auto-download's installs, and the
     /// outcome lands through the generation guard.
     fn begin_dispatch(
         &mut self,
@@ -139,9 +139,14 @@ impl ReviewScreen {
         self.loading = true;
         self.failed = None;
         self.last_event = None;
+        // A previous dispatch's download could have been orphaned —
+        // its job dropped by the drain, its notice channel dead with
+        // it — and the bar's entry never got its ending word. Start
+        // clean: this dispatch's downloads set their own.
+        crate::app::busy(self.weak.as_ref(), app::BUSY_LSP_DOWNLOADS, None, cx);
         cx.notify();
         Self::drain_progress(progress, generation, cx);
-        Self::drain_notices(notices, cx);
+        Self::drain_notices(notices, self.weak.clone(), cx);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
             if let Some(screen) = this.upgrade() {
@@ -184,29 +189,70 @@ impl ReviewScreen {
         .detach();
     }
 
-    /// Drain a dispatch's notice channel into toasts: the language-
-    /// server auto-download reports its install failures (and anything
-    /// else the worker must say) here — errors stick with the Copy
-    /// action, infos fade. No generation guard: a superseded job's
-    /// sender drops with the job, ending its drain on its own, and a
-    /// toast is transient by nature.
+    /// Drain a dispatch's notice channel into the status bar and
+    /// toasts: the language-server auto-download reports its installs
+    /// here — the download under way stands on the bar (`Busy`, no
+    /// toast), its ending takes the bar's entry down and toasts (errors
+    /// stick with the Copy action, infos fade). The root's handle rides
+    /// along: a screen that died mid-download still owes the bar its
+    /// ending word — the toast would land on a page nobody sees, and
+    /// only the bar's entry is managed on. No generation guard: a
+    /// superseded job's sender drops with the job, ending its drain on
+    /// its own, and a toast is transient by nature.
     fn drain_notices(
         mut notices: futures::channel::mpsc::UnboundedReceiver<Notice>,
+        weak_root: Option<WeakEntity<RediffApp>>,
         cx: &Context<Self>,
     ) {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             while let Some(notice) = notices.next().await {
-                let Some(screen) = this.upgrade() else {
-                    break;
-                };
-                let (toast, message) = if notice.is_error() {
-                    (Toast::Error, notice.message())
-                } else {
-                    (Toast::Info, notice.message())
-                };
-                screen.update(cx, |screen, cx| {
-                    crate::app::toast(screen.weak.as_ref(), toast, message, cx);
-                });
+                match this.upgrade() {
+                    Some(screen) => {
+                        screen.update(cx, |screen, cx| match notice {
+                            // Activity under way: the bar carries it —
+                            // no toast, the bar says it.
+                            Notice::Busy(text) => {
+                                crate::app::busy(
+                                    screen.weak.as_ref(),
+                                    app::BUSY_LSP_DOWNLOADS,
+                                    Some(&text),
+                                    cx,
+                                );
+                            }
+                            // The install ended: the bar's entry goes,
+                            // and the ending toasts.
+                            notice => {
+                                crate::app::busy(
+                                    screen.weak.as_ref(),
+                                    app::BUSY_LSP_DOWNLOADS,
+                                    None,
+                                    cx,
+                                );
+                                let (toast, message) = if notice.is_error() {
+                                    (Toast::Error, notice.message())
+                                } else {
+                                    (Toast::Info, notice.message())
+                                };
+                                crate::app::toast(screen.weak.as_ref(), toast, message, cx);
+                            }
+                        });
+                    }
+                    None => {
+                        // The screen is gone: the bar's entry is still
+                        // this notice's to manage — Busy stands it up,
+                        // the ending takes it down.
+                        if let Notice::Busy(text) = &notice {
+                            crate::app::busy(
+                                weak_root.as_ref(),
+                                app::BUSY_LSP_DOWNLOADS,
+                                Some(text.as_str()),
+                                cx,
+                            );
+                        } else {
+                            crate::app::busy(weak_root.as_ref(), app::BUSY_LSP_DOWNLOADS, None, cx);
+                        }
+                    }
+                }
             }
         })
         .detach();
