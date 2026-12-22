@@ -29,6 +29,7 @@ use gpui_kit::{
     prelude::*,
 };
 use rediff_core::{HoverDocs, config::RediffConfig};
+use secrecy::ExposeSecret as _;
 
 use crate::{
     config, entity,
@@ -540,6 +541,10 @@ impl RediffApp {
         };
         let weak_self = project.downgrade();
         project.update(cx, |project, cx| project.set_weak_self(weak_self, cx));
+        // The pull-request list rides the open: the worker reads the
+        // origin, and — when it is a GitHub one and a token is
+        // configured — the API's open requests land in the picker.
+        project.update(cx, |project, cx| project.fetch_pull_requests(cx));
         // The root keeps the page beyond the stack: the sidebar's
         // current-project item navigates back to it even after the
         // projects list replaced it on the stack.
@@ -562,6 +567,16 @@ impl RediffApp {
     /// what held the app on Settings, lift it and continue with the
     /// normal startup flow.
     pub fn config_saved(&mut self, cx: &mut Context<Self>) {
+        // The pull-request list rides on the GitHub token alone: the
+        // repo's origin decides whether a list exists at all, the token
+        // decides whether rediff may ask for it. Snapshot the resolved
+        // token — environment first — so a save that leaves it
+        // unchanged leaves the list as it stands.
+        let token_before = self
+            .config
+            .github
+            .resolve_token()
+            .map(|token| token.expose_secret().to_owned());
         match config::load() {
             Ok((config, path)) => {
                 self.config = config;
@@ -569,12 +584,32 @@ impl RediffApp {
             }
             Err(err) => self.notify(Toast::Error, format!("cannot reload the config: {err}"), cx),
         }
+        let token_changed = token_before
+            != self
+                .config
+                .github
+                .resolve_token()
+                .map(|token| token.expose_secret().to_owned());
         self.gate_missing = config::missing_fields(&self.config);
+        // A changed token re-asks the open project's pull-request list.
+        // The refresh rides the reconfigure job's reply slot rather than
+        // a second job: the worker's drain keeps one job per wake and
+        // drops the rest, and a second job queued in the same breath
+        // could have the reconfigure dropped — a config change silently
+        // lost.
+        let pulls = if token_changed {
+            self.current_project
+                .as_ref()
+                .map(|screen| screen.update(cx, |screen, cx| screen.request_pull_refresh(cx)))
+        } else {
+            None
+        };
         // The open project's splitters were built from the old config:
-        // rebuild them on their existing repos. Fire-and-forget — the
-        // next split picks the new config up either way.
+        // rebuild them on their existing repos. The next split picks
+        // the new config up either way.
         if !self.worker.send(worker::Job::Reconfigure {
             config: self.config.clone(),
+            pulls,
         }) {
             tracing::warn!("the review worker is gone — the new config applies on reopen");
         }

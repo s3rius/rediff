@@ -43,3 +43,20 @@ pub fn repo_with_branches() -> tempfile::TempDir {
 pub fn raw_checkout(repo: &Path, branch: &str) {
     run_git(repo, &["checkout", "-q", branch]);
 }
+
+/// The commit HEAD names.
+pub fn head(repo: &Path) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git rev-parse HEAD failed");
+    String::from_utf8(out.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned()
+}

@@ -10,6 +10,9 @@ workspace = true
 diffy.workspace = true
 lsp-bridge.workspace = true
 lsp-types.workspace = true
+# The GitHub API client: the pull-request list rides reqwest, the same
+# HTTP stack the LLM client and the desktop's auto-download use.
+reqwest.workspace = true
 rig.workspace = true
 schemars.workspace = true
 secrecy.workspace = true

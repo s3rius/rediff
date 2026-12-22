@@ -39,6 +39,7 @@ use rediff_core::{
     Definition, HoverDocs, LSPClient, SplitChunk, Splitter,
     config::RediffConfig,
     git,
+    github::{self, PullRequest},
     observer::{SplitEvent, SplitObserver},
 };
 use serde::{Deserialize, Serialize};
@@ -83,8 +84,7 @@ pub struct ProjectInfo {
     pub working_tree: Option<git::WorkingTreeStats>,
 }
 
-/// What a review session reviews. A `PullRequest` variant slots
-/// in when the GitHub integration lands.
+/// What a review session reviews.
 ///
 /// The serde derives carry the target through the split cache's
 /// serialization: the stored entry names what it was split for.
@@ -96,12 +96,33 @@ pub enum ReviewTarget {
     /// A branch's committed diff against the default branch,
     /// materialized in a temporary detached worktree.
     Branch { branch: String },
+    /// A GitHub pull request: its head commit — fetched from
+    /// GitHub's pull ref, the fork's head included — reviewed against
+    /// its base branch's branching point, in the same worktree a
+    /// branch review uses. `title` names the PR in the header;
+    /// `base` is the branch it merges into.
+    PullRequest {
+        number: u64,
+        title: String,
+        base: String,
+    },
+}
+
+impl ReviewTarget {
+    /// Whether the review runs in the session's worktree — every
+    /// committed-change target does; only the staged review reads the
+    /// main checkout itself.
+    #[must_use]
+    pub const fn uses_worktree(&self) -> bool {
+        !matches!(self, Self::WorkingTree)
+    }
 }
 
 /// What the review header names: `source` is what is reviewed —
-/// a branch, or the staged changes — and `comparison` what it is
-/// weighed against when there is one: `main @ 4a2f1c9` for a branch
-/// review, the branch the tree sits on for a staged review.
+/// a branch, a pull request, or the staged changes — and `comparison`
+/// what it is weighed against when there is one: `main @ 4a2f1c9` for
+/// a branch or pull-request review, the branch the tree sits on for a
+/// staged review.
 #[derive(Debug, Clone)]
 pub struct ReviewDescription {
     pub source: String,
@@ -163,11 +184,29 @@ pub enum Job {
         reply: oneshot::Sender<Outcome>,
     },
     /// The loaded config changed in Settings: rebuild both splitters
-    /// on their existing repos with the new config. Fire-and-forget.
-    Reconfigure { config: RediffConfig },
+    /// on their existing repos with the new config. `pulls` carries the
+    /// open project screen's channel for a fresh pull-request list, when
+    /// the config change may have altered the GitHub token: the worker
+    /// re-asks the list after rebuilding and answers on it — riding the
+    /// same job, because the drain can drop a second job queued in the
+    /// same breath. `None` where no re-ask is due (or no project is
+    /// open); the job is otherwise fire-and-forget.
+    Reconfigure {
+        config: RediffConfig,
+        pulls: Option<oneshot::Sender<Outcome>>,
+    },
     /// Re-read the branch list and the current marker (the tree may have
     /// moved outside the app since the last read).
     RefreshBranches {
+        repo: PathBuf,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Fetch the open pull requests of `repo`'s GitHub origin: the
+    /// token from the session's config, the repository from the
+    /// origin URL. `Ok(None)` when neither a GitHub origin nor a token
+    /// is there — the picker hides the section then; `Err` when the
+    /// fetch itself failed.
+    FetchPullRequests {
         repo: PathBuf,
         reply: oneshot::Sender<Outcome>,
     },
@@ -261,7 +300,11 @@ impl Job {
             Self::Reconfigure { .. }
             | Self::StopLsp
             | Self::Peek { .. }
-            | Self::PeekFile { .. } => 1,
+            | Self::PeekFile { .. }
+            // The pull-request list is user-facing but not urgent: a
+            // watcher poll never drops it, and neither does it jump a
+            // review the reviewer is waiting on.
+            | Self::FetchPullRequests { .. } => 1,
             // Hover rides with the watchers: the docs under the pointer
             // are the most transient job there is — the next hover event
             // supersedes it within milliseconds — and a drain must never
@@ -276,6 +319,7 @@ impl Job {
             Self::OpenProject { .. } => "open-project",
             Self::Reconfigure { .. } => "reconfigure",
             Self::RefreshBranches { .. } => "refresh-branches",
+            Self::FetchPullRequests { .. } => "fetch-pull-requests",
             Self::RepoFingerprint { .. } => "repo-fingerprint",
             Self::Review { .. } => "review",
             Self::Regenerate { .. } => "regenerate",
@@ -436,6 +480,11 @@ pub enum Outcome {
     /// branch that no longer exists — a change like any other; `Err` a
     /// git failure the watcher ignores rather than surfaces.
     Fingerprint(Result<Option<String>, String>),
+    /// The open pull requests of a GitHub origin: `Ok(None)` when the
+    /// repository is no GitHub one or no token is configured — the
+    /// picker hides the section then; `Err` when the fetch itself
+    /// failed.
+    PullRequests(Result<Option<Vec<PullRequest>>, String>),
     /// A peek query's locations — `Ok` with empty locations when no
     /// server answers the spot, `Err` when the query itself failed.
     Peek(Result<PeekOutcome, String>),
@@ -530,9 +579,15 @@ fn run(rx: &Receiver<Job>) {
             } => {
                 let _ = reply.send(open_project(&runtime, &mut session, &folder, config));
             }
-            Job::Reconfigure { config } => reconfigure(&runtime, &mut session, config),
+            Job::Reconfigure { config, pulls } => {
+                reconfigure(&runtime, &mut session, config, pulls);
+            }
             Job::RefreshBranches { repo, reply } => {
                 let _ = reply.send(Outcome::Project(project_info(&repo)));
+            }
+            Job::FetchPullRequests { repo, reply } => {
+                let outcome = runtime.block_on(fetch_pull_requests(session.as_ref(), &repo));
+                let _ = reply.send(Outcome::PullRequests(outcome));
             }
             Job::RepoFingerprint {
                 repo,
@@ -707,26 +762,41 @@ fn open_project(
 
 /// The loaded config changed: rebuild both splitters on their
 /// existing repos with it. The servers restart lazily on the next
-/// split. Fire-and-forget — the Settings save already reported its
-/// own outcome.
+/// split. A `pulls` channel — when the config change moved the GitHub
+/// token — receives a fresh pull-request list after the rebuild (see
+/// [`Job::Reconfigure`]); without one the job is fire-and-forget — the
+/// Settings save already reported its own outcome.
 fn reconfigure(
     runtime: &tokio::runtime::Runtime,
     session: &mut Option<ProjectSession>,
     config: RediffConfig,
+    pulls: Option<oneshot::Sender<Outcome>>,
 ) {
     let Some(session) = session.as_mut() else {
+        // No project stands: the pull-request channel (if any) drops —
+        // the screen resolves the answer to nothing.
         return;
     };
     runtime.block_on(async {
         session.main.lsp().shutdown().await;
         session.branch.lsp().shutdown().await;
     });
-    session.main = Splitter::new(&session.repo, config.clone()).with_checkout(session.repo.clone());
-    session.branch = Splitter::new(&session.worktree, config).with_checkout(session.repo.clone());
+    // The session's own config goes with the splitters': a pull-request
+    // re-fetch rides this very job and reads the token from here — the
+    // old config must not stand under it.
+    session.config = config;
+    session.main =
+        Splitter::new(&session.repo, session.config.clone()).with_checkout(session.repo.clone());
+    session.branch = Splitter::new(&session.worktree, session.config.clone())
+        .with_checkout(session.repo.clone());
     // The cached splits were computed under the old config — the model
     // may group differently now. Drop them: the next review splits
     // fresh and the cache stands again.
     split_cache::drop_for(session.cache_path.as_deref(), &session.repo);
+    if let Some(reply) = pulls {
+        let outcome = runtime.block_on(fetch_pull_requests(Some(&*session), &session.repo));
+        let _ = reply.send(Outcome::PullRequests(outcome));
+    }
 }
 
 /// Stop every language server the session's splitters started. The
@@ -811,6 +881,43 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
     })
 }
 
+/// The open pull requests of `repo`'s GitHub origin: the repository
+/// from the origin URL, the token from the session's config — env var
+/// first, the inline token after. `Ok(None)` when the integration does
+/// not apply — an origin that is no GitHub repository, or no token to
+/// read the list with — and the picker hides the section; `Err` when
+/// the API itself failed.
+async fn fetch_pull_requests(
+    session: Option<&ProjectSession>,
+    repo: &std::path::Path,
+) -> Result<Option<Vec<PullRequest>>, String> {
+    let Some(session) = session else {
+        return Err("no project is open".to_owned());
+    };
+    // Not a GitHub origin: the section stays hidden — not an error.
+    let Some(url) = git::remote_url(repo, git::GITHUB_REMOTE) else {
+        return Ok(None);
+    };
+    let Some(github_repo) = github::parse_github_remote(&url) else {
+        return Ok(None);
+    };
+    // No token: the same silence — the list needs one to read.
+    let Some(token) = session.config.github.resolve_token() else {
+        return Ok(None);
+    };
+    let client = github::GithubClient::try_new(token).map_err(|err| err.to_string())?;
+    tracing::debug!(
+        "fetching the open pull requests of {}/{}",
+        github_repo.owner,
+        github_repo.name
+    );
+    client
+        .list_open_pull_requests(&github_repo)
+        .await
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
 /// The current fingerprint of a review target: the branch's tip SHA —
 /// `Ok(None)` when the branch does not exist — or the staged state's
 /// digest. The same reads the review flow baselines on, so the
@@ -826,6 +933,13 @@ fn repo_fingerprint(
         ReviewTarget::WorkingTree => git::working_tree_fingerprint(repo)
             .map(Some)
             .map_err(|err| err.to_string()),
+        ReviewTarget::PullRequest { number, .. } => {
+            // The fetched head ref: stable once the review fetched
+            // it — the watcher sees movement only when a re-fetch
+            // moves it. `Ok(None)` before the first fetch: there is
+            // nothing to compare against yet.
+            git::rev_parse_commit(repo, &git::pull_ref(*number)).map_err(|err| err.to_string())
+        }
     }
 }
 
@@ -892,6 +1006,65 @@ fn review_refs(
                 },
             ))
         }
+        ReviewTarget::PullRequest {
+            number,
+            title,
+            base,
+        } => {
+            // The head: GitHub's pull ref for the PR — the fork's
+            // head commit included — fetched into rediff's own ref
+            // and resolved to its commit.
+            let head = git::fetch_pull_ref(repo, git::GITHUB_REMOTE, *number)
+                .map_err(|err| format!("cannot fetch the head of pull request #{number}: {err}"))?;
+            // The base: the PR's base branch when the checkout
+            // carries it, the default branch otherwise.
+            let base_ref = pr_base_ref(repo, base)?;
+            let merge_base = git::merge_base(repo, &head, &base_ref).map_err(|err| {
+                format!(
+                    "cannot find the branching point between pull request #{number} and \
+                     `{base}`: {err}"
+                )
+            })?;
+            Ok((
+                Some(merge_base.clone()),
+                head.clone(),
+                Some(head),
+                ReviewDescription {
+                    source: pull_request_source(*number, title),
+                    comparison: Some(format!(
+                        "{} @ {}",
+                        git::short_ref(&base_ref),
+                        &merge_base[..merge_base.len().min(7)]
+                    )),
+                },
+            ))
+        }
+    }
+}
+
+/// The base of a pull-request review: the PR's base branch as the
+/// checkout carries it — `origin/<base>` — the default branch when
+/// the checkout has no such remote ref.
+fn pr_base_ref(repo: &std::path::Path, base: &str) -> Result<String, String> {
+    if !base.is_empty() {
+        let candidate = format!("refs/remotes/{}/{base}", git::GITHUB_REMOTE);
+        if git::rev_parse_commit(repo, &candidate)
+            .map_err(|err| err.to_string())?
+            .is_some()
+        {
+            return Ok(candidate);
+        }
+    }
+    git::default_branch_ref(repo).map_err(|err| format!("cannot resolve the default branch: {err}"))
+}
+
+/// The breadcrumb's source for a pull-request review: the number and
+/// the title, the number alone when the PR carries none.
+fn pull_request_source(number: u64, title: &str) -> String {
+    if title.trim().is_empty() {
+        format!("pull request #{number}")
+    } else {
+        format!("pull request #{number}: {title}")
     }
 }
 
@@ -942,9 +1115,10 @@ async fn review(
 
     // Only the splitter this review runs on is watched: stop the
     // other's servers before the split starts any of its own.
-    match target {
-        ReviewTarget::Branch { .. } => session.main.lsp().shutdown().await,
-        ReviewTarget::WorkingTree => session.branch.lsp().shutdown().await,
+    if target.uses_worktree() {
+        session.main.lsp().shutdown().await;
+    } else {
+        session.branch.lsp().shutdown().await;
     }
 
     // The servers this review needs: installed where missing, and
@@ -974,9 +1148,10 @@ async fn review(
     // is the cache key. The split re-fetches it on a miss — the hash
     // is worth the extra git read — while on a hit the fetch is the
     // review's only git work.
-    let diff_root = match target {
-        ReviewTarget::Branch { .. } => &session.worktree,
-        ReviewTarget::WorkingTree => &session.repo,
+    let diff_root = if target.uses_worktree() {
+        &session.worktree
+    } else {
+        &session.repo
     };
     let diff =
         git::get_diff(diff_root, from_ref.as_deref(), &to_ref).map_err(|err| err.to_string())?;
@@ -1000,9 +1175,10 @@ async fn review(
             git::detached_checkout(diff_root, &to_ref).map_err(|err| err.to_string())?;
         }
         let files: Vec<&std::path::Path> = file_names.iter().map(std::path::Path::new).collect();
-        let client = match target {
-            ReviewTarget::Branch { .. } => session.branch.lsp(),
-            ReviewTarget::WorkingTree => session.main.lsp(),
+        let client = if target.uses_worktree() {
+            session.branch.lsp()
+        } else {
+            session.main.lsp()
         };
         client.prewarm(&files, Some(&observer)).await;
         observer.on_event(&SplitEvent::Completed);
@@ -1016,9 +1192,10 @@ async fn review(
         tracing::debug!("the split cache holds nothing for {target:?} @ {diff_hash} — splitting");
     }
 
-    let splitter = match target {
-        ReviewTarget::Branch { .. } => &mut session.branch,
-        ReviewTarget::WorkingTree => &mut session.main,
+    let splitter = if target.uses_worktree() {
+        &mut session.branch
+    } else {
+        &mut session.main
     };
     let chunks = splitter
         .split(
@@ -1074,15 +1251,17 @@ async fn peek(
     let started = std::time::Instant::now();
     // The checkout the sheets open files at — the same root
     // [`peek_file`] reads from, so a preview shows what the sheet will.
-    let root = match target {
-        ReviewTarget::Branch { .. } => session.worktree.clone(),
-        ReviewTarget::WorkingTree => session.repo.clone(),
+    let root = if target.uses_worktree() {
+        session.worktree.clone()
+    } else {
+        session.repo.clone()
     };
     // The same splitter the review runs on: its servers are the ones
     // the diff's language was ensured on.
-    let client = match target {
-        ReviewTarget::Branch { .. } => session.branch.lsp(),
-        ReviewTarget::WorkingTree => session.main.lsp(),
+    let client = if target.uses_worktree() {
+        session.branch.lsp()
+    } else {
+        session.main.lsp()
     };
     let position = rediff_core::Position { line, character };
     let definitions = client
@@ -1190,9 +1369,10 @@ async fn peek_file(
     let Some(session) = session else {
         return Err("no project is open".to_owned());
     };
-    let root = match target {
-        ReviewTarget::Branch { .. } => &session.worktree,
-        ReviewTarget::WorkingTree => &session.repo,
+    let root = if target.uses_worktree() {
+        &session.worktree
+    } else {
+        &session.repo
     };
     let resolved = root.join(path);
     let content = tokio::fs::read(&resolved)
@@ -1221,9 +1401,10 @@ async fn hover(
     let Some(session) = session else {
         return Err("no project is open".to_owned());
     };
-    let client = match target {
-        ReviewTarget::Branch { .. } => session.branch.lsp(),
-        ReviewTarget::WorkingTree => session.main.lsp(),
+    let client = if target.uses_worktree() {
+        session.branch.lsp()
+    } else {
+        session.main.lsp()
     };
     let started = std::time::Instant::now();
     let position = rediff_core::Position { line, character };
@@ -1287,8 +1468,8 @@ mod tests {
     use secrecy::SecretString;
 
     use super::*;
-    use crate::testutil::{raw_checkout, repo_with_branches, run_git};
-    use rediff_core::config::{LLMApiType, LLMConfig, LspTimeouts, LspWarmup};
+    use crate::testutil::{head, raw_checkout, repo_with_branches, run_git};
+    use rediff_core::config::{GithubConfig, LLMApiType, LLMConfig, LspTimeouts, LspWarmup};
 
     /// A current-thread runtime for the session tests — the worker's
     /// own shape, minus the thread.
@@ -1314,6 +1495,7 @@ mod tests {
             lsp: HashMap::new(),
             lsp_timeouts: LspTimeouts::default(),
             lsp_warmup: LspWarmup::default(),
+            github: GithubConfig::default(),
         }
     }
 
@@ -1697,7 +1879,7 @@ mod tests {
         // reconfigure takes the session by its Option — the standing
         // shape the worker's loop holds.
         let mut held = Some(session);
-        reconfigure(&runtime(), &mut held, dummy_config());
+        reconfigure(&runtime(), &mut held, dummy_config(), None);
         let session = held.expect("the session stands through a reconfigure");
 
         assert!(
@@ -1711,6 +1893,44 @@ mod tests {
             "the reconfigure dropped the project's entries"
         );
         teardown_session(&runtime(), session);
+    }
+
+    /// Reconfiguring carries the new config into the session — the
+    /// token a pull-request re-fetch reads is the one Settings just
+    /// wrote — and the re-fetch rides the job: with no GitHub origin
+    /// standing, the channel still answers, with the silence (`Ok(None)`)
+    /// that hides the section.
+    #[test]
+    fn reconfiguring_updates_the_session_config_and_answers_the_pull_ride() {
+        let dir = repo_with_branches();
+        let mut held = Some(open(dir.path()));
+
+        let mut config = dummy_config();
+        config.github = GithubConfig {
+            token: Some(SecretString::from("ghp_test")),
+        };
+        let (tx, rx) = oneshot::channel();
+        reconfigure(&runtime(), &mut held, config, Some(tx));
+
+        let session = held.as_ref().expect("the session stands");
+        assert_eq!(
+            session
+                .config
+                .github
+                .token
+                .as_ref()
+                .map(secrecy::ExposeSecret::expose_secret),
+            Some("ghp_test"),
+            "the session carries the config Settings just wrote"
+        );
+        // The repo has no GitHub origin: the ride answers with the
+        // silence, never dialling anything.
+        let outcome = runtime().block_on(rx).expect("the channel answered");
+        match outcome {
+            Outcome::PullRequests(Ok(None)) => {}
+            _ => panic!("the ride answers with the pull-request silence"),
+        }
+        teardown_session(&runtime(), held.expect("the session stands"));
     }
 
     #[test]
@@ -1767,6 +1987,196 @@ mod tests {
                 .expect("digest"),
             stable
         );
+    }
+
+    /// A clone carrying a GitHub-style pull request: the origin holds
+    /// `refs/pull/1/head` at the tip of its `feature` branch — the
+    /// shape GitHub mirrors every pull request's head into — and the
+    /// feature commit carries a binary blob, so the diff stays
+    /// mechanical and the model stays out. Returns the origin and the
+    /// clone; both must outlive the test's run — the clone fetches
+    /// from the origin.
+    fn repo_with_pull_request() -> (tempfile::TempDir, tempfile::TempDir) {
+        let origin = tempfile::tempdir().expect("tempdir");
+        let origin_repo = origin.path();
+        run_git(origin_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin_repo.join("base.txt"), "base\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        run_git(origin_repo, &["commit", "-qm", "base"]);
+        run_git(origin_repo, &["checkout", "-qb", "feature"]);
+        std::fs::write(origin_repo.join("blob.bin"), [0u8, 1, 2, 3]).expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        run_git(origin_repo, &["commit", "-qm", "feature blob"]);
+        let tip = head(origin_repo);
+        run_git(origin_repo, &["update-ref", "refs/pull/1/head", &tip]);
+        // Back on `main`: the clone follows the origin's HEAD.
+        run_git(origin_repo, &["checkout", "-q", "main"]);
+
+        let work = tempfile::tempdir().expect("tempdir");
+        run_git(
+            work.path(),
+            &["clone", "-q", origin_repo.to_str().expect("utf8 path"), "."],
+        );
+        (origin, work)
+    }
+
+    /// A pull-request target on the fixture's PR #1.
+    fn pr_target(number: u64) -> ReviewTarget {
+        ReviewTarget::PullRequest {
+            number,
+            title: "Add a blob".to_owned(),
+            base: "main".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_pull_request_reviews_against_its_bases_branching_point() {
+        let (_origin, work) = repo_with_pull_request();
+        let repo = work.path();
+        let (mut session, _cache_dir) = open_with_cache(repo);
+        let target = pr_target(1);
+        let (progress_tx, _progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
+
+        let result = runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                true,
+                progress_tx,
+                &notices_tx,
+            ))
+            .expect("the pull-request review");
+        // The head's commit rides the diff — fetched from the pull
+        // ref, the branching point against the base found.
+        assert_eq!(result.chunks.len(), 1);
+        assert!(
+            result.chunks[0].diff.contains("blob.bin"),
+            "{}",
+            result.chunks[0].diff
+        );
+        // The breadcrumb names the pull request and its base.
+        assert_eq!(result.description.source, "pull request #1: Add a blob");
+        let comparison = result.description.comparison.expect("a comparison");
+        assert!(comparison.starts_with("main @ "), "{comparison}");
+
+        // The fingerprint is the fetched head's commit — and stands
+        // still until a re-fetch moves it.
+        let fingerprint = result.fingerprint.expect("a fingerprint");
+        assert_eq!(fingerprint.len(), 40, "a sha1");
+        assert_eq!(
+            repo_fingerprint(repo, &target)
+                .expect("fingerprint")
+                .as_deref(),
+            Some(fingerprint.as_str())
+        );
+        teardown_session(&runtime(), session);
+    }
+
+    #[test]
+    fn the_pull_request_breadcrumb_names_the_number_and_title() {
+        assert_eq!(
+            pull_request_source(7, "Add a thing"),
+            "pull request #7: Add a thing"
+        );
+        // A titleless pull request names by its number alone.
+        assert_eq!(pull_request_source(7, "   "), "pull request #7");
+    }
+
+    #[test]
+    fn the_pull_request_base_prefers_the_named_branch() {
+        let (_origin, work) = repo_with_pull_request();
+        // The base branch the clone carries stands as named…
+        assert_eq!(
+            pr_base_ref(work.path(), "main").expect("the base"),
+            "refs/remotes/origin/main"
+        );
+        // …and a base branch it does not carry falls back to the
+        // default branch.
+        assert_eq!(
+            pr_base_ref(work.path(), "no-such-branch").expect("the fallback"),
+            "refs/remotes/origin/main"
+        );
+        // An unnamed base goes straight to the default.
+        assert_eq!(
+            pr_base_ref(work.path(), "").expect("the fallback"),
+            "refs/remotes/origin/main"
+        );
+    }
+
+    #[test]
+    fn the_pull_request_fingerprint_tracks_the_fetched_head() {
+        let (_origin, work) = repo_with_pull_request();
+        let repo = work.path();
+        let target = pr_target(1);
+        // Before the first fetch: nothing to compare against.
+        assert_eq!(repo_fingerprint(repo, &target).expect("fingerprint"), None);
+        // The fetch lands the head…
+        git::fetch_pull_ref(repo, "origin", 1).expect("the fetch");
+        let fingerprint = repo_fingerprint(repo, &target)
+            .expect("fingerprint")
+            .expect("tip");
+        assert_eq!(fingerprint.len(), 40, "a sha1");
+        // …and the ref stands still until a re-fetch moves it.
+        assert_eq!(
+            repo_fingerprint(repo, &target).expect("fingerprint"),
+            Some(fingerprint)
+        );
+    }
+
+    #[test]
+    fn the_pull_request_list_needs_a_github_origin_and_a_token() {
+        // No session: the job has nothing to read a token from.
+        let dir = repo_with_branches();
+        assert_eq!(
+            runtime().block_on(fetch_pull_requests(None, dir.path())),
+            Err("no project is open".to_owned())
+        );
+
+        // No origin at all: the section stays hidden, silently.
+        let session = open(dir.path());
+        assert_eq!(
+            runtime().block_on(fetch_pull_requests(Some(&session), dir.path())),
+            Ok(None)
+        );
+        teardown_session(&runtime(), session);
+
+        // An origin that is no GitHub repository: the same silence.
+        run_git(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://gitlab.com/owner/repo.git",
+            ],
+        );
+        let session = open(dir.path());
+        assert_eq!(
+            runtime().block_on(fetch_pull_requests(Some(&session), dir.path())),
+            Ok(None)
+        );
+        teardown_session(&runtime(), session);
+
+        // A GitHub origin but no token: the same silence — the list
+        // needs one to read. (The origin URL is never dialled here:
+        // the token check comes first.)
+        run_git(
+            dir.path(),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:owner/repo.git",
+            ],
+        );
+        let session = open(dir.path());
+        assert_eq!(
+            runtime().block_on(fetch_pull_requests(Some(&session), dir.path())),
+            Ok(None)
+        );
+        teardown_session(&runtime(), session);
     }
 
     #[test]

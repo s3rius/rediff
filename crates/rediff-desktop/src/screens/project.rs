@@ -6,7 +6,9 @@
 //! The picker is a `ListState` driven by [`PickerDelegate`]: section 0
 //! carries the staged row (hidden when the tree is clean), section
 //! 1 the local branches, section 2 the remote-tracking refs without a
-//! local twin. Filtering is instant as the search updates.
+//! local twin, section 3 the open pull requests of the project's
+//! GitHub origin (hidden when the integration does not apply).
+//! Filtering is instant as the search updates.
 
 use std::path::PathBuf;
 
@@ -28,7 +30,7 @@ use gpui_kit::{
     prelude::*,
 };
 
-use rediff_core::git::WorkingTreeStats;
+use rediff_core::{git::WorkingTreeStats, github::PullRequest};
 
 use crate::{
     app::{RediffApp, Toast},
@@ -272,6 +274,79 @@ impl ProjectScreen {
         });
     }
 
+    /// Ask the worker for the open pull requests of this project's
+    /// GitHub origin — dispatched once, when the project opens. The
+    /// answer lands in the picker's Pull Requests section; `Ok(None)` —
+    /// no GitHub origin or no token — empties the rows and hides the
+    /// section, while a failed fetch toasts the reason and leaves the
+    /// rows as they were.
+    // GPUI's convention hands every method a `&mut Context`; this one
+    // only spawns off it (`spawn` takes `&self`) — the same convention
+    // clash the picker's other allow-bears carry.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub fn fetch_pull_requests(&self, cx: &mut Context<Self>) {
+        let repo = self.repo_root.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self
+            .worker
+            .send(worker::Job::FetchPullRequests { repo, reply: tx })
+        {
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| apply_pull_outcome(screen, outcome, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// A pull-request re-fetch asked for from outside: the config
+    /// changed under the token. Returns the channel the answer rides —
+    /// the root wires it into the reconfigure job's reply slot, because
+    /// the worker's drain keeps one job per wake and drops the rest: a
+    /// second job queued in the same breath could have the reconfigure
+    /// dropped, and a dropped reconfigure is a config change silently
+    /// lost. The answer lands like the open-time fetch's — through
+    /// [`apply_pull_outcome`].
+    // GPUI's convention hands every method a `&mut Context`; this one
+    // only spawns off it (`spawn` takes `&self`) — and needs no `self`
+    // at all: the spawned task carries the screen's weak handle from
+    // the context. The same convention clash the picker's other
+    // allow-bears carry.
+    #[allow(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
+    pub fn request_pull_refresh(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Sender<Outcome> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| apply_pull_outcome(screen, outcome, cx));
+            }
+        })
+        .detach();
+        tx
+    }
+
+    /// Apply a fresh pull-request answer to the standing list: the
+    /// delegate's rows swap in place and re-filter with the standing
+    /// query. The selection goes with the rows — the row it pointed at
+    /// may be gone or moved.
+    fn apply_pull_requests(&self, pulls: &[PullRequest], cx: &mut Context<Self>) {
+        let list = self.list.clone();
+        list.update(cx, |list, cx| {
+            list.delegate_mut().update_pull_requests(pulls);
+            cx.notify();
+        });
+        let _ = self.window_handle.update(cx, |_view, window, cx| {
+            list.update(cx, |list, cx| list.set_selected_index(None, window, cx));
+        });
+        cx.notify();
+    }
+
     /// Whether this screen is the page on top of the navigation stack:
     /// the watcher only re-reads git state for the page actually showing
     /// it — a review page covering the picker, the settings page, any
@@ -363,6 +438,29 @@ impl ProjectScreen {
     }
 }
 
+/// Apply a pull-request answer to the standing list — the delivery both
+/// fetch paths share (the open-time fetch and the config-change
+/// re-fetch). Fresh requests swap in; `Ok(None)` — no GitHub origin, no
+/// token — empties the rows, hiding a section a stale fetch had shown.
+/// A failed fetch toasts the reason and leaves the rows as they were;
+/// `None` — the worker is gone or the job was dropped — has nothing to
+/// apply.
+fn apply_pull_outcome(
+    screen: &ProjectScreen,
+    outcome: Option<Outcome>,
+    cx: &mut Context<ProjectScreen>,
+) {
+    match outcome {
+        Some(Outcome::PullRequests(Ok(pulls))) => {
+            screen.apply_pull_requests(pulls.as_deref().unwrap_or_default(), cx);
+        }
+        Some(Outcome::PullRequests(Err(err))) => {
+            crate::app::toast(screen.weak.as_ref(), Toast::Error, err, cx);
+        }
+        _ => {}
+    }
+}
+
 impl Render for ProjectScreen {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let folder_name = entity::display_name(&self.folder);
@@ -413,11 +511,20 @@ struct BranchRow {
     disabled: bool,
 }
 
+/// One pull-request row's data: the request itself, plus the lowercased
+/// label, author, and head branch the search matches it against.
+struct PrRow {
+    pr: PullRequest,
+    search: String,
+}
+
 /// The picker list's delegate: section 0 carries the staged row
 /// (the section hides itself when the tree is clean), section 1 the local
-/// branches, section 2 the remote-tracking refs (hidden without remotes).
-/// Filtering lives here (`perform_search`); rows carry their own click
-/// handler back into the screen.
+/// branches, section 2 the remote-tracking refs (hidden without remotes),
+/// section 3 the open pull requests of the project's GitHub origin
+/// (hidden when the integration does not apply or the fetch has not
+/// landed). Filtering lives here (`perform_search`); rows carry their own
+/// click handler back into the screen.
 struct PickerDelegate {
     weak: Option<WeakEntity<ProjectScreen>>,
     /// `None` when the tree is clean — the row never draws.
@@ -429,13 +536,17 @@ struct PickerDelegate {
     /// mirrors): never the checkout, never disabled — reviewing one is
     /// always meaningful.
     remote_branches: Vec<BranchRow>,
+    /// The open pull requests of the GitHub origin, newest first —
+    /// empty when the integration does not apply (no GitHub origin, no
+    /// token) or the fetch has not landed.
+    pull_requests: Vec<PrRow>,
     /// The query the search still holds: a row update re-filters with it,
     /// so the picker shows what the reviewer asked to see across every
     /// refresh.
     query: String,
     /// Indices into each section surviving the current query. Section
     /// 0 holds its single row's index while it shows.
-    filtered: [Vec<usize>; 3],
+    filtered: [Vec<usize>; 4],
     selected: Option<(usize, usize)>,
 }
 
@@ -470,6 +581,29 @@ fn remote_rows(info: &ProjectInfo) -> Vec<BranchRow> {
         .collect()
 }
 
+/// The pull-request rows of a worker answer: the label, the author, and
+/// the head branch ride the row; the search text is their lowercased
+/// join — the blank parts dropped, so a query never straddles a gap
+/// the row does not have.
+fn pr_rows(pulls: &[PullRequest]) -> Vec<PrRow> {
+    pulls
+        .iter()
+        .map(|pr| {
+            let mut search = pr.label();
+            for part in [&pr.author, &pr.head_ref] {
+                if !part.is_empty() {
+                    search.push(' ');
+                    search.push_str(part);
+                }
+            }
+            PrRow {
+                search: search.to_lowercase(),
+                pr: pr.clone(),
+            }
+        })
+        .collect()
+}
+
 impl PickerDelegate {
     fn new(weak: Option<WeakEntity<ProjectScreen>>, info: &ProjectInfo) -> Self {
         let mut delegate = Self {
@@ -478,8 +612,9 @@ impl PickerDelegate {
             current: info.current.clone(),
             branches: branch_rows(info),
             remote_branches: remote_rows(info),
+            pull_requests: Vec::new(),
             query: String::new(),
-            filtered: [Vec::new(), Vec::new(), Vec::new()],
+            filtered: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             selected: None,
         };
         // The initial filter: nothing queried, every section whole.
@@ -500,6 +635,17 @@ impl PickerDelegate {
         self.apply_query(&query);
     }
 
+    /// Swap the pull-request rows under a standing list: a fresh
+    /// worker answer's requests, then a re-filter with the query the
+    /// search still holds — the git rows stand as they were. The
+    /// selection goes with the rows: the row it pointed at may be gone
+    /// or moved.
+    fn update_pull_requests(&mut self, pulls: &[PullRequest]) {
+        self.pull_requests = pr_rows(pulls);
+        let query = self.query.clone();
+        self.apply_query(&query);
+    }
+
     /// Refilter every section against the lowercased query — the search's
     /// whole job. The selection resets: the old row may be gone.
     fn apply_query(&mut self, query: &str) {
@@ -516,6 +662,15 @@ impl PickerDelegate {
                 .map(|(ix, _)| ix)
                 .collect();
         }
+        // The pull-request rows match their label, author, and head
+        // branch — the search text `pr_rows` builds.
+        self.filtered[3] = self
+            .pull_requests
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| query.is_empty() || row.search.contains(query))
+            .map(|(ix, _)| ix)
+            .collect();
         self.selected = None;
     }
 
@@ -543,7 +698,7 @@ impl PickerDelegate {
 
     /// The review target at filtered row `row` of section `section`, if
     /// any — the disabled default-branch row has none. Remote refs are
-    /// always reviewable.
+    /// always reviewable; so are pull requests.
     fn target_at(&self, section: usize, row: usize) -> Option<ReviewTarget> {
         match section {
             0 => self.filtered[0].get(row).map(|_| ReviewTarget::WorkingTree),
@@ -555,6 +710,14 @@ impl PickerDelegate {
             }),
             2 => self.filtered[2].get(row).map(|&ix| ReviewTarget::Branch {
                 branch: self.remote_branches[ix].name.clone(),
+            }),
+            3 => self.filtered[3].get(row).map(|&ix| {
+                let pr = &self.pull_requests[ix].pr;
+                ReviewTarget::PullRequest {
+                    number: pr.number,
+                    title: pr.title.clone(),
+                    base: pr.base_ref.clone(),
+                }
             }),
             _ => None,
         }
@@ -572,7 +735,7 @@ impl PickerDelegate {
     /// list lands on the first row. Disabled rows count: the list's own
     /// arrow navigation steps over them too.
     fn stepped_selection(&self, current: Option<IndexPath>, down: bool) -> Option<IndexPath> {
-        let rows: Vec<IndexPath> = (0..3)
+        let rows: Vec<IndexPath> = (0..4)
             .flat_map(|section| {
                 (0..self.filtered[section].len())
                     .map(move |row| IndexPath::new(row).section(section))
@@ -685,6 +848,72 @@ impl PickerDelegate {
         }
         item
     }
+
+    /// A pull-request row: the `#123 title` label, a `fork` tag when
+    /// the commits live in a fork, and the author and head it rides in
+    /// muted. The click reviews the request like any branch.
+    fn render_pr_row(&self, display_row: usize, row: &PrRow, muted: gpui_kit::Hsla) -> ListItem {
+        let pr = &row.pr;
+        let label = pr.label();
+        let weak = self.weak.clone();
+        let target = ReviewTarget::PullRequest {
+            number: pr.number,
+            title: pr.title.clone(),
+            base: pr.base_ref.clone(),
+        };
+
+        // The muted detail: the author, where the commits live — the
+        // fork's repository for a fork PR, the head branch otherwise —
+        // and the base the request merges into.
+        let mut detail: Vec<String> = Vec::new();
+        if !pr.author.is_empty() {
+            detail.push(format!("by {}", pr.author));
+        }
+        match (pr.fork, pr.head_repo.as_deref()) {
+            (true, Some(head_repo)) => detail.push(format!("from {head_repo}")),
+            (true, None) => detail.push("from a fork".to_owned()),
+            (false, _) => {
+                if !pr.head_ref.is_empty() {
+                    detail.push(pr.head_ref.clone());
+                }
+            }
+        }
+        if !pr.base_ref.is_empty() {
+            detail.push(format!("→ {}", pr.base_ref));
+        }
+
+        let mut item = ListItem::new(("pull-request", display_row))
+            .h_8()
+            .selected(self.selected == Some((3, display_row)))
+            .accessibility_label(label.clone())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(div().text_ellipsis().child(label))
+                    .when(pr.fork, |this| {
+                        this.child(Tag::color(ColorName::Purple).small().child("fork"))
+                    })
+                    .when(!detail.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_ellipsis()
+                                .text_color(muted)
+                                .child(detail.join(" · ")),
+                        )
+                    }),
+            );
+        item = item.on_click(move |_, _, cx| {
+            // The handler is called many times: clone per call.
+            let target = target.clone();
+            entity::with_weak(weak.as_ref(), cx, move |screen, cx| {
+                screen.open_review(target, cx);
+            });
+        });
+        item
+    }
 }
 
 impl ListDelegate for PickerDelegate {
@@ -703,7 +932,7 @@ impl ListDelegate for PickerDelegate {
     }
 
     fn sections_count(&self, _cx: &gpui_kit::App) -> usize {
-        3
+        4
     }
 
     fn items_count(&self, section: usize, _cx: &gpui_kit::App) -> usize {
@@ -719,7 +948,8 @@ impl ListDelegate for PickerDelegate {
         let label = match section {
             0 => "Staged",
             1 => "Branches",
-            _ => "Remote",
+            2 => "Remote",
+            _ => "Pull Requests",
         };
         Some(
             div()
@@ -748,6 +978,10 @@ impl ListDelegate for PickerDelegate {
             2 => {
                 let &row_ix = self.filtered[2].get(ix.row)?;
                 Some(self.render_ref_row(2, "remote", ix.row, &self.remote_branches[row_ix], muted))
+            }
+            3 => {
+                let &row_ix = self.filtered[3].get(ix.row)?;
+                Some(self.render_pr_row(ix.row, &self.pull_requests[row_ix], muted))
             }
             _ => None,
         }
@@ -1027,5 +1261,108 @@ mod tests {
             &[],
         );
         assert_eq!(quiet.working_tree_detail(), "1 file");
+    }
+
+    /// A fork pull request for the picker tests: the commits live in
+    /// the contributor's fork, merging into `main`.
+    fn pr(number: u64, title: &str) -> PullRequest {
+        PullRequest {
+            number,
+            title: title.to_owned(),
+            author: "contributor".to_owned(),
+            head_repo: Some("contributor/repo".to_owned()),
+            head_ref: "feature".to_owned(),
+            base_ref: "main".to_owned(),
+            fork: true,
+        }
+    }
+
+    /// A picker with the pull-request rows swapped in.
+    fn delegate_with_prs(pulls: &[PullRequest]) -> PickerDelegate {
+        let mut picker = delegate(&["main"], Some("main"), Some("main"), None, &[]);
+        picker.update_pull_requests(pulls);
+        picker
+    }
+
+    #[test]
+    fn the_pull_request_section_hides_without_requests() {
+        let picker = delegate(&["main"], Some("main"), Some("main"), None, &[]);
+        assert_eq!(picker.filtered[3], Vec::<usize>::new());
+        assert_eq!(picker.target_at(3, 0), None);
+    }
+
+    #[test]
+    fn the_pull_request_rows_review_like_any_branch() {
+        let picker = delegate_with_prs(&[pr(12, "Add a thing"), pr(7, "Fix")]);
+        // The worker's order stands: rows render as given.
+        assert_eq!(picker.filtered[3], vec![0, 1]);
+        assert_eq!(
+            picker.target_at(3, 0),
+            Some(ReviewTarget::PullRequest {
+                number: 12,
+                title: "Add a thing".to_owned(),
+                base: "main".to_owned(),
+            })
+        );
+        assert_eq!(
+            picker.target_at(3, 1),
+            Some(ReviewTarget::PullRequest {
+                number: 7,
+                title: "Fix".to_owned(),
+                base: "main".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_query_filters_the_pull_request_rows() {
+        let mut picker = delegate_with_prs(&[pr(12, "Add a thing"), pr(7, "Fix the parser")]);
+        // The number and the title both match…
+        picker.apply_query("12");
+        assert_eq!(picker.filtered[3], vec![0]);
+        picker.apply_query("parser");
+        assert_eq!(picker.filtered[3], vec![1]);
+        // …as does the author.
+        picker.apply_query("contributor");
+        assert_eq!(picker.filtered[3], vec![0, 1]);
+        // A miss leaves the section empty — and the other sections
+        // stand as they were.
+        picker.apply_query("zzz");
+        assert_eq!(picker.filtered[3], Vec::<usize>::new());
+    }
+
+    #[test]
+    fn update_pull_requests_swaps_the_rows_and_keeps_the_query() {
+        let mut picker = delegate_with_prs(&[pr(12, "Add a thing")]);
+        picker.apply_query("thing");
+        assert_eq!(picker.filtered[3], vec![0]);
+        picker.selected = Some((3, 0));
+
+        // A fresh answer: #12 is retitled, #7 joins.
+        picker.update_pull_requests(&[pr(12, "Add a different thing"), pr(7, "Fix")]);
+        // The standing query still holds: it picks the retitled row out.
+        assert_eq!(picker.filtered[3], vec![0]);
+        // The selection went with the rows.
+        assert_eq!(picker.selected, None);
+    }
+
+    #[test]
+    fn arrow_keys_step_into_the_pull_request_section() {
+        let mut picker = PickerDelegate::new(
+            None,
+            &info(&["feature", "main"], Some("main"), Some("main"), None, &[]),
+        );
+        picker.update_pull_requests(&[pr(12, "Add a thing")]);
+        // A clean tree hides the staged row: branches first, then the
+        // pull request.
+        let feature = IndexPath::new(0).section(1);
+        let main = IndexPath::new(1).section(1);
+        let pull = IndexPath::new(0).section(3);
+        assert_eq!(picker.stepped_selection(None, true), Some(feature));
+        assert_eq!(picker.stepped_selection(Some(feature), true), Some(main));
+        assert_eq!(picker.stepped_selection(Some(main), true), Some(pull));
+        // The last row clamps; Up walks the same path back.
+        assert_eq!(picker.stepped_selection(Some(pull), true), Some(pull));
+        assert_eq!(picker.stepped_selection(Some(pull), false), Some(main));
     }
 }

@@ -278,7 +278,7 @@ mod tests {
     use super::*;
     use crate::{
         RediffError,
-        config::{LLMApiType, LLMConfig, LspTimeouts, LspWarmup, RediffConfig},
+        config::{GithubConfig, LLMApiType, LLMConfig, LspTimeouts, LspWarmup, RediffConfig},
         observer::{SplitEvent, SplitObserver},
     };
 
@@ -295,6 +295,7 @@ mod tests {
             lsp: HashMap::new(),
             lsp_timeouts: LspTimeouts::default(),
             lsp_warmup: LspWarmup::default(),
+            github: GithubConfig::default(),
         }
     }
 

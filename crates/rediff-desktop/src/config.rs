@@ -4,6 +4,7 @@
 //! overrides, the LLM completeness gate, and writing the `[llm]` section
 //! back from Settings without touching the rest of the document.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Write as _};
@@ -107,16 +108,32 @@ pub fn load() -> Result<(RediffConfig, PathBuf), ConfigError> {
 /// scalars and arrays — is replaced by the user's value. The
 /// merged document is what gets deserialized, so a config that
 /// only sets an API key still carries every default server.
+///
+/// One section opts out of that merge: the Settings screen's server
+/// editor writes the whole `[lsp]` table it shows and marks the file
+/// with `lsp_managed = true`. A managed list is complete as written —
+/// the built-in defaults do not ride into it — so removing a server
+/// (or clearing one of its fields) in the editor actually sticks,
+/// instead of the merge restoring the default underneath. A hand
+/// written config carries no marker and keeps merging as before.
 fn merge_config(user_raw: &str) -> Result<RediffConfig, toml::de::Error> {
     let raw =
         std::str::from_utf8(DEFAULT_CONFIG_TEMPLATE).expect("the embedded default config is UTF-8");
     let mut base: toml::Table =
         toml::from_str(raw).expect("the embedded default config parses as a table");
     let overlay: toml::Table = toml::from_str(user_raw)?;
+    if overlay.get(LSP_MANAGED_KEY).and_then(toml::Value::as_bool) == Some(true) {
+        base.remove("lsp");
+    }
     merge_table(&mut base, overlay);
     let merged = toml::to_string(&base).expect("the merged config serializes");
     toml::from_str(&merged)
 }
+
+/// The top-level marker the server editor writes: `true` means the
+/// file's `[lsp]` table is the complete server list, and the built-in
+/// defaults do not merge into it.
+const LSP_MANAGED_KEY: &str = "lsp_managed";
 
 /// Recursively merge `overlay` into `base`: nested tables merge,
 /// every other value replaces.
@@ -299,6 +316,181 @@ pub fn save_lsp_timeouts(
         source: io::Error::other(err),
     })?;
     write_atomic(path, &serialized)
+}
+
+/// Persist the `[lsp_warmup]` section: parse the existing document,
+/// rewrite its four keys, serialize the whole thing back — the same
+/// ride-through rule [`save_llm`] follows. A missing file gets the
+/// embedded template first. The write is atomic, for the same reason.
+pub fn save_lsp_warmup(
+    path: &Path,
+    timeout_secs: f64,
+    probe_timeout_secs: f64,
+    probe_delay_secs: f64,
+    symbolless_rounds: usize,
+) -> Result<(), ConfigError> {
+    if !path.exists() {
+        generate_default(path);
+    }
+    let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut document: toml::Table = raw.parse().map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let warmup = document
+        .entry("lsp_warmup")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !warmup.is_table() {
+        *warmup = toml::Value::Table(toml::Table::new());
+    }
+    let Some(warmup) = warmup.as_table_mut() else {
+        unreachable!("the entry was just normalized to a table")
+    };
+    warmup.insert("timeout_secs".to_owned(), toml::Value::from(timeout_secs));
+    warmup.insert(
+        "probe_timeout_secs".to_owned(),
+        toml::Value::from(probe_timeout_secs),
+    );
+    warmup.insert(
+        "probe_delay_secs".to_owned(),
+        toml::Value::from(probe_delay_secs),
+    );
+    warmup.insert(
+        "symbolless_rounds".to_owned(),
+        // The rounds come from the Settings form's usize; TOML integers
+        // are i64, and a round count never comes close to the boundary.
+        toml::Value::from(i64::try_from(symbolless_rounds).unwrap_or(i64::MAX)),
+    );
+
+    let serialized = toml::to_string(&document).map_err(|err| ConfigError::Write {
+        path: path.to_path_buf(),
+        source: io::Error::other(err),
+    })?;
+    write_atomic(path, &serialized)
+}
+
+/// One server of the Settings screen's language-server editor: the
+/// parsed form of a `[lsp.<name>]` entry, ready to be written back. The
+/// screen parses its input fields into these; [`save_lsp_servers`]
+/// serializes them.
+#[derive(Debug)]
+pub struct LspServerDraft {
+    /// The server's name — the `[lsp.<name>]` key.
+    pub name: String,
+    pub cmd: Vec<String>,
+    pub file_extensions: Vec<String>,
+    pub root_markers: Vec<String>,
+    pub language_ids: HashMap<String, String>,
+}
+
+/// Persist the whole `[lsp]` table from `servers`, replacing whatever
+/// the file carried, and mark the file `lsp_managed = true` so the
+/// built-in defaults do not merge back into it — a server removed here
+/// stays removed, and a field cleared here stays clear. Every other
+/// section rides through untouched; a missing file gets the embedded
+/// template first; the write is atomic.
+pub fn save_lsp_servers(path: &Path, servers: &[LspServerDraft]) -> Result<(), ConfigError> {
+    if !path.exists() {
+        generate_default(path);
+    }
+    let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut document: toml::Table = raw.parse().map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let mut lsp = toml::Table::new();
+    for server in servers {
+        let mut entry = toml::Table::new();
+        entry.insert(
+            "cmd".to_owned(),
+            toml::Value::Array(string_array(&server.cmd)),
+        );
+        entry.insert(
+            "file_extensions".to_owned(),
+            toml::Value::Array(string_array(&server.file_extensions)),
+        );
+        entry.insert(
+            "root_markers".to_owned(),
+            toml::Value::Array(string_array(&server.root_markers)),
+        );
+        let mut language_ids = toml::Table::new();
+        for (extension, language_id) in &server.language_ids {
+            language_ids.insert(extension.clone(), toml::Value::from(language_id.clone()));
+        }
+        entry.insert("language_ids".to_owned(), toml::Value::Table(language_ids));
+        lsp.insert(server.name.clone(), toml::Value::Table(entry));
+    }
+    document.insert("lsp".to_owned(), toml::Value::Table(lsp));
+    // The marker the merge reads: the list above is complete, the
+    // built-in defaults do not ride into it.
+    document.insert(LSP_MANAGED_KEY.to_owned(), toml::Value::from(true));
+
+    let serialized = toml::to_string(&document).map_err(|err| ConfigError::Write {
+        path: path.to_path_buf(),
+        source: io::Error::other(err),
+    })?;
+    write_atomic(path, &serialized)
+}
+
+/// A `Vec<String>` as a TOML array of strings.
+fn string_array(values: &[String]) -> Vec<toml::Value> {
+    values
+        .iter()
+        .map(|value| toml::Value::from(value.clone()))
+        .collect()
+}
+
+/// Persist the `[github]` section: parse the existing document, rewrite
+/// its `token` key, serialize the whole thing back — the same
+/// ride-through rule [`save_llm`] follows. A blank value removes the key
+/// rather than writing an empty string, so clearing the field in the
+/// Settings screen genuinely turns the token off. A missing file gets the
+/// embedded template first; the write is atomic.
+pub fn save_github(path: &Path, token: &str) -> Result<(), ConfigError> {
+    if !path.exists() {
+        generate_default(path);
+    }
+    let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut document: toml::Table = raw.parse().map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let github = document
+        .entry("github")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !github.is_table() {
+        *github = toml::Value::Table(toml::Table::new());
+    }
+    let Some(github) = github.as_table_mut() else {
+        unreachable!("the entry was just normalized to a table")
+    };
+    set_or_remove(github, "token", token);
+
+    let serialized = toml::to_string(&document).map_err(|err| ConfigError::Write {
+        path: path.to_path_buf(),
+        source: io::Error::other(err),
+    })?;
+    write_atomic(path, &serialized)
+}
+
+/// Insert `key` with `value` when it is non-blank, remove it when blank.
+fn set_or_remove(table: &mut toml::Table, key: &str, value: &str) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        table.remove(key);
+    } else {
+        table.insert(key.to_owned(), toml::Value::from(trimmed.to_owned()));
+    }
 }
 
 /// Serialize a config enum to its TOML value — the serde rename is the
@@ -570,5 +762,197 @@ language_ids = {}
         assert_eq!(config.lsp_timeouts.request_secs, 1.0);
         // The template's servers came along with the generated file.
         assert!(config.lsp.contains_key("rust-analyzer"));
+    }
+
+    /// A config file carrying an LLM section and a server, for the
+    /// ride-through checks.
+    const RIDES_THROUGH: &str = r"[llm]
+api_type = 'openai'
+base_url = 'https://old.example/v1'
+reasoning = 'low'
+api_key = 'old-key'
+model = 'old-model'
+
+[lsp.rust-analyzer]
+cmd = ['rust-analyzer']
+file_extensions = ['rs']
+root_markers = ['Cargo.toml']
+language_ids = {}
+";
+
+    #[test]
+    fn save_lsp_warmup_rewrites_the_section_and_leaves_the_rest_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, RIDES_THROUGH).expect("writes");
+
+        save_lsp_warmup(&path, 90.0, 2.5, 0.1, 4).expect("saves");
+
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert_eq!(config.lsp_warmup.timeout_secs, 90.0);
+        assert_eq!(config.lsp_warmup.probe_timeout_secs, 2.5);
+        assert_eq!(config.lsp_warmup.probe_delay_secs, 0.1);
+        assert_eq!(config.lsp_warmup.symbolless_rounds, 4);
+        // Everything else rode through.
+        assert_eq!(config.llm.model, "old-model");
+        assert_eq!(
+            config.lsp_timeouts,
+            rediff_core::config::LspTimeouts::default()
+        );
+    }
+
+    #[test]
+    fn save_github_rewrites_the_section_and_leaves_the_rest_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, RIDES_THROUGH).expect("writes");
+
+        save_github(&path, "ghp_token").expect("saves");
+
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert_eq!(
+            config
+                .github
+                .token
+                .as_ref()
+                .map(secrecy::ExposeSecret::expose_secret),
+            Some("ghp_token")
+        );
+        // Everything else rode through.
+        assert_eq!(config.llm.model, "old-model");
+        assert!(config.lsp.contains_key("rust-analyzer"));
+    }
+
+    #[test]
+    fn save_github_omits_a_blank_token_so_clearing_turns_it_off() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, RIDES_THROUGH).expect("writes");
+
+        save_github(&path, "ghp_token").expect("saves");
+        // Clearing the field removes the key — the file no longer
+        // carries a (blank) token.
+        save_github(&path, "").expect("saves again");
+
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert!(config.github.token.is_none());
+        assert!(!raw.contains("token"), "the blank key is gone: {raw}");
+    }
+
+    /// A server draft for the save tests.
+    fn draft(name: &str, cmd: &[&str]) -> LspServerDraft {
+        LspServerDraft {
+            name: name.to_owned(),
+            cmd: cmd.iter().map(std::string::ToString::to_string).collect(),
+            file_extensions: vec!["rs".to_owned()],
+            root_markers: vec!["Cargo.toml".to_owned()],
+            language_ids: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn save_lsp_servers_writes_the_whole_table_and_the_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, RIDES_THROUGH).expect("writes");
+
+        let mut language_ids = HashMap::new();
+        language_ids.insert("rs".to_owned(), "rust".to_owned());
+        let servers = vec![
+            LspServerDraft {
+                language_ids,
+                ..draft("my-server", &["my-server", "--stdio"])
+            },
+            draft("other", &["other"]),
+        ];
+        save_lsp_servers(&path, &servers).expect("saves");
+
+        let raw = fs::read_to_string(&path).expect("reads");
+        // The marker is there, and the table is exactly what was given —
+        // the pre-existing rust-analyzer entry is gone.
+        assert!(raw.contains("lsp_managed = true"), "{raw}");
+        let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
+        assert_eq!(config.lsp.len(), 2);
+        assert!(!config.lsp.contains_key("rust-analyzer"));
+        assert_eq!(
+            config.lsp["my-server"].cmd,
+            ["my-server".to_owned(), "--stdio".to_owned()]
+        );
+        assert_eq!(
+            config.lsp["my-server"].language_ids.get("rs"),
+            Some(&"rust".to_owned())
+        );
+        // The LLM section rode through.
+        assert_eq!(config.llm.model, "old-model");
+    }
+
+    #[test]
+    fn a_managed_server_list_keeps_removals_and_clears() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        // A managed list carrying one server with no extensions: the
+        // merge must not restore the built-in defaults underneath it.
+        save_lsp_servers(
+            &path,
+            &[LspServerDraft {
+                file_extensions: vec![],
+                ..draft("only", &["only"])
+            }],
+        )
+        .expect("saves");
+
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config = merge_config(&raw).expect("the managed config merges");
+        // Only the written server stands — `rust-analyzer` and its
+        // friends did not ride back in, and the cleared field stayed
+        // clear.
+        assert_eq!(config.lsp.len(), 1);
+        assert!(config.lsp.contains_key("only"));
+        assert_eq!(config.lsp["only"].file_extensions, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unmanaged_config_still_merges_the_defaults() {
+        // Without the marker, a partial server entry keeps the default
+        // servers — the pre-existing behavior, unchanged.
+        let config = merge_config(
+            r"[lsp.custom]
+cmd = ['custom']
+file_extensions = ['cu']
+root_markers = []
+language_ids = {}
+",
+        )
+        .expect("merges");
+        assert!(config.lsp.contains_key("custom"));
+        assert!(config.lsp.contains_key("rust-analyzer"));
+    }
+
+    #[test]
+    fn a_saved_server_list_round_trips_through_the_loader() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, RIDES_THROUGH).expect("writes");
+
+        let servers = vec![
+            draft("alpha", &["alpha", "--flag"]),
+            draft("beta", &["beta"]),
+        ];
+        save_lsp_servers(&path, &servers).expect("saves");
+
+        // The loader (merge over the template) reads back exactly the
+        // written list — the managed marker keeps the defaults out.
+        let raw = fs::read_to_string(&path).expect("reads");
+        let config = merge_config(&raw).expect("merges");
+        assert_eq!(config.lsp.len(), 2);
+        assert_eq!(
+            config.lsp["alpha"].cmd,
+            ["alpha".to_owned(), "--flag".to_owned()]
+        );
+        assert_eq!(config.lsp["beta"].root_markers, ["Cargo.toml".to_owned()]);
     }
 }
