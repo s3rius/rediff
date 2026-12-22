@@ -35,11 +35,11 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
-use rediff_core::observer::SplitEvent;
+use rediff_core::{github::ReviewEvent, observer::SplitEvent};
 
 use crate::{
     app::RediffApp,
-    comments::{DiffComment, comment_id, side_name},
+    comments::{DiffComment, PendingDeletion, comment_id, comments_clipboard, side_name},
     entity,
     settings::{DiffModePref, TestsFilter, UiSettings},
     ui::menu::{layout_dropdown, tests_dropdown, wrap_switch},
@@ -327,7 +327,7 @@ impl ReviewScreen {
                 cx,
             ))
             .when(self.comments_open, |this| {
-                this.child(copy_comments_strip(self.weak_self.as_ref()))
+                this.child(copy_comments_strip(self))
                     .child(comment_rows(self, cx))
             })
             // View: the diff viewer's settings — Tests, layout, wrap.
@@ -336,11 +336,26 @@ impl ReviewScreen {
                 "View",
                 None,
                 self.view_open,
-                weak,
+                weak.clone(),
                 cx,
             ))
             .when(self.view_open, |this| {
                 this.child(view_settings_rows(self, cx))
+            })
+            // Pull Request: the GitHub review controls — the verdict
+            // buttons and the review comment — at the sidebar's bottom.
+            // Only a pull-request review carries the section: a branch
+            // or working-tree review has nothing to publish to.
+            .when(self.pr_number().is_some(), |this| {
+                this.child(section_header(
+                    SidebarSection::PullRequest,
+                    "Pull Request",
+                    None,
+                    self.pr_open,
+                    weak,
+                    cx,
+                ))
+                .when(self.pr_open, |this| this.child(pr_review_rows(self, cx)))
             })
             .into_any_element()
     }
@@ -363,6 +378,7 @@ fn section_header(
         SidebarSection::Files => "sidebar-files-toggle",
         SidebarSection::Comments => "sidebar-comments-toggle",
         SidebarSection::View => "sidebar-view-toggle",
+        SidebarSection::PullRequest => "sidebar-pr-toggle",
     };
     let muted = cx.theme().muted_foreground;
     let verb = if open { "Hide" } else { "Show" };
@@ -580,15 +596,13 @@ fn file_sidebar_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::Any
 }
 
 /// The comments section's rows: this review's comments, oldest position
-/// first as the store holds them. A row reads as its position — path,
-/// lines, side — over the comment's text, with the outlined warning tag
-/// when the lines it spoke to have moved. A click travels to the
-/// comment: its patch installs and the diff scrolls to the line.
+/// first as the store holds them, over the pending deletions — the
+/// comments the reviewer deleted locally and GitHub may still carry,
+/// struck through and tagged, each with its restore control.
 fn comment_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let hover = cx.theme().list_hover;
 
-    if screen.comments.is_empty() {
+    if screen.comments.is_empty() && screen.pending_deletions.is_empty() {
         return div()
             .flex_1()
             .min_h_0()
@@ -603,73 +617,19 @@ fn comment_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyEleme
             .into_any_element();
     }
 
-    let rows = screen.comments.iter().map(|comment| {
-        let id = comment_id(&comment.path, comment.side, comment.start, comment.end);
-        let outdated = screen.comment_outdated.contains(&id);
-        let position = if comment.start == comment.end {
-            format!("{}:{}", comment.path, comment.start)
-        } else {
-            format!("{}:{}-{}", comment.path, comment.start, comment.end)
-        };
-        let text = comment.text.clone();
-        // The row's handler outlives the render — own the handle and the
-        // coordinates it travels to.
-        let weak_row = screen.weak_self.clone();
-        let (path, side, start, end) = (
-            comment.path.clone(),
-            comment.side,
-            comment.start,
-            comment.end,
+    let rows = screen
+        .comments
+        .iter()
+        .map(|comment| comment_row(screen, comment, cx))
+        // The pending deletions ride beneath: the comments GitHub may still
+        // carry, each with its restore control.
+        .chain(
+            screen
+                .pending_deletions
+                .iter()
+                .enumerate()
+                .map(|(ix, deletion)| deleted_comment_row(screen, deletion, ix, cx)),
         );
-        v_flex()
-            .id(id.clone())
-            .debug_selector(|| format!("comment-row-{id}"))
-            .cursor_pointer()
-            .rounded(cx.theme().radius)
-            // `min_w_0` keeps the row from being floored by its content's
-            // width, so the position and text wrap inside the sidebar
-            // instead of stretching past it.
-            .min_w_0()
-            .px_2()
-            .py_1()
-            .hover(move |this| this.bg(hover))
-            .on_click(move |_, _, cx| {
-                // The outer closure is `Fn`: the inner one gets its own
-                // copy of the path per click.
-                let path = path.clone();
-                entity::with_weak(weak_row.as_ref(), cx, move |screen, cx| {
-                    screen.jump_to_comment(&path, side, start, end, cx);
-                });
-            })
-            .child(
-                h_flex()
-                    .gap_2()
-                    // Top-aligned: a position that wraps keeps the tag
-                    // beside its first line.
-                    .items_start()
-                    .justify_between()
-                    .min_w_0()
-                    .child(
-                        // The position — filename, lines, side — recedes
-                        // as muted grey; no ellipsis, so a long one wraps
-                        // to whole lines with the tag keeping its place
-                        // at the right.
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(format!("{position} ({})", side_name(side))),
-                    )
-                    .when(outdated, |this| this.child(outdated_tag())),
-            )
-            .child(
-                // The comment itself reads in full-strength foreground;
-                // no ellipsis, so it wraps to whole lines.
-                div().min_w_0().text_sm().child(text),
-            )
-            .into_any_element()
-    });
 
     v_flex()
         .flex_1()
@@ -681,12 +641,317 @@ fn comment_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyEleme
         .into_any_element()
 }
 
+/// One comment row: it reads as its author — the avatar or the initial,
+/// the name — over the position (path, lines, side) and the comment's
+/// text, with the outlined tags at the author's right and the copy
+/// control beside them. A click travels to the comment: its patch
+/// installs and the diff scrolls to the line; the copy button's own
+/// click stays out of the row's.
+fn comment_row(
+    screen: &ReviewScreen,
+    comment: &DiffComment,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let hover = cx.theme().list_hover;
+    let id = comment_id(&comment.path, comment.side, comment.start, comment.end);
+    let outdated = screen.comment_outdated.contains(&id);
+    let position = if comment.start == comment.end {
+        format!("{}:{}", comment.path, comment.start)
+    } else {
+        format!("{}:{}-{}", comment.path, comment.start, comment.end)
+    };
+    let text = comment.text.clone();
+    let author = comment.author.clone();
+    // The row's face: the comment's own stamp, the reviewer's avatar
+    // standing in until one is stamped — the API's backfill answer.
+    let avatar_url = comment
+        .avatar_url
+        .clone()
+        .or_else(|| screen.reviewer.avatar());
+    // The row's handler outlives the render — own the handle and the
+    // coordinates it travels to.
+    let weak_row = screen.weak_self.clone();
+    let (path, side, start, end) = (
+        comment.path.clone(),
+        comment.side,
+        comment.start,
+        comment.end,
+    );
+    // The copy handler owns the comment's clipboard text — one row's
+    // worth, position and text alike.
+    let weak_copy = screen.weak_self.clone();
+    let copied = comments_clipboard(std::iter::once(comment));
+    v_flex()
+        .id(id.clone())
+        .debug_selector(|| format!("comment-row-{id}"))
+        .cursor_pointer()
+        .rounded(cx.theme().radius)
+        // `min_w_0` keeps the row from being floored by its content's
+        // width, so the position and text wrap inside the sidebar
+        // instead of stretching past it.
+        .min_w_0()
+        .px_2()
+        .py_1()
+        .hover(move |this| this.bg(hover))
+        .on_click(move |_, _, cx| {
+            // The outer closure is `Fn`: the inner one gets its own
+            // copy of the path per click.
+            let path = path.clone();
+            entity::with_weak(weak_row.as_ref(), cx, move |screen, cx| {
+                screen.jump_to_comment(&path, side, start, end, cx);
+            });
+        })
+        .child(
+            // The author's line: the face, the name, and — at the
+            // right — the outdated tag and the copy control.
+            h_flex()
+                .gap_1()
+                .items_center()
+                .min_w_0()
+                .child(comment_avatar(avatar_url.as_deref(), &author, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(author),
+                )
+                .when(comment.published, |this| this.child(published_tag()))
+                .when(outdated, |this| this.child(outdated_tag()))
+                .child(copy_comment_button(weak_copy, &id, copied)),
+        )
+        .child(
+            // The position — filename, lines, side — recedes as muted
+            // grey; no ellipsis, so a long one wraps to whole lines.
+            div()
+                .min_w_0()
+                .text_sm()
+                .text_color(muted)
+                .child(format!("{position} ({})", side_name(side))),
+        )
+        .child(
+            // The comment itself reads in full-strength foreground;
+            // no ellipsis, so it wraps to whole lines.
+            div().min_w_0().text_sm().child(text),
+        )
+        .into_any_element()
+}
+
+/// A pending deletion's row: the comment the reviewer deleted locally
+/// and GitHub may still carry — struck through, tagged `deleted`, with
+/// the restore control on the author's line. The queue stands until the
+/// sync deletes the comment from GitHub; until then this row offers it
+/// back. The row does not travel to the diff — the comment left it —
+/// only restores.
+fn deleted_comment_row(
+    screen: &ReviewScreen,
+    deletion: &PendingDeletion,
+    ix: usize,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let position = if deletion.start == deletion.end {
+        format!("{}:{}", deletion.path, deletion.start)
+    } else {
+        format!("{}:{}-{}", deletion.path, deletion.start, deletion.end)
+    };
+    let text = deletion.text.clone();
+    let author = deletion.author.clone();
+    // The row's face: the stamp the comment carried, the reviewer's
+    // avatar standing in until one is stamped.
+    let avatar_url = deletion
+        .avatar_url
+        .clone()
+        .or_else(|| screen.reviewer.avatar());
+    let weak_restore = screen.weak_self.clone();
+    v_flex()
+        .debug_selector(|| "deleted-comment-row".to_owned())
+        .rounded(cx.theme().radius)
+        .min_w_0()
+        .px_2()
+        .py_1()
+        .child(
+            // The author's line: the face, the name, and — at the right —
+            // the deleted tag and the restore control.
+            h_flex()
+                .gap_1()
+                .items_center()
+                .min_w_0()
+                .child(comment_avatar(avatar_url.as_deref(), &author, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(author),
+                )
+                .child(deleted_tag())
+                .child(restore_deletion_button(weak_restore, ix, screen.publishing)),
+        )
+        .child(
+            // The position — filename, lines, side — recedes as muted
+            // grey; no ellipsis, so a long one wraps to whole lines.
+            div()
+                .min_w_0()
+                .text_sm()
+                .text_color(muted)
+                .child(format!("{position} ({})", side_name(deletion.side))),
+        )
+        .child(
+            // The comment itself: struck through and muted — it left the
+            // review, the line simply remembers it.
+            div()
+                .min_w_0()
+                .text_sm()
+                .text_color(muted)
+                .line_through()
+                .child(text),
+        )
+        .into_any_element()
+}
+
+/// The outlined danger tag over a deleted comment's row: the comment
+/// left the store, and GitHub carries it until the sync lands.
+fn deleted_tag() -> gpui_kit::Div {
+    div()
+        .debug_selector(|| "comment-deleted-tag".to_owned())
+        .child(Tag::danger().outline().small().child("deleted"))
+}
+
+/// The deleted row's restore control: the comment goes back into the
+/// store — published, its ID and its face whole — and leaves the queue,
+/// so the next sync leaves it on GitHub. It stands down while a publish
+/// is in flight: the queue stands still until the sync lands. Labeled,
+/// not iconed — the card's Edit and Delete stand the same way.
+fn restore_deletion_button(
+    weak: Option<WeakEntity<ReviewScreen>>,
+    ix: usize,
+    publishing: bool,
+) -> Button {
+    Button::new(format!("restore-deletion-{ix}"))
+        .debug_selector(|| "restore-deletion".to_owned())
+        .ghost()
+        .xsmall()
+        .label("Restore")
+        .tooltip("Restore the comment — it returns to the list, and the sync leaves it on GitHub")
+        .accessibility_label("Restore the deleted comment")
+        .disabled(publishing)
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, move |screen, cx| {
+                screen.restore_deletion(ix, cx);
+            });
+        })
+}
+
+/// The author's face at comment scale: the avatar image when there is
+/// one — the image cache loads it off the render, the author's initial
+/// standing in while it loads and if it fails — or the initial alone in
+/// a muted disc.
+fn comment_avatar(
+    avatar_url: Option<&str>,
+    author: &str,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let size = gpui_kit::px(16.);
+    let muted = cx.theme().muted_foreground;
+    // The initial: the author's first character, upper-cased — a `?`
+    // stands in for a name that carries none.
+    let initial = author
+        .chars()
+        .next()
+        .map_or('?', |c| c.to_uppercase().next().unwrap_or(c))
+        .to_string();
+    let disc = move || {
+        // The closure stands as `Fn` — the fallback may be drawn more
+        // than once — so the initial is cloned per draw, never moved.
+        let initial = initial.clone();
+        div()
+            .w(size)
+            .h(size)
+            .rounded_full()
+            .bg(muted.alpha(0.25))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .child(div().text_xs().text_color(muted).child(initial))
+            .into_any_element()
+    };
+    match avatar_url {
+        Some(url) => div()
+            .w(size)
+            .h(size)
+            .rounded_full()
+            .overflow_hidden()
+            .flex_none()
+            .child(
+                gpui_kit::img(url)
+                    .w_full()
+                    .h_full()
+                    .object_fit(gpui_kit::ObjectFit::Cover)
+                    .with_fallback(disc),
+            )
+            .into_any_element(),
+        None => disc(),
+    }
+}
+
+/// One comment row's copy control: the comment — its position and its
+/// text, the same shape the copy-all control writes — to the clipboard.
+/// The row beneath it is clickable (a click travels to the comment), so
+/// the button's press stops its propagation: copying a comment must not
+/// jump to it.
+fn copy_comment_button(
+    weak: Option<WeakEntity<ReviewScreen>>,
+    id: &str,
+    text: String,
+) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        // The press belongs to the button alone — the row's jump never
+        // sees it.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            Button::new(format!("copy-comment-{id}"))
+                .debug_selector(|| "copy-comment".to_owned())
+                .ghost()
+                .xsmall()
+                .icon(IconName::Copy)
+                .tooltip("Copy this comment")
+                .accessibility_label("Copy this comment")
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        crate::app::toast(
+                            screen.weak.as_ref(),
+                            crate::app::Toast::Success,
+                            "Comment copied",
+                            cx,
+                        );
+                    });
+                }),
+        )
+}
+
 /// The outlined warning tag: a comment whose lines no longer read as it
 /// spoke to them. Small, outlined, warning-tinted — a mark, not a wall.
 fn outdated_tag() -> gpui_kit::Div {
     div()
         .debug_selector(|| "comment-outdated-tag".to_owned())
         .child(Tag::warning().outline().small().child("outdated"))
+}
+
+/// The outlined tag over a comment GitHub already carries: the sync's
+/// verdict made visible, so the rows say which comments have no business
+/// riding the next publish — "nothing new to sync" reads as truth beside
+/// it, not as a contradiction.
+fn published_tag() -> gpui_kit::Div {
+    div()
+        .debug_selector(|| "comment-published-tag".to_owned())
+        .child(Tag::success().outline().small().child("published"))
 }
 
 /// The View section's rows: the diff viewer's settings — the Tests
@@ -742,6 +1007,80 @@ fn view_setting_row(label: &'static str, control: impl IntoElement) -> gpui_kit:
         .into_any_element()
 }
 
+/// The Pull Request section's rows: the review comment the verdict
+/// carries, and the verdict itself — Approve and Request changes, the
+/// API's word for rejecting. Every unpublished comment rides along with
+/// the review; the muted line under the buttons counts them. One publish
+/// stands at a time: both buttons stand down while it is in flight.
+fn pr_review_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let unpublished = screen.unpublished_comments().len();
+    let weak_approve = screen.weak_self.clone();
+    let weak_reject = screen.weak_self.clone();
+    // The two verdict buttons share the row evenly: `flex_1` on each —
+    // grow from a zero basis. A full width would not do: the button's
+    // own render stands flex-shrink at zero, so two full-width buttons
+    // overflow the row and the second lands outside the sidebar, under
+    // the diff pane.
+    let approve = Button::new("pr-approve")
+        .debug_selector(|| "pr-approve".to_owned())
+        .small()
+        .flex_1()
+        .icon(IconName::Check)
+        .label("Approve")
+        .tooltip("Approve the pull request — every new comment rides along with the review")
+        .accessibility_label("Approve the pull request")
+        .disabled(screen.publishing)
+        .loading(screen.publishing)
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak_approve.as_ref(), cx, |screen, cx| {
+                screen.submit_review(ReviewEvent::Approve, cx);
+            });
+        });
+    let reject = Button::new("pr-request-changes")
+        .debug_selector(|| "pr-request-changes".to_owned())
+        .outline()
+        .small()
+        .flex_1()
+        .icon(IconName::CircleX)
+        .label("Request changes")
+        .tooltip("Reject the pull request — every new comment rides along with the review")
+        .accessibility_label("Request changes on the pull request")
+        .disabled(screen.publishing)
+        .loading(screen.publishing)
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak_reject.as_ref(), cx, |screen, cx| {
+                screen.submit_review(ReviewEvent::RequestChanges, cx);
+            });
+        });
+    v_flex()
+        .debug_selector(|| "pr-review-rows".to_owned())
+        .flex_none()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .pb_2()
+        // The review comment the verdict carries — optional, GitHub
+        // accepts an approval without one.
+        .when_some(screen.review_body.clone(), |this, body| {
+            this.child(Textarea::new(&body).w_full().h(rems(3.)))
+        })
+        .child(h_flex().gap_1().child(approve).child(reject))
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(if unpublished == 0 {
+                    "No new comments to publish".to_owned()
+                } else if unpublished == 1 {
+                    "1 comment will ride along with the review".to_owned()
+                } else {
+                    format!("{unpublished} comments will ride along with the review")
+                }),
+        )
+        .into_any_element()
+}
+
 /// The sidebar's top strip: the fold toggle on the right edge. It folds
 /// the whole sidebar away so the diff takes the window's whole width.
 fn sidebar_top_strip(
@@ -763,13 +1102,20 @@ fn sidebar_top_strip(
 /// The comments section's heading control: copies this review's comments
 /// — and only the ones that are not outdated; another review's comments
 /// are not in this store to begin with. It heads the section, over the
-/// rows.
-fn copy_comments_strip(weak: Option<&WeakEntity<ReviewScreen>>) -> gpui_kit::AnyElement {
+/// rows. A pull-request review carries the sync control beside it: the
+/// section's comments published to GitHub without a review.
+fn copy_comments_strip(screen: &ReviewScreen) -> gpui_kit::AnyElement {
+    let weak_copy = screen.weak_self.clone();
+    let mut row = h_flex().gap_1().child(copy_comments_button(weak_copy));
+    if screen.pr_number().is_some() {
+        let weak_sync = screen.weak_self.clone();
+        row = row.child(sync_comments_button(weak_sync));
+    }
     div()
         .flex_none()
         .px_2()
         .py_1()
-        .child(copy_comments_button(weak))
+        .child(row)
         .into_any_element()
 }
 
@@ -1028,28 +1374,8 @@ impl ReviewScreen {
         }
 
         let (chunk_count, visible_count) = self.chunk_counts(cx);
-        if chunk_count == 0 {
-            let description = match &self.target {
-                ReviewTarget::Branch { .. } => {
-                    "This branch has no diff against its branching point."
-                }
-                ReviewTarget::WorkingTree => "There are no uncommitted changes to review.",
-                ReviewTarget::PullRequest { .. } => {
-                    "This pull request has no diff against its branching point."
-                }
-            };
-            return pane
-                .child(empty_state("No changes to review", description))
-                .into_any_element();
-        }
-        // The Tests filter hides every chunk — nothing of the diff to show.
-        if visible_count == 0 {
-            return pane
-                .child(empty_state(
-                    "No chunks to review",
-                    "Every chunk is hidden by the current Tests filter.",
-                ))
-                .into_any_element();
+        if let Some(empty) = self.empty_pane(chunk_count, visible_count) {
+            return pane.child(empty).into_any_element();
         }
 
         // The detail cards and the comment annotations: snapshotted once,
@@ -1072,6 +1398,9 @@ impl ReviewScreen {
         // The jumped-to comment's card flashes while this flag stands; a
         // timer clears it and the next render drops the wash.
         let comment_flash = self.comment_flash.clone();
+        // The reviewer's avatar — the face the comment cards' stand in
+        // until a comment carries a stamp of its own.
+        let reviewer_avatar = self.reviewer.avatar();
         let revealed = self.revealed_file.clone();
         let copied = self.copied_file.clone();
         let highlights = span_highlights(self, cx);
@@ -1132,6 +1461,7 @@ impl ReviewScreen {
                                 draft_at.as_ref(),
                                 draft_input.as_ref(),
                                 weak_comment.as_ref(),
+                                reviewer_avatar.as_deref(),
                                 cx,
                             )
                         })
@@ -1146,6 +1476,35 @@ impl ReviewScreen {
                 ),
             )
             .into_any_element()
+    }
+
+    /// The pane's empty state: no chunks at all — the target carries no
+    /// diff against its branching point — or every chunk hidden by the
+    /// Tests filter. `None` when there is a diff to show.
+    fn empty_pane(
+        &self,
+        chunk_count: usize,
+        visible_count: usize,
+    ) -> Option<impl gpui_kit::IntoElement> {
+        if chunk_count == 0 {
+            let description = match &self.target {
+                ReviewTarget::Branch { .. } => {
+                    "This branch has no diff against its branching point."
+                }
+                ReviewTarget::WorkingTree => "There are no uncommitted changes to review.",
+                ReviewTarget::PullRequest { .. } => {
+                    "This pull request has no diff against its branching point."
+                }
+            };
+            return Some(empty_state("No changes to review", description));
+        }
+        // The Tests filter hides every chunk — nothing of the diff to show.
+        (visible_count == 0).then(|| {
+            empty_state(
+                "No chunks to review",
+                "Every chunk is hidden by the current Tests filter.",
+            )
+        })
     }
 
     /// The loading state: the spinner, the split's latest progress
@@ -1815,6 +2174,7 @@ fn render_annotation_content(
     draft_at: Option<&DraftAt>,
     draft_input: Option<&Entity<TextareaState>>,
     weak: Option<&WeakEntity<ReviewScreen>>,
+    reviewer_avatar: Option<&str>,
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     annotation.position().map_or_else(
@@ -1825,7 +2185,7 @@ fn render_annotation_content(
                 id == comment_id(path, *side, *start, *end)
             });
             draft_input.as_ref().filter(|_| draft_here).map_or_else(
-                || render_comment_card(&id, comments, outdated, flash, weak, cx),
+                || render_comment_card(&id, comments, outdated, flash, weak, reviewer_avatar, cx),
                 |input| render_comment_composer(input, weak),
             )
         },
@@ -1884,6 +2244,7 @@ fn render_comment_card(
     outdated: &Rc<HashSet<String>>,
     flash: Option<&str>,
     weak: Option<&WeakEntity<ReviewScreen>>,
+    reviewer_avatar: Option<&str>,
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     // The annotation's id names the comment's whole range — the card
@@ -1898,6 +2259,8 @@ fn render_comment_card(
     let path = comment.path.clone();
     let (side, start, end) = (comment.side, comment.start, comment.end);
     let text = comment.text.clone();
+    let author = comment.author.clone();
+    let avatar_url = comment.avatar_url.clone();
     let is_outdated = outdated.contains(annotation_id);
     // A jump just landed here: the card's border lights up so the eye
     // catches it. The warning tint — the app's own "look here" colour,
@@ -1932,10 +2295,9 @@ fn render_comment_card(
                 screen.save_comment(path_delete.clone(), side, start, end, "", cx);
             });
         });
-    h_flex()
+    v_flex()
         .debug_selector(|| "comment-card".to_owned())
-        .items_start()
-        .gap_2()
+        .gap_1()
         // The jump's flash: the border lights up for a moment. It stands
         // reserved — transparent at rest — so lighting it changes the
         // card's colour and nothing else: no shift, the diff's lines
@@ -1950,10 +2312,40 @@ fn render_comment_card(
         // A press here must not start a line selection — the controls
         // own their presses.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(div().flex_1().min_w_0().text_sm().child(text))
-        .when(is_outdated, |this| this.child(outdated_tag()))
-        .child(edit)
-        .child(delete)
+        // The author's line: the face and the name, receding as muted
+        // grey above the comment they wrote — and the two verdict tags
+        // side by side: the sync's verdict and the outdated mark read
+        // together, not across two rows.
+        .child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .min_w_0()
+                // The card's face: the comment's own stamp, the
+                // reviewer's avatar standing in until one is stamped.
+                .child(comment_avatar(
+                    avatar_url.as_deref().or(reviewer_avatar),
+                    &author,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(author),
+                )
+                .when(comment.published, |this| this.child(published_tag()))
+                .when(is_outdated, |this| this.child(outdated_tag())),
+        )
+        .child(
+            h_flex()
+                .items_start()
+                .gap_2()
+                .child(div().flex_1().min_w_0().text_sm().child(text))
+                .child(edit)
+                .child(delete),
+        )
         .into_any_element()
 }
 
@@ -1963,13 +2355,12 @@ fn render_comment_card(
 /// comment whose lines moved is stale advice, and another review's
 /// comments are not in this store to begin with — the copy is scoped to
 /// this exact review, never global.
-fn copy_comments_button(weak: Option<&WeakEntity<ReviewScreen>>) -> Button {
-    let weak = weak.cloned();
+fn copy_comments_button(weak: Option<WeakEntity<ReviewScreen>>) -> Button {
     Button::new("copy-comments")
         .debug_selector(|| "copy-comments".to_owned())
         .ghost()
         .small()
-        .w_full()
+        .flex_1()
         .icon(IconName::Copy)
         .label("Copy comments")
         .tooltip("Copy this review's comments with their positions — outdated ones are left out")
@@ -2015,6 +2406,26 @@ fn copy_comments_button(weak: Option<&WeakEntity<ReviewScreen>>) -> Button {
                     cx,
                 );
             });
+        })
+}
+
+/// The sidebar's sync control: this review's comments published to
+/// GitHub — the ones it does not carry yet, each posted on its own at
+/// the pull request's head, no review standing between. It rides the
+/// comments section's heading on a pull-request review alone: a branch
+/// or working-tree review has nothing to publish to.
+fn sync_comments_button(weak: Option<WeakEntity<ReviewScreen>>) -> Button {
+    Button::new("sync-comments")
+        .debug_selector(|| "sync-comments".to_owned())
+        .ghost()
+        .small()
+        .flex_1()
+        .icon(IconName::Github)
+        .label("Sync comments")
+        .tooltip("Publish this review's new comments to GitHub — without a review")
+        .accessibility_label("Sync this review's comments to GitHub")
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, ReviewScreen::sync_comments);
         })
 }
 

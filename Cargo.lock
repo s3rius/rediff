@@ -9173,6 +9173,8 @@ dependencies = [
 name = "rediff-desktop"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "bytes",
  "dirs 6.0.0",
  "embed-resource",
  "flate2",

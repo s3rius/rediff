@@ -351,6 +351,7 @@ impl ReviewScreen {
             SidebarSection::Files => &mut self.files_open,
             SidebarSection::Comments => &mut self.comments_open,
             SidebarSection::View => &mut self.view_open,
+            SidebarSection::PullRequest => &mut self.pr_open,
         };
         *open = !*open;
         cx.notify();

@@ -124,6 +124,30 @@ pub fn remote_url(repo: &Path, remote: &str) -> Option<String> {
     git_quiet(repo, &["remote", "get-url", remote]).filter(|url| !url.is_empty())
 }
 
+/// The committer identity the repository's git config carries — the
+/// reviewer behind the comments rediff writes on their behalf.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitIdentity {
+    /// `git config user.name` — `None` when unset.
+    pub name: Option<String>,
+    /// `git config user.email` — `None` when unset.
+    pub email: Option<String>,
+}
+
+/// The committer identity of `repo`: `git config user.name` and
+/// `user.email`.
+///
+/// Best-effort by contract — an unset key (or a git that fails) stands
+/// as `None` rather than failing the read: the identity decorates the
+/// reviewer's comments, it never gates them.
+#[must_use]
+pub fn user_identity(repo: &Path) -> GitIdentity {
+    GitIdentity {
+        name: git_quiet(repo, &["config", "user.name"]).filter(|name| !name.is_empty()),
+        email: git_quiet(repo, &["config", "user.email"]).filter(|email| !email.is_empty()),
+    }
+}
+
 /// The rediff-owned ref a GitHub pull request's head is fetched into.
 ///
 /// Its own namespace under `refs/rediff`, never colliding with the
@@ -1111,6 +1135,29 @@ mod tests {
                 deleted: 1,
             })
         );
+    }
+
+    #[test]
+    fn the_identity_reads_the_repository_config() {
+        // The read is the merged config by design — the reviewer's
+        // identity usually stands in the global gitconfig — so the
+        // fixture pins the local overrides, which win over whatever the
+        // host carries.
+        let dir = init_repo();
+        let repo = dir.path();
+        run_git(repo, &["config", "user.name", "Serhiy S."]);
+        run_git(repo, &["config", "user.email", "serhiy@example.com"]);
+        assert_eq!(
+            user_identity(repo),
+            GitIdentity {
+                name: Some("Serhiy S.".to_owned()),
+                email: Some("serhiy@example.com".to_owned()),
+            }
+        );
+        // A blank name reads as none all the same — the local blank
+        // overrides whatever the host's global config carries.
+        run_git(repo, &["config", "user.name", "  "]);
+        assert_eq!(user_identity(repo).name, None);
     }
 
     #[test]

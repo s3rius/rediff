@@ -22,8 +22,9 @@ schemars = { version = "1", features = ["derive"] }
 # (core) and the LSP auto-download (desktop). Pinned to 0.13 so it
 # unifies with rig's copy in the tree (rustls TLS, the workspace's
 # stack; the system certificate store verifies GitHub's chains). The
-# `form` feature carries the device flow's urlencoded posts.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs", "form"] }
+# `form` feature carries the device flow's urlencoded posts; `stream`
+# carries the desktop's gpui HTTP adapter's streaming request bodies.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs", "form", "stream"] }
 # Core: the LLM API key rides as a SecretString — redacted Debug, no
 # plaintext Serialize, zeroized on drop.
 secrecy = { version = "0.10", features = ["serde"] }
