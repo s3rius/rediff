@@ -14,6 +14,7 @@ mod comments;
 mod config;
 mod entity;
 mod github_auth;
+mod http_client;
 mod pr_cache;
 mod recent;
 mod screens;
@@ -82,6 +83,10 @@ fn main() {
         // Assets are mandatory: without them the component icons render
         // blank.
         .with_assets(AppAssets)
+        // GPUI stands a null HTTP client by default — every remote
+        // asset load fails against it, the comment avatars first — so
+        // the app replaces it with the reqwest-backed one.
+        .with_http_client(std::sync::Arc::new(http_client::ReqwestHttpClient::new()))
         .run(move |cx| {
             gpui_kit::init(cx);
 

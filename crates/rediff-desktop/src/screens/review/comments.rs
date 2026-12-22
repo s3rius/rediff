@@ -154,9 +154,11 @@ impl ReviewScreen {
     /// Save the comment over a diff range: the store's entry for it is
     /// replaced, a new one pushed; an empty text removes it. A written
     /// comment stamps the lines' current content as it stands — the
-    /// baseline its outdated verdict is judged against later. The store
-    /// spans every chunk of the split — switching chunks keeps it, and
-    /// each chunk's view renders the comments its lines carry.
+    /// baseline its outdated verdict is judged against later — and the
+    /// reviewer's face: the author name and avatar from the session's
+    /// identity. The store spans every chunk of the split — switching
+    /// chunks keeps it, and each chunk's view renders the comments its
+    /// lines carry.
     pub(super) fn save_comment(
         &mut self,
         path: String,
@@ -173,7 +175,27 @@ impl ReviewScreen {
             .position(|comment| comment.covers(&path, side, start, end))
         {
             Some(ix) if text.is_empty() => {
-                self.comments.remove(ix);
+                // The comment goes; GitHub may still carry it. A
+                // published one queues its deletion — its ID deletes
+                // directly, the rest the sync matches by file, anchor,
+                // and text. An unpublished one was never GitHub's to
+                // delete: the store simply loses it.
+                let removed = self.comments.remove(ix);
+                if removed.published {
+                    self.pending_deletions.push(comments::PendingDeletion {
+                        path: removed.path,
+                        side: removed.side,
+                        start: removed.start,
+                        end: removed.end,
+                        text: removed.text,
+                        // The face and the baseline ride the queue: a
+                        // restoration rebuilds the comment whole.
+                        line_content: removed.line_content,
+                        author: removed.author,
+                        avatar_url: removed.avatar_url,
+                        github_id: removed.github_id,
+                    });
+                }
             }
             Some(ix) => self.comments[ix].text = text,
             None if !text.is_empty() => {
@@ -195,12 +217,56 @@ impl ReviewScreen {
                     end,
                     text,
                     line_content,
+                    // The reviewer's face at write time — the name and
+                    // the avatar the session's identity carries. The
+                    // comment is new: GitHub does not carry it yet, and
+                    // carries no ID of it.
+                    author: self.reviewer.display_name(),
+                    avatar_url: self.reviewer.avatar(),
+                    published: false,
+                    github_id: None,
                 });
             }
             None => {}
         }
         // Every change lands on disk right away: closing the app keeps
         // the comments.
+        self.persist_comments(cx);
+        self.refresh_comment_outdated(cx);
+        cx.notify();
+    }
+
+    /// Restore the pending deletion `ix`: the deleted comment goes back
+    /// into the store — GitHub still carries it until the sync lands,
+    /// so it returns published, its ID and its face and its baseline
+    /// whole — and leaves the queue. A comment standing over the same
+    /// range already: the queue entry drops without a second copy — the
+    /// store holds one comment per range, and the reviewer re-wrote it
+    /// in the meantime.
+    pub(super) fn restore_deletion(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.pending_deletions.len() {
+            return;
+        }
+        let deletion = self.pending_deletions.remove(ix);
+        let standing = self.comments.iter().any(|comment| {
+            comment.covers(&deletion.path, deletion.side, deletion.start, deletion.end)
+        });
+        if !standing {
+            self.comments.push(comments::DiffComment {
+                path: deletion.path,
+                side: deletion.side,
+                start: deletion.start,
+                end: deletion.end,
+                text: deletion.text,
+                line_content: deletion.line_content,
+                author: deletion.author,
+                avatar_url: deletion.avatar_url,
+                // GitHub carries the comment until the sync lands: the
+                // restoration returns it to the published ranks.
+                published: true,
+                github_id: deletion.github_id,
+            });
+        }
         self.persist_comments(cx);
         self.refresh_comment_outdated(cx);
         cx.notify();
@@ -223,23 +289,27 @@ impl ReviewScreen {
         self.read_stored_comments();
     }
 
-    /// Read the file at the screen's comment path into the store.
+    /// Read the file at the screen's comment path into the store — the
+    /// comments and the deletions GitHub may still carry alike.
     pub(super) fn read_stored_comments(&mut self) {
         let Some(path) = self.comment_path.clone() else {
             return;
         };
-        self.comments = comments::load(&path);
+        let (comments, pending_deletions) = comments::load(&path);
+        self.comments = comments;
+        self.pending_deletions = pending_deletions;
     }
 
-    /// Write the store to its file. A failed write is surfaced: losing a
-    /// comment silently is the one outcome this store exists to prevent.
-    /// With no path — an unknown identity or no data directory — comments
+    /// Write the store to its file — the comments and the deletion
+    /// queue alike. A failed write is surfaced: losing a comment
+    /// silently is the one outcome this store exists to prevent. With
+    /// no path — an unknown identity or no data directory — comments
     /// live in memory alone and nothing warns.
-    fn persist_comments(&self, cx: &mut Context<Self>) {
+    pub(super) fn persist_comments(&self, cx: &mut Context<Self>) {
         let Some(path) = self.comment_path.as_ref() else {
             return;
         };
-        if !comments::save(path, &self.comments) {
+        if !comments::save(path, &self.comments, &self.pending_deletions) {
             crate::app::toast(
                 self.weak.as_ref(),
                 Toast::Error,

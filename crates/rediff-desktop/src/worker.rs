@@ -40,7 +40,7 @@ use rediff_core::{
     Definition, HoverDocs, LSPClient, SplitChunk, Splitter,
     config::RediffConfig,
     git,
-    github::{self, PullRequest},
+    github::{self, GithubUser, PullRequest},
     observer::{SplitEvent, SplitObserver},
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -94,6 +94,10 @@ pub struct ProjectInfo {
     /// `None` when the read failed: the picker hides the stage-all
     /// strip then, the same degrade every other label takes.
     pub unstaged: Option<usize>,
+    /// The committer identity the repository's git config carries — the
+    /// reviewer behind the comments rediff writes on their behalf.
+    /// Best-effort: unset keys stand as `None`.
+    pub identity: git::GitIdentity,
 }
 
 /// What a review session reviews.
@@ -236,6 +240,38 @@ pub enum Job {
         base: String,
         reply: oneshot::Sender<Outcome>,
     },
+    /// Submit a review for pull request `number` on GitHub: the verdict
+    /// event, the optional review body, and the inline comments — all
+    /// published as one review against the pull request's head commit.
+    /// Replies with the number of comments published; the screen marks
+    /// exactly those.
+    SubmitPullRequestReview {
+        repo: PathBuf,
+        number: u64,
+        event: github::ReviewEvent,
+        body: Option<String>,
+        comments: Vec<github::ReviewComment>,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Publish the review's comments on GitHub without a review: every
+    /// comment posted on its own at the pull request's head commit, and
+    /// every pending deletion carried — the comments GitHub holds that
+    /// the reviewer deleted locally. Replies with what landed; the
+    /// screen marks exactly those.
+    SyncPullRequestComments {
+        repo: PathBuf,
+        number: u64,
+        comments: Vec<github::ReviewComment>,
+        deletions: Vec<crate::comments::PendingDeletion>,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// The signed-in account's face for the reviewer: the login and the
+    /// avatar image the API reports, the store's sign-in asking for
+    /// them — and the avatar standing back in the store when the
+    /// stored sign-in carried none. The review screen asks when its
+    /// reviewer names an account but carries no avatar; best-effort,
+    /// the screen stays quiet on the failure.
+    FetchUserAvatar { reply: oneshot::Sender<Outcome> },
     /// The repo watcher's fingerprint query: the target's current git
     /// state — the branch's tip SHA or the staged state's digest —
     /// which the review page compares against the fingerprint its split
@@ -318,15 +354,16 @@ impl Job {
     /// wins, as before.
     const fn priority(&self) -> u8 {
         match self {
-            // Stage-all and the base-branch fetch are waiting
-            // screens' jobs like the others — the screen blocks on
-            // their answer to act on it — and both are instant
-            // either way: a git run, nothing more.
+            // Stage-all, the base-branch fetch, and the GitHub
+            // publishes are waiting screens' jobs like the others — the
+            // screen blocks on their answer to act on it.
             Self::OpenProject { .. }
             | Self::Review { .. }
             | Self::Regenerate { .. }
             | Self::StageAll { .. }
-            | Self::FetchPrBase { .. } => 2,
+            | Self::FetchPrBase { .. }
+            | Self::SubmitPullRequestReview { .. }
+            | Self::SyncPullRequestComments { .. } => 2,
             // A peek is user-initiated but cheap: it queues with the
             // watchers rather than jumping a split — the language
             // servers it queries are the split's, and asking mid-split
@@ -335,10 +372,11 @@ impl Job {
             | Self::StopLsp
             | Self::Peek { .. }
             | Self::PeekFile { .. }
-            // The pull-request list is user-facing but not urgent: a
-            // watcher poll never drops it, and neither does it jump a
-            // review the reviewer is waiting on.
-            | Self::FetchPullRequests { .. } => 1,
+            // The pull-request list and the avatar ask are user-facing
+            // but not urgent: a watcher poll never drops them, and
+            // neither do they jump a review the reviewer is waiting on.
+            | Self::FetchPullRequests { .. }
+            | Self::FetchUserAvatar { .. } => 1,
             // Hover rides with the watchers: the docs under the pointer
             // are the most transient job there is — the next hover event
             // supersedes it within milliseconds — and a drain must never
@@ -356,6 +394,9 @@ impl Job {
             Self::FetchPullRequests { .. } => "fetch-pull-requests",
             Self::StageAll { .. } => "stage-all",
             Self::FetchPrBase { .. } => "fetch-pr-base",
+            Self::SubmitPullRequestReview { .. } => "submit-pr-review",
+            Self::SyncPullRequestComments { .. } => "sync-pr-comments",
+            Self::FetchUserAvatar { .. } => "fetch-user-avatar",
             Self::RepoFingerprint { .. } => "repo-fingerprint",
             Self::Review { .. } => "review",
             Self::Regenerate { .. } => "regenerate",
@@ -533,6 +574,18 @@ pub struct HoverOutcome {
     pub defined: bool,
 }
 
+/// What a GitHub publish landed with: the published comments' GitHub
+/// IDs — in dispatch order, `None` where the publish carries no ID (a
+/// review's inline comments; GitHub names them only on their own
+/// posts) — and the count of pending deletions that went through.
+#[derive(Debug)]
+pub struct PublishReport {
+    /// One ID slot per dispatched comment, in dispatch order.
+    pub ids: Vec<Option<u64>>,
+    /// The pending deletions that landed.
+    pub deleted: usize,
+}
+
 /// What comes back. Every failure path is a string — the UI surfaces it
 /// verbatim as a copyable notification.
 pub enum Outcome {
@@ -562,6 +615,16 @@ pub enum Outcome {
     /// The stage-all job's answer: `Ok` when `git add -A` landed,
     /// `Err` with git's complaint — the screen toasts either.
     Staged(Result<(), String>),
+    /// The GitHub publish's answer: `Ok` with what landed — the
+    /// published comments' GitHub IDs and the deletions that went
+    /// through — `Err` with the API's complaint. The screen marks the
+    /// published comments and toasts either way.
+    Published(Result<PublishReport, String>),
+    /// The signed-in account's face, via the API: `Ok` with the login
+    /// and the avatar image — the review screen stamps the avatar onto
+    /// its reviewer — `Err` when no sign-in stands or the API refused.
+    /// Best-effort: the screen stays quiet on the failure.
+    UserAvatar(Result<GithubUser, String>),
     /// A peek query's locations — `Ok` with empty locations when no
     /// server answers the spot, `Err` when the query itself failed.
     Peek(Result<PeekOutcome, String>),
@@ -630,6 +693,35 @@ fn worker_runtime() -> Option<tokio::runtime::Runtime> {
     }
 }
 
+/// The review dispatch's body — what the Review and Regenerate jobs
+/// share: the session's review flow, steered by an optional comment and
+/// allowed (or not) to stand on the split cache, run on the worker's
+/// runtime and raced against the dispatch's cancel, answered as the
+/// outcome. No session standing: the "no project is open" error.
+// Eight positional handles is the shape the worker's dispatches grow
+// to; a params struct would only rename them.
+#[allow(clippy::too_many_arguments)]
+fn review_job(
+    runtime: &tokio::runtime::Runtime,
+    session: &mut Option<ProjectSession>,
+    target: &ReviewTarget,
+    comment: Option<&str>,
+    from_cache: bool,
+    progress: fmpsc::UnboundedSender<SplitEvent>,
+    notices: &fmpsc::UnboundedSender<Notice>,
+    cancel: &CancelToken,
+) -> Outcome {
+    session.as_mut().map_or_else(
+        || Outcome::Review(Err("no project is open".to_owned())),
+        |session| {
+            review_outcome(runtime.block_on(review_cancellable(
+                cancel,
+                review(session, target, comment, from_cache, progress, notices),
+            )))
+        },
+    )
+}
+
 /// The worker loop: receive a job, drain the inbox down to one job
 /// (latest wins within a priority class), run it, reply. A single
 /// sequential thread means two rapid branch clicks can never interleave
@@ -645,109 +737,166 @@ fn run(rx: &Receiver<Job>) {
     while let Ok(job) = rx.recv() {
         let job = next_job(rx, job);
         tracing::debug!("running {}", job.label());
-        // The job is consumed: every branch takes its reply sender out and
-        // answers it. A dropped sender resolves the UI side to "no
-        // outcome", which the generation guard ignores.
-        match job {
-            Job::OpenProject {
-                folder,
-                config,
-                reply,
-            } => {
-                let _ = reply.send(open_project(&runtime, &mut session, &folder, config));
-            }
-            Job::Reconfigure { config } => reconfigure(&runtime, &mut session, config),
-            Job::RefreshBranches { repo, reply } => {
-                let _ = reply.send(Outcome::Project(project_info(&repo)));
-            }
-            Job::FetchPullRequests { repo, reply } => {
-                let outcome = runtime.block_on(fetch_pull_requests(
-                    session.as_ref(),
-                    &repo,
-                    github_auth::default_path().as_deref(),
-                ));
-                let _ = reply.send(Outcome::PullRequests(outcome));
-            }
-            Job::StageAll { repo, reply } => {
-                // No session needed: staging is the repository's own
-                // business, live or not — `git add -A` runs on the
-                // repo path alone.
-                let _ = reply.send(Outcome::Staged(
-                    git::stage_all(&repo).map_err(|err| err.to_string()),
-                ));
-            }
-            Job::RepoFingerprint {
-                repo,
-                target,
-                reply,
-            } => {
-                let _ = reply.send(Outcome::Fingerprint(repo_fingerprint(&repo, &target)));
-            }
-            Job::Review {
-                target,
-                reply,
-                progress,
-                notices,
-                cancel,
-            } => {
-                let outcome = session.as_mut().map_or_else(
-                    || Outcome::Review(Err("no project is open".to_owned())),
-                    |session| {
-                        review_outcome(runtime.block_on(review_cancellable(
-                            &cancel,
-                            review(session, &target, None, true, progress, &notices),
-                        )))
-                    },
-                );
-                let _ = reply.send(outcome);
-            }
-            Job::Regenerate {
-                target,
-                comment,
-                reply,
-                progress,
-                notices,
-                cancel,
-            } => {
-                let outcome = session.as_mut().map_or_else(
-                    || Outcome::Review(Err("no project is open".to_owned())),
-                    |session| {
-                        review_outcome(runtime.block_on(review_cancellable(
-                            &cancel,
-                            // A regeneration never reads the cache: it
-                            // asked for a fresh grouping.
-                            review(
-                                session,
-                                &target,
-                                comment.as_deref(),
-                                false,
-                                progress,
-                                &notices,
-                            ),
-                        )))
-                    },
-                );
-                let _ = reply.send(outcome);
-            }
-            Job::FetchPrBase { repo, base, reply } => {
-                // No session needed: the fetch is the repository's
-                // own business — `git fetch origin <base>` runs on
-                // the repo path alone.
-                let _ = reply.send(Outcome::Fetched(
-                    git::fetch_branch(&repo, git::GITHUB_REMOTE, &base)
-                        .map_err(|err| err.to_string()),
-                ));
-            }
-            Job::StopLsp => stop_lsp(&runtime, &mut session),
-            Job::Peek { .. } | Job::PeekFile { .. } | Job::Hover { .. } => {
-                run_peek_job(&runtime, &mut session, job);
-            }
+        // The app does not die on a job: a panicked job drops its reply
+        // sender with the panicked arm — the UI side resolves the drop
+        // to "no outcome", which the generation guard ignores — and the
+        // loop stands for the next. A thread that died with its job
+        // would leave every later dispatch waiting on a worker that
+        // never answers again.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_job(&runtime, &mut session, job);
+        }))
+        .is_err()
+        {
+            tracing::error!("a worker job panicked — the worker stands");
         }
     }
     // Shutdown: the channel closed — stop the servers and drop the
     // worktree. Best-effort like all cleanup.
     if let Some(session) = session.take() {
         teardown_session(&runtime, session);
+    }
+}
+
+/// One job's dispatch. The job is consumed: every branch takes its
+/// reply sender out and answers it. A dropped sender resolves the UI
+/// side to "no outcome", which the generation guard ignores.
+fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSession>, job: Job) {
+    match job {
+        Job::OpenProject {
+            folder,
+            config,
+            reply,
+        } => {
+            let _ = reply.send(open_project(runtime, session, &folder, config));
+        }
+        Job::Reconfigure { config } => reconfigure(runtime, session, config),
+        Job::RefreshBranches { repo, reply } => {
+            let _ = reply.send(Outcome::Project(project_info(&repo)));
+        }
+        Job::FetchPullRequests { repo, reply } => {
+            let outcome = runtime.block_on(fetch_pull_requests(
+                session.as_ref(),
+                &repo,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::PullRequests(outcome));
+        }
+        Job::FetchUserAvatar { reply } => {
+            // The face is the sign-in's own business — the store's
+            // default path, the API's answer, nothing of the repo's.
+            let outcome =
+                runtime.block_on(fetch_user_avatar(github_auth::default_path().as_deref()));
+            let _ = reply.send(Outcome::UserAvatar(outcome));
+        }
+        Job::StageAll { .. }
+        | Job::RepoFingerprint { .. }
+        | Job::FetchPrBase { .. }
+        | Job::SubmitPullRequestReview { .. }
+        | Job::SyncPullRequestComments { .. } => {
+            // The repository's own business — no session needed.
+            dispatch_repo_job(runtime, job);
+        }
+        Job::Review {
+            target,
+            reply,
+            progress,
+            notices,
+            cancel,
+        } => {
+            let _ = reply.send(review_job(
+                runtime, session, &target, None, true, progress, &notices, &cancel,
+            ));
+        }
+        Job::Regenerate {
+            target,
+            comment,
+            reply,
+            progress,
+            notices,
+            cancel,
+        } => {
+            // A regeneration never reads the cache: it asked for a
+            // fresh grouping.
+            let _ = reply.send(review_job(
+                runtime,
+                session,
+                &target,
+                comment.as_deref(),
+                false,
+                progress,
+                &notices,
+                &cancel,
+            ));
+        }
+        Job::StopLsp => stop_lsp(runtime, session),
+        Job::Peek { .. } | Job::PeekFile { .. } | Job::Hover { .. } => {
+            run_peek_job(runtime, session, job);
+        }
+    }
+}
+
+/// The session-free jobs: the repository's own business, live or not —
+/// the git runs on the repo path alone and the GitHub publishes on the
+/// origin URL and the stored sign-in. Each answers its reply; the loop
+/// routes them here so the session-bound arms stay the loop's whole
+/// business.
+fn dispatch_repo_job(runtime: &tokio::runtime::Runtime, job: Job) {
+    match job {
+        Job::StageAll { repo, reply } => {
+            // Staging is the repository's own business: `git add -A`
+            // runs on the repo path alone.
+            let _ = reply.send(Outcome::Staged(
+                git::stage_all(&repo).map_err(|err| err.to_string()),
+            ));
+        }
+        Job::RepoFingerprint {
+            repo,
+            target,
+            reply,
+        } => {
+            let _ = reply.send(Outcome::Fingerprint(repo_fingerprint(&repo, &target)));
+        }
+        Job::FetchPrBase { repo, base, reply } => {
+            // The fetch is the repository's own business: `git fetch
+            // origin <base>` runs on the repo path alone.
+            let _ = reply.send(Outcome::Fetched(
+                git::fetch_branch(&repo, git::GITHUB_REMOTE, &base).map_err(|err| err.to_string()),
+            ));
+        }
+        Job::SubmitPullRequestReview {
+            repo,
+            number,
+            event,
+            body,
+            comments,
+            reply,
+        } => {
+            // The publish is GitHub's own business — the origin URL
+            // and the stored sign-in carry it, the repo path alone. A
+            // review carries no deletions: the sync is the action that
+            // empties the queue.
+            let _ = reply.send(publish_outcome(
+                runtime,
+                &repo,
+                number,
+                Some((event, body)),
+                &comments,
+                &[],
+            ));
+        }
+        Job::SyncPullRequestComments {
+            repo,
+            number,
+            comments,
+            deletions,
+            reply,
+        } => {
+            let _ = reply.send(publish_outcome(
+                runtime, &repo, number, None, &comments, &deletions,
+            ));
+        }
+        _ => unreachable!("only the session-free jobs arrive"),
     }
 }
 
@@ -977,6 +1126,7 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
         default_branch,
         working_tree,
         unstaged,
+        identity: git::user_identity(repo),
     })
 }
 
@@ -995,54 +1145,16 @@ async fn fetch_pull_requests(
     if session.is_none() {
         return Err("no project is open".to_owned());
     }
-    // Not a GitHub origin: the section stays hidden — not an error.
-    let Some(url) = git::remote_url(repo, git::GITHUB_REMOTE) else {
+    // The integration applies only with a GitHub origin and a stored
+    // sign-in; without either the section stays hidden — silence, not
+    // an error.
+    let applies = git::remote_url(repo, git::GITHUB_REMOTE)
+        .is_some_and(|url| github::parse_github_remote(&url).is_some())
+        && github_auth::load_at(auth_file).is_some();
+    if !applies {
         return Ok(None);
-    };
-    let Some(github_repo) = github::parse_github_remote(&url) else {
-        return Ok(None);
-    };
-    // No stored sign-in: the same silence — the list needs one to read.
-    let Some(mut auth) = github_auth::load_at(auth_file) else {
-        return Ok(None);
-    };
-    // The token's expiry: refresh ahead of it when the store carries
-    // the companion, and stand the renewed pair back in the store —
-    // the next fetch reads the fresh one. A sign-in that cannot be
-    // renewed is owed again: say so rather than hide silently.
-    let now = github_auth::unix_now();
-    let token = if auth.needs_refresh(now) {
-        let Some(refresh_token) = auth.refresh_token.as_ref().map(SecretString::expose_secret)
-        else {
-            return Err(
-                "the GitHub sign-in has expired — sign in again from Settings → GitHub".to_owned(),
-            );
-        };
-        match github::refresh_access_token(github::DEFAULT_CLIENT_ID, refresh_token).await {
-            Ok(fresh) => {
-                auth = GithubAuth {
-                    access_token: fresh.access_token,
-                    // The rotation replaces the companion: the old one
-                    // is dead once the new pair stands.
-                    refresh_token: fresh.refresh_token,
-                    expires_at: fresh
-                        .expires_in
-                        .map(|secs| now + i64::try_from(secs).unwrap_or(i64::MAX)),
-                    login: auth.login.take(),
-                };
-                github_auth::store_at(auth_file, &auth);
-                auth.access_token.clone()
-            }
-            Err(err) => {
-                return Err(format!(
-                    "the GitHub sign-in could not be refreshed — sign in again from Settings → GitHub ({err})"
-                ));
-            }
-        }
-    } else {
-        auth.access_token.clone()
-    };
-    let client = github::GithubClient::try_new(token).map_err(|err| err.to_string())?;
+    }
+    let (client, github_repo) = github_context(repo, auth_file).await?;
     tracing::debug!(
         "fetching the open pull requests of {}/{}",
         github_repo.owner,
@@ -1053,6 +1165,242 @@ async fn fetch_pull_requests(
         .await
         .map(Some)
         .map_err(|err| err.to_string())
+}
+
+/// The GitHub context every publish and fetch rides: the repository
+/// parsed from `repo`'s origin URL and an authenticated client built
+/// from the stored sign-in at `auth_file` — [`current_auth`] keeps its
+/// token current. The origin that is no GitHub repository, or the
+/// sign-in that died and cannot be renewed, says so in as many words.
+async fn github_context(
+    repo: &std::path::Path,
+    auth_file: Option<&std::path::Path>,
+) -> Result<(github::GithubClient, github::GithubRepo), String> {
+    // Not a GitHub origin: the integration does not apply.
+    let Some(url) = git::remote_url(repo, git::GITHUB_REMOTE) else {
+        return Err(format!(
+            "`{}` has no `{}` remote — only a GitHub repository can publish to GitHub",
+            repo.display(),
+            git::GITHUB_REMOTE
+        ));
+    };
+    let Some(github_repo) = github::parse_github_remote(&url) else {
+        return Err(format!(
+            "the `{}` remote of `{}` is no GitHub repository — comments can only be published to GitHub",
+            git::GITHUB_REMOTE,
+            repo.display()
+        ));
+    };
+    // No stored sign-in: there is nothing to publish with.
+    let auth = current_auth(auth_file).await?;
+    github::GithubClient::try_new(auth.access_token)
+        .map(|client| (client, github_repo))
+        .map_err(|err| err.to_string())
+}
+
+/// The stored sign-in at `auth_file` with its token current: loaded,
+/// refreshed ahead of its expiry when the store carries the companion,
+/// and the renewed pair stood back in the store — the next call reads
+/// the fresh one. A sign-in that cannot be renewed is owed again: say
+/// so rather than fail silently.
+async fn current_auth(auth_file: Option<&std::path::Path>) -> Result<GithubAuth, String> {
+    // No stored sign-in: there is nothing to work with.
+    let Some(mut auth) = github_auth::load_at(auth_file) else {
+        return Err("no GitHub sign-in is stored — sign in from Settings → GitHub".to_owned());
+    };
+    let now = github_auth::unix_now();
+    if !auth.needs_refresh(now) {
+        return Ok(auth);
+    }
+    let Some(refresh_token) = auth.refresh_token.as_ref().map(SecretString::expose_secret) else {
+        return Err(
+            "the GitHub sign-in has expired — sign in again from Settings → GitHub".to_owned(),
+        );
+    };
+    match github::refresh_access_token(github::DEFAULT_CLIENT_ID, refresh_token).await {
+        Ok(fresh) => {
+            auth = GithubAuth {
+                access_token: fresh.access_token,
+                // The rotation replaces the companion: the old one is
+                // dead once the new pair stands.
+                refresh_token: fresh.refresh_token,
+                expires_at: fresh
+                    .expires_in
+                    .map(|secs| now + i64::try_from(secs).unwrap_or(i64::MAX)),
+                login: auth.login.take(),
+                avatar_url: auth.avatar_url.take(),
+            };
+            github_auth::store_at(auth_file, &auth);
+            Ok(auth)
+        }
+        Err(err) => Err(format!(
+            "the GitHub sign-in could not be refreshed — sign in again from Settings → GitHub ({err})"
+        )),
+    }
+}
+
+/// The signed-in account's face, via the API: the stored sign-in's
+/// token — [`current_auth`] keeps it current — asks the API for the
+/// account, and the avatar it reports stands back in the store, so a
+/// sign-in stored before the avatar field existed asks once and never
+/// again. `Err` when no sign-in stands or the API refuses —
+/// best-effort by contract: a comment without a face still stands.
+async fn fetch_user_avatar(auth_file: Option<&std::path::Path>) -> Result<GithubUser, String> {
+    let auth = current_auth(auth_file).await?;
+    let user = github::fetch_user(&auth.access_token)
+        .await
+        .map_err(|err| err.to_string())?;
+    if auth.avatar_url.is_none() && user.avatar_url.is_some() {
+        let mut refreshed = auth;
+        refreshed.login = Some(user.login.clone());
+        refreshed.avatar_url.clone_from(&user.avatar_url);
+        github_auth::store_at(auth_file, &refreshed);
+    }
+    Ok(user)
+}
+
+/// The two GitHub publish jobs' shared body: run [`publish_to_github`]
+/// on the worker's runtime and wrap its answer as the outcome the
+/// screen reads. The sign-in stands at the store's default path — the
+/// same one every GitHub call reads.
+fn publish_outcome(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    number: u64,
+    review: Option<(github::ReviewEvent, Option<String>)>,
+    comments: &[github::ReviewComment],
+    deletions: &[crate::comments::PendingDeletion],
+) -> Outcome {
+    Outcome::Published(runtime.block_on(publish_to_github(
+        repo,
+        github_auth::default_path().as_deref(),
+        number,
+        review,
+        comments,
+        deletions,
+    )))
+}
+
+/// The review or the comment sync `repo`'s pull request `number`
+/// publishes to GitHub: the head commit the publish is anchored at, the
+/// pending deletions carried, the review submitted with its inline
+/// comments when one stands, or every comment posted on its own.
+/// Answers with what landed — the screen marks exactly those.
+async fn publish_to_github(
+    repo: &std::path::Path,
+    auth_file: Option<&std::path::Path>,
+    number: u64,
+    review: Option<(github::ReviewEvent, Option<String>)>,
+    comments: &[github::ReviewComment],
+    deletions: &[crate::comments::PendingDeletion],
+) -> Result<PublishReport, String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    // The anchor: the pull request's head commit — the commit GitHub
+    // weighs the review or the comment against.
+    let commit_id = client
+        .pull_request_head_sha(&github_repo, number)
+        .await
+        .map_err(|err| err.to_string())?;
+    // Deletions ride first: a publish that lands after a failed
+    // deletion would duplicate the retry's posts, while a deletion
+    // retry after a landed publish finds its comments gone — and the
+    // delete is idempotent, GitHub's 404 reading as deleted.
+    let deleted = delete_pending(&client, &github_repo, number, deletions).await?;
+    if let Some((event, body)) = review {
+        client
+            .submit_review(
+                &github_repo,
+                number,
+                &commit_id,
+                event,
+                body.as_deref(),
+                comments,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        // A review's inline comments carry no captured IDs: GitHub
+        // names them only on their own posts — the deletion match
+        // finds them by file, anchor, and text when one stands.
+        return Ok(PublishReport {
+            ids: vec![None; comments.len()],
+            deleted,
+        });
+    }
+    // No review: every comment stands on its own — one post each, in
+    // order, so a failure names the comment that refused. Each post's
+    // answer carries the new comment's ID — the deletion's key.
+    let mut ids = Vec::with_capacity(comments.len());
+    for (ix, comment) in comments.iter().enumerate() {
+        let id = client
+            .create_review_comment(&github_repo, number, &commit_id, comment)
+            .await
+            .map_err(|err| format!("comment {} of {}: {err}", ix + 1, comments.len()))?;
+        ids.push(Some(id));
+    }
+    Ok(PublishReport { ids, deleted })
+}
+
+/// The pending deletions' trip: every entry GitHub carries goes. An
+/// entry with an ID deletes directly; the entries without one match
+/// against the pull request's comments — one list fetch for them all,
+/// read by file, anchor, and text. A comment the list does not carry
+/// stands as deleted: GitHub already lost it.
+async fn delete_pending(
+    client: &github::GithubClient,
+    github_repo: &github::GithubRepo,
+    number: u64,
+    deletions: &[crate::comments::PendingDeletion],
+) -> Result<usize, String> {
+    if deletions.is_empty() {
+        return Ok(0);
+    }
+    // The list the ID-less entries match against — fetched once, and
+    // only when an entry needs it.
+    let listed = if deletions
+        .iter()
+        .any(|deletion| deletion.github_id.is_none())
+    {
+        Some(
+            client
+                .list_review_comments(github_repo, number)
+                .await
+                .map_err(|err| format!("the pull request's comments could not be listed: {err}"))?,
+        )
+    } else {
+        None
+    };
+    let mut deleted = 0;
+    for (ix, deletion) in deletions.iter().enumerate() {
+        let id = deletion.github_id.map_or_else(
+            || {
+                listed.as_ref().and_then(|listed| {
+                    // The anchor: the range's last line — the line the
+                    // publish anchored GitHub's comment at.
+                    let anchor = u32::try_from(deletion.end).unwrap_or(u32::MAX);
+                    listed
+                        .iter()
+                        .find(|listed| {
+                            github::listed_comment_matches(
+                                listed,
+                                &deletion.path,
+                                anchor,
+                                &deletion.text,
+                            )
+                        })
+                        .map(|listed| listed.id)
+                })
+            },
+            Some,
+        );
+        // No match: GitHub already lost the comment — nothing to delete.
+        let Some(id) = id else { continue };
+        client
+            .delete_review_comment(github_repo, id)
+            .await
+            .map_err(|err| format!("deleted comment {} of {}: {err}", ix + 1, deletions.len()))?;
+        deleted += 1;
+    }
+    Ok(deleted)
 }
 
 /// The current fingerprint of a review target: the branch's tip SHA —
@@ -2503,6 +2851,7 @@ mod tests {
                 refresh_token: None,
                 expires_at: Some(github_auth::unix_now() - 10),
                 login: None,
+                avatar_url: None,
             },
         );
         let session = open(dir.path());
@@ -2516,6 +2865,127 @@ mod tests {
             Ok(other) => panic!("the expired sign-in must be an error, not {other:?}"),
         }
         teardown_session(&runtime(), session);
+    }
+
+    /// The avatar ask's preconditions: no stored sign-in says so in as
+    /// many words, and a current sign-in comes back untouched — no
+    /// refresh, no store write. Neither path dials GitHub: the API call
+    /// itself is the network's, and the store's answers stand before it.
+    #[test]
+    fn the_avatar_ask_needs_a_sign_in_and_leaves_a_current_one_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_file = dir.path().join("github_token.json");
+        let auth_file = Some(auth_file.as_path());
+
+        // No stored sign-in: the ask says so.
+        let err = runtime()
+            .block_on(fetch_user_avatar(auth_file))
+            .expect_err("no sign-in stands");
+        assert!(err.contains("no GitHub sign-in is stored"), "{err}");
+
+        // A current sign-in — a non-expiring token: nothing to refresh,
+        // the store stands as it is.
+        github_auth::store_at(
+            auth_file,
+            &GithubAuth {
+                access_token: SecretString::from("gho_current"),
+                refresh_token: None,
+                expires_at: None,
+                login: Some("octocat".to_owned()),
+                avatar_url: None,
+            },
+        );
+        let auth = runtime()
+            .block_on(current_auth(auth_file))
+            .expect("the current sign-in comes back");
+        assert_eq!(auth.login.as_deref(), Some("octocat"));
+        assert_eq!(auth.avatar_url, None);
+        // The store is untouched: no refresh stood, nothing was written.
+        let stored = github_auth::load_at(auth_file).expect("the store reads");
+        assert_eq!(stored.access_token.expose_secret(), "gho_current");
+    }
+
+    /// The publish's preconditions: a GitHub origin and a stored
+    /// sign-in — every one missing says so in as many words rather
+    /// than failing at the API. None of these paths dials GitHub.
+    #[test]
+    fn the_publish_needs_a_github_origin_and_a_sign_in() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        let auth_file = dir.path().join("github_token.json");
+        let auth_file = Some(auth_file.as_path());
+
+        // No origin at all.
+        let err = runtime()
+            .block_on(publish_to_github(repo, auth_file, 1, None, &[], &[]))
+            .expect_err("the missing origin fails the publish");
+        assert!(err.contains("no `origin` remote"), "{err}");
+
+        // An origin that is no GitHub repository.
+        run_git(
+            repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://gitlab.com/owner/repo.git",
+            ],
+        );
+        let err = runtime()
+            .block_on(publish_to_github(repo, auth_file, 1, None, &[], &[]))
+            .expect_err("the gitlab origin fails the publish");
+        assert!(err.contains("no GitHub repository"), "{err}");
+
+        // A GitHub origin but no stored sign-in: there is nothing to
+        // publish with.
+        run_git(
+            repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:owner/repo.git",
+            ],
+        );
+        let err = runtime()
+            .block_on(publish_to_github(repo, auth_file, 1, None, &[], &[]))
+            .expect_err("the missing sign-in fails the publish");
+        assert!(err.contains("no GitHub sign-in is stored"), "{err}");
+    }
+
+    /// A stored sign-in that has expired and carries no companion
+    /// cannot be renewed — the publish says so rather than posting
+    /// with a dead token.
+    #[test]
+    fn the_publish_of_an_expired_sign_in_without_a_companion_says_so() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        run_git(
+            repo,
+            &["remote", "add", "origin", "git@github.com:owner/repo.git"],
+        );
+        let auth_file = dir.path().join("github_token.json");
+        github_auth::store_at(
+            Some(auth_file.as_path()),
+            &GithubAuth {
+                access_token: SecretString::from("gho_dead"),
+                refresh_token: None,
+                expires_at: Some(github_auth::unix_now() - 10),
+                login: None,
+                avatar_url: None,
+            },
+        );
+        let err = runtime()
+            .block_on(publish_to_github(
+                repo,
+                Some(auth_file.as_path()),
+                1,
+                None,
+                &[],
+                &[],
+            ))
+            .expect_err("the expired sign-in fails the publish");
+        assert!(err.contains("sign in again"), "{err}");
     }
 
     #[test]

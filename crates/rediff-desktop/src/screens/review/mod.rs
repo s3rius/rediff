@@ -25,6 +25,8 @@
 //!   diff's lines, its matches and their highlights;
 //! - [`comments`] — the reviewer's comments: the store, its persistence,
 //!   the outdated judgement, and the inline composer;
+//! - [`github`] — publishing the review's comments to GitHub: the
+//!   approve/reject review and the comment-only sync;
 //! - [`peek`] — the peek sheets: Ctrl/Cmd+click on a symbol resolves it
 //!   through the language servers and slides the answer in from the
 //!   right, sheet stacking as the reviewer travels deeper;
@@ -37,6 +39,7 @@
 mod chunks;
 mod comments;
 mod find;
+mod github;
 mod hover;
 mod peek;
 mod session;
@@ -57,6 +60,7 @@ use rediff_core::{SplitChunk, observer::SplitEvent};
 
 use crate::{
     app::RediffApp,
+    comments::Reviewer,
     settings::DiffModePref,
     worker::{self, CancelToken, ReviewTarget, WorkerHandle},
 };
@@ -87,15 +91,19 @@ use find::Find;
 use view::render;
 
 /// One collapsible section of the review screen's left sidebar: the
-/// patches list, the current chunk's files, the review's comments, or
-/// the diff viewer's view settings. Each section has its own toggle —
-/// opening one never closes another, and none of them overlays the diff.
+/// patches list, the current chunk's files, the review's comments, the
+/// diff viewer's view settings, or — on a pull-request review — the
+/// GitHub review controls. Each section has its own toggle — opening one
+/// never closes another, and none of them overlays the diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarSection {
     Patches,
     Files,
     Comments,
     View,
+    /// The pull-request review controls: the verdict buttons and the
+    /// review comment. Only a pull-request review carries it.
+    PullRequest,
 }
 
 /// The Review screen's state. `loading` and `outdated` are independent
@@ -232,6 +240,31 @@ pub struct ReviewScreen {
     pub files_open: bool,
     pub comments_open: bool,
     pub view_open: bool,
+    /// The pull-request section's own toggle — the GitHub review
+    /// controls at the sidebar's bottom. Only a pull-request review
+    /// draws the section; the flag stands for it alone.
+    pub pr_open: bool,
+    /// The reviewer behind the comments: the repository's git identity
+    /// and the signed-in GitHub account's face, read once when the
+    /// session starts. Every comment the screen writes is stamped with
+    /// it.
+    reviewer: Reviewer,
+    /// Comments deleted locally that GitHub may still carry — the
+    /// queue the sync empties: every entry's ID deletes directly, and
+    /// an entry without one matches the file, the anchor, and the text
+    /// against the pull request's comments. Stands beside the comments
+    /// in the file: a crash between the deletion and the sync leaves
+    /// the queue to delete on the next one.
+    pending_deletions: Vec<crate::comments::PendingDeletion>,
+    /// The review comment the pull-request section collects — the body
+    /// the approve/reject review carries. `None` outside a pull-request
+    /// review, which has no section to collect one in — and until the
+    /// deferred build lands it (see [`spawn_window_bound`](Self::spawn_window_bound)).
+    review_body: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    /// A GitHub publish is in flight: the approve/reject and sync
+    /// buttons stand down until the answer lands — a second click would
+    /// queue a duplicate publish.
+    publishing: bool,
     /// The files whose detail card is open below their diff header. The
     /// header's info toggle drives it; the view builds each card's
     /// content from the parsed files at render time. Cleared when a new
@@ -239,14 +272,15 @@ pub struct ReviewScreen {
     /// reason.
     expanded_files: HashSet<String>,
     /// The topbar's search input, owned here so typing filters this
-    /// screen's chunk list. `None` only while the window handle refused
-    /// a creation at birth. Read by the root during its render.
+    /// screen's chunk list. `None` until the deferred build lands it
+    /// (see [`spawn_window_bound`](Self::spawn_window_bound)) or the
+    /// window is gone underneath. Read by the root during its render.
     pub(crate) search: Option<Entity<InputState>>,
     /// The standing chunk query, lowercased and trimmed.
     chunk_query: String,
     /// The search input's subscription; kept alive for the screen's
-    /// lifetime — dropping it detaches the wiring.
-    #[expect(dead_code)]
+    /// lifetime — dropping it detaches the wiring. The deferred build
+    /// stands it up with the input itself.
     search_sub: Option<Subscription>,
     /// The open find bar over the installed diff, if any — `None` while
     /// the bar is closed. See [`find`].
@@ -285,7 +319,7 @@ pub struct ReviewScreen {
 }
 
 impl ReviewScreen {
-    // Eight positional handles is the shape every gpui screen
+    // Nine positional handles is the shape every gpui screen
     // constructor grows to; a params struct would only rename them.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -296,6 +330,7 @@ impl ReviewScreen {
         repo_root: PathBuf,
         target: ReviewTarget,
         diff_mode: DiffMode,
+        reviewer: Reviewer,
         cx: &mut Context<Self>,
     ) -> Self {
         // The diff state lives for the whole review session: one retained
@@ -311,26 +346,22 @@ impl ReviewScreen {
         // not on top yet (the push comes right after), and starts asking
         // once the result gives it a baseline.
         Self::spawn_repo_watch(cx);
-        // The topbar's search input, built through the window handle —
-        // the page's constructor gets no window of its own. A refusal
-        // (the window already gone) leaves the search absent; the
-        // topbar then simply does not draw.
-        let search = window_handle
-            .update(cx, |_view, window, cx| {
-                cx.new(|cx| {
-                    let mut input = InputState::new(window, cx);
-                    input.set_placeholder("Search chunks…", window, cx);
-                    input
-                })
-            })
-            .ok();
-        let search_sub = search.as_ref().map(|search| {
-            cx.subscribe(search, |screen, input, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    screen.on_search_changed(&input, cx);
-                }
-            })
-        });
+        // The window-bound pieces — the topbar's search input and the
+        // pull-request section's review comment — are built once the
+        // dispatch that raised this page has landed, not here: the
+        // constructor runs inside a click or key dispatch, where the
+        // window stands taken for the whole run and its handle refuses
+        // the update. The task rides the page's executor — the window
+        // standing free by the time it runs — and wakes the root with
+        // the pieces, the topbar reading the search off the page during
+        // its own render. A window gone underneath leaves them absent:
+        // the topbar simply does not draw the search, and the verdict
+        // carries no comment box.
+        Self::spawn_window_bound(
+            cx,
+            window_handle,
+            matches!(target, ReviewTarget::PullRequest { .. }),
+        );
         Self {
             weak,
             stack,
@@ -370,10 +401,17 @@ impl ReviewScreen {
             files_open: false,
             comments_open: false,
             view_open: false,
+            pr_open: false,
+            reviewer,
+            pending_deletions: Vec::new(),
+            // The window-bound pieces: the deferred build stands them
+            // up once the dispatch that raised this page has landed.
+            review_body: None,
+            publishing: false,
             expanded_files: HashSet::new(),
-            search,
+            search: None,
             chunk_query: String::new(),
-            search_sub,
+            search_sub: None,
             find: None,
             peek_sheets: Vec::new(),
             peek_generation: 0,
@@ -384,6 +422,55 @@ impl ReviewScreen {
             hover_underline: None,
             hover_sheet: None,
         }
+    }
+
+    /// The window-bound pieces' deferred build: the topbar's search
+    /// input and — on a pull-request review, the only review GitHub
+    /// carries a review comment for — the section's review comment box.
+    /// The constructor runs inside a dispatch, where the window stands
+    /// taken for the whole run; this task rides the page's executor and
+    /// runs once that dispatch has landed, the window standing free for
+    /// its update. The root wakes with the pieces: the topbar reads the
+    /// search off the page during its own render.
+    fn spawn_window_bound(cx: &Context<Self>, window_handle: AnyWindowHandle, pull_request: bool) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let Some((search, review_body)) = window_handle
+                .update(cx, |_view, window, cx| {
+                    let search = cx.new(|cx| {
+                        let mut input = InputState::new(window, cx);
+                        input.set_placeholder("Search chunks…", window, cx);
+                        input
+                    });
+                    let review_body = pull_request.then(|| {
+                        cx.new(|cx| {
+                            gpui_kit::component::input::TextareaState::new(window, cx)
+                                .placeholder("Comment on the review…")
+                        })
+                    });
+                    (search, review_body)
+                })
+                .ok()
+            else {
+                return;
+            };
+            let _ = this.update(cx, |screen, cx| {
+                let search_sub = cx.subscribe(&search, |screen, input, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        screen.on_search_changed(&input, cx);
+                    }
+                });
+                screen.search = Some(search);
+                screen.search_sub = Some(search_sub);
+                screen.review_body = review_body;
+                cx.notify();
+                // The topbar's search reads off this page during the
+                // root's own render — wake it with the piece.
+                if let Some(root) = screen.weak.clone() {
+                    let _ = root.update(cx, |_, cx| cx.notify());
+                }
+            });
+        })
+        .detach();
     }
 
     /// The `/` keybinding: put the cursor in the topbar search. Takes
@@ -490,10 +577,27 @@ fn resolve_diff_style(pref: DiffModePref, files: &[DiffFile]) -> DiffMode {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::diff::DiffSide;
+    use rediff_core::github::{ReviewCommentSide, ReviewEvent};
 
     use crate::{chunk_display, settings::TestsFilter};
 
     use super::*;
+
+    /// Run the executor until `cond` holds: a worker's answer arrives
+    /// from its own thread, and no single park is guaranteed to catch
+    /// the wake-up it triggers.
+    fn wait_for(
+        cx: &mut gpui_kit::VisualTestContext,
+        mut cond: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool,
+    ) {
+        for _ in 0..200 {
+            cx.cx.dispatcher.run_until_parked();
+            if cond(cx) {
+                return;
+            }
+        }
+        cx.cx.dispatcher.run_until_parked();
+    }
 
     const ADDED: &str = "diff --git a/new.txt b/new.txt\nnew file mode 100644\n\
 --- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n";
@@ -584,6 +688,18 @@ mod tests {
         display: &str,
         chunks: &[String],
     ) -> (Entity<ReviewScreen>, &'a mut gpui_kit::VisualTestContext) {
+        review_over_target(cx, mode, ReviewTarget::WorkingTree, display, chunks)
+    }
+
+    /// [`review_over`] over a given target — the pull-request reviews
+    /// stand the same way, the target's only difference.
+    fn review_over_target<'a>(
+        cx: &'a mut gpui_kit::TestAppContext,
+        mode: DiffMode,
+        target: ReviewTarget,
+        display: &str,
+        chunks: &[String],
+    ) -> (Entity<ReviewScreen>, &'a mut gpui_kit::VisualTestContext) {
         let worker = worker::spawn();
         let stack = cx.new(|_| NavStackState::new());
         let (screen, cx) = cx.add_window_view({
@@ -594,8 +710,9 @@ mod tests {
                     window.window_handle(),
                     worker.clone(),
                     PathBuf::from("."),
-                    ReviewTarget::WorkingTree,
+                    target,
                     mode,
+                    Reviewer::default(),
                     cx,
                 )
             }
@@ -637,6 +754,44 @@ mod tests {
         }
     }
 
+    /// A root view whose press builds a review the way the picker's row
+    /// does — inside the click dispatch, the window held for its run.
+    /// The build's answer rides the shared holder out to the test.
+    struct ClickToReview {
+        holder: std::rc::Rc<std::cell::RefCell<Option<Entity<ReviewScreen>>>>,
+    }
+
+    impl Render for ClickToReview {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
+            let holder = self.holder.clone();
+            // The id lifts the div to a `Stateful` — the shape that
+            // carries the click listener, as the sidebar rows' do.
+            gpui_kit::div()
+                .id("click-to-review")
+                .debug_selector(|| "click-to-review".to_owned())
+                .on_click(move |_, window, cx| {
+                    let handle = window.window_handle();
+                    let worker = worker::spawn();
+                    let stack = cx.new(|_| NavStackState::new());
+                    let review = cx.new(|cx| {
+                        ReviewScreen::new(
+                            None,
+                            stack,
+                            handle,
+                            worker,
+                            PathBuf::from("."),
+                            pr_target(),
+                            DiffMode::Unified,
+                            Reviewer::default(),
+                            cx,
+                        )
+                    });
+                    *holder.borrow_mut() = Some(review);
+                })
+        }
+    }
+
     /// A review screen with a dispatch in flight: the spinner takes the
     /// page and the screen carries the cancel token a live dispatch
     /// would — the state `start` leaves the screen in until the worker
@@ -665,6 +820,7 @@ mod tests {
                     PathBuf::from("."),
                     ReviewTarget::WorkingTree,
                     DiffMode::Unified,
+                    Reviewer::default(),
                     cx,
                 )
             }
@@ -1597,6 +1753,7 @@ mod tests {
                     PathBuf::from("."),
                     ReviewTarget::WorkingTree,
                     DiffMode::Unified,
+                    Reviewer::default(),
                     cx,
                 )
             });
@@ -1717,6 +1874,7 @@ mod tests {
                     PathBuf::from("."),
                     ReviewTarget::WorkingTree,
                     DiffMode::Unified,
+                    Reviewer::default(),
                     cx,
                 )
             });
@@ -1903,7 +2061,9 @@ mod tests {
     }
 
     /// The inline card carries the tag once its comment goes outdated —
-    /// the outlined warning mark beside the text and controls.
+    /// and the two verdict tags read together: a published, outdated
+    /// comment wears the outdated mark on the author's line, beside the
+    /// published label, not across the card.
     #[gpui_kit::test]
     fn an_outdated_inline_card_carries_the_warning_tag(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -1946,6 +2106,26 @@ mod tests {
         assert!(
             cx.debug_bounds("comment-outdated-tag").is_some(),
             "the outdated card carries the outlined warning tag"
+        );
+
+        // The verdict lands as well: the card wears both tags — and they
+        // stand on the author's line together, the outdated mark beside
+        // the published label, not across the card.
+        let ids = cx.update(|_window, cx| screen.read(cx).unpublished_comment_ids());
+        screen.update(cx, |screen, cx| {
+            screen.mark_published(&ids, &[None], cx);
+        });
+        settle(cx);
+        let published = cx
+            .debug_bounds("comment-published-tag")
+            .expect("the published tag draws");
+        let outdated = cx
+            .debug_bounds("comment-outdated-tag")
+            .expect("the outdated tag draws beside it");
+        let dy = (published.center().y - outdated.center().y).as_f32().abs();
+        assert!(
+            dy < 1.0,
+            "the two tags stand on one line: published {published:?}, outdated {outdated:?}"
         );
     }
 
@@ -2192,6 +2372,797 @@ mod tests {
         assert!(
             cx.debug_bounds("fetch-base-branch").is_some(),
             "the fetch button stands on the blocked pane"
+        );
+    }
+
+    /// A pull-request review's target: the shape the picker hands the
+    /// review page for a PR row.
+    fn pr_target() -> ReviewTarget {
+        ReviewTarget::PullRequest {
+            number: 12,
+            title: "Add a thing".to_owned(),
+            base: "main".to_owned(),
+        }
+    }
+
+    /// The pull-request section exists for pull-request reviews alone:
+    /// a working-tree review carries no toggle, a PR review carries it
+    /// at the sidebar's bottom.
+    #[gpui_kit::test]
+    fn the_pull_request_section_exists_for_pull_requests_alone(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        // The working-tree review: no PR section at all.
+        let (_screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            std::slice::from_ref(&first),
+        );
+        settle(cx);
+        assert!(
+            cx.debug_bounds("sidebar-pr-toggle").is_none(),
+            "a working-tree review carries no pull-request section"
+        );
+        // The pull-request review: the section stands.
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("sidebar-pr-toggle").is_some(),
+            "a pull-request review carries the section"
+        );
+        // It starts closed like the other secondary sections.
+        let open = cx.update(|_window, cx| screen.read(cx).pr_open);
+        assert!(!open, "the pull-request section starts closed");
+    }
+
+    /// The pull-request section's controls: the review comment box, the
+    /// Approve and Request changes buttons, and the unpublished count —
+    /// drawn once the section opens, waiting behind the toggle while it
+    /// stands closed. The constructor builds the review comment box
+    /// through the window handle; the test's window is not registered
+    /// yet at construction, so the fixture installs the box the same
+    /// way the constructor would — over a real window.
+    #[gpui_kit::test]
+    fn the_pull_request_section_draws_its_verdict_controls(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.review_body = Some(cx.new(|cx| {
+                    gpui_kit::component::input::TextareaState::new(window, cx)
+                        .placeholder("Comment on the review…")
+                }));
+            });
+        });
+        settle(cx);
+        // Closed by default: the controls wait behind the toggle.
+        assert!(
+            cx.debug_bounds("pr-approve").is_none(),
+            "the verdict controls wait behind the closed section"
+        );
+        screen.update(cx, |screen, cx| {
+            screen.pr_open = true;
+            cx.notify();
+        });
+        settle(cx);
+        // Both verdict buttons draw — and both stand where the eye can
+        // reach: each button's bounds fit inside the sidebar's, and the
+        // two do not overlap. A bounds check alone would not catch a
+        // button laid out past the sidebar's edge under the diff pane.
+        let approve = cx
+            .debug_bounds("pr-approve")
+            .expect("the Approve button draws in the open section");
+        let reject = cx
+            .debug_bounds("pr-request-changes")
+            .expect("the Request changes button draws in the open section");
+        let sidebar = cx
+            .debug_bounds("review-sidebar")
+            .expect("the sidebar draws");
+        let sidebar_right = sidebar.origin.x + sidebar.size.width;
+        assert!(
+            approve.origin.x + approve.size.width <= sidebar_right,
+            "the Approve button stays inside the sidebar: {approve:?} vs {sidebar:?}"
+        );
+        assert!(
+            reject.origin.x + reject.size.width <= sidebar_right,
+            "the Request changes button stays inside the sidebar: {reject:?} vs {sidebar:?}"
+        );
+        assert!(
+            approve.origin.x + approve.size.width <= reject.origin.x,
+            "the two buttons stand side by side, not over one another: \
+             approve {approve:?}, reject {reject:?}"
+        );
+        // The review comment box rides with them.
+        let has_body = cx.update(|_window, cx| screen.read(cx).review_body.is_some());
+        assert!(
+            has_body,
+            "a pull-request review carries the review comment box"
+        );
+    }
+
+    /// The picker's own path end to end: a real click dispatch builds
+    /// the review — inside it. The click's dispatch holds the window
+    /// for its whole run, so whether the review box stands after the
+    /// click is whether a constructor's window update can land during
+    /// one. It must: the verdict carries its comment in that box.
+    #[gpui_kit::test]
+    fn a_click_built_review_carries_its_review_box(cx: &mut gpui_kit::TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        cx.update(gpui_kit::init);
+        // The built review, held where the click left it.
+        let holder = Rc::new(RefCell::new(None::<Entity<ReviewScreen>>));
+        let holder_click = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |_window, _cx| ClickToReview {
+            holder: holder_click,
+        });
+
+        let button = cx
+            .debug_bounds("click-to-review")
+            .expect("the button draws");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+
+        let has_body = cx.update(|_window, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .is_some_and(|review| review.read(cx).review_body.is_some())
+        });
+        assert!(
+            has_body,
+            "the review box stands — a review built inside a click dispatch carries it"
+        );
+    }
+
+    /// A branch review carries no review comment box — there is no
+    /// GitHub review to carry one for.
+    #[gpui_kit::test]
+    fn a_branch_review_carries_no_review_comment_box(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        let has_body = cx.update(|_window, cx| screen.read(cx).review_body.is_some());
+        assert!(
+            !has_body,
+            "the working-tree review carries no review comment box"
+        );
+    }
+
+    /// The sync control rides the comments section's heading on a
+    /// pull-request review alone: the PR review draws it beside the copy
+    /// control, the working-tree review does not.
+    #[gpui_kit::test]
+    fn the_sync_control_rides_the_comments_strip_on_pull_requests(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        // The pull-request review: the comments section opens, and the
+        // sync control stands beside the copy control.
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.comments_open = true;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("copy-comments").is_some(),
+            "the copy control heads the open section"
+        );
+        assert!(
+            cx.debug_bounds("sync-comments").is_some(),
+            "the sync control stands beside it on a pull request"
+        );
+    }
+
+    /// Every comment row carries its own copy control: the comment —
+    /// position and text alike — to the clipboard, the row's jump
+    /// notwithstanding.
+    #[gpui_kit::test]
+    fn every_comment_row_carries_a_copy_control(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+            screen.comments_open = true;
+            cx.notify();
+        });
+        settle(cx);
+        let row = "comment-row-comment-f.txt-modified-10-10";
+        assert!(cx.debug_bounds(row).is_some(), "the row draws");
+        // The copy control stands on the row's author line.
+        assert!(
+            cx.debug_bounds("copy-comment").is_some(),
+            "the row carries its copy control"
+        );
+    }
+
+    /// The copy control's click stays out of the row's: pressing the
+    /// button copies the comment — position and text alike — and the
+    /// row beneath it does not jump. The button's press stops its
+    /// propagation, so the row's click never sees it: the selection
+    /// stands where it was and no card flashes.
+    #[gpui_kit::test]
+    fn the_copy_control_copies_without_jumping_the_row(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let chunks = [file_chunk("a.txt", "NEW_A"), file_chunk("b.txt", "NEW_B")];
+        let display = chunk_display::fixtures::display_patch();
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &chunks);
+        screen.update(cx, |screen, cx| {
+            // The comment sits on the second patch's line; the reviewer
+            // stands on the first — a row click would travel across.
+            screen.save_comment("b.txt".to_owned(), DiffSide::Modified, 2, 2, "look", cx);
+            screen.comments_open = true;
+            cx.notify();
+        });
+        settle(cx);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            0,
+            "the reviewer stands on the first chunk"
+        );
+
+        // The real click on the row's copy control.
+        let button = cx
+            .debug_bounds("copy-comment")
+            .expect("the copy control draws");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+
+        // The comment landed on the clipboard — its position over its
+        // text, the copy-all control's own shape (the blank line is the
+        // separator the copy-all control writes between comments).
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            clipboard.as_deref(),
+            Some("b.txt:2 (modified)\nlook\n\n"),
+            "the copy control copied the comment"
+        );
+        // The row did not jump: the selection stands, no card flashed.
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            0,
+            "the row's jump never saw the copy button's press"
+        );
+        assert!(
+            cx.update(|_window, cx| screen.read(cx).comment_flash.is_none()),
+            "no card flashed — the jump never ran"
+        );
+    }
+
+    /// A comment is stamped with the reviewer's face at write time: the
+    /// session's identity names the author, and its avatar rides along.
+    /// The stamp stands on the comment — a later identity change never
+    /// rewrites it.
+    #[gpui_kit::test]
+    fn comments_are_stamped_with_the_reviewers_face(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        screen.update(cx, |screen, _| {
+            screen.reviewer = Reviewer {
+                name: Some("Serhiy S.".to_owned()),
+                email: Some("serhiy@example.com".to_owned()),
+                login: Some("s3rius".to_owned()),
+                avatar_url: Some("https://avatars.githubusercontent.com/u/1?v=4".to_owned()),
+            };
+        });
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+        });
+        let comment = cx.update(|_window, cx| screen.read(cx).comments[0].clone());
+        assert_eq!(comment.author, "Serhiy S.", "the git name leads");
+        assert_eq!(
+            comment.avatar_url.as_deref(),
+            Some("https://avatars.githubusercontent.com/u/1?v=4"),
+            "the account avatar rides along"
+        );
+        assert!(!comment.published, "a fresh comment stands unpublished");
+    }
+
+    /// The publish's raw material: the unpublished comments only, as
+    /// the API's inline review comments — each anchored at its range's
+    /// last line on its side. A published comment never rides again.
+    #[gpui_kit::test]
+    fn the_publish_carries_the_unpublished_comments(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                12,
+                "check this",
+                cx,
+            );
+            screen.save_comment(
+                "g.txt".to_owned(),
+                DiffSide::Original,
+                3,
+                3,
+                "use the client",
+                cx,
+            );
+        });
+        let (ids, comments) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            (screen.unpublished_comment_ids(), screen.review_comments())
+        });
+        assert_eq!(ids.len(), 2, "both comments stand unpublished");
+        assert_eq!(comments.len(), 2);
+        // The first: the modified side, anchored at the range's last line.
+        assert_eq!(comments[0].path, "f.txt");
+        assert_eq!(comments[0].side, ReviewCommentSide::Modified);
+        assert_eq!(comments[0].line, 12);
+        assert_eq!(comments[0].body, "check this");
+        // The second: the original side, its single line.
+        assert_eq!(comments[1].side, ReviewCommentSide::Original);
+        assert_eq!(comments[1].line, 3);
+    }
+
+    /// The publish marks exactly the comments it carried: a comment
+    /// written while the publish was in flight stands unpublished —
+    /// the next publish carries it.
+    #[gpui_kit::test]
+    fn the_publish_marks_exactly_its_own_comments(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+        });
+        // The identities the publish would carry — dispatched with it.
+        let ids = cx.update(|_window, cx| screen.read(cx).unpublished_comment_ids());
+        assert_eq!(ids.len(), 1);
+        // A comment written mid-flight: it is not one of them.
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "h.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "mid-flight",
+                cx,
+            );
+        });
+        // The publish's answer: one ID slot for the one dispatched
+        // comment — the deletion's key stands beside it.
+        screen.update(cx, |screen, cx| {
+            screen.mark_published(&ids, &[Some(4242)], cx);
+        });
+        let flags = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .comments
+                .iter()
+                .map(|c| (c.path.clone(), c.published, c.github_id))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            flags,
+            vec![
+                ("f.txt".to_owned(), true, Some(4242)),
+                ("h.txt".to_owned(), false, None),
+            ],
+            "the dispatched comment is published with its ID; the mid-flight one is not"
+        );
+    }
+
+    /// Deleting a comment GitHub carries queues its deletion: the
+    /// deleted comment's identity and text stand in the queue — its ID
+    /// beside them when the publish captured one — for the sync to
+    /// delete from GitHub. An unpublished comment was never GitHub's
+    /// to delete: the store simply loses it, nothing queues.
+    #[gpui_kit::test]
+    fn deleting_a_published_comment_queues_its_deletion(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+            // The publish lands: the comment stands published, its ID
+            // captured — and a second comment stands unpublished.
+            screen.mark_published(&screen.unpublished_comment_ids(), &[Some(4242)], cx);
+            screen.save_comment(
+                "g.txt".to_owned(),
+                DiffSide::Original,
+                3,
+                3,
+                "use the client",
+                cx,
+            );
+        });
+        // The published comment as it stood before the deletion — the
+        // queue takes its face and its baseline along with its identity.
+        let published_before = cx.update(|_window, cx| screen.read(cx).comments[0].clone());
+        // The reviewer deletes both: the published one queues, the
+        // unpublished one goes without a queue.
+        screen.update(cx, |screen, cx| {
+            screen.save_comment("f.txt".to_owned(), DiffSide::Modified, 10, 10, "", cx);
+            screen.save_comment("g.txt".to_owned(), DiffSide::Original, 3, 3, "", cx);
+        });
+        let (comments, deletions) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            (screen.comments.clone(), screen.pending_deletions.clone())
+        });
+        assert!(comments.is_empty(), "both comments left the store");
+        assert_eq!(
+            deletions,
+            vec![crate::comments::PendingDeletion {
+                path: published_before.path,
+                side: published_before.side,
+                start: published_before.start,
+                end: published_before.end,
+                text: published_before.text,
+                line_content: published_before.line_content,
+                author: published_before.author,
+                avatar_url: published_before.avatar_url,
+                github_id: Some(4242),
+            }],
+            "the published comment queues with its ID and its face; the unpublished one does not"
+        );
+    }
+
+    /// The restore: a pending deletion's row offers the comment back —
+    /// clicking Restore puts it in the store, published with its ID and
+    /// its face whole, and empties the queue. A comment standing over
+    /// the same range already: the queue entry drops without a second
+    /// copy — the store holds one comment per range.
+    #[gpui_kit::test]
+    fn restoring_a_deletion_puts_the_comment_back(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+            screen.mark_published(&screen.unpublished_comment_ids(), &[Some(4242)], cx);
+            // The deletion: the comment leaves the store, the queue takes it.
+            screen.save_comment("f.txt".to_owned(), DiffSide::Modified, 10, 10, "", cx);
+        });
+        let queued = cx.update(|_window, cx| screen.read(cx).pending_deletions.len());
+        assert_eq!(queued, 1, "the queue stands");
+        // The restore: the comment comes back — published, its ID whole —
+        // and the queue empties.
+        screen.update(cx, |screen, cx| screen.restore_deletion(0, cx));
+        let (comments, deletions) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            (screen.comments.clone(), screen.pending_deletions.clone())
+        });
+        assert!(deletions.is_empty(), "the queue emptied");
+        assert_eq!(comments.len(), 1, "the comment stands again");
+        assert_eq!(comments[0].text, "check this");
+        assert!(
+            comments[0].published,
+            "GitHub carries it until the sync lands"
+        );
+        assert_eq!(comments[0].github_id, Some(4242), "its ID came back whole");
+    }
+
+    /// A restore over a range the store already carries: the queue entry
+    /// drops without a second copy — the store holds one comment per
+    /// range, and the reviewer re-wrote it in the meantime.
+    #[gpui_kit::test]
+    fn restoring_over_a_standing_comment_keeps_one_copy(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+            screen.mark_published(&screen.unpublished_comment_ids(), &[Some(4242)], cx);
+            // The deletion queues; then the reviewer re-writes the same
+            // range — a new, unpublished comment stands over it.
+            screen.save_comment("f.txt".to_owned(), DiffSide::Modified, 10, 10, "", cx);
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "rewritten",
+                cx,
+            );
+        });
+        let queued = cx.update(|_window, cx| screen.read(cx).pending_deletions.len());
+        assert_eq!(queued, 1, "the deletion stands in the queue");
+        // The restore: the standing comment stays, the queue entry drops.
+        screen.update(cx, |screen, cx| screen.restore_deletion(0, cx));
+        let (comments, deletions) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            (screen.comments.clone(), screen.pending_deletions.clone())
+        });
+        assert!(deletions.is_empty(), "the queue emptied");
+        assert_eq!(comments.len(), 1, "one comment stands — not two");
+        assert_eq!(comments[0].text, "rewritten", "the re-written text stands");
+    }
+
+    /// The deleted row stands in the comments list — tagged, with its
+    /// restore control — and the real click on Restore puts the comment
+    /// back: the row leaves the list, the comment stands in the store,
+    /// and the queue empties.
+    #[gpui_kit::test]
+    fn the_deleted_row_offers_its_restore(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+            screen.mark_published(&screen.unpublished_comment_ids(), &[Some(4242)], cx);
+            // The deletion: the comment leaves the store, the queue takes
+            // it — and the section opens to draw the row.
+            screen.save_comment("f.txt".to_owned(), DiffSide::Modified, 10, 10, "", cx);
+            screen.comments_open = true;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("deleted-comment-row").is_some(),
+            "the deleted comment's row stands in the list"
+        );
+        assert!(
+            cx.debug_bounds("comment-deleted-tag").is_some(),
+            "the row wears its deleted tag"
+        );
+        let button = cx
+            .debug_bounds("restore-deletion")
+            .expect("the row carries its restore control");
+
+        // The real click on Restore.
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+
+        let (comments, deletions) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            (screen.comments.len(), screen.pending_deletions.len())
+        });
+        assert_eq!(
+            (comments, deletions),
+            (1, 0),
+            "the click restored the comment and emptied the queue"
+        );
+        assert!(
+            cx.debug_bounds("deleted-comment-row").is_none(),
+            "the row left the list with the comment restored"
+        );
+    }
+
+    /// The sync carries the deletion queue: with only deletions
+    /// standing — nothing new to publish — the sync still dispatches,
+    /// for the queue is work GitHub waits on.
+    #[gpui_kit::test]
+    fn the_sync_carries_the_deletion_queue(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+            screen.mark_published(&screen.unpublished_comment_ids(), &[Some(4242)], cx);
+            // The deletion: the comment leaves the store, the queue
+            // takes it.
+            screen.save_comment("f.txt".to_owned(), DiffSide::Modified, 10, 10, "", cx);
+        });
+        let queued = cx.update(|_window, cx| {
+            (
+                screen.read(cx).pending_deletions.len(),
+                screen.read(cx).comments.len(),
+            )
+        });
+        assert_eq!(queued, (1, 0), "the queue stands, the store emptied");
+        // The worker is a real thread: its answer's wake allowed.
+        cx.cx.dispatcher.allow_parking();
+        screen.update(cx, |screen, cx| {
+            screen.sync_comments(cx);
+        });
+        assert!(
+            cx.update(|_window, cx| screen.read(cx).publishing),
+            "the sync dispatched for the queue — the buttons stand down"
+        );
+    }
+
+    /// The sync of nothing new is a hint, not a dispatch: no
+    /// unpublished comment stands, and the sync says so without
+    /// queueing a job — the buttons never stand down.
+    #[gpui_kit::test]
+    fn the_sync_of_nothing_new_is_a_hint(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.sync_comments(cx);
+        });
+        assert!(
+            !cx.update(|_window, cx| screen.read(cx).publishing),
+            "the hint queued no publish"
+        );
+    }
+
+    /// The sync of comments that stand dispatches for real: the hint
+    /// is for nothing else — every unpublished comment rides the job,
+    /// and the buttons stand down for it. The repository stands without
+    /// an origin, so the publish fails before any network; what the
+    /// test holds is the dispatch itself.
+    #[gpui_kit::test]
+    fn the_sync_of_comments_dispatches(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+        });
+        // The worker is a real thread: its answer's wake allowed, as
+        // the publish tests stand it.
+        cx.cx.dispatcher.allow_parking();
+        screen.update(cx, |screen, cx| {
+            screen.sync_comments(cx);
+        });
+        assert!(
+            cx.update(|_window, cx| screen.read(cx).publishing),
+            "the sync dispatched the comments — the buttons stand down"
+        );
+        // The worker's failure lands: the screen stands back up, and
+        // the comment stands unpublished for the next try.
+        wait_for(cx, |cx| {
+            !cx.update(|_window, cx| screen.read(cx).publishing)
+        });
+        let published = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .comments
+                .iter()
+                .any(|comment| comment.published)
+        });
+        assert!(
+            !published,
+            "the failure left the comment unpublished for the next try"
+        );
+    }
+
+    /// The publish dispatches for real: the job rides the worker, the
+    /// answer lands, and the screen stands back down. A repository with
+    /// no origin fails the publish before any network — and the
+    /// comment stands unpublished for the next try.
+    #[gpui_kit::test]
+    fn the_publish_dispatches_and_stands_back_down(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // A repository with no origin: the publish fails before any
+        // network — the git read alone refuses it.
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+        });
+        // The worker is a real thread: its answer's wake allowed, as
+        // the peek tests stand it.
+        cx.cx.dispatcher.allow_parking();
+        screen.update(cx, |screen, cx| {
+            screen.submit_review(ReviewEvent::Approve, cx);
+        });
+        // The publish stands under way: the buttons stand down.
+        assert!(
+            cx.update(|_window, cx| screen.read(cx).publishing),
+            "the buttons stand down while the publish runs"
+        );
+        // The worker's failure lands: the screen stands back up.
+        wait_for(cx, |cx| {
+            !cx.update(|_window, cx| screen.read(cx).publishing)
+        });
+        let published = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .comments
+                .iter()
+                .any(|comment| comment.published)
+        });
+        assert!(
+            !published,
+            "the failure left the comment unpublished for the next try"
         );
     }
 }

@@ -296,6 +296,7 @@ mod tests {
                         PathBuf::from("."),
                         ReviewTarget::WorkingTree,
                         DiffMode::Unified,
+                        crate::comments::Reviewer::default(),
                         cx,
                     )
                 });
@@ -440,6 +441,7 @@ mod tests {
                         PathBuf::from("."),
                         ReviewTarget::WorkingTree,
                         DiffMode::Unified,
+                        crate::comments::Reviewer::default(),
                         cx,
                     )
                 });

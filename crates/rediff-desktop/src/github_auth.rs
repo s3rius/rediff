@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use rediff_core::{
     RediffResult,
-    github::{self, DeviceToken},
+    github::{self, DeviceToken, GithubUser},
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Serialize as _;
@@ -68,6 +68,12 @@ pub struct GithubAuth {
     /// The signed-in account's login, as the API reported it at
     /// sign-in — the Settings page greets by it.
     pub login: Option<String>,
+    /// The signed-in account's avatar URL, as the API reported it at
+    /// sign-in — the reviewer's avatar on every comment. `None` for a
+    /// sign-in stored before the field existed, or an account without
+    /// an avatar.
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
 
 /// One secret as its plaintext — the store file's shape; secrecy's
@@ -105,8 +111,8 @@ impl GithubAuth {
     }
 
     /// The pair as the device flow issued it, the expiry computed from
-    /// its lifetime and the login attached.
-    fn from_token(token: DeviceToken, login: Option<String>) -> Self {
+    /// its lifetime and the account's face attached.
+    fn from_token(token: DeviceToken, user: Option<GithubUser>) -> Self {
         let now_unix = unix_now();
         Self {
             access_token: token.access_token,
@@ -114,7 +120,11 @@ impl GithubAuth {
             expires_at: token
                 .expires_in
                 .map(|secs| now_unix + i64::try_from(secs).unwrap_or(i64::MAX)),
-            login,
+            login: user
+                .as_ref()
+                .map(|user| user.login.trim().to_owned())
+                .filter(|login| !login.is_empty()),
+            avatar_url: user.and_then(|user| user.avatar_url),
         }
     }
 }
@@ -307,12 +317,11 @@ async fn sign_in(tx: UnboundedSender<SignInEvent>) -> RediffResult<GithubAuth> {
         deadline,
     )
     .await?;
-    let login = github::fetch_login(&token.access_token)
+    let user = github::fetch_user(&token.access_token)
         .await
         .ok()
-        .map(|login| login.trim().to_owned())
-        .filter(|login| !login.is_empty());
-    Ok(GithubAuth::from_token(token, login))
+        .filter(|user| !user.login.is_empty());
+    Ok(GithubAuth::from_token(token, user))
 }
 
 /// A current-thread runtime with every driver for the sign-in thread —
@@ -369,6 +378,7 @@ mod tests {
             refresh_token: Some(SecretString::from("ghr_test")),
             expires_at: Some(1000),
             login: login.map(str::to_owned),
+            avatar_url: None,
         }
     }
 
@@ -450,7 +460,10 @@ mod tests {
                 refresh_token: Some(SecretString::from("ghr_long")),
                 expires_in: Some(28800),
             },
-            Some("octocat".to_owned()),
+            Some(GithubUser {
+                login: "octocat".to_owned(),
+                avatar_url: Some("https://avatars.githubusercontent.com/u/1?v=4".to_owned()),
+            }),
         );
         assert_eq!(auth.access_token.expose_secret(), "gho_short");
         assert_eq!(
@@ -459,7 +472,13 @@ mod tests {
         );
         let expires_at = auth.expires_at.expect("an expiry");
         assert!(expires_at >= now + 28800, "the lifetime stands ahead");
-        // A non-expiring token carries no expiry at all.
+        // The account's face rides along: the login and the avatar.
+        assert_eq!(auth.login.as_deref(), Some("octocat"));
+        assert_eq!(
+            auth.avatar_url.as_deref(),
+            Some("https://avatars.githubusercontent.com/u/1?v=4")
+        );
+        // A token that cannot name its account carries no face at all.
         let endless = GithubAuth::from_token(
             DeviceToken {
                 access_token: SecretString::from("gho_endless"),
@@ -470,5 +489,22 @@ mod tests {
         );
         assert_eq!(endless.expires_at, None);
         assert_eq!(endless.login, None);
+        assert_eq!(endless.avatar_url, None);
+    }
+
+    #[test]
+    fn a_store_written_before_the_avatar_field_reads_back() {
+        // The avatar field joined the store additively: a file written
+        // before it — no such key — reads back with none standing in.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(TOKEN_FILE);
+        fs::write(
+            &path,
+            r#"{"access_token":"gho_old","refresh_token":null,"expires_at":null,"login":"octocat"}"#,
+        )
+        .expect("writes");
+        let loaded = load_at(Some(path.as_path())).expect("the old store loads");
+        assert_eq!(loaded.login.as_deref(), Some("octocat"));
+        assert_eq!(loaded.avatar_url, None);
     }
 }

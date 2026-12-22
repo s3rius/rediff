@@ -97,6 +97,90 @@ impl PullRequest {
     }
 }
 
+/// The event a submitted pull-request review carries: the verdict the
+/// reviewer renders — approve, or request changes (the API's rejection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewEvent {
+    /// Approve the pull request.
+    Approve,
+    /// Request changes — the API's word for rejecting a review.
+    RequestChanges,
+}
+
+impl ReviewEvent {
+    /// The event as the API spells it: `APPROVE` / `REQUEST_CHANGES`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "APPROVE",
+            Self::RequestChanges => "REQUEST_CHANGES",
+        }
+    }
+}
+
+/// The side of a diff an inline review comment rides: the original
+/// (the PR's base side, the API's `LEFT`) or the modified (the head
+/// side, `RIGHT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewCommentSide {
+    /// The comment sits on a line of the original side.
+    Original,
+    /// The comment sits on a line of the modified side.
+    Modified,
+}
+
+impl ReviewCommentSide {
+    /// The side as the API spells it: `LEFT` / `RIGHT`.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "LEFT",
+            Self::Modified => "RIGHT",
+        }
+    }
+}
+
+/// One inline review comment: the file it speaks to, the side and the
+/// line it anchors at, and the comment's text. The line is the range's
+/// last line — GitHub's own anchor for a multi-line comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewComment {
+    /// The repository-relative file path.
+    pub path: String,
+    /// The diff side the comment rides.
+    pub side: ReviewCommentSide,
+    /// The one-based line in that side's blob — the anchored line.
+    pub line: u32,
+    /// The comment's text.
+    pub body: String,
+}
+
+/// The JSON the review-submission API carries: the commit the review
+/// weighs, the event, the optional review body, and the inline comments.
+/// Pure construction — the shape a test can pin without a network.
+fn review_payload(
+    commit_id: &str,
+    event: ReviewEvent,
+    body: Option<&str>,
+    comments: &[ReviewComment],
+) -> serde_json::Value {
+    serde_json::json!({
+        "commit_id": commit_id,
+        "event": event.as_str(),
+        "body": body.unwrap_or(""),
+        "comments": comments.iter().map(comment_payload).collect::<Vec<_>>(),
+    })
+}
+
+/// One inline comment as the API's JSON entry: path, side, line, body.
+fn comment_payload(comment: &ReviewComment) -> serde_json::Value {
+    serde_json::json!({
+        "path": comment.path,
+        "side": comment.side.as_str(),
+        "line": comment.line,
+        "body": comment.body,
+    })
+}
+
 /// A git remote URL as a GitHub repository, `None` when the URL is no
 /// GitHub one: every shape a GitHub remote takes parses —
 ///
@@ -229,6 +313,266 @@ impl GithubClient {
         })?;
         Ok(pulls.iter().map(to_pull_request).collect())
     }
+
+    /// The head commit SHA of pull request `number` — the commit a
+    /// review or an inline comment must be anchored at.
+    pub async fn pull_request_head_sha(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+    ) -> RediffResult<String> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/pulls/{number}",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(self.token.expose_secret())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
+        let status = response.status();
+        let body = response.text().await.map_err(|err| {
+            RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
+        })?;
+        check_api_status(status, &body)?;
+        let pull: ApiPullRequest = serde_json::from_str(&body).map_err(|err| {
+            RediffError::GitHub(format!(
+                "the GitHub API's answer is not a pull request: {err}"
+            ))
+        })?;
+        pull.head
+            .and_then(|head| head.sha)
+            .filter(|sha| !sha.trim().is_empty())
+            .map(|sha| sha.trim().to_owned())
+            .ok_or_else(|| {
+                RediffError::GitHub(format!("pull request #{number} reports no head commit"))
+            })
+    }
+
+    /// Submit a review for pull request `number`: the verdict event,
+    /// the optional review body, and the inline comments — all published
+    /// as one review against `commit_id`, the head the review weighs.
+    pub async fn submit_review(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+        commit_id: &str,
+        event: ReviewEvent,
+        body: Option<&str>,
+        comments: &[ReviewComment],
+    ) -> RediffResult<()> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/pulls/{number}/reviews",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let payload = review_payload(commit_id, event, body, comments);
+        self.post_api_json(&url, payload).await.map(|_| ())
+    }
+
+    /// Post one inline review comment on pull request `number` on its
+    /// own — not as part of a review. `commit_id` anchors it at the
+    /// head the comment weighs. Answers with the new comment's ID —
+    /// the deletion's key, stood beside the comment that carries it.
+    pub async fn create_review_comment(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+        commit_id: &str,
+        comment: &ReviewComment,
+    ) -> RediffResult<u64> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/pulls/{number}/comments",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let payload = serde_json::json!({
+            "body": comment.body,
+            "commit_id": commit_id,
+            "path": comment.path,
+            "side": comment.side.as_str(),
+            "line": comment.line,
+        });
+        let answer = self.post_api_json(&url, payload).await?;
+        answer
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                RediffError::GitHub("the GitHub API's answer carries no comment id".to_owned())
+            })
+    }
+
+    /// Delete the review comment `comment_id` carries — the comment
+    /// the pull request's list names it under. A comment GitHub has
+    /// already lost stands as deleted: the retry after a partial sync
+    /// finds it gone and moves on, rather than failing over a
+    /// comment that is no longer there.
+    pub async fn delete_review_comment(
+        &self,
+        repo: &GithubRepo,
+        comment_id: u64,
+    ) -> RediffResult<()> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/pulls/comments/{comment_id}",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let response = self
+            .http
+            .delete(url)
+            .bearer_auth(self.token.expose_secret())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        check_api_status(status, &body)
+    }
+
+    /// The pull request's review comments, every page of them: the
+    /// list the deletion match reads for comments published before
+    /// their IDs were captured.
+    pub async fn list_review_comments(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+    ) -> RediffResult<Vec<ListedReviewComment>> {
+        let mut listed = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let url = format!(
+                "{API_BASE}/repos/{}/{}/pulls/{number}/comments?per_page={PAGE_SIZE}&page={page}",
+                urlencoding::encode(&repo.owner),
+                urlencoding::encode(&repo.name),
+            );
+            let response = self
+                .http
+                .get(&url)
+                .bearer_auth(self.token.expose_secret())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send()
+                .await
+                .map_err(|err| {
+                    RediffError::GitHub(format!("cannot reach the GitHub API: {err}"))
+                })?;
+            let status = response.status();
+            let body = response.text().await.map_err(|err| {
+                RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
+            })?;
+            check_api_status(status, &body)?;
+            let page_listed: Vec<ListedReviewComment> =
+                serde_json::from_str(&body).map_err(|err| {
+                    RediffError::GitHub(format!(
+                        "the GitHub API's answer is not a comment list: {err}"
+                    ))
+                })?;
+            let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
+            listed.extend(page_listed);
+            if last {
+                break;
+            }
+            page += 1;
+        }
+        Ok(listed)
+    }
+
+    /// POST `payload` as JSON to `url` with the bearer token, surfacing
+    /// a rejected sign-in and any other failure in as many words. The
+    /// answer's body is read for the comment the post created and, on
+    /// a failure, to name the complaint.
+    async fn post_api_json(
+        &self,
+        url: &str,
+        payload: serde_json::Value,
+    ) -> RediffResult<serde_json::Value> {
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(self.token.expose_secret())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        check_api_status(status, &body)?;
+        serde_json::from_str(&body).map_err(|err| {
+            RediffError::GitHub(format!("the GitHub API's answer is not JSON: {err}"))
+        })
+    }
+}
+
+/// One of a pull request's review comments as the API's list carries
+/// it — the fields the deletion match reads: the comment's ID, its
+/// file, its text, and the anchor line either side's spelling holds.
+///
+/// Every field but the ID defaults: a comment the API lists without
+/// one stands with the default in it, never rejected whole.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct ListedReviewComment {
+    /// The comment's ID — the deletion's key.
+    pub id: u64,
+    /// The file the comment speaks to.
+    #[serde(default)]
+    pub path: String,
+    /// The comment's text.
+    #[serde(default)]
+    pub body: String,
+    /// The anchor on the modified side, when GitHub reports one.
+    #[serde(default)]
+    pub line: Option<u32>,
+    /// The anchor on the original side, when GitHub reports one.
+    #[serde(default)]
+    pub original_line: Option<u32>,
+}
+
+/// Whether a listed comment is the one described: the same file, the
+/// same text, and the same anchor — either side's spelling of the line
+/// carries it.
+///
+/// The match serves comments published before their IDs were captured:
+/// an ID deletes directly, this finds the comment that has none.
+#[must_use]
+pub fn listed_comment_matches(
+    listed: &ListedReviewComment,
+    path: &str,
+    line: u32,
+    body: &str,
+) -> bool {
+    listed.path == path
+        && listed.body == body
+        && (listed.line == Some(line) || listed.original_line == Some(line))
+}
+
+/// The API's answer: a rejected sign-in says so in as many words, any
+/// other failure names its status and the complaint's first line, and a
+/// success stands.
+fn check_api_status(status: reqwest::StatusCode, body: &str) -> RediffResult<()> {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(RediffError::GitHub(
+            "the GitHub API rejected the stored sign-in (401) — sign in again from Settings → GitHub".to_owned(),
+        ));
+    }
+    if !status.is_success() {
+        return Err(RediffError::GitHub(format!(
+            "the GitHub API returned {status}: {}",
+            excerpt(body)
+        )));
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------------
@@ -432,10 +776,23 @@ pub async fn refresh_access_token(
     }
 }
 
-/// The login of the account the token belongs to — the sign-in's face
-/// in the Settings page. Best-effort by contract: a token that cannot
-/// name its account is still a token.
-pub async fn fetch_login(token: &SecretString) -> RediffResult<String> {
+/// The signed-in account's face: the login every surface greets by, and
+/// the avatar image the API reports — `None` when GitHub reports none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubUser {
+    /// The account's login.
+    pub login: String,
+    /// The avatar image's URL, when the account carries one.
+    pub avatar_url: Option<String>,
+}
+
+/// The login and avatar of the account the token belongs to — the
+/// sign-in's face in the Settings page and the reviewer's avatar on
+/// every comment.
+///
+/// Best-effort by contract: a token that cannot name its account is
+/// still a token.
+pub async fn fetch_user(token: &SecretString) -> RediffResult<GithubUser> {
     let http = http_client()?;
     let response = http
         .get(format!("{API_BASE}/user"))
@@ -458,7 +815,13 @@ pub async fn fetch_login(token: &SecretString) -> RediffResult<String> {
     let user: ApiUser = serde_json::from_str(&body).map_err(|err| {
         RediffError::GitHub(format!("the GitHub API's answer carries no account: {err}"))
     })?;
-    Ok(user.login.trim().to_owned())
+    Ok(GithubUser {
+        login: user.login.trim().to_owned(),
+        avatar_url: user
+            .avatar_url
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty()),
+    })
 }
 
 /// One token-endpoint answer during a device-flow poll, sorted into
@@ -565,14 +928,21 @@ struct ApiPullRequest {
 struct ApiUser {
     #[serde(default)]
     login: String,
+    /// The avatar image's URL — absent for an account without one.
+    #[serde(default)]
+    avatar_url: Option<String>,
 }
 
-/// The head or the base side of a pull request: the branch's name and
-/// the repository holding it.
+/// The head or the base side of a pull request: the branch's name, the
+/// commit it names, and the repository holding it.
 #[derive(serde::Deserialize)]
 struct ApiHead {
     #[serde(default)]
     r#ref: String,
+    /// The commit the side names — the head's is what a review is
+    /// anchored at.
+    #[serde(default)]
+    sha: Option<String>,
     #[serde(default)]
     repo: Option<ApiRepo>,
 }
@@ -777,6 +1147,166 @@ mod tests {
         assert_eq!(excerpt("\n  first line\nsecond\n"), "first line");
         assert_eq!(excerpt("   "), "");
         assert_eq!(excerpt(""), "");
+    }
+
+    #[test]
+    fn the_review_event_spells_as_the_api_wants_it() {
+        assert_eq!(ReviewEvent::Approve.as_str(), "APPROVE");
+        assert_eq!(ReviewEvent::RequestChanges.as_str(), "REQUEST_CHANGES");
+    }
+
+    #[test]
+    fn the_review_payload_carries_the_commit_event_body_and_comments() {
+        let comments = [
+            ReviewComment {
+                path: "src/main.rs".to_owned(),
+                side: ReviewCommentSide::Modified,
+                line: 42,
+                body: "check this".to_owned(),
+            },
+            ReviewComment {
+                path: "src/lib.rs".to_owned(),
+                side: ReviewCommentSide::Original,
+                line: 7,
+                body: "use the shared client".to_owned(),
+            },
+        ];
+        let payload = review_payload(
+            "abc123",
+            ReviewEvent::RequestChanges,
+            Some("looks good"),
+            &comments,
+        );
+        assert_eq!(payload["commit_id"], "abc123");
+        assert_eq!(payload["event"], "REQUEST_CHANGES");
+        assert_eq!(payload["body"], "looks good");
+        let comments = payload["comments"].as_array().expect("the comments");
+        assert_eq!(comments.len(), 2);
+        // The modified side rides as RIGHT, the original as LEFT — the
+        // API's own spelling.
+        assert_eq!(comments[0]["side"], "RIGHT");
+        assert_eq!(comments[0]["path"], "src/main.rs");
+        assert_eq!(comments[0]["line"], 42);
+        assert_eq!(comments[0]["body"], "check this");
+        assert_eq!(comments[1]["side"], "LEFT");
+        // No body stands as the empty string — the API's own shape.
+        let bare = review_payload("abc123", ReviewEvent::Approve, None, &[]);
+        assert_eq!(bare["event"], "APPROVE");
+        assert_eq!(bare["body"], "");
+        assert_eq!(bare["comments"].as_array().expect("comments").len(), 0);
+    }
+
+    #[test]
+    fn a_review_comment_payload_anchors_at_its_line() {
+        let comment = ReviewComment {
+            path: "f.txt".to_owned(),
+            side: ReviewCommentSide::Modified,
+            line: 10,
+            body: "look here".to_owned(),
+        };
+        let payload = comment_payload(&comment);
+        assert_eq!(payload["path"], "f.txt");
+        assert_eq!(payload["side"], "RIGHT");
+        assert_eq!(payload["line"], 10);
+        assert_eq!(payload["body"], "look here");
+    }
+
+    #[test]
+    fn the_listed_comment_carries_the_deletion_match_fields() {
+        // The shape the pull request's comment list carries: the ID,
+        // the file, the text, and the anchor — the modified side's
+        // spelling here.
+        let listed: ListedReviewComment = serde_json::from_str(
+            r#"{ "id": 42, "path": "f.txt", "body": "look here", "line": 10, "side": "RIGHT" }"#,
+        )
+        .expect("the comment parses");
+        assert_eq!(listed.id, 42);
+        assert_eq!(listed.path, "f.txt");
+        assert_eq!(listed.body, "look here");
+        assert_eq!(listed.line, Some(10));
+        // The original side's anchor and a comment missing the optional
+        // fields stand with the defaults in them, never rejected.
+        let original: ListedReviewComment = serde_json::from_str(
+            r#"{ "id": 7, "path": "g.txt", "body": "there", "original_line": 3 }"#,
+        )
+        .expect("the comment parses");
+        assert_eq!(original.line, None);
+        assert_eq!(original.original_line, Some(3));
+        let bare: ListedReviewComment = serde_json::from_str(r#"{ "id": 1 }"#).expect("parses");
+        assert_eq!((bare.path.as_str(), bare.body.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn the_deletion_match_reads_file_text_and_anchor() {
+        let listed = ListedReviewComment {
+            id: 42,
+            path: "f.txt".to_owned(),
+            body: "look here".to_owned(),
+            line: Some(10),
+            original_line: None,
+        };
+        // The same file, text, and anchor — either side's spelling of
+        // the line carries the match.
+        assert!(listed_comment_matches(&listed, "f.txt", 10, "look here"));
+        let original = ListedReviewComment {
+            id: 43,
+            path: "f.txt".to_owned(),
+            body: "look here".to_owned(),
+            line: None,
+            original_line: Some(10),
+        };
+        assert!(listed_comment_matches(&original, "f.txt", 10, "look here"));
+        // A different file, text, or anchor does not.
+        assert!(!listed_comment_matches(&listed, "g.txt", 10, "look here"));
+        assert!(!listed_comment_matches(&listed, "f.txt", 10, "look there"));
+        assert!(!listed_comment_matches(&listed, "f.txt", 11, "look here"));
+        // An anchor neither side carries matches nothing.
+        let unanchored = ListedReviewComment {
+            id: 44,
+            path: "f.txt".to_owned(),
+            body: "look here".to_owned(),
+            line: None,
+            original_line: None,
+        };
+        assert!(!listed_comment_matches(
+            &unanchored,
+            "f.txt",
+            10,
+            "look here"
+        ));
+    }
+
+    #[test]
+    fn the_user_answer_carries_the_login_and_the_avatar() {
+        let user: ApiUser = serde_json::from_str(
+            r#"{ "login": "octocat", "avatar_url": "https://avatars.githubusercontent.com/u/583231?v=4" }"#,
+        )
+        .expect("the user parses");
+        assert_eq!(user.login, "octocat");
+        assert_eq!(
+            user.avatar_url.as_deref(),
+            Some("https://avatars.githubusercontent.com/u/583231?v=4")
+        );
+        // An account without an avatar reports none — and a blank one
+        // stands as none all the same.
+        let bare: ApiUser = serde_json::from_str(r#"{ "login": "ghost" }"#).expect("parses");
+        assert_eq!(bare.avatar_url, None);
+    }
+
+    #[test]
+    fn the_head_side_carries_the_commit_a_review_anchors_at() {
+        let pull: ApiPullRequest = serde_json::from_str(
+            r#"{ "number": 12, "head": { "ref": "feature", "sha": "abc123", "repo": { "full_name": "owner/repo" } } }"#,
+        )
+        .expect("the pull parses");
+        assert_eq!(
+            pull.head.and_then(|head| head.sha).as_deref(),
+            Some("abc123")
+        );
+        // A side without a commit reports none.
+        let pull: ApiPullRequest =
+            serde_json::from_str(r#"{ "number": 1, "head": { "ref": "x" } }"#).expect("parses");
+        assert_eq!(pull.head.and_then(|head| head.sha), None);
     }
 
     #[test]

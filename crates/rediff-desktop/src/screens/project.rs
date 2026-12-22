@@ -35,6 +35,7 @@ use rediff_core::{git::WorkingTreeStats, github::PullRequest};
 
 use crate::{
     app::{self, RediffApp, Toast},
+    comments::Reviewer,
     entity, pr_cache,
     screens::review::ReviewScreen,
     settings::DiffModePref,
@@ -164,6 +165,16 @@ impl ProjectScreen {
             // first chunk's files resolve it.
             DiffModePref::Split | DiffModePref::Dynamic => DiffMode::Split,
         };
+        // The reviewer behind the session's comments: the repository's
+        // git identity, plus the signed-in GitHub account's login and
+        // avatar — stamped on every comment the review writes.
+        let auth = crate::github_auth::load();
+        let reviewer = Reviewer {
+            name: self.info.identity.name.clone(),
+            email: self.info.identity.email.clone(),
+            login: auth.as_ref().and_then(|auth| auth.login.clone()),
+            avatar_url: auth.as_ref().and_then(|auth| auth.avatar_url.clone()),
+        };
         let review = cx.new(|cx| {
             ReviewScreen::new(
                 self.weak.clone(),
@@ -173,11 +184,18 @@ impl ProjectScreen {
                 self.repo_root.clone(),
                 target,
                 mode,
+                reviewer,
                 cx,
             )
         });
         let weak_self = review.downgrade();
-        review.update(cx, |screen, _| screen.set_weak_self(weak_self));
+        review.update(cx, |screen, cx| {
+            screen.set_weak_self(weak_self);
+            // The reviewer's avatar, when the stored sign-in names the
+            // account but carries no image yet: the API's answer stands
+            // back in the store and onto the reviewer.
+            screen.maybe_fetch_reviewer_avatar(cx);
+        });
         stack.update(cx, |stack, cx| {
             stack.push(review.clone(), NavMotion::Immediate, cx);
         });
@@ -1132,6 +1150,7 @@ mod tests {
             default_branch: default_branch.map(str::to_owned),
             working_tree,
             unstaged: None,
+            identity: rediff_core::git::GitIdentity::default(),
         }
     }
 

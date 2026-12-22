@@ -2037,6 +2037,7 @@ mod tests {
                     PathBuf::from("."),
                     crate::worker::ReviewTarget::WorkingTree,
                     gpui_kit::component::diff::DiffMode::Unified,
+                    crate::comments::Reviewer::default(),
                     cx,
                 )
             });

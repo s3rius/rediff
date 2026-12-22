@@ -50,6 +50,12 @@ tempfile.workspace = true
 # futures oneshots awaited by GPUI tasks (the same shape as
 # App::prompt_for_paths).
 futures = "0.3"
+# The gpui HTTP adapter: gpui's `HttpClient` trait answers in
+# `anyhow::Result`, and its request bodies hand over `bytes::Bytes` —
+# both crates are already in the tree through reqwest and gpui, so the
+# adapter names them without a second copy.
+anyhow = "1"
+bytes = "1"
 secrecy.workspace = true
 # The repo watcher's fingerprints: digests over git state reads (§ watcher).
 sha2.workspace = true
