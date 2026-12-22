@@ -76,6 +76,11 @@ impl Splitter {
     /// (normally `HEAD`). Unstaged edits and untracked files do not
     /// appear until they are staged.
     ///
+    /// A `comment` on a previous grouping steers the split: it rides
+    /// along with the freshly fetched summary, so the model regroups
+    /// from the diff as it stands now instead of revising from stale
+    /// history.
+    ///
     /// Groupings that fail validation are sent back to the model for a
     /// revision, up to `max_attempts` times (at least one attempt is
     /// always made, so `0` behaves as `1`); if the model still cannot
@@ -87,36 +92,8 @@ impl Splitter {
         from_ref: Option<&str>,
         to_ref: &str,
         max_attempts: usize,
-        observer: Option<&dyn SplitObserver>,
-    ) -> RediffResult<Vec<SplitChunk>> {
-        self.split_inner(from_ref, to_ref, max_attempts, observer, None)
-            .await
-    }
-
-    /// Re-split steered by a reviewer `comment` on a previous grouping.
-    /// The diff is fetched and enriched again — the repository may have
-    /// moved since the previous split — and the comment rides along
-    /// with the fresh summary, so the model regroups from the diff as
-    /// it stands now instead of revising from stale history.
-    pub async fn split_with_comment(
-        &mut self,
-        from_ref: Option<&str>,
-        to_ref: &str,
-        max_attempts: usize,
-        comment: &str,
-        observer: Option<&dyn SplitObserver>,
-    ) -> RediffResult<Vec<SplitChunk>> {
-        self.split_inner(from_ref, to_ref, max_attempts, observer, Some(comment))
-            .await
-    }
-
-    async fn split_inner(
-        &mut self,
-        from_ref: Option<&str>,
-        to_ref: &str,
-        max_attempts: usize,
-        observer: Option<&dyn SplitObserver>,
         comment: Option<&str>,
+        observer: Option<&dyn SplitObserver>,
     ) -> RediffResult<Vec<SplitChunk>> {
         let max_attempts = max_attempts.max(1);
         observer::report(observer, &SplitEvent::GettingDiff);
@@ -365,7 +342,7 @@ mod tests {
             events: std::sync::Mutex::new(Vec::new()),
         };
         let stack = splitter
-            .split(Some(&first), &second, 3, Some(&observer))
+            .split(Some(&first), &second, 3, None, Some(&observer))
             .await
             .unwrap();
         assert_eq!(stack.len(), 1);
@@ -409,7 +386,7 @@ mod tests {
             events: std::sync::Mutex::new(Vec::new()),
         };
         let stack = splitter
-            .split(None, "HEAD", 3, Some(&observer))
+            .split(None, "HEAD", 3, None, Some(&observer))
             .await
             .unwrap();
         assert_eq!(stack.len(), 1);
@@ -439,7 +416,7 @@ mod tests {
         };
         assert!(
             splitter
-                .split(Some(&head), &head, 1, Some(&observer))
+                .split(Some(&head), &head, 1, None, Some(&observer))
                 .await
                 .unwrap()
                 .is_empty(),
@@ -468,7 +445,7 @@ mod tests {
             events: std::sync::Mutex::new(Vec::new()),
         };
         let err = splitter
-            .split(Some("no-such-ref"), &head, 1, Some(&observer))
+            .split(Some("no-such-ref"), &head, 1, None, Some(&observer))
             .await
             .unwrap_err();
         assert!(matches!(err, RediffError::Git(_)), "got {err}");

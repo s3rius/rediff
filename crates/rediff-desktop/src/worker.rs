@@ -935,30 +935,16 @@ async fn review(
         ReviewTarget::Branch { .. } => &mut session.branch,
         ReviewTarget::WorkingTree => &mut session.main,
     };
-    let chunks = match comment {
-        Some(comment) => {
-            splitter
-                .split_with_comment(
-                    from_ref.as_deref(),
-                    &to_ref,
-                    MAX_SPLIT_ATTEMPTS,
-                    comment,
-                    Some(&observer),
-                )
-                .await
-        }
-        None => {
-            splitter
-                .split(
-                    from_ref.as_deref(),
-                    &to_ref,
-                    MAX_SPLIT_ATTEMPTS,
-                    Some(&observer),
-                )
-                .await
-        }
-    }
-    .map_err(|err| err.to_string())?;
+    let chunks = splitter
+        .split(
+            from_ref.as_deref(),
+            &to_ref,
+            MAX_SPLIT_ATTEMPTS,
+            comment,
+            Some(&observer),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
 
     Ok(ReviewResult {
         chunks,
