@@ -180,6 +180,11 @@ fn apply_overrides(
 /// First run at the default location: write the documented template so
 /// there is a file to edit. Failure is not fatal — the in-memory defaults
 /// stand in for this run, and the gate reports what is missing.
+///
+/// The write is atomic like every other one here: a bare `fs::write`
+/// truncates the target in place, and a concurrent reader — the test
+/// suite's parallel first run, or two app instances starting at once —
+/// can catch the half-written template and fail to parse it.
 fn generate_default(path: &Path) {
     if let Some(parent) = path
         .parent()
@@ -189,7 +194,9 @@ fn generate_default(path: &Path) {
         tracing::warn!("cannot create {}: {err}", parent.display());
         return;
     }
-    match fs::write(path, DEFAULT_CONFIG_TEMPLATE) {
+    let contents =
+        std::str::from_utf8(DEFAULT_CONFIG_TEMPLATE).expect("the embedded default config is UTF-8");
+    match write_atomic(path, contents) {
         Ok(()) => tracing::info!("wrote the default config to {}", path.display()),
         Err(err) => tracing::warn!("cannot write the default config {}: {err}", path.display()),
     }
