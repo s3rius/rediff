@@ -14,7 +14,7 @@ directories = "6"
 # Core: lsp-bridge drives the language servers (process lifecycle, JSON-RPC,
 # document sync); the `definitions`/`document-symbols` features gate exactly
 # the two requests rediff makes. urlencoding builds file URIs for paths.
-lsp-bridge = { version = "0.4", features = ["definitions", "document-symbols"] }
+lsp-bridge = { git = "https://github.com/s3rius/lsp-bridge.git", branch = "feature/notification-forwarding", version = "0.4.7", features = ["definitions", "document-symbols"] }
 lsp-types = "0.97"
 rig = { version = "0.47", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
 schemars = { version = "1", features = ["derive"] }

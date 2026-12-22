@@ -259,6 +259,16 @@ name = "typescript-language-server"
 package = "typescript-language-server"
 version = "6.1.0"
 
+# Vue SFCs. The server needs TypeScript beside it (a peer dependency —
+# npm installs it automatically). It blocks every query until the client
+# answers its `tsserver/request` round-trips; rediff answers them with
+# null, keeping the server on its tsconfig-less language service —
+# structural queries work, TypeScript-dependent ones stay empty.
+[[lsp_autodownload.npm]]
+name = "vue-language-server"
+package = "@vue/language-server"
+version = "3.4.4"
+
 # Bash and friends.
 [[lsp_autodownload.npm]]
 name = "bash-language-server"

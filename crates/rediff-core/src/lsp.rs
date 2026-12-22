@@ -178,6 +178,11 @@ pub struct LSPClient {
     /// SHA-256 of the text last synced, per (server, document) — unchanged
     /// files are never pushed to a server twice.
     doc_states: HashMap<(ServerId, Uri), Vec<u8>>,
+    /// The responder tasks of the started servers — server-specific
+    /// round-trips the bridge cannot answer itself (the tsserver one for
+    /// now). Each holds its server alive, so [`LSPClient::shutdown`]
+    /// aborts them alongside the servers they answer for.
+    responders: Vec<tokio::task::JoinHandle<()>>,
     next_server_id: usize,
 }
 
@@ -192,6 +197,7 @@ impl LSPClient {
             capabilities: HashMap::new(),
             unresponsive: HashSet::new(),
             doc_states: HashMap::new(),
+            responders: Vec::new(),
             project: project.to_path_buf(),
             next_server_id: 0,
         }
@@ -357,6 +363,12 @@ impl LSPClient {
                 tracing::warn!("cannot stop LSP server '{server_id}': {err}");
             }
         }
+        // The responder tasks hold their server alive, so unregistering
+        // alone would leave each parked on a channel that never closes.
+        // Aborting reclaims them; a task that already ended ignores this.
+        for responder in std::mem::take(&mut self.responders) {
+            responder.abort();
+        }
         // Fresh servers start empty: make sure every document is re-sent,
         // and capabilities/blacklists from the dead processes go with them.
         self.doc_states.clear();
@@ -418,7 +430,15 @@ impl LSPClient {
             return Ok(server_id.clone());
         }
 
-        let server_config = build_server_config(name, config, &root, &self.timeouts)?;
+        // Every server's notifications ride a channel rediff owns: the
+        // bridge forwards each one so the responder below can complete
+        // round-trips it cannot answer itself — Volar-based servers
+        // (vue-language-server and friends) proxy tsserver commands as
+        // `tsserver/request` notifications and block every query until
+        // a `tsserver/response` comes back.
+        let (notifications_tx, mut notifications_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server_config = build_server_config(name, config, &root, &self.timeouts)?
+            .notification_channel(notifications_tx);
 
         let server_id = format!("{name}-{}", self.next_server_id);
         self.next_server_id += 1;
@@ -430,6 +450,51 @@ impl LSPClient {
         self.bridge
             .register_server(server_id.clone(), server)
             .await?;
+
+        // Answer the tsserver round-trips the bridge only forwards. Nothing
+        // here runs a tsserver, so every request gets a null result — the
+        // server's documented "no project" fallback, which keeps it on its
+        // tsconfig-less language service instead of deadlocking every file
+        // it would have served.
+        if let Some(server) = self.bridge.get_server(&server_id) {
+            let responder = tokio::spawn(async move {
+                while let Some(notification) = notifications_rx.recv().await {
+                    if notification.method != "tsserver/request" {
+                        continue;
+                    }
+                    match tsserver_request(notification.params.as_ref()) {
+                        Some((id, nested)) => {
+                            // The reply mirrors the request's wire shape: the
+                            // two clients of this protocol speak them as a
+                            // pair, and answering in the wrong one deadlocks
+                            // the server.
+                            let reply = if nested {
+                                serde_json::json!([[id, null]])
+                            } else {
+                                serde_json::json!([id, null])
+                            };
+                            // A failing notify means the server is gone and
+                            // there is nothing left to answer; `shutdown`
+                            // aborts the task for the case where it simply
+                            // stops receiving.
+                            if server
+                                .read()
+                                .await
+                                .notify("tsserver/response".to_string(), Some(reply))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        None => {
+                            tracing::warn!("tsserver/request carries no usable id — not answering");
+                        }
+                    }
+                }
+            });
+            self.responders.push(responder);
+        }
 
         // Remember what the server advertised so unsupported queries
         // are skipped instead of sent. Unknown capabilities stay
@@ -805,6 +870,30 @@ fn build_server_config(
         .request_timeout(timeouts.request_timeout()))
 }
 
+/// The request id of a `tsserver/request` notification, and whether its
+/// params rode nested — the shape the reply must mirror.
+///
+/// The two clients of this protocol speak their shapes as a pair. A
+/// server driven by `vscode-languageserver-node` (the real
+/// `@vue/language-server`) wraps the round-trip in an extra array: the
+/// request's params are `[[id, command, args]]` — the library spreads a
+/// notification's wire params as the handler's arguments — and the reply
+/// it destructures is correspondingly `[[id, result]]`; a flat reply
+/// reaches its handler as a bare number and crashes the destructuring,
+/// leaving the server blocked forever. Hand-rolled clients (the fake
+/// server in lsp-bridge's notification test, for one) speak the flat
+/// `[id, command, args]` / `[id, result]` pair instead. Answering in
+/// the shape the request arrived in works for both.
+fn tsserver_request(params: Option<&serde_json::Value>) -> Option<(serde_json::Value, bool)> {
+    let first = params?.get(0)?;
+    // Nested: `[[id, command, args]]` — the id sits one level deeper.
+    if let Some(id) = first.get(0) {
+        return Some((id.clone(), true));
+    }
+    // Flat: `[id, command, args]` — the id is the first param itself.
+    first.is_number().then(|| (first.clone(), false))
+}
+
 /// Walk up from `file` until a directory contains any of `markers`; fall back
 /// to the project directory when nothing matches.
 fn find_root(file: &Path, project: &Path, markers: &[String]) -> PathBuf {
@@ -881,6 +970,33 @@ mod tests {
         // Without a match, the project directory is the fallback.
         let root = find_root(&file, Path::new("/fallback"), &["package.json".to_string()]);
         assert_eq!(root, PathBuf::from("/fallback"));
+    }
+
+    #[test]
+    fn tsserver_request_recognizes_both_wire_shapes() {
+        // The real @vue/language-server: params wrapped by its connection
+        // library — `[[id, command, args]]`, answered `[[id, result]]`.
+        let nested = serde_json::json!([[1, "_vue:projectInfo", {"file": "App.vue"}]]);
+        assert_eq!(
+            tsserver_request(Some(&nested)),
+            Some((serde_json::json!(1), true))
+        );
+
+        // A hand-rolled client's flat `[id, command, args]`.
+        let flat = serde_json::json!([2, "_vue:projectInfo", {"file": "App.vue"}]);
+        assert_eq!(
+            tsserver_request(Some(&flat)),
+            Some((serde_json::json!(2), false))
+        );
+
+        // Garbage carries no usable id: empty params, no params, a
+        // non-numeric head — all skipped rather than answered wrong.
+        assert_eq!(tsserver_request(None), None);
+        assert_eq!(tsserver_request(Some(&serde_json::json!([]))), None);
+        assert_eq!(
+            tsserver_request(Some(&serde_json::json!(["no-id-here"]))),
+            None
+        );
     }
 
     #[test]
