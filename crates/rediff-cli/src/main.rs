@@ -87,29 +87,15 @@ fn run_in(cwd: &Path, args: &args::Args) -> Result<(), CliError> {
         // The LLM client rides inside the splitter; construction is
         // offline. The comment, when given, steers the grouping prompt.
         let mut splitter = Splitter::new(&workspace.path, config);
-        let result = match args.comment.as_deref() {
-            Some(comment) => {
-                splitter
-                    .split_with_comment(
-                        Some(from.as_str()),
-                        &args.to,
-                        MAX_SPLIT_ATTEMPTS,
-                        comment,
-                        Some(&observer),
-                    )
-                    .await
-            }
-            None => {
-                splitter
-                    .split(
-                        Some(from.as_str()),
-                        &args.to,
-                        MAX_SPLIT_ATTEMPTS,
-                        Some(&observer),
-                    )
-                    .await
-            }
-        };
+        let result = splitter
+            .split(
+                Some(from.as_str()),
+                &args.to,
+                MAX_SPLIT_ATTEMPTS,
+                args.comment.as_deref(),
+                Some(&observer),
+            )
+            .await;
         // Stop every server the split started — the worktree goes next.
         splitter.lsp().shutdown().await;
         result
