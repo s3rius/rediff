@@ -53,6 +53,8 @@ mod tests {
         SplitChunk {
             title: title.to_owned(),
             diff: diff.to_owned(),
+            diff_without_tests: String::new(),
+            diff_only_tests: String::new(),
             hunk_ids: Vec::new(),
             test_hunks: Vec::new(),
         }

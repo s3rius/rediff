@@ -8,6 +8,7 @@
 
 mod app;
 mod autodownload;
+#[cfg(test)]
 mod chunk_display;
 mod comments;
 mod config;

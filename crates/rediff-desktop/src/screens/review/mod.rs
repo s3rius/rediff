@@ -478,7 +478,7 @@ fn resolve_diff_style(pref: DiffModePref, files: &[DiffFile]) -> DiffMode {
 mod tests {
     use gpui_kit::component::diff::DiffSide;
 
-    use crate::chunk_display;
+    use crate::{chunk_display, settings::TestsFilter};
 
     use super::*;
 
@@ -600,6 +600,8 @@ mod tests {
                     .map(|(ix, diff)| SplitChunk {
                         title: format!("chunk {ix}"),
                         diff: diff.clone(),
+                        diff_without_tests: String::new(),
+                        diff_only_tests: String::new(),
                         hunk_ids: vec![0],
                         test_hunks: Vec::new(),
                     })
@@ -1186,6 +1188,8 @@ mod tests {
             screen.chunks = Some(vec![SplitChunk {
                 title: "chunk 0".to_owned(),
                 diff: chunk_display::fixtures::chunk_patch(10, "TEN2"),
+                diff_without_tests: String::new(),
+                diff_only_tests: String::new(),
                 hunk_ids: vec![0],
                 test_hunks: Vec::new(),
             }]);
@@ -1249,12 +1253,16 @@ mod tests {
                 SplitChunk {
                     title: "chunk 0".to_owned(),
                     diff: chunk_display::fixtures::chunk_patch(10, "TEN"),
+                    diff_without_tests: String::new(),
+                    diff_only_tests: String::new(),
                     hunk_ids: vec![0],
                     test_hunks: Vec::new(),
                 },
                 SplitChunk {
                     title: "chunk 1".to_owned(),
                     diff: chunk_display::fixtures::chunk_patch(100, "HUNDRED2"),
+                    diff_without_tests: String::new(),
+                    diff_only_tests: String::new(),
                     hunk_ids: vec![0],
                     test_hunks: Vec::new(),
                 },
@@ -1593,6 +1601,8 @@ mod tests {
                     .map(|(ix, diff)| SplitChunk {
                         title: format!("chunk {ix}"),
                         diff: diff.clone(),
+                        diff_without_tests: String::new(),
+                        diff_only_tests: String::new(),
                         hunk_ids: vec![0],
                         test_hunks: Vec::new(),
                     })
@@ -1664,6 +1674,221 @@ mod tests {
         );
     }
 
+    /// A review hosted by the real root app — the way the project screen
+    /// hosts it: the screen's weak reaches the root, so it reads the
+    /// Tests filter through the same path the dropdowns write. The
+    /// filter stands pinned at `With` for the landing install — the
+    /// machine's own settings file must not decide what a test installs.
+    fn review_under_root<'a>(
+        cx: &'a mut gpui_kit::TestAppContext,
+        chunks: &[SplitChunk],
+    ) -> (
+        Entity<RediffApp>,
+        Entity<ReviewScreen>,
+        &'a mut gpui_kit::VisualTestContext,
+    ) {
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        app.update(cx, |app, _| {
+            app.ui.tests_filter = TestsFilter::With;
+        });
+        let worker = worker::spawn();
+        let stack = cx.new(|_| NavStackState::new());
+        let app_weak = app.downgrade();
+        let screen = cx.update(|window, cx| {
+            let review = cx.new(|cx| {
+                ReviewScreen::new(
+                    Some(app_weak.clone()),
+                    stack.clone(),
+                    window.window_handle(),
+                    worker.clone(),
+                    PathBuf::from("."),
+                    ReviewTarget::WorkingTree,
+                    DiffMode::Unified,
+                    cx,
+                )
+            });
+            let weak_self = review.downgrade();
+            review.update(cx, |screen, _| screen.set_weak_self(weak_self));
+            review
+        });
+        screen.update(cx, |screen, cx| {
+            screen.loading = false;
+            screen.chunks = Some(chunks.to_vec());
+            screen.install_chunk(cx);
+        });
+        settle(cx);
+        (app, screen, cx)
+    }
+
+    /// The installed diff's file paths, in the order the diff carries
+    /// them — what the viewer renders for the selected chunk.
+    fn installed_paths(
+        screen: &Entity<ReviewScreen>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Vec<String> {
+        cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .diff_state
+                .read(cx)
+                .files()
+                .iter()
+                .map(|file| file.path().to_string())
+                .collect()
+        })
+    }
+
+    /// The Tests filter over the installed diff — the reviewer's
+    /// With / Without / Only. One chunk, two files, one hunk each:
+    /// a.txt's hunk (#0) is the test change, b.txt's (#1) production.
+    /// `With` installs the chunk whole, `Without` the production view,
+    /// `Only` the test view — each switch swaps the rendered variant
+    /// in through the root's setting, the way the sidebar's dropdown
+    /// writes it.
+    #[gpui_kit::test]
+    fn the_tests_filter_slices_the_installed_diff(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The two rendered sections, exactly as the core renders them:
+        // a.txt carries the test hunk, b.txt the production one, and
+        // the variants carry each side alone.
+        let a_section = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n line 1\n-line 2\n+TEST\n line 3\n";
+        let b_section = "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,3 +1,3 @@\n line 1\n-line 2\n+PROD\n line 3\n";
+        let chunks = vec![SplitChunk {
+            title: "chunk 0".to_owned(),
+            diff: format!("{a_section}{b_section}"),
+            diff_without_tests: b_section.to_owned(),
+            diff_only_tests: a_section.to_owned(),
+            hunk_ids: vec![0, 1],
+            test_hunks: vec![0],
+        }];
+        let (app, screen, cx) = review_under_root(cx, &chunks);
+        // With stands: both files installed whole.
+        assert_eq!(installed_paths(&screen, cx), vec!["a.txt", "b.txt"]);
+
+        // Without: the test hunk's file drops out, the production one
+        // stands.
+        app.update(cx, |app, _| app.ui.tests_filter = TestsFilter::Without);
+        screen.update(cx, ReviewScreen::apply_tests_filter);
+        assert_eq!(installed_paths(&screen, cx), vec!["b.txt"]);
+
+        // Only: the reverse — just the test hunk's file stands.
+        app.update(cx, |app, _| app.ui.tests_filter = TestsFilter::Only);
+        screen.update(cx, ReviewScreen::apply_tests_filter);
+        assert_eq!(installed_paths(&screen, cx), vec!["a.txt"]);
+
+        // With again: the whole diff returns.
+        app.update(cx, |app, _| app.ui.tests_filter = TestsFilter::With);
+        screen.update(cx, ReviewScreen::apply_tests_filter);
+        assert_eq!(installed_paths(&screen, cx), vec!["a.txt", "b.txt"]);
+    }
+
+    /// The Tests filter moves the selection off a chunk it hides: the
+    /// reviewer stands on a pure-test chunk; `Without` hides it, and the
+    /// selection lands on the first visible chunk — its diff installed
+    /// in place of the hidden one's. `Only` reverses it.
+    #[gpui_kit::test]
+    fn the_tests_filter_moves_the_selection_off_a_hidden_chunk(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The test chunk is nothing but tests: its production view is
+        // empty (and the filter hides it under `Without` anyway), its
+        // test view carries the file. The production chunk carries no
+        // tests, so its variants stand empty — `Without` is its whole
+        // diff, `Only` hides it.
+        let t_section = "diff --git a/t.txt b/t.txt\n--- a/t.txt\n+++ b/t.txt\n@@ -1,3 +1,3 @@\n line 1\n-line 2\n+TEST\n line 3\n";
+        let p_section = "diff --git a/p.txt b/p.txt\n--- a/p.txt\n+++ b/p.txt\n@@ -1,3 +1,3 @@\n line 1\n-line 2\n+PROD\n line 3\n";
+        let test_chunk = SplitChunk {
+            title: "tests only".to_owned(),
+            diff: t_section.to_owned(),
+            diff_without_tests: String::new(),
+            diff_only_tests: t_section.to_owned(),
+            hunk_ids: vec![0],
+            test_hunks: vec![0],
+        };
+        let prod_chunk = SplitChunk {
+            title: "production".to_owned(),
+            diff: p_section.to_owned(),
+            diff_without_tests: String::new(),
+            diff_only_tests: String::new(),
+            hunk_ids: vec![0],
+            test_hunks: vec![],
+        };
+        let (app, screen, cx) = review_under_root(cx, &[test_chunk, prod_chunk]);
+        // With: the reviewer stands on chunk 0 — the test chunk — and
+        // both chunks count as visible.
+        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).chunk_counts(cx)),
+            (2, 2)
+        );
+
+        // Without: chunk 0 is nothing but tests — hidden; the selection
+        // moves to chunk 1 and installs its diff.
+        app.update(cx, |app, _| app.ui.tests_filter = TestsFilter::Without);
+        screen.update(cx, ReviewScreen::apply_tests_filter);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            1,
+            "the selection moved off the hidden chunk"
+        );
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).chunk_counts(cx)),
+            (2, 1),
+            "one chunk of two stands"
+        );
+        assert_eq!(installed_paths(&screen, cx), vec!["p.txt"]);
+
+        // Only: the reverse — chunk 1 drops out, the selection returns
+        // to the test chunk.
+        app.update(cx, |app, _| app.ui.tests_filter = TestsFilter::Only);
+        screen.update(cx, ReviewScreen::apply_tests_filter);
+        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+        assert_eq!(installed_paths(&screen, cx), vec!["t.txt"]);
+    }
+
+    /// The reported bug: a chunk whose hunks spread over several
+    /// clusters in one file — `api.py` carries two production clusters
+    /// (0, 1), `test_api.py` two test clusters (3, 4). Each file
+    /// renders as one whole-file `@@` section, so the chunk's two
+    /// sections cannot map onto its four ids: slicing the text would
+    /// pass the whole diff through and leave the pytest hunks on
+    /// screen under `Without`. The core renders the filter's views at
+    /// split time — the chunk carries them — and `Without` installs
+    /// the production file alone while `Only` installs the test file
+    /// alone.
+    #[gpui_kit::test]
+    fn the_tests_filter_hides_tests_a_file_spread_over_clusters(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The two rendered sections, exactly as the core renders them:
+        // whole-file sections with the chunk's own edits marked.
+        let api_section = "diff --git a/api.py b/api.py\n--- a/api.py\n+++ b/api.py\n@@ -1,10 +1,10 @@\n-old1\n+new1\n ctx2\n ctx3\n ctx4\n ctx5\n ctx6\n ctx7\n ctx8\n ctx9\n-old2\n+new2\n";
+        let test_section = "diff --git a/test_api.py b/test_api.py\n--- a/test_api.py\n+++ b/test_api.py\n@@ -1,10 +1,10 @@\n-t_old1\n+n_new1\n ctx2\n ctx3\n ctx4\n ctx5\n ctx6\n ctx7\n ctx8\n ctx9\n-t_old2\n+n_new2\n";
+        let chunk = SplitChunk {
+            title: "api scheduler".to_owned(),
+            diff: format!("{api_section}{test_section}"),
+            diff_without_tests: api_section.to_owned(),
+            diff_only_tests: test_section.to_owned(),
+            hunk_ids: vec![0, 1, 3, 4],
+            test_hunks: vec![3, 4],
+        };
+        let (app, screen, cx) = review_under_root(cx, &[chunk]);
+        // With stands: both files install.
+        assert_eq!(installed_paths(&screen, cx), vec!["api.py", "test_api.py"]);
+
+        // Without: the pytest file drops out whole — the reported case.
+        app.update(cx, |app, _| app.ui.tests_filter = TestsFilter::Without);
+        screen.update(cx, ReviewScreen::apply_tests_filter);
+        assert_eq!(
+            installed_paths(&screen, cx),
+            vec!["api.py"],
+            "the test hunks a file spread over clusters must not survive Without"
+        );
+
+        // Only: just the test file stands.
+        app.update(cx, |app, _| app.ui.tests_filter = TestsFilter::Only);
+        screen.update(cx, ReviewScreen::apply_tests_filter);
+        assert_eq!(installed_paths(&screen, cx), vec!["test_api.py"]);
+    }
+
     /// The inline card carries the tag once its comment goes outdated —
     /// the outlined warning mark beside the text and controls.
     #[gpui_kit::test]
@@ -1697,6 +1922,8 @@ mod tests {
             screen.chunks = Some(vec![SplitChunk {
                 title: "chunk 0".to_owned(),
                 diff: chunk_display::fixtures::chunk_patch(10, "TEN2"),
+                diff_without_tests: String::new(),
+                diff_only_tests: String::new(),
                 hunk_ids: vec![0],
                 test_hunks: Vec::new(),
             }]);

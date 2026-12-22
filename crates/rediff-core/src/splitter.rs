@@ -19,13 +19,18 @@ use crate::{
 ///
 /// The diff renders one `@@` section per parent hunk the chunk
 /// touches — the whole file in its modified state, only the chunk's
-/// own edits marked. `hunk_ids` are ascending, one per cluster the
-/// chunk carries, so they align positionally with the sections only
-/// while the chunk carries one cluster per parent hunk; a diff whose
-/// section count does not match the id count is not the shape the
-/// ids promise, and consumers that map ids positionally pass it
-/// through untouched. `test_hunks` is the subset the model classified
-/// as test changes.
+/// own edits marked. `hunk_ids` names the clusters the chunk carries
+/// and `test_hunks` the subset the model classified as test changes;
+/// a UI counts them to decide which chunks a Tests filter shows. The
+/// ids map to no section — a file carrying several clusters renders
+/// as one whole-file section — so the filter's views are rendered
+/// rather than sliced out of this text.
+///
+/// The Tests filter's two views ride along, rendered by the core at
+/// split time: [`diff_without_tests`] (test hunks out) and
+/// [`diff_only_tests`] (test hunks in). Both stand empty when the
+/// chunk carries no test hunks — `Without` is then the whole diff and
+/// `Only` has nothing to show.
 ///
 /// The serde derives carry a chunk across the split cache's
 /// serialization: a cached split is stored whole and comes back
@@ -34,6 +39,15 @@ use crate::{
 pub struct SplitChunk {
     pub title: String,
     pub diff: String,
+    /// The chunk's diff with test hunks left out: whole-file sections
+    /// with only the production hunks marked. Empty when the chunk
+    /// carries no test hunks (or from a pre-variants cache).
+    #[serde(default)]
+    pub diff_without_tests: String,
+    /// The chunk's diff with only the test hunks marked. Empty when
+    /// the chunk carries no test hunks (or from a pre-variants cache).
+    #[serde(default)]
+    pub diff_only_tests: String,
     pub hunk_ids: Vec<u32>,
     pub test_hunks: Vec<u32>,
 }

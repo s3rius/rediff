@@ -1844,6 +1844,8 @@ mod tests {
             &[SplitChunk {
                 title: "stored".to_owned(),
                 diff: String::new(),
+                diff_without_tests: String::new(),
+                diff_only_tests: String::new(),
                 hunk_ids: vec![],
                 test_hunks: vec![],
             }],

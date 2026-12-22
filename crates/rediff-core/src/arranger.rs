@@ -1349,9 +1349,10 @@ impl DiffArranger {
     }
 
     /// Render `stack` with the metadata the UI needs to drive the
-    /// review: each chunk's title, its rendered diff, and the hunk ids
-    /// it carries (and which of those are test hunks). Mechanical
-    /// chunks carry no hunks and take the "Non-code changes" title.
+    /// review: each chunk's title, its rendered diff, the Tests
+    /// filter's sliced views of it, and the hunk ids it carries (and
+    /// which of those are test hunks). Mechanical chunks carry no
+    /// hunks and take the "Non-code changes" title.
     pub fn structured(&self, stack: &[Chunk]) -> Vec<crate::splitter::SplitChunk> {
         self.render(stack)
             .into_iter()
@@ -1361,15 +1362,41 @@ impl DiffArranger {
                     title,
                     hunks,
                     test_hunks,
-                } => crate::splitter::SplitChunk {
-                    title: title.clone(),
-                    diff,
-                    hunk_ids: hunks.iter().map(|id| id.0).collect(),
-                    test_hunks: test_hunks.iter().map(|id| id.0).collect(),
-                },
+                } => {
+                    // The Tests filter's variants, rendered here while
+                    // the arranger stands: `Without` renders the
+                    // chunk's production hunks, `Only` its test hunks.
+                    // A chunk without test hunks carries neither —
+                    // `Without` is the whole diff and `Only` has
+                    // nothing to show — so the common case stores no
+                    // duplicate text.
+                    let (diff_without_tests, diff_only_tests) = if test_hunks.is_empty() {
+                        (String::new(), String::new())
+                    } else {
+                        let production: Vec<HunkId> = hunks
+                            .iter()
+                            .copied()
+                            .filter(|id| !test_hunks.contains(id))
+                            .collect();
+                        (
+                            self.render_group(&production),
+                            self.render_group(test_hunks),
+                        )
+                    };
+                    crate::splitter::SplitChunk {
+                        title: title.clone(),
+                        diff,
+                        diff_without_tests,
+                        diff_only_tests,
+                        hunk_ids: hunks.iter().map(|id| id.0).collect(),
+                        test_hunks: test_hunks.iter().map(|id| id.0).collect(),
+                    }
+                }
                 Chunk::Mechanical { .. } => crate::splitter::SplitChunk {
                     title: "Non-code changes".to_owned(),
                     diff,
+                    diff_without_tests: String::new(),
+                    diff_only_tests: String::new(),
                     hunk_ids: Vec::new(),
                     test_hunks: Vec::new(),
                 },
@@ -1544,6 +1571,84 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap()
+    }
+
+    /// The Tests filter's rendered variants over the reported shape: a
+    /// chunk whose hunks spread over several clusters in one file —
+    /// `api.py` carries two distant changes (clusters 0, 1), `cli.py`
+    /// one (2), `test_api.py` two (3, 4). A file carrying several
+    /// clusters renders as one whole-file `@@` section, so the chunk's
+    /// two sections cannot map onto its four ids positionally — no
+    /// text slice could tell the hunks apart. The core renders the
+    /// filter's two views at split time instead: `Without` drops the
+    /// test file whole, `Only` keeps just its hunks, and a chunk
+    /// without test hunks stores no duplicate text.
+    #[test]
+    fn structured_renders_the_tests_filter_variants() {
+        let file_a = "diff --git a/api.py b/api.py\n--- a/api.py\n+++ b/api.py\n@@ -1,10 +1,10 @@\n-old1\n+new1\n ctx2\n ctx3\n ctx4\n ctx5\n ctx6\n ctx7\n ctx8\n ctx9\n-old2\n+new2\n";
+        let file_b = "diff --git a/cli.py b/cli.py\n--- a/cli.py\n+++ b/cli.py\n@@ -1,3 +1,3 @@\n ctx1\n-old3\n+new3\n ctx2\n";
+        let file_c = "diff --git a/test_api.py b/test_api.py\n--- a/test_api.py\n+++ b/test_api.py\n@@ -1,10 +1,10 @@\n-t_old1\n+n_new1\n ctx2\n ctx3\n ctx4\n ctx5\n ctx6\n ctx7\n ctx8\n ctx9\n-t_old2\n+n_new2\n";
+        let raw = format!("{file_a}{file_b}{file_c}");
+        let arranger = DiffArranger::parse(&raw).unwrap();
+        assert_eq!(
+            arranger.hunks.len(),
+            5,
+            "two per file for a and c, one for b"
+        );
+        let stack = arranger
+            .validate(&GroupResponse {
+                patches: vec![
+                    GroupedPatch {
+                        hunks: vec![0, 1, 3, 4],
+                        test_hunks: vec![3, 4],
+                        title: "api".into(),
+                    },
+                    GroupedPatch {
+                        hunks: vec![2],
+                        test_hunks: vec![],
+                        title: "cli".into(),
+                    },
+                ],
+            })
+            .unwrap();
+        let chunks = arranger.structured(&stack);
+
+        // The whole diff carries both code files, every edit marked —
+        // two sections for four ids: the shape no positional slice
+        // handles, and the reason the variants ride along.
+        assert!(chunks[0].diff.contains("diff --git a/api.py"));
+        assert!(chunks[0].diff.contains("diff --git a/test_api.py"));
+        let sections = chunks[0]
+            .diff
+            .lines()
+            .filter(|l| l.starts_with("@@ "))
+            .count();
+        assert_eq!(sections, 2);
+        assert_eq!(chunks[0].hunk_ids.len(), 4);
+
+        // Without: the test file drops out whole; both production
+        // edits stand marked, the test edits nowhere in it.
+        assert!(
+            !chunks[0].diff_without_tests.contains("test_api.py"),
+            "{}",
+            chunks[0].diff_without_tests
+        );
+        assert!(chunks[0].diff_without_tests.contains("+new1\n"));
+        assert!(chunks[0].diff_without_tests.contains("+new2\n"));
+        assert!(!chunks[0].diff_without_tests.contains("+n_new1\n"));
+
+        // Only: just the test hunks stand — the production file is
+        // gone, its edits nowhere in it.
+        assert!(!chunks[0].diff_only_tests.contains("diff --git a/api.py"));
+        assert!(chunks[0].diff_only_tests.contains("+n_new1\n"));
+        assert!(chunks[0].diff_only_tests.contains("+n_new2\n"));
+        assert!(!chunks[0].diff_only_tests.contains("+new1\n"));
+
+        // A chunk without test hunks stores no variants: `Without` is
+        // the whole diff, `Only` has nothing to show.
+        assert_eq!(chunks[1].test_hunks, Vec::<u32>::new());
+        assert_eq!(chunks[1].diff_without_tests, "");
+        assert_eq!(chunks[1].diff_only_tests, "");
     }
 
     #[test]
