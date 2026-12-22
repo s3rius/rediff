@@ -149,6 +149,21 @@ pub fn fetch_pull_ref(repo: &Path, remote: &str, number: u64) -> RediffResult<St
     resolve_ref(repo, &pull_ref(number))
 }
 
+/// Fetch `remote`'s `refs/heads/<branch>` into the checkout.
+///
+/// The branch's latest commits land, and the remote-tracking ref
+/// `refs/remotes/<remote>/<branch>` moves with them (created when the
+/// checkout has never carried the branch). The remedy a blocked
+/// pull-request review offers: the base branch's unfetched commits
+/// ride in, and the review re-runs on the fresh base.
+pub fn fetch_branch(repo: &Path, remote: &str, branch: &str) -> RediffResult<()> {
+    // The branch rides as a bare argument: a `-`-opening name would
+    // be read as one of git's own options.
+    ensure_ref(branch)?;
+    git(repo, &["fetch", remote, branch])?;
+    Ok(())
+}
+
 /// A `-`-opening name would be read as one of git's own options; refuse it.
 fn ensure_ref(reference: &str) -> RediffResult<()> {
     if reference.starts_with('-') {
@@ -157,6 +172,34 @@ fn ensure_ref(reference: &str) -> RediffResult<()> {
         )));
     }
     Ok(())
+}
+
+/// The commit the remote's `refs/heads/<branch>` names, `None` when
+/// the remote carries no such branch.
+///
+/// Read-only — no ref of the checkout moves: the remote's tip is
+/// weighed against the local one for the same branch to tell whether
+/// the fetches have caught up with it, which is what a pull-request
+/// review's base stands on.
+pub fn remote_branch_tip(repo: &Path, remote: &str, branch: &str) -> RediffResult<Option<String>> {
+    // The branch rides behind `refs/heads/`: it can never be read as
+    // one of git's own options, however it is spelled.
+    let refname = format!("refs/heads/{branch}");
+    let output = git_output(repo, &["ls-remote", remote, &refname])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(RediffError::Git(format!(
+            "`git ls-remote {remote} {refname}` failed: {stderr}"
+        )));
+    }
+    // One `<sha>\t<refname>` line per matching ref; the branch names
+    // at most one. No line: the remote carries no such branch.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout
+        .lines()
+        .find_map(|line| line.split_once('\t'))
+        .map(|(sha, _)| sha.trim().to_owned())
+        .filter(|sha| !sha.is_empty()))
 }
 
 /// A reference as the commit it names. Resolve in the workspace the
@@ -346,6 +389,51 @@ pub fn working_tree_stats(repo: &Path) -> RediffResult<Option<WorkingTreeStats>>
         added,
         deleted,
     }))
+}
+
+/// The working tree's uncommitted leftovers: how many files
+/// `git add -A` would stage.
+///
+/// Unstaged edits and deletions of tracked files included, untracked
+/// files on top. Zero when every change sits in the index already:
+/// the staged review reads exactly those, and the leftovers are what
+/// keeps it from reading the rest.
+pub fn unstaged_file_count(repo: &Path) -> RediffResult<usize> {
+    // The raw bytes, never the trimmed single-token read: porcelain's
+    // first column is a status character that may well be a space —
+    // trimming would eat it and misread ` M` as a staged entry.
+    let raw = git_bytes(repo, &["status", "--porcelain"])?;
+    let stdout = String::from_utf8_lossy(&raw);
+    Ok(stdout
+        .lines()
+        .filter(|line| is_unstaged_entry(line))
+        .count())
+}
+
+/// Whether a `git status --porcelain` line is a leftover `git add -A`
+/// would pick up.
+///
+/// The line reads `XY <path>`: X the index status, Y the worktree
+/// status — `??` marks an untracked file, and any other non-blank
+/// worktree-side status means the file moved after it was last
+/// staged. A purely staged entry (`M `, `A `, `D ` over a blank Y) is
+/// not: the index already carries it.
+const fn is_unstaged_entry(line: &str) -> bool {
+    match line.as_bytes() {
+        [index, worktree, ..] => *index == b'?' || *worktree != b' ',
+        _ => false,
+    }
+}
+
+/// Stage every uncommitted change into the index: `git add -A`, from
+/// the app itself.
+///
+/// Tracked edits and deletions alike, untracked files included. The
+/// picker's stage-all strip fires it while leftovers stand outside
+/// the index.
+pub fn stage_all(repo: &Path) -> RediffResult<()> {
+    git(repo, &["add", "-A"])?;
+    Ok(())
 }
 
 /// The commit SHA a ref names, or `None` when it does not exist.
@@ -944,6 +1032,88 @@ mod tests {
     }
 
     #[test]
+    fn the_unstaged_count_reads_whats_left_out_of_the_index() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        std::fs::write(repo.join("tracked.txt"), "base\n").expect("write");
+        std::fs::write(repo.join("doomed.txt"), "bye\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "base"]);
+
+        // A clean tree: nothing left outside the index.
+        assert_eq!(unstaged_file_count(repo).expect("count"), 0);
+
+        // An unstaged edit, an unstaged deletion, and an untracked
+        // file: three leftovers — the tree moved, the index did not.
+        std::fs::write(repo.join("tracked.txt"), "changed\n").expect("write");
+        std::fs::remove_file(repo.join("doomed.txt")).expect("remove");
+        std::fs::write(repo.join("loose.txt"), "fresh\n").expect("write");
+        assert_eq!(unstaged_file_count(repo).expect("count"), 3);
+
+        // Staging the tracked edit leaves the other two.
+        run_git(repo, &["add", "tracked.txt"]);
+        assert_eq!(unstaged_file_count(repo).expect("count"), 2);
+        // …and staging everything empties the leftovers.
+        run_git(repo, &["add", "-A"]);
+        assert_eq!(unstaged_file_count(repo).expect("count"), 0);
+    }
+
+    #[test]
+    fn a_purely_staged_entry_is_no_leftover() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        std::fs::write(repo.join("tracked.txt"), "base\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "base"]);
+
+        // A new file, a modification, and a deletion — all staged:
+        // the index carries every change and the tree matches it.
+        std::fs::write(repo.join("added.txt"), "new\n").expect("write");
+        std::fs::write(repo.join("tracked.txt"), "changed\n").expect("write");
+        std::fs::remove_file(repo.join("tracked.txt")).expect("remove");
+        run_git(repo, &["add", "-A"]);
+        assert_eq!(unstaged_file_count(repo).expect("count"), 0);
+        // The staged stats carry all three changes regardless.
+        assert_eq!(
+            working_tree_stats(repo).expect("stats"),
+            Some(WorkingTreeStats {
+                files: 2,
+                added: 1,
+                deleted: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn stage_all_stages_every_leftover() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        std::fs::write(repo.join("tracked.txt"), "base\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "base"]);
+
+        // An unstaged edit and an untracked file.
+        std::fs::write(repo.join("tracked.txt"), "changed\n").expect("write");
+        std::fs::write(repo.join("loose.txt"), "fresh\n").expect("write");
+        assert_eq!(unstaged_file_count(repo).expect("count"), 2);
+
+        stage_all(repo).expect("stage");
+
+        // Everything landed in the index: no leftovers, and the
+        // staged stats now carry both files — the edit as the one
+        // line it replaces, the untracked file as its addition.
+        assert_eq!(unstaged_file_count(repo).expect("count"), 0);
+        assert_eq!(
+            working_tree_stats(repo).expect("stats"),
+            Some(WorkingTreeStats {
+                files: 2,
+                added: 2,
+                deleted: 1,
+            })
+        );
+    }
+
+    #[test]
     fn rev_parse_commit_resolves_refs_and_reports_missing_ones() {
         let dir = repo_with_branches();
         let repo = dir.path();
@@ -1196,5 +1366,147 @@ mod tests {
     fn a_missing_remote_has_no_url() {
         let dir = repo_with_branches();
         assert_eq!(remote_url(dir.path(), "origin"), None);
+    }
+
+    /// A clone of an origin carrying `main` and `topic`: the tip
+    /// queries read the remote through it. Both directories must
+    /// outlive the test's run — the clone talks to the origin.
+    fn repo_with_remote_branches() -> (tempfile::TempDir, tempfile::TempDir) {
+        let origin = tempfile::tempdir().expect("tempdir");
+        let origin_repo = origin.path();
+        run_git(origin_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin_repo.join("a.txt"), "a\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        run_git(origin_repo, &["commit", "-qm", "base"]);
+        run_git(origin_repo, &["checkout", "-qb", "topic"]);
+        std::fs::write(origin_repo.join("t.txt"), "t\n").expect("write");
+        run_git(origin_repo, &["add", "-A"]);
+        run_git(origin_repo, &["commit", "-qm", "topic"]);
+        run_git(origin_repo, &["checkout", "-q", "main"]);
+
+        let work = tempfile::tempdir().expect("tempdir");
+        run_git(
+            work.path(),
+            &["clone", "-q", origin_repo.to_str().expect("utf8 path"), "."],
+        );
+        (origin, work)
+    }
+
+    #[test]
+    fn the_remote_branch_tip_names_the_remotes_own_tip() {
+        let (origin, work) = repo_with_remote_branches();
+        let repo = work.path();
+        // Both branches read through the remote, exactly as the
+        // remote carries them — the clone's own tracking refs name
+        // the same commits.
+        assert_eq!(
+            remote_branch_tip(repo, "origin", "main").expect("tip"),
+            Some(git(repo, &["rev-parse", "origin/main"]).unwrap())
+        );
+        assert_eq!(
+            remote_branch_tip(repo, "origin", "topic").expect("tip"),
+            Some(git(repo, &["rev-parse", "origin/topic"]).unwrap())
+        );
+        // …a branch the remote does not carry names nothing.
+        assert_eq!(
+            remote_branch_tip(repo, "origin", "no-such-branch").expect("tip"),
+            None
+        );
+
+        // The remote's `main` moves ahead: the tip follows the
+        // remote, not the clone's own `origin/main` — which is
+        // exactly the gap a pull-request review must not miss.
+        std::fs::write(origin.path().join("a.txt"), "moved\n").expect("write");
+        run_git(origin.path(), &["add", "-A"]);
+        run_git(origin.path(), &["commit", "-qm", "main moves"]);
+        let remote_tip = remote_branch_tip(repo, "origin", "main")
+            .expect("tip")
+            .expect("the branch stands");
+        assert_ne!(
+            Some(remote_tip.clone()),
+            git(repo, &["rev-parse", "origin/main"]).ok(),
+            "the clone's tracking ref has not followed"
+        );
+        assert_eq!(
+            Some(remote_tip),
+            git(origin.path(), &["rev-parse", "main"]).ok()
+        );
+    }
+
+    #[test]
+    fn fetching_a_branch_lands_its_commits_and_moves_the_tracking_ref() {
+        let (origin, work) = repo_with_remote_branches();
+        let repo = work.path();
+        // The origin's `main` moves ahead; the clone's tracking ref
+        // stays where the clone left it…
+        std::fs::write(origin.path().join("a.txt"), "moved\n").expect("write");
+        run_git(origin.path(), &["add", "-A"]);
+        run_git(origin.path(), &["commit", "-qm", "main moves"]);
+        let stale = git(repo, &["rev-parse", "origin/main"]).unwrap();
+        assert_ne!(
+            git(origin.path(), &["rev-parse", "main"]).unwrap(),
+            stale,
+            "the remote really moved"
+        );
+
+        // …until the fetch lands it: the tracking ref rides the
+        // branch, and the checkout stands untouched.
+        fetch_branch(repo, "origin", "main").expect("the fetch");
+        assert_eq!(
+            git(repo, &["rev-parse", "origin/main"]).unwrap(),
+            git(origin.path(), &["rev-parse", "main"]).unwrap()
+        );
+        assert_eq!(current_branch(repo).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn fetching_a_branch_the_clone_never_carried_creates_its_tracking_ref() {
+        let (origin, work) = repo_with_remote_branches();
+        let repo = work.path();
+        // A branch the origin grows after the clone: nothing in the
+        // checkout tracks it yet.
+        run_git(origin.path(), &["checkout", "-qb", "late"]);
+        std::fs::write(origin.path().join("late.txt"), "late\n").expect("write");
+        run_git(origin.path(), &["add", "-A"]);
+        run_git(origin.path(), &["commit", "-qm", "late branch"]);
+        assert!(
+            rev_parse_commit(repo, "refs/remotes/origin/late")
+                .expect("git runs")
+                .is_none()
+        );
+
+        // The fetch creates the tracking ref — the blocked review's
+        // base-branch fetch lands branches the checkout never saw.
+        fetch_branch(repo, "origin", "late").expect("the fetch");
+        assert_eq!(
+            rev_parse_commit(repo, "refs/remotes/origin/late")
+                .expect("git runs")
+                .as_deref(),
+            Some(git(origin.path(), &["rev-parse", "late"]).unwrap().as_str())
+        );
+    }
+
+    #[test]
+    fn fetching_a_dash_opening_branch_is_refused() {
+        let dir = repo_with_branches();
+        assert!(fetch_branch(dir.path(), "origin", "-main").is_err());
+    }
+
+    #[test]
+    fn an_unreachable_remote_fails_the_tip_query() {
+        let dir = repo_with_branches();
+        let ghost = tempfile::tempdir().expect("tempdir");
+        let not_a_repo = ghost.path().join("no-repo-here");
+        run_git(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                not_a_repo.to_str().expect("utf8 path"),
+            ],
+        );
+        let err = remote_branch_tip(dir.path(), "origin", "main").expect_err("no remote");
+        assert!(err.to_string().contains("ls-remote"), "{err}");
     }
 }

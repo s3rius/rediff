@@ -18,6 +18,7 @@ use gpui_kit::{
     base::{NavMotion, NavStackState},
     component::{
         ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _,
+        button::{Button, ButtonVariants as _},
         diff::DiffMode,
         h_flex,
         input::{InputEvent, InputState},
@@ -268,6 +269,64 @@ impl ProjectScreen {
         .detach();
     }
 
+    /// The stage-all strip's button: `git add -A` through the worker —
+    /// every uncommitted change lands in the index, and the staged
+    /// review reads them. The success toast names the count the picker
+    /// read before the stage; the list refreshes at once, so the strip
+    /// falls with the leftovers.
+    fn stage_all(&mut self, cx: &mut Context<Self>) {
+        let repo = self.repo_root.clone();
+        let count = self.info.unstaged.unwrap_or_default();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::StageAll { repo, reply: tx }) {
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the review worker is gone — restart the app",
+                cx,
+            );
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| match outcome {
+                    Some(Outcome::Staged(Ok(()))) => {
+                        crate::app::toast(
+                            screen.weak.as_ref(),
+                            Toast::Success,
+                            format!(
+                                "Staged {count} file{} into the index",
+                                if count == 1 { "" } else { "s" },
+                            ),
+                            cx,
+                        );
+                        screen.refresh_branches(cx);
+                    }
+                    Some(Outcome::Staged(Err(err))) => {
+                        crate::app::toast(
+                            screen.weak.as_ref(),
+                            Toast::Error,
+                            format!("cannot stage the changes: {err}"),
+                            cx,
+                        );
+                    }
+                    // The job was dropped (a newer one took over) or
+                    // the worker went away mid-job: nothing landed.
+                    _ => {
+                        crate::app::toast(
+                            screen.weak.as_ref(),
+                            Toast::Error,
+                            "the stage-all job was lost — try again",
+                            cx,
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// The repo watcher: while this page is the one on top of the stack,
     /// re-read the git state behind the branch list every
     /// [`REPO_WATCH_INTERVAL`](worker::REPO_WATCH_INTERVAL) and let
@@ -462,8 +521,56 @@ fn apply_pull_outcome(
     }
 }
 
+impl ProjectScreen {
+    /// The uncommitted-leftovers strip: between the header and the
+    /// list — a count of the files `git add -A` would stage, and the
+    /// button that runs it. The strip stands only while leftovers do:
+    /// staging them empties the count, and the refresh the stage fires
+    /// takes the strip down with them.
+    fn unstaged_banner(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let count = self.info.unstaged.unwrap_or_default();
+        // The handler outlives the render — own the handle.
+        let weak = self.weak_self.clone();
+        h_flex()
+            .flex_none()
+            .gap_2()
+            .items_center()
+            .px_3()
+            .py_2()
+            .debug_selector(|| "stage-all-strip".to_owned())
+            .border_b_1()
+            .border_color(cx.theme().border)
+            // A faint wash of the warning color: the strip reads as an
+            // alert in both themes — the same language the review's
+            // outdated banner speaks. The leftovers are real: the
+            // staged review would never read them.
+            .bg(cx.theme().colors.warning.alpha(0.12))
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .size_4()
+                    .text_color(cx.theme().warning),
+            )
+            .child(div().flex_1().text_sm().child(format!(
+                "{count} file{} not in the index — untracked and unstaged changes stay out of the staged review.",
+                if count == 1 { "" } else { "s" },
+            )))
+            .child(
+                Button::new("stage-all")
+                    .warning()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label("Stage all")
+                    .tooltip("Run git add -A: stage every uncommitted change so the staged review reads it")
+                    .on_click(move |_, _, cx| {
+                        entity::with_weak(weak.as_ref(), cx, Self::stage_all);
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for ProjectScreen {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let folder_name = entity::display_name(&self.folder);
 
         v_flex()
@@ -484,6 +591,13 @@ impl Render for ProjectScreen {
                             .child(folder_name),
                     ),
             )
+            // The uncommitted-leftovers strip: files sit outside the
+            // index — unstaged edits, deletions, untracked files —
+            // that the staged review would never read. It stands only
+            // while leftovers do.
+            .when(self.info.unstaged.is_some_and(|count| count > 0), |this| {
+                this.child(self.unstaged_banner(cx))
+            })
             // The search input lives in the root's topbar now, over the
             // same `search` state this screen filters by.
             .child(
@@ -1017,6 +1131,7 @@ mod tests {
             current: current.map(str::to_owned),
             default_branch: default_branch.map(str::to_owned),
             working_tree,
+            unstaged: None,
         }
     }
 
@@ -1429,6 +1544,64 @@ mod tests {
         assert!(
             busy.is_empty(),
             "the fetch must not reach into the root's busy state: {busy:?}"
+        );
+    }
+
+    /// Park and draw the window a few times: layout settles over
+    /// frames, and a selector's bounds only exist once its row has
+    /// been measured and drawn.
+    fn settle(cx: &mut gpui_kit::VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        }
+    }
+
+    /// The stage-all strip stands only while uncommitted leftovers
+    /// do: the count reads from the picker's info — a positive count
+    /// stands the strip with its button, and the last leftover staged
+    /// takes it down.
+    #[gpui_kit::test]
+    fn the_stage_all_strip_shows_only_with_leftovers(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        let stack = cx.new(|_| NavStackState::new());
+        let worker = worker::spawn();
+        let info = ProjectInfo {
+            unstaged: Some(2),
+            ..info(&[], None, None, None, &[])
+        };
+        let repo_path = repo.path().to_path_buf();
+        let (screen, cx) = cx.add_window_view(move |window, cx| {
+            ProjectScreen::new(
+                None,
+                stack.clone(),
+                repo_path.clone(),
+                &info,
+                window.window_handle(),
+                worker.clone(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("stage-all-strip").is_some(),
+            "the strip stands while leftovers do"
+        );
+
+        // The leftovers staged away: the count falls to zero — the
+        // strip falls with it.
+        screen.update(cx, |screen, cx| {
+            screen.info.unstaged = Some(0);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("stage-all-strip").is_none(),
+            "a clean index hides the strip"
         );
     }
 }

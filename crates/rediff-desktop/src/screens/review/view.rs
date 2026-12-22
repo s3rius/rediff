@@ -16,7 +16,7 @@ use gpui_kit::{
     ClipboardItem, Context, DragMoveEvent, Entity, Focusable as _, FontWeight, MouseButton,
     MouseDownEvent, WeakEntity, Window,
     component::{
-        ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         dialog::{DialogButtonProps, DialogFooter, DialogId},
         diff::{
@@ -1021,10 +1021,10 @@ impl ReviewScreen {
             return self.loading_view(cx);
         }
 
-        // A failed dispatch: the message with a retry — a failure must
-        // never read as "no changes to review".
-        if let Some(error) = self.failed.as_deref() {
-            return pane.child(self.failed_pane(error, cx)).into_any_element();
+        // A failed or blocked dispatch takes the pane: the failure's
+        // retry, or the block's fetch button — never "no changes".
+        if let Some(state_pane) = self.dispatch_pane(cx) {
+            return pane.child(state_pane).into_any_element();
         }
 
         let (chunk_count, visible_count) = self.chunk_counts(cx);
@@ -1183,6 +1183,19 @@ impl ReviewScreen {
             .into_any_element()
     }
 
+    /// The pane a failed or blocked dispatch stands in front of: the
+    /// failure's retry, or the block's fetch button — the reviewer's
+    /// decision, made in-app. `None` while the review stands whole.
+    fn dispatch_pane(&self, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if let Some(error) = self.failed.as_deref() {
+            return Some(self.failed_pane(error, cx).into_any_element());
+        }
+        if let Some((message, base)) = self.blocked.as_ref() {
+            return Some(self.blocked_pane(message, base, cx).into_any_element());
+        }
+        None
+    }
+
     /// The failure pane: the message with a retry button — a failed
     /// dispatch must never read as "no changes to review".
     fn failed_pane(&self, error: &str, cx: &Context<Self>) -> impl IntoElement {
@@ -1204,6 +1217,42 @@ impl ReviewScreen {
                     .label("Try again")
                     .on_click(move |_, _, cx| {
                         entity::with_weak(weak_retry.as_ref(), cx, Self::retry);
+                    }),
+            )
+    }
+
+    /// The blocked pane: the pull request's base branch has commits
+    /// the checkout has not fetched — the message, and the button
+    /// that runs `git fetch origin <base>` and re-runs the review on
+    /// what it lands. The fetch in flight stands the button down
+    /// until its answer does.
+    fn blocked_pane(&self, message: &str, base: &str, cx: &Context<Self>) -> impl IntoElement {
+        let weak_fetch = self.weak_self.clone();
+        let tooltip = format!("Run git fetch origin {base} — the review re-runs on what it lands");
+        centered()
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .size_4()
+                    .text_color(cx.theme().warning),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(message.to_owned()),
+            )
+            .child(
+                Button::new("fetch-base-branch")
+                    .debug_selector(|| "fetch-base-branch".to_owned())
+                    .label(if self.base_fetching {
+                        "Fetching…"
+                    } else {
+                        "Fetch base branch"
+                    })
+                    .disabled(self.base_fetching)
+                    .tooltip(tooltip)
+                    .on_click(move |_, _, cx| {
+                        entity::with_weak(weak_fetch.as_ref(), cx, Self::fetch_base);
                     }),
             )
     }
