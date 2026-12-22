@@ -240,7 +240,15 @@ impl RediffApp {
         self.watch_system_appearance(window, cx);
         self.restore_focus_on_loss(window, cx);
         self.startup(window, cx);
-        Self::start_update_check(cx);
+        // The check rides a thread of its own and answers over a
+        // oneshot: the answer wakes the task below from that thread,
+        // which the test scheduler reads as non-determinism — a late
+        // one aborts the run outright. The harness gets no check:
+        // tests stay off the wire, and the About page's button drives
+        // the same code path when a check is wanted.
+        if !cfg!(test) {
+            Self::start_update_check(cx);
+        }
     }
 
     /// The startup update check: the cached answer when one stands
@@ -1842,6 +1850,13 @@ mod tests {
         settle(cx);
         assert_eq!(selected_index(&app, cx), Some(0), "Up walks back");
 
+        // The open rides the review worker — a real thread whose reply
+        // wakes the awaiting task from there. The test scheduler takes
+        // such a wake as non-determinism unless parking stands allowed
+        // (the project's fetch test and the peek tests stand it the
+        // same way): without it the reply panics the scheduler whenever
+        // it lands — inside the test's window or late after it.
+        cx.cx.dispatcher.allow_parking();
         // Enter confirms the selection: the open kicks off — either the
         // loading state is up or the project page has already landed,
         // the worker's reply racing the assertion. Both prove the
