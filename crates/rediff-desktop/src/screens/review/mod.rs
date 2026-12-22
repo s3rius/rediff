@@ -181,6 +181,11 @@ pub struct ReviewScreen {
     /// changes; the cards, the sidebar rows, and the copy control all
     /// read the verdict from here.
     comment_outdated: HashSet<String>,
+    /// The comment a jump just landed on: its card flashes for a moment
+    /// so the eye catches it among the diff's lines. Cleared by a timer
+    /// (a newer jump supersedes it, the comparison keeping an older one
+    /// from wiping the fresh flash) — the same shape as `copied_file`.
+    comment_flash: Option<String>,
     /// The file the comments ride: derived from the repo and the target
     /// when the review starts, written on every change. `None` while the
     /// identity is unknown or the platform has no data directory —
@@ -339,6 +344,7 @@ impl ReviewScreen {
             diff_state,
             comments: Vec::new(),
             comment_outdated: HashSet::new(),
+            comment_flash: None,
             comment_path: None,
             draft: None,
             selected_file: None,
@@ -908,6 +914,38 @@ mod tests {
             chunks_highlight(&screen, cx),
             Some(1),
             "the patches highlight followed the jump"
+        );
+    }
+
+    /// A jump lands on the comment and flashes its card: the screen holds
+    /// the landed comment's id while the flash stands, so the card washes
+    /// for a moment and the eye catches it among the diff's lines.
+    #[gpui_kit::test]
+    fn a_comment_jump_flashes_the_landed_card(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let chunks = [file_chunk("a.txt", "NEW_A"), file_chunk("b.txt", "NEW_B")];
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &chunks);
+        settle(cx);
+        // A comment on the second patch's line; nothing flashes yet.
+        screen.update(cx, |screen, cx| {
+            screen.save_comment("b.txt".to_owned(), DiffSide::Modified, 2, 2, "look", cx);
+        });
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).comment_flash.clone()),
+            None,
+            "no card flashes before the jump"
+        );
+        // The jump lands on it: the card's id stands as the flash.
+        screen.update(cx, |screen, cx| {
+            screen.jump_to_comment("b.txt", DiffSide::Modified, 2, 2, cx);
+        });
+        settle(cx);
+        let expected = crate::comments::comment_id("b.txt", DiffSide::Modified, 2, 2);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).comment_flash.clone()),
+            Some(expected),
+            "the jumped-to comment's card is the one that flashes"
         );
     }
 

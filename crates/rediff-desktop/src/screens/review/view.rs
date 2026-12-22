@@ -992,6 +992,9 @@ impl ReviewScreen {
         let weak_comment = weak_review.clone();
         let weak_find = weak_review.clone();
         let outdated_card: Rc<HashSet<String>> = Rc::new(self.comment_outdated.clone());
+        // The jumped-to comment's card flashes while this flag stands; a
+        // timer clears it and the next render drops the wash.
+        let comment_flash = self.comment_flash.clone();
         let revealed = self.revealed_file.clone();
         let copied = self.copied_file.clone();
         let highlights = span_highlights(self, cx);
@@ -1048,6 +1051,7 @@ impl ReviewScreen {
                                 &details_card,
                                 &comments,
                                 &outdated_card,
+                                comment_flash.as_deref(),
                                 draft_at.as_ref(),
                                 draft_input.as_ref(),
                                 weak_comment.as_ref(),
@@ -1681,6 +1685,7 @@ fn render_annotation_content(
     details: &HashMap<String, FileDetails>,
     comments: &Rc<Vec<DiffComment>>,
     outdated: &Rc<HashSet<String>>,
+    flash: Option<&str>,
     draft_at: Option<&DraftAt>,
     draft_input: Option<&Entity<TextareaState>>,
     weak: Option<&WeakEntity<ReviewScreen>>,
@@ -1694,7 +1699,7 @@ fn render_annotation_content(
                 id == comment_id(path, *side, *start, *end)
             });
             draft_input.as_ref().filter(|_| draft_here).map_or_else(
-                || render_comment_card(&id, comments, outdated, weak),
+                || render_comment_card(&id, comments, outdated, flash, weak, cx),
                 |input| render_comment_composer(input, weak),
             )
         },
@@ -1751,7 +1756,9 @@ fn render_comment_card(
     annotation_id: &str,
     comments: &Rc<Vec<DiffComment>>,
     outdated: &Rc<HashSet<String>>,
+    flash: Option<&str>,
     weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     // The annotation's id names the comment's whole range — the card
     // reads the comment standing behind that id, never a neighbour
@@ -1766,6 +1773,9 @@ fn render_comment_card(
     let (side, start, end) = (comment.side, comment.start, comment.end);
     let text = comment.text.clone();
     let is_outdated = outdated.contains(annotation_id);
+    // A jump just landed here: wash the card so the eye catches it.
+    let flashing = flash.is_some_and(|id| id == annotation_id);
+    let flash_bg = cx.theme().accent.opacity(0.28);
     let weak_edit = weak.cloned();
     let path_edit = path.clone();
     // Labeled, not iconed: the embedded icon bundle carries neither a
@@ -1797,6 +1807,9 @@ fn render_comment_card(
         .debug_selector(|| "comment-card".to_owned())
         .items_start()
         .gap_2()
+        // The jump's flash: a wash behind the card for a moment. No
+        // padding — the wash must not shift the diff's lines.
+        .when(flashing, |this| this.bg(flash_bg).rounded(cx.theme().radius))
         // A press here must not start a line selection — the controls
         // own their presses.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

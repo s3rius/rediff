@@ -9,8 +9,10 @@
 //! ([`comment_id`](crate::comments::comment_id)), and its clipboard
 //! formatting live in [`crate::comments`] beside the store.
 
+use std::time::Duration;
+
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, Window,
+    AppContext as _, Context, Entity, Focusable as _, WeakEntity, Window,
     component::{
         diff::{DiffFile, DiffLinePosition, DiffSide},
         input::TextareaState,
@@ -20,6 +22,10 @@ use gpui_kit::{
 use crate::{app::Toast, comments};
 
 use super::ReviewScreen;
+
+/// How long a jumped-to comment's card stays flashed before it lapses —
+/// a moment, long enough for the eye to catch it among the diff's lines.
+const COMMENT_FLASH: Duration = Duration::from_millis(1500);
 
 /// The inline composer's draft: the range being commented and the box
 /// that collects the text. The composer rides the annotation beneath the
@@ -365,6 +371,25 @@ impl ReviewScreen {
                 state.scroll_to_line(position, cx);
             }
         });
+        // The card the jump landed on flashes for a moment so the eye
+        // catches it; a timer lets the flag lapse, a newer jump
+        // superseding it — the comparison keeps an older timer from
+        // wiping the fresh flash.
+        self.comment_flash = Some(comments::comment_id(path, side, start, end));
+        let flash = self.comment_flash.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor().timer(COMMENT_FLASH).await;
+            let Some(screen) = this.upgrade() else {
+                return;
+            };
+            screen.update(cx, |screen, cx| {
+                if screen.comment_flash.as_ref() == flash.as_ref() {
+                    screen.comment_flash = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 }
