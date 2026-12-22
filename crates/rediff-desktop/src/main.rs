@@ -14,6 +14,7 @@ mod comments;
 mod config;
 mod entity;
 mod github_auth;
+mod highlight;
 mod http_client;
 mod pr_cache;
 mod recent;
@@ -89,6 +90,11 @@ fn main() {
         .with_http_client(std::sync::Arc::new(http_client::ReqwestHttpClient::new()))
         .run(move |cx| {
             gpui_kit::init(cx);
+
+            // The grammars the component library does not carry — Vue
+            // and Terraform's HCL — register before any window exists,
+            // so every highlighter built from here on resolves them.
+            highlight::register();
 
             // The basic keyboard set. `/` focuses the topbar search of
             // whichever screen is on top (Settings has none), and

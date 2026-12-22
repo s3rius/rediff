@@ -30,6 +30,13 @@ gpui = { version = "0.3.0", features = ["hot-reload"] }
 # highlighter, which takes its text as a `Rope` — pinned to exactly the
 # version gpui-component builds against, so cargo unifies the two.
 ropey = "=2.0.0-beta.1"
+# The grammars for file types the component's language set does not
+# carry — Vue single-file components and OpenTofu/Terraform's HCL. Both
+# ride the same tree-sitter runtime (unified through gpui-component's
+# copy) and register into its `LanguageRegistry` at startup; see
+# `highlight.rs`.
+tree-sitter-vue-next = "0.1"
+tree-sitter-hcl = "1.1"
 # App-owned data (recent projects, UI settings) under dirs::cache_dir().
 dirs = "6"
 # The language-server auto-download: reqwest fetches the release assets
