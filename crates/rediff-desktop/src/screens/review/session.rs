@@ -249,7 +249,10 @@ impl ReviewScreen {
                 let visible = self.visible_chunk_indices(cx);
                 self.selected_chunk = visible.first().copied().unwrap_or(0);
                 self.install_chunk(cx);
-                self.rebuild_chunks_list(cx);
+                // The split is new: judge the stored comments against it —
+                // lines that moved or read differently mark their comments
+                // outdated.
+                self.refresh_comment_outdated(cx);
             }
             Some(Outcome::Review(Err(err))) => {
                 // The failure pane carries the message with its retry;
@@ -364,7 +367,7 @@ impl ReviewScreen {
     }
 
     /// The style Dynamic resolves to for the files standing in the state
-    /// now: the Options menu's View row lands it on click; the explicit
+    /// now: the sidebar's layout dropdown lands it on click; the explicit
     /// styles never need it.
     pub fn dynamic_diff_mode(&self, cx: &gpui_kit::App) -> gpui_kit::component::diff::DiffMode {
         super::resolve_diff_style(DiffModePref::Dynamic, self.diff_state.read(cx).files())

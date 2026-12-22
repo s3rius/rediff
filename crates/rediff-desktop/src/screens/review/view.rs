@@ -1,28 +1,34 @@
 //! The review screen's elements: the header, the outdated banner, the
-//! two collapsible sidebars, the center pane, and the diff annotations
+//! unified left sidebar, the center pane, and the diff annotations
 //! (file detail cards, comment cards, the inline composer). The panes
 //! are methods on [`ReviewScreen`] — they read the screen's state
 //! directly instead of carrying it through parameter lists; the small
 //! builders below are free functions over owned snapshots, because the
 //! click handlers they wire outlive this render.
 
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use gpui_kit::{
-    ClipboardItem, Context, Entity, Focusable as _, FontWeight, MouseButton, WeakEntity, Window,
+    ClipboardItem, Context, DragMoveEvent, Entity, Focusable as _, FontWeight, MouseButton,
+    MouseDownEvent, WeakEntity, Window,
     component::{
         ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         dialog::{DialogButtonProps, DialogFooter, DialogId},
         diff::{
-            Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffLinePosition, DiffLineRange,
-            DiffSide, DiffSpanHighlight, DiffTextPosition,
+            Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffLinePosition,
+            DiffLineRange, DiffSide, DiffSpanHighlight, DiffTextPosition,
         },
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
         input::{Enter, Input, InputState, Textarea, TextareaState},
-        list::{List, ListDelegate, ListState},
+        scroll::ScrollableElement as _,
         spinner::Spinner,
+        tag::Tag,
         v_flex,
     },
     div,
@@ -33,20 +39,20 @@ use rediff_core::observer::SplitEvent;
 
 use crate::{
     app::RediffApp,
-    comments::{DiffComment, side_name},
+    comments::{DiffComment, comment_id, side_name},
     entity,
     settings::{DiffModePref, TestsFilter, UiSettings},
-    ui::menu::options_menu,
+    ui::menu::{layout_dropdown, tests_dropdown, wrap_switch},
     worker::ReviewTarget,
 };
 
-use super::{ReviewScreen, SaveComment, hover, peek};
+use super::{ReviewScreen, SaveComment, SidebarSection, hover, peek};
 
 /// The entry: the whole review page.
 pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::AnyElement {
     v_flex()
         .size_full()
-        .child(screen.header(cx))
+        .child(screen.header())
         // The outdated banner: the repository moved under the session
         // since the split ran — it stands between the header and the
         // panes until the reviewer re-splits or leaves.
@@ -57,15 +63,23 @@ pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_
             // `h_flex` centers its children across the cross axis
             // (gpui-base), so every pane carries an explicit `h_full` to
             // fill the row — without it each collapses to header height,
-            // centered. The sidebars wait for the split: while it runs
-            // the diff pane owns the whole width, and each pane appears
-            // with the stack it describes.
+            // centered. The sidebar waits for the split: while it runs
+            // the diff pane owns the whole width. The sidebar rides in
+            // the row beside the diff — it never overlays it — and the
+            // diff takes whatever width is left.
             h_flex()
                 .flex_1()
                 .min_h_0()
-                .when(!screen.loading, |this| this.child(screen.files_pane(cx)))
-                .child(screen.center_pane(cx))
-                .when(!screen.loading, |this| this.child(screen.chunks_pane(cx))),
+                .when(!screen.loading, |this| {
+                    this.child(screen.sidebar(cx))
+                        .when(!screen.sidebar_collapsed, |this| {
+                            // The resize edge rides between the sidebar and the
+                            // diff: drag it to widen or narrow the bar. The folded
+                            // rail is a fixed width, so it carries no edge.
+                            this.child(sidebar_resize_band(screen.weak_self.as_ref()))
+                        })
+                })
+                .child(screen.center_pane(cx)),
         )
         .into_any_element()
 }
@@ -76,8 +90,8 @@ pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_
 
 /// The global UI settings the view reads at render time: highlighting,
 /// the Tests filter, the diff style preference, and wrapping — written
-/// from Settings and the Options menu alike. The defaults stand in while
-/// the root is gone.
+/// from Settings and the sidebar's View section alike. The defaults stand
+/// in while the root is gone.
 struct ViewSettings {
     highlight: bool,
     tests: TestsFilter,
@@ -114,14 +128,14 @@ impl ViewSettings {
 // ----------------------------------------------------------------------
 
 impl ReviewScreen {
-    /// The header row: back to the picker + what is being reviewed, with
-    /// the copy-all control and the Options menu right-aligned — directly
-    /// above the review stack sidebar.
-    fn header(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-        let settings = ViewSettings::read(self.weak.as_ref(), cx);
+    /// The header row: back to the picker + what is being reviewed —
+    /// directly above the sidebar. The diff viewer's settings live in
+    /// the sidebar's View section now: they belong beside the review's
+    /// own panels, not in a corner icon far from them.
+    fn header(&self) -> gpui_kit::AnyElement {
         // The handler outlives the render — own the handle.
         let weak_back = self.weak_self.clone();
-        let mut row = h_flex()
+        h_flex()
             .flex_none()
             .gap_2()
             .items_center()
@@ -141,22 +155,8 @@ impl ReviewScreen {
                 div()
                     .font_weight(FontWeight::MEDIUM)
                     .child(reviewing_title(&self.target, self.description.as_ref())),
-            );
-        // The copy-all control and the menu ride the right edge — both
-        // need this page's handle; the menu writes the settings through
-        // the root's.
-        if let (Some(root), Some(review)) = (self.weak.as_ref(), self.weak_self.as_ref()) {
-            row = row
-                .child(div().ml_auto().child(copy_comments_button(Some(review))))
-                .child(div().child(options_menu(
-                    root,
-                    review,
-                    settings.tests,
-                    settings.mode,
-                    settings.wrap,
-                )));
-        }
-        row.into_any_element()
+            )
+            .into_any_element()
     }
 
     /// The outdated banner: a warning strip between the header and the
@@ -241,150 +241,642 @@ fn reviewing_title(
 }
 
 // ----------------------------------------------------------------------
-// The sidebars
+// The unified sidebar
 // ----------------------------------------------------------------------
 
-/// A sidebar pane's static shape: which edge it rides, its width when
-/// open, and the ids and labels its controls carry.
-struct PaneSpec {
-    left: bool,
-    width: f32,
-    id: &'static str,
-    title: &'static str,
-    header: &'static str,
-    icons: (IconName, IconName),
-}
-
-const FILES_PANE: PaneSpec = PaneSpec {
-    left: true,
-    width: 18.,
-    id: "files-toggle",
-    title: "Files",
-    header: "Files in this chunk",
-    icons: (IconName::PanelLeftOpen, IconName::PanelLeftClose),
-};
-
-const CHUNKS_PANE: PaneSpec = PaneSpec {
-    left: false,
-    width: 20.,
-    id: "chunks-toggle",
-    title: "Chunks",
-    header: "Review stack",
-    icons: (IconName::PanelRightOpen, IconName::PanelRightClose),
-};
-
 impl ReviewScreen {
-    /// The files sidebar: the current chunk's files.
-    fn files_pane(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-        side_pane(
-            &FILES_PANE,
-            self.files_collapsed,
-            self.files_list.clone(),
-            None,
-            cx,
-            pane_toggle(self.weak_self.clone(), Self::toggle_files_collapsed),
-        )
-    }
+    /// The review screen's one sidebar, down the window's left edge: the
+    /// fold toggle on the top strip and the four collapsible sections —
+    /// patches, files, comments, view. Each section carries its own
+    /// actions: the re-generate control closes the patches list, the copy
+    /// control heads the comments, and the view section carries the diff
+    /// viewer's settings. It rides in the flex row beside the diff: it
+    /// never overlays the diff, the diff takes the width that is left,
+    /// and every section stays open until its own button closes it. The
+    /// patches list starts open; files, comments, and the view settings
+    /// start closed. Folded — the top strip's toggle — it shrinks to a
+    /// slim rail whose one button unfolds it, and the diff takes the
+    /// window's whole width.
+    fn sidebar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let weak = self.weak_self.clone();
+        if self.sidebar_collapsed {
+            return collapsed_sidebar(weak, cx);
+        }
+        let patches_count = self.visible_chunk_indices(cx).len();
+        let files_count = self.diff_state.read(cx).files().len();
+        let comments_count = self.comments.len();
 
-    /// The chunks sidebar: the review stack, with the re-generate control
-    /// as its footer.
-    fn chunks_pane(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-        let footer = regenerate_footer(self.weak_self.as_ref(), &self.target, cx);
-        side_pane(
-            &CHUNKS_PANE,
-            self.chunks_collapsed,
-            self.chunks_list.clone(),
-            Some(footer),
-            cx,
-            pane_toggle(self.weak_self.clone(), Self::toggle_chunks_collapsed),
-        )
-    }
-}
-
-/// One collapsible sidebar pane: a toggle strip on top, the list below
-/// when expanded, and — when the pane carries one — a footer strip at
-/// the end of the list. Both sidebars are this, mirrored; collapsed the
-/// pane shrinks to its toggle strip so it never occupies blank space.
-fn side_pane<D: ListDelegate>(
-    spec: &PaneSpec,
-    collapsed: bool,
-    list: Option<Entity<ListState<D>>>,
-    footer: Option<gpui_kit::AnyElement>,
-    cx: &gpui_kit::App,
-    on_toggle: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
-) -> gpui_kit::AnyElement {
-    let (open, close) = (spec.icons.0.clone(), spec.icons.1.clone());
-    let muted = cx.theme().muted_foreground;
-    let mut pane = v_flex()
-        .h_full()
-        .flex_none()
-        .border_color(cx.theme().border);
-    pane = if spec.left {
-        pane.border_r_1()
-    } else {
-        pane.border_l_1()
-    };
-    let mut pane = pane
-        .when(!collapsed, |this| this.w(rems(spec.width)))
-        .child(
-            h_flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .px_1()
-                .py_1()
-                .child(collapse_toggle(
-                    spec.id,
-                    if collapsed { open } else { close },
-                    spec.title,
-                    on_toggle,
+        v_flex()
+            .debug_selector(|| "review-sidebar".to_owned())
+            .h_full()
+            // The reviewer's dragged width when there is one; the
+            // default `rems(20.)` otherwise.
+            .w(self.sidebar_width.map_or_else(
+                || gpui_kit::DefiniteLength::from(rems(20.)),
+                gpui_kit::DefiniteLength::from,
+            ))
+            .flex_none()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(sidebar_top_strip(weak.as_ref(), cx))
+            // Patches: the list, closed by the re-generate control.
+            .child(section_header(
+                SidebarSection::Patches,
+                "Patches",
+                Some(patches_count),
+                self.patches_open,
+                weak.clone(),
+                cx,
+            ))
+            .when(self.patches_open, |this| {
+                this.child(patch_rows(self, cx)).child(regenerate_footer(
+                    self.weak_self.as_ref(),
+                    &self.target,
+                    cx,
                 ))
-                .when(!collapsed, |this| {
-                    this.child(div().px_2().text_sm().text_color(muted).child(spec.header))
-                }),
-        );
-
-    if !collapsed && let Some(list) = list {
-        pane = pane.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .child(List::new(&list)),
-        );
+            })
+            .child(section_header(
+                SidebarSection::Files,
+                "Files",
+                Some(files_count),
+                self.files_open,
+                weak.clone(),
+                cx,
+            ))
+            .when(self.files_open, |this| {
+                this.child(file_sidebar_rows(self, cx))
+            })
+            // Comments: headed by the copy control, over the rows.
+            .child(section_header(
+                SidebarSection::Comments,
+                "Comments",
+                Some(comments_count),
+                self.comments_open,
+                weak.clone(),
+                cx,
+            ))
+            .when(self.comments_open, |this| {
+                this.child(copy_comments_strip(self.weak_self.as_ref()))
+                    .child(comment_rows(self, cx))
+            })
+            // View: the diff viewer's settings — Tests, layout, wrap.
+            .child(section_header(
+                SidebarSection::View,
+                "View",
+                None,
+                self.view_open,
+                weak,
+                cx,
+            ))
+            .when(self.view_open, |this| {
+                this.child(view_settings_rows(self, cx))
+            })
+            .into_any_element()
     }
-    if !collapsed && let Some(footer) = footer {
-        pane = pane.child(footer);
-    }
-    pane.into_any_element()
 }
 
-/// A sidebar toggle handler: upgrade the screen handle and run `f`.
-fn pane_toggle(
+/// A sidebar section's toggle button: the disclosure chevron, the title,
+/// and — for the sections that hold a list — the row count on the right.
+/// Clicking it opens or closes the section's list — one section's toggle
+/// never touches another's state.
+fn section_header(
+    section: SidebarSection,
+    title: &'static str,
+    count: Option<usize>,
+    open: bool,
     weak: Option<WeakEntity<ReviewScreen>>,
-    f: fn(&mut ReviewScreen, &mut Context<ReviewScreen>),
-) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static {
-    move |_, _, cx| {
-        entity::with_weak(weak.as_ref(), cx, f);
-    }
-}
-
-/// The pane's collapse/expand button: hides the list completely.
-fn collapse_toggle(
-    id: &'static str,
-    icon: IconName,
-    tooltip: &'static str,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+    cx: &gpui_kit::App,
 ) -> Button {
-    Button::new(id)
+    let id = match section {
+        SidebarSection::Patches => "sidebar-patches-toggle",
+        SidebarSection::Files => "sidebar-files-toggle",
+        SidebarSection::Comments => "sidebar-comments-toggle",
+        SidebarSection::View => "sidebar-view-toggle",
+    };
+    let muted = cx.theme().muted_foreground;
+    let verb = if open { "Hide" } else { "Show" };
+    let mut button = Button::new(id)
+        .debug_selector(|| id.to_owned())
         .ghost()
         .small()
-        .icon(icon)
-        .tooltip(tooltip)
-        .on_click(on_click)
+        .w_full()
+        .justify_start()
+        .icon(if open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        })
+        .label(title)
+        .accessibility_label(format!("{verb} the {title} section"))
+        .tooltip(format!("{verb} the {title} list"))
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, move |screen, cx| {
+                screen.toggle_sidebar_section(section, cx);
+            });
+        });
+    if let Some(count) = count {
+        button = button.child(
+            div()
+                .ml_auto()
+                .text_sm()
+                .text_color(muted)
+                .child(count.to_string()),
+        );
+    }
+    button
 }
 
-/// The chunks pane's footer: the re-generate control at the end of the
+/// One file of the current chunk, as the files sidebar's row reads it:
+/// path, status, and ±counts.
+struct FileRow {
+    path: String,
+    status: DiffFileStatus,
+    additions: usize,
+    deletions: usize,
+}
+
+impl FileRow {
+    fn from_diff_file(file: &DiffFile) -> Self {
+        Self {
+            path: file.path().to_string(),
+            status: file.status(),
+            additions: file.additions(),
+            deletions: file.deletions(),
+        }
+    }
+
+    /// A compact git-status glyph for the row.
+    const fn symbol(&self) -> &'static str {
+        match self.status {
+            DiffFileStatus::Added => "+",
+            DiffFileStatus::Deleted => "−",
+            DiffFileStatus::Modified => "~",
+            DiffFileStatus::Renamed => "R",
+            DiffFileStatus::Copied => "C",
+            // `#[non_exhaustive]`: anything newer renders as a dot.
+            _ => "·",
+        }
+    }
+}
+
+/// The patches section's rows: the searchable chunks in stack order — a
+/// position number beside the patch's title. The title wraps across as
+/// many lines as it needs, so a long title reads whole instead of
+/// trailing into an ellipsis; the row under review lights up. The
+/// highlight is derived from the selection at every render, so a click,
+/// an arrow step, or a comment jump all carry it along.
+fn patch_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let hover = cx.theme().list_hover;
+    let active = cx.theme().list_active;
+    let highlighted = screen.highlighted_chunk_row(cx);
+
+    let rows = screen
+        .searchable_chunk_indices(cx)
+        .into_iter()
+        .enumerate()
+        .map(|(row, stack)| {
+            let title = screen
+                .chunks
+                .as_ref()
+                .and_then(|chunks| chunks.get(stack))
+                .map_or_else(String::new, |chunk| chunk.title.clone());
+            let selected = highlighted == Some(row);
+            // The row's handler outlives the render — own the handle.
+            let weak_row = screen.weak_self.clone();
+            v_flex()
+                .id(("chunk-row", row))
+                .debug_selector(|| format!("chunk-row-{row}"))
+                .cursor_pointer()
+                .rounded(cx.theme().radius)
+                // `min_w_0` keeps the row from being floored by its
+                // content's width, so the title wraps inside the sidebar
+                // instead of stretching past it.
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .when(selected, |this| this.bg(active))
+                .hover(move |this| this.bg(if selected { active } else { hover }))
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak_row.as_ref(), cx, move |screen, cx| {
+                        screen.select_chunk(row, cx);
+                    });
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        // Top-aligned: a title that wraps to several
+                        // lines keeps its number beside the first.
+                        .items_start()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(format!("{}.", row + 1)),
+                        )
+                        // No ellipsis: the title wraps to whole lines.
+                        .child(div().flex_1().min_w_0().text_sm().child(title)),
+                )
+                .into_any_element()
+        });
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .gap_1()
+        .p_1()
+        .overflow_y_scrollbar()
+        .children(rows)
+        .into_any_element()
+}
+
+/// The files section's rows: the current chunk's parsed files — a status
+/// glyph, the path, and the ±counts. The path wraps across as many lines
+/// as it needs, so a long path reads whole; the row the reviewer last
+/// clicked lights up. A click scrolls the diff to the file's header.
+fn file_sidebar_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let hover = cx.theme().list_hover;
+    let active = cx.theme().list_active;
+    let selected = screen.selected_file;
+    // The installed diff's files, read once: the rows borrow the guard,
+    // which stands until the pane below is built.
+    let installed = screen.diff_state.read(cx);
+    let rows = installed
+        .files()
+        .iter()
+        .map(FileRow::from_diff_file)
+        .enumerate()
+        .map(|(row, file)| {
+            let symbol = file.symbol();
+            let stats = format!("+{} −{}", file.additions, file.deletions);
+            let is_selected = selected == Some(row);
+            // The row's handler outlives the render — own the handle and the
+            // path it scrolls to.
+            let weak_row = screen.weak_self.clone();
+            let path = file.path.clone();
+            v_flex()
+                .id(("file-row", row))
+                .debug_selector(|| format!("file-row-{row}"))
+                .cursor_pointer()
+                .rounded(cx.theme().radius)
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .when(is_selected, |this| this.bg(active))
+                .hover(move |this| this.bg(if is_selected { active } else { hover }))
+                // The path shows in the row first (a clone of it); the click
+                // handler takes the owned path last.
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .justify_between()
+                        .min_w_0()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .items_start()
+                                .child(div().flex_none().text_sm().text_color(muted).child(symbol))
+                                // No ellipsis: the path wraps to whole lines.
+                                .child(div().flex_1().min_w_0().text_sm().child(path.clone())),
+                        )
+                        .child(div().flex_none().text_sm().text_color(muted).child(stats)),
+                )
+                .on_click(move |_, _, cx| {
+                    let path = path.clone();
+                    entity::with_weak(weak_row.as_ref(), cx, move |screen, cx| {
+                        screen.selected_file = Some(row);
+                        screen.scroll_to_file(&path, cx);
+                        cx.notify();
+                    });
+                })
+                .into_any_element()
+        });
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .gap_1()
+        .p_1()
+        .overflow_y_scrollbar()
+        .children(rows)
+        .into_any_element()
+}
+
+/// The comments section's rows: this review's comments, oldest position
+/// first as the store holds them. A row reads as its position — path,
+/// lines, side — over the comment's text, with the outlined warning tag
+/// when the lines it spoke to have moved. A click travels to the
+/// comment: its patch installs and the diff scrolls to the line.
+fn comment_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let hover = cx.theme().list_hover;
+
+    if screen.comments.is_empty() {
+        return div()
+            .flex_1()
+            .min_h_0()
+            .px_3()
+            .py_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("No comments on this review yet."),
+            )
+            .into_any_element();
+    }
+
+    let rows = screen.comments.iter().map(|comment| {
+        let id = comment_id(&comment.path, comment.side, comment.start, comment.end);
+        let outdated = screen.comment_outdated.contains(&id);
+        let position = if comment.start == comment.end {
+            format!("{}:{}", comment.path, comment.start)
+        } else {
+            format!("{}:{}-{}", comment.path, comment.start, comment.end)
+        };
+        let text = comment.text.clone();
+        // The row's handler outlives the render — own the handle and the
+        // coordinates it travels to.
+        let weak_row = screen.weak_self.clone();
+        let (path, side, start, end) = (
+            comment.path.clone(),
+            comment.side,
+            comment.start,
+            comment.end,
+        );
+        v_flex()
+            .id(id.clone())
+            .debug_selector(|| format!("comment-row-{id}"))
+            .cursor_pointer()
+            .rounded(cx.theme().radius)
+            // `min_w_0` keeps the row from being floored by its content's
+            // width, so the position and text wrap inside the sidebar
+            // instead of stretching past it.
+            .min_w_0()
+            .px_2()
+            .py_1()
+            .hover(move |this| this.bg(hover))
+            .on_click(move |_, _, cx| {
+                // The outer closure is `Fn`: the inner one gets its own
+                // copy of the path per click.
+                let path = path.clone();
+                entity::with_weak(weak_row.as_ref(), cx, move |screen, cx| {
+                    screen.jump_to_comment(&path, side, start, end, cx);
+                });
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    // Top-aligned: a position that wraps keeps the tag
+                    // beside its first line.
+                    .items_start()
+                    .justify_between()
+                    .min_w_0()
+                    .child(
+                        // The position — filename, lines, side — recedes
+                        // as muted grey; no ellipsis, so a long one wraps
+                        // to whole lines with the tag keeping its place
+                        // at the right.
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(format!("{position} ({})", side_name(side))),
+                    )
+                    .when(outdated, |this| this.child(outdated_tag())),
+            )
+            .child(
+                // The comment itself reads in full-strength foreground;
+                // no ellipsis, so it wraps to whole lines.
+                div().min_w_0().text_sm().child(text),
+            )
+            .into_any_element()
+    });
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .gap_1()
+        .p_1()
+        .overflow_y_scrollbar()
+        .children(rows)
+        .into_any_element()
+}
+
+/// The outlined warning tag: a comment whose lines no longer read as it
+/// spoke to them. Small, outlined, warning-tinted — a mark, not a wall.
+fn outdated_tag() -> gpui_kit::Div {
+    div()
+        .debug_selector(|| "comment-outdated-tag".to_owned())
+        .child(Tag::warning().outline().small().child("outdated"))
+}
+
+/// The View section's rows: the diff viewer's settings — the Tests
+/// filter, the layout (diff style), and line wrapping. Each row reads
+/// as its label over its control: a dropdown carrying the current value
+/// for the two choices, a switch for the flag. Every control writes the
+/// global UI settings through the root and applies to this review on the
+/// spot — the same write path the Settings page uses.
+fn view_settings_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let settings = ViewSettings::read(screen.weak.as_ref(), cx);
+    // The controls need the root to write the settings through and this
+    // page's handle to apply them; without the root the rows still draw
+    // — their clicks simply have nowhere to write.
+    let root = screen.weak.clone();
+    let review = screen.weak_self.clone();
+    v_flex()
+        .debug_selector(|| "view-settings-rows".to_owned())
+        .flex_none()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .pb_2()
+        .child(view_setting_row(
+            "Tests",
+            tests_dropdown(root.as_ref(), review.as_ref(), settings.tests),
+        ))
+        .child(view_setting_row(
+            "Layout",
+            layout_dropdown(root.as_ref(), review.as_ref(), settings.mode),
+        ))
+        .child(view_setting_row(
+            "Wrap lines",
+            // The switch carries no selector of its own — the wrapper
+            // gives the test hook.
+            div()
+                .debug_selector(|| "view-wrap-switch".to_owned())
+                .child(wrap_switch(root.as_ref(), review.as_ref(), settings.wrap)),
+        ))
+        .into_any_element()
+}
+
+/// One View-section row: the setting's label on the left, its control
+/// right-aligned — the same reading the sidebar's other rows carry, at
+/// the settings' scale.
+fn view_setting_row(label: &'static str, control: impl IntoElement) -> gpui_kit::AnyElement {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .min_w_0()
+        .child(div().text_sm().child(label))
+        .child(control)
+        .into_any_element()
+}
+
+/// The sidebar's top strip: the fold toggle on the right edge. It folds
+/// the whole sidebar away so the diff takes the window's whole width.
+fn sidebar_top_strip(
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    h_flex()
+        .flex_none()
+        .items_center()
+        .justify_end()
+        .px_2()
+        .py_1()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(collapse_sidebar_button(weak))
+        .into_any_element()
+}
+
+/// The comments section's heading control: copies this review's comments
+/// — and only the ones that are not outdated; another review's comments
+/// are not in this store to begin with. It heads the section, over the
+/// rows.
+fn copy_comments_strip(weak: Option<&WeakEntity<ReviewScreen>>) -> gpui_kit::AnyElement {
+    div()
+        .flex_none()
+        .px_2()
+        .py_1()
+        .child(copy_comments_button(weak))
+        .into_any_element()
+}
+
+/// The fold toggle: folds the whole sidebar away. Icon-only — the strip's
+/// right-edge control.
+fn collapse_sidebar_button(weak: Option<&WeakEntity<ReviewScreen>>) -> Button {
+    // The handler outlives the render — own the handle.
+    let weak = weak.cloned();
+    Button::new("sidebar-collapse")
+        .debug_selector(|| "sidebar-collapse".to_owned())
+        .ghost()
+        .small()
+        .icon(IconName::PanelLeftClose)
+        .tooltip("Hide the sidebar")
+        .accessibility_label("Hide the sidebar")
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, ReviewScreen::toggle_sidebar_collapsed);
+        })
+}
+
+/// The folded sidebar: a slim rail down the left edge whose one button
+/// unfolds it again. The diff takes the width the rail leaves — the
+/// review experience undisturbed, the sidebar one click away.
+fn collapsed_sidebar(
+    weak: Option<WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    v_flex()
+        .h_full()
+        .w(rems(3.))
+        .flex_none()
+        .items_center()
+        .border_r_1()
+        .border_color(cx.theme().border)
+        .pt_1()
+        .child(expand_sidebar_button(weak))
+        .into_any_element()
+}
+
+/// The unfold toggle on the folded rail: brings the sidebar back, every
+/// section exactly as the reviewer left it.
+fn expand_sidebar_button(weak: Option<WeakEntity<ReviewScreen>>) -> Button {
+    Button::new("sidebar-expand")
+        .debug_selector(|| "sidebar-expand".to_owned())
+        .ghost()
+        .small()
+        .icon(IconName::PanelLeftOpen)
+        .tooltip("Show the sidebar")
+        .accessibility_label("Show the sidebar")
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, ReviewScreen::toggle_sidebar_collapsed);
+        })
+}
+
+/// The sidebar resize edge's drag payload. GPUI tells drags apart by their
+/// payload's type, so this marker keeps the band's drag distinct from every
+/// other drag in the window; there is exactly one sidebar band, so it
+/// carries no data. The drag renders nothing — what moves is the sidebar's
+/// width, not a preview under the cursor.
+struct ResizeSidebar;
+
+/// The sidebar's resize edge: a thin, full-height band along the boundary
+/// with the diff. Press and drag to widen or narrow the bar — the width
+/// tracks the pointer as a delta from where the press landed, clamped to a
+/// usable range, so the sidebar never collapses to nothing or bleeds across
+/// the window.
+fn sidebar_resize_band(weak: Option<&WeakEntity<ReviewScreen>>) -> gpui_kit::AnyElement {
+    // Each handler outlives the render and is its own `move` closure, so
+    // each owns a handle of its own.
+    let weak_press = weak.cloned();
+    let weak_drag = weak.cloned();
+    div()
+        .id("sidebar-resize-band")
+        .debug_selector(|| "sidebar-resize-band".to_owned())
+        .w(gpui_kit::px(6.))
+        .h_full()
+        .flex_none()
+        // The band occludes: nothing behind it — the sidebar's edge, the
+        // diff — reads the pointer while it sits on the handle.
+        .occlude()
+        .cursor_col_resize()
+        .on_drag(ResizeSidebar, |_, _, _, cx| {
+            cx.stop_propagation();
+            cx.new(|_| gpui_kit::Empty)
+        })
+        // Record where the pointer pressed and how wide the bar stood
+        // there: the drag measures from that anchor.
+        .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
+            let default = rems(20.).to_pixels(window.rem_size());
+            let press_x = e.position.x;
+            entity::with_weak(weak_press.as_ref(), cx, move |screen, _cx| {
+                let width = screen.sidebar_width.unwrap_or(default);
+                screen.resize_origin = Some((press_x, width));
+            });
+        })
+        .on_drag_move(move |e: &DragMoveEvent<ResizeSidebar>, window, cx| {
+            let rem = window.rem_size();
+            let min = rems(12.).to_pixels(rem);
+            let max = rems(40.).to_pixels(rem);
+            let pointer_x = e.event.position.x;
+            entity::with_weak(weak_drag.as_ref(), cx, move |screen, cx| {
+                if let Some((press_x, width)) = screen.resize_origin {
+                    let next = width + (pointer_x - press_x);
+                    screen.sidebar_width = Some(if next < min {
+                        min
+                    } else if next > max {
+                        max
+                    } else {
+                        next
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .into_any_element()
+}
+
+/// The patches section's footer: the re-generate control closing the
 /// chunk list — the split runs again over the reviewed changes, steered
 /// by an optional comment the dialog collects.
 fn regenerate_footer(
@@ -395,6 +887,7 @@ fn regenerate_footer(
     let weak = weak.cloned();
     let target = target.clone();
     let button = Button::new("regenerate-split")
+        .debug_selector(|| "regenerate-split".to_owned())
         .ghost()
         .small()
         .w_full()
@@ -544,7 +1037,9 @@ impl ReviewScreen {
 
         // The detail cards and the comment annotations: snapshotted once,
         // owned by the element tree below; each closure keeps its own
-        // owned handle on the snapshots it renders from.
+        // owned handle on the snapshots it renders from. The outdated
+        // verdicts ride along: a card tags itself when its comment's id
+        // stands in the set.
         let (details, mut annotations) = detail_cards(self, cx);
         let (comments, comment_annotations) = comment_snapshot(self);
         annotations.extend(comment_annotations);
@@ -556,6 +1051,10 @@ impl ReviewScreen {
         let weak_copy = weak_review.clone();
         let weak_comment = weak_review.clone();
         let weak_find = weak_review.clone();
+        let outdated_card: Rc<HashSet<String>> = Rc::new(self.comment_outdated.clone());
+        // The jumped-to comment's card flashes while this flag stands; a
+        // timer clears it and the next render drops the wash.
+        let comment_flash = self.comment_flash.clone();
         let revealed = self.revealed_file.clone();
         let copied = self.copied_file.clone();
         let highlights = span_highlights(self, cx);
@@ -589,8 +1088,8 @@ impl ReviewScreen {
                         // inside travels deeper still.
                         .on_text_click({
                             let weak = weak_review.clone();
-                            move |hit, event, window, cx| {
-                                peek::symbol_click(weak.as_ref(), hit, event, window, cx)
+                            move |hit, event, _window, cx| {
+                                peek::symbol_click(weak.as_ref(), hit, event, cx)
                             }
                         })
                         // Ctrl/Cmd+hover on a symbol: the docs card —
@@ -611,6 +1110,8 @@ impl ReviewScreen {
                                 annotation,
                                 &details_card,
                                 &comments,
+                                &outdated_card,
+                                comment_flash.as_deref(),
                                 draft_at.as_ref(),
                                 draft_input.as_ref(),
                                 weak_comment.as_ref(),
@@ -1142,14 +1643,6 @@ fn draft_snapshot(screen: &ReviewScreen) -> (Option<DraftAt>, Option<Entity<Text
     )
 }
 
-/// A comment's annotation id: it names the whole range so the Diff's ids
-/// stay unique — and it is the comment's identity everywhere downstream:
-/// the card and the composer find their comment by this id, never by the
-/// shared anchor line alone.
-fn comment_id(path: &str, side: DiffSide, start: usize, end: usize) -> String {
-    format!("comment-{}-{}-{start}-{end}", path, side_name(side))
-}
-
 /// One comment's line annotation: the id names the whole range, and the
 /// position anchors at the range's last line — the card and the composer
 /// ride beneath it.
@@ -1246,10 +1739,13 @@ fn diff_hover_handler(
 /// own annotation and the saved comment's card at the comment its id
 /// names — the id carries the whole range, so two comments ending on one
 /// line never cross wires.
+#[allow(clippy::too_many_arguments)]
 fn render_annotation_content(
     annotation: &DiffAnnotation,
     details: &HashMap<String, FileDetails>,
     comments: &Rc<Vec<DiffComment>>,
+    outdated: &Rc<HashSet<String>>,
+    flash: Option<&str>,
     draft_at: Option<&DraftAt>,
     draft_input: Option<&Entity<TextareaState>>,
     weak: Option<&WeakEntity<ReviewScreen>>,
@@ -1263,7 +1759,7 @@ fn render_annotation_content(
                 id == comment_id(path, *side, *start, *end)
             });
             draft_input.as_ref().filter(|_| draft_here).map_or_else(
-                || render_comment_card(&id, comments, weak),
+                || render_comment_card(&id, comments, outdated, flash, weak, cx),
                 |input| render_comment_composer(input, weak),
             )
         },
@@ -1314,11 +1810,15 @@ fn render_comment_composer(
 
 /// The comment card beneath an annotated line: the comment's text with
 /// the edit and delete controls — controls inside annotation content own
-/// their actions.
+/// their actions. A comment whose lines no longer read as it spoke to
+/// them carries the outlined warning tag between its text and controls.
 fn render_comment_card(
     annotation_id: &str,
     comments: &Rc<Vec<DiffComment>>,
+    outdated: &Rc<HashSet<String>>,
+    flash: Option<&str>,
     weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     // The annotation's id names the comment's whole range — the card
     // reads the comment standing behind that id, never a neighbour
@@ -1332,6 +1832,13 @@ fn render_comment_card(
     let path = comment.path.clone();
     let (side, start, end) = (comment.side, comment.start, comment.end);
     let text = comment.text.clone();
+    let is_outdated = outdated.contains(annotation_id);
+    // A jump just landed here: the card's border lights up so the eye
+    // catches it. The warning tint — the app's own "look here" colour,
+    // worn by the search hits and the definition jumps — reads against
+    // every surface the card sits on, in both themes.
+    let flashing = flash.is_some_and(|id| id == annotation_id);
+    let flash_border = cx.theme().warning;
     let weak_edit = weak.cloned();
     let path_edit = path.clone();
     // Labeled, not iconed: the embedded icon bundle carries neither a
@@ -1363,25 +1870,44 @@ fn render_comment_card(
         .debug_selector(|| "comment-card".to_owned())
         .items_start()
         .gap_2()
+        // The jump's flash: the border lights up for a moment. It stands
+        // reserved — transparent at rest — so lighting it changes the
+        // card's colour and nothing else: no shift, the diff's lines
+        // stay put.
+        .border_2()
+        .border_color(if flashing {
+            flash_border
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .rounded(cx.theme().radius)
         // A press here must not start a line selection — the controls
         // own their presses.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(div().flex_1().min_w_0().text_sm().child(text))
+        .when(is_outdated, |this| this.child(outdated_tag()))
         .child(edit)
         .child(delete)
         .into_any_element()
 }
 
-/// The header's copy-all control: every comment of the split to the
+/// The sidebar's copy-all control: this review's comments to the
 /// clipboard, each with its position — path, line and side over the
-/// comment's lines.
+/// comment's lines. Only the comments that are not outdated ride: a
+/// comment whose lines moved is stale advice, and another review's
+/// comments are not in this store to begin with — the copy is scoped to
+/// this exact review, never global.
 fn copy_comments_button(weak: Option<&WeakEntity<ReviewScreen>>) -> Button {
     let weak = weak.cloned();
     Button::new("copy-comments")
+        .debug_selector(|| "copy-comments".to_owned())
         .ghost()
         .small()
+        .w_full()
+        .icon(IconName::Copy)
         .label("Copy comments")
-        .tooltip("Copy all comments with their positions")
+        .tooltip("Copy this review's comments with their positions — outdated ones are left out")
+        .accessibility_label("Copy this review's comments")
         .on_click(move |_, _, cx| {
             entity::with_weak(weak.as_ref(), cx, |screen, cx| {
                 if screen.comments.is_empty() {
@@ -1394,8 +1920,22 @@ fn copy_comments_button(weak: Option<&WeakEntity<ReviewScreen>>) -> Button {
                     );
                     return;
                 }
-                let count = screen.comments.len();
-                cx.write_to_clipboard(ClipboardItem::new_string(screen.all_comments_clipboard()));
+                let copyable = screen.copyable_comments();
+                if copyable.is_empty() {
+                    // Every comment is outdated: there is nothing worth
+                    // copying — say so rather than write an empty clip.
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        crate::app::Toast::Info,
+                        "Every comment is outdated — nothing to copy",
+                        cx,
+                    );
+                    return;
+                }
+                let count = copyable.len();
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    screen.current_comments_clipboard(),
+                ));
                 let message = if count == 1 {
                     "1 comment copied".to_owned()
                 } else {
@@ -1544,17 +2084,60 @@ mod tests {
 
     #[test]
     fn the_annotation_id_is_the_comments_identity() {
-        // The id spells the whole range...
-        assert_eq!(
-            comment_id("f.txt", DiffSide::Modified, 8, 10),
-            "comment-f.txt-modified-8-10"
-        );
-        // ...and the annotation's id round-trips through it exactly, so
-        // the card's by-id lookup matches the annotation that rendered.
+        // The id spells the whole range (its format is tested in
+        // `comments`) — and the annotation's id round-trips through it
+        // exactly, so the card's by-id lookup matches the annotation
+        // that rendered.
         let annotation = comment_annotation("f.txt", DiffSide::Modified, 8, 10);
         assert_eq!(
             annotation.id().to_string(),
             comment_id("f.txt", DiffSide::Modified, 8, 10)
         );
+        assert_eq!(annotation.id().to_string(), "comment-f.txt-modified-8-10");
+    }
+
+    /// A color from its RGBA bytes — the theme's own spelling, channel
+    /// by channel.
+    const fn color(r: u8, g: u8, b: u8, a: u8) -> gpui_kit::Rgba {
+        gpui_kit::Rgba {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: a as f32 / 255.0,
+        }
+    }
+
+    /// The flash border must read against the surfaces it rings: the
+    /// annotation card's own muted wash over the window background, in
+    /// both default themes. The warning tint — the app's own "look
+    /// here" colour — clears the bar by a wide margin; a grey-on-grey
+    /// token would not.
+    #[test]
+    fn the_flash_border_reads_against_the_default_theme_surfaces() {
+        // The visible delta: the opaque border against the wrapper it
+        // rings, summed over the RGB channels (0.0–1.0 each).
+        let delta = |background: gpui_kit::Rgba, muted: gpui_kit::Rgba, border: gpui_kit::Rgba| {
+            let wrapper = background.blend(muted.alpha(0.18));
+            (border.r - wrapper.r).abs()
+                + (border.g - wrapper.g).abs()
+                + (border.b - wrapper.b).abs()
+        };
+        // Light: white background, neutral-100 muted, warning yellow-500.
+        let light = delta(
+            color(0xff, 0xff, 0xff, 0xff),
+            color(0xf5, 0xf5, 0xf5, 0xff),
+            color(0xea, 0xb3, 0x08, 0xff),
+        );
+        // Dark: neutral-950 background, neutral-800 muted, warning yellow-400.
+        let dark = delta(
+            color(0x0a, 0x0a, 0x0a, 0xff),
+            color(0x26, 0x26, 0x26, 0xff),
+            color(0xfa, 0xcc, 0x15, 0xff),
+        );
+        // The bar: a grey-on-grey token sums under 0.1; the warning ring
+        // sums to ~1.3 light and ~1.7 dark — an opaque saturated ring
+        // against the greys it sits on.
+        assert!(light > 0.5, "the light-mode border reads: {light}");
+        assert!(dark > 0.5, "the dark-mode border reads: {dark}");
     }
 }

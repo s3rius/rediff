@@ -914,7 +914,7 @@ impl DiffArranger {
         let edges = self
             .reference_edges(lsp, file_index, new_path, &definitions, observer)
             .await;
-        tracing::info!(
+        tracing::debug!(
             "enriched {new_path}: {} symbol(s), {} dependency edge(s)",
             definitions.len(),
             edges.len()

@@ -95,8 +95,8 @@ pub struct RediffApp {
 
     // The global UI settings — theme, diff style, highlighting, the
     // Tests filter, wrapping. Every screen reads them; the Settings page
-    // and the review page's Options menu write them through the setters
-    // below, so persistence has one path.
+    // and the review sidebar's View section write them through the
+    // setters below, so persistence has one path.
     pub ui: UiSettings,
 
     // Navigation: a last-in-first-out stack of pages; the pages render

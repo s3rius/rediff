@@ -1,26 +1,17 @@
 //! The chunk and file side of the review screen: installing a chunk's
 //! diff into the retained state, the Tests filter over the chunk stack,
-//! the two sidebar lists, and the per-file toggles (detail card, copy
-//! feedback, reveal, pane collapse).
+//! the patches sidebar's selection (its rows the view derives from the
+//! searchable set), and the per-file toggles (detail card, copy feedback,
+//! reveal) plus the sidebar's section toggles.
 
 use std::time::Duration;
 
-use gpui_kit::{
-    AppContext as _, Context, WeakEntity,
-    component::{
-        IndexPath,
-        diff::DiffFile,
-        list::{ListEvent, ListState},
-    },
-};
+use gpui_kit::{Context, WeakEntity, component::diff::DiffFile};
 use rediff_core::SplitChunk;
 
 use crate::{app::Toast, chunk_display, entity, settings::TestsFilter};
 
-use super::{
-    ReviewScreen,
-    delegates::{ChunkListDelegate, FileListDelegate, FileRow},
-};
+use super::{ReviewScreen, SidebarSection};
 
 /// The viewer's context setting while a chunk's diff shows: unchanged
 /// lines beyond it fold behind the disclosure buttons, which step twenty
@@ -97,159 +88,46 @@ impl ReviewScreen {
         });
         self.last_installed_chunk = self.selected_chunk;
         // The open detail cards belong to the previous chunk's files;
-        // `set_files` resets expansion for the same reason.
+        // `set_files` resets expansion for the same reason. The files
+        // sidebar's highlight has no row on the new chunk to stay on.
         self.expanded_files.clear();
+        self.selected_file = None;
 
-        self.rebuild_files_list(cx);
         // The find bar's matches belong to the installed diff: rescan
         // under its standing query (the bar, if open, counts the new set).
         self.refresh_find(cx);
         true
     }
 
-    /// (Re)build the chunk list: the chunks the Tests filter shows, in
-    /// stack order — position number + title. The list entity is created
-    /// once and its rows swapped in place afterwards: replacing the
-    /// `ListState` never reliably re-binds the pane's List element (the
-    /// lesson the files sidebar is built on), and in-place mutation is
-    /// safe even from inside this very list's confirm events.
-    /// The topbar search changed: refilter the chunk list by title.
+    /// The topbar search changed: refilter the chunk rows by title. The
+    /// view derives the rows from the searchable set at render, so the
+    /// query landing is all the repaint needs.
     pub(super) fn on_search_changed(
         &mut self,
         input: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
         cx: &mut Context<Self>,
     ) {
         self.chunk_query = input.read(cx).value().trim().to_lowercase();
-        self.rebuild_chunks_list(cx);
         cx.notify();
     }
 
-    pub(super) fn rebuild_chunks_list(&mut self, cx: &mut Context<Self>) {
-        // Tests filter and the topbar query together decide the rows;
-        // the delegate only ever sees this final set.
-        let visible = self.searchable_chunk_indices(cx);
-        let titles: Vec<String> = visible
+    /// The patches sidebar's highlighted row: the chunk under review's
+    /// position within the searchable set — the row that lights up.
+    /// `None` when the Tests filter hides the selected chunk (it has no
+    /// row to light up). Derived from `selected_chunk` at every render,
+    /// so it always follows — a click, an arrow step, or a comment jump
+    /// all move it with the selection.
+    pub(super) fn highlighted_chunk_row(&self, cx: &gpui_kit::App) -> Option<usize> {
+        self.searchable_chunk_indices(cx)
             .iter()
-            .filter_map(|&ix| self.chunks.as_ref()?.get(ix))
-            .map(|chunk| chunk.title.clone())
-            .collect();
-        // The highlight is a row of the filtered list, not a stack index —
-        // `None` when the Tests filter hides the selected chunk.
-        let selected_row = visible
-            .iter()
-            .position(|&stack| stack == self.selected_chunk);
-
-        if let Some(list) = self.chunks_list.clone() {
-            // Rows swap in place; the ListState repaints from the delegate.
-            list.update(cx, |list, cx| {
-                list.delegate_mut().set_titles(titles);
-                cx.notify();
-            });
-            self.set_chunks_selection(selected_row, cx);
-            return;
-        }
-
-        let delegate = ChunkListDelegate::new(self.weak_self.clone(), titles, selected_row);
-        let created = self.window_handle.update(cx, |_view, window, cx| {
-            cx.new(|cx| ListState::new(delegate, window, cx))
-        });
-        if let Ok(list) = created {
-            self.chunk_sub = Some(cx.subscribe(&list, |screen, _list, ev: &ListEvent, cx| {
-                // Selection moves with arrow keys *and* clicks (Select),
-                // Enter confirms (Confirm): both mean "review this
-                // chunk", so both swap the diff and file list.
-                match ev {
-                    ListEvent::Confirm(ix) | ListEvent::Select(ix) => {
-                        screen.select_chunk(ix.row, cx);
-                    }
-                    // ESC deselects; the reviewed chunk stays.
-                    ListEvent::Cancel => {}
-                }
-            }));
-            self.chunks_list = Some(list);
-            // Highlight the chunk under review from the start.
-            self.set_chunks_selection(selected_row, cx);
-        }
-    }
-
-    /// Move the chunks sidebar's highlight to `stack`'s row; `None` drops
-    /// the highlight — the Tests filter hides the selected chunk, so it
-    /// has no row to light up. The List paints selection from its
-    /// `selected_index` — it overrides each row's own `.selected` — so
-    /// that is what must move; setting it needs a window, which the
-    /// handle provides.
-    fn set_chunks_selection(&self, row: Option<usize>, cx: &mut Context<Self>) {
-        let Some(list) = self.chunks_list.clone() else {
-            return;
-        };
-        let _ = self.window_handle.update(cx, move |_view, window, cx| {
-            list.update(cx, |list, cx| {
-                list.set_selected_index(row.map(IndexPath::new), window, cx);
-                cx.notify();
-            });
-        });
-    }
-
-    /// (Re)build the files sidebar: the current chunk's parsed files. Row
-    /// click scrolls the diff to the file's header.
-    fn rebuild_files_list(&mut self, cx: &mut Context<Self>) {
-        let files: Vec<FileRow> = self
-            .diff_state
-            .read(cx)
-            .files()
-            .iter()
-            .map(FileRow::from_diff_file)
-            .collect();
-        // Mutate the retained list in place. Swapping the `ListState`
-        // entity never reliably re-bound the pane's List element (the
-        // sidebar froze on the first chunk's files while every other pane
-        // updated), whereas delegate mutation + notify repaints — the same
-        // mechanism that keeps the chunk highlight in step.
-        if let Some(list) = self.files_list.clone() {
-            list.update(cx, |list, cx| {
-                list.delegate_mut().set_files(files);
-                cx.notify();
-            });
-            // The rows are the new chunk's files: the arrow highlight
-            // has no row to stay on.
-            let _ = self.window_handle.update(cx, |_view, window, cx| {
-                list.update(cx, |list, cx| {
-                    list.set_selected_index(None, window, cx);
-                    cx.notify();
-                });
-            });
-            return;
-        }
-        let delegate = FileListDelegate::new(self.weak_self.clone(), files);
-        let created = self.window_handle.update(cx, |_view, window, cx| {
-            cx.new(|cx| ListState::new(delegate, window, cx))
-        });
-        if let Ok(list) = created {
-            let sub = cx.subscribe(&list, |screen, _list, ev: &ListEvent, cx| {
-                if let ListEvent::Confirm(ix) = ev
-                    && let Some(path) = screen.file_path_at(ix.row, cx)
-                {
-                    screen.scroll_to_file(&path, cx);
-                }
-            });
-            self.files_sub = Some(sub);
-            self.files_list = Some(list);
-        }
-    }
-
-    /// The file path at files-sidebar row `row`, if any.
-    fn file_path_at(&self, row: usize, cx: &gpui_kit::App) -> Option<String> {
-        self.files_list
-            .as_ref()
-            .and_then(|list| list.read(cx).delegate().path_at(row))
-            .map(str::to_owned)
+            .position(|&ix| ix == self.selected_chunk)
     }
 
     /// Select a chunks-sidebar row: map the row through the Tests filter
     /// to its stack index, then re-install that chunk's diff.
     pub(super) fn select_chunk(&mut self, row: usize, cx: &mut Context<Self>) {
-        // Rows are positions in the searchable set — the same set
-        // `rebuild_chunks_list` handed the delegate.
+        // Rows are positions in the searchable set — the same set the
+        // sidebar's rows are drawn from.
         let visible = self.searchable_chunk_indices(cx);
         let Some(&stack_index) = visible.get(row) else {
             return;
@@ -258,22 +136,15 @@ impl ReviewScreen {
             return;
         }
         let previous_installed = self.last_installed_chunk;
+        // The highlight rides `selected_chunk`: the view derives the lit
+        // row from it, so moving the selection is all it takes.
         self.selected_chunk = stack_index;
-        // Highlight in place — see `rebuild_chunks_list` for why the list
-        // entity itself is not replaced here.
-        self.set_chunks_selection(Some(row), cx);
         if !self.install_chunk(cx) {
             // The chunk's diff failed to parse: the notification already
-            // fired, and the app's rule is to stay put — so the highlight
+            // fired, and the app's rule is to stay put — so the selection
             // goes back to the chunk whose content is on screen instead
             // of pointing at a chunk we could not install.
             self.selected_chunk = previous_installed;
-            self.set_chunks_selection(
-                visible
-                    .iter()
-                    .position(|&stack| stack == previous_installed),
-                cx,
-            );
         }
         cx.notify();
     }
@@ -342,11 +213,12 @@ impl ReviewScreen {
         (total, self.visible_chunk_indices(cx).len())
     }
 
-    /// The Options menu changed the Tests filter: recompute the visible
-    /// chunks, move the selection onto a visible one when the current
-    /// chunk is filtered out, and rebuild the sidebar around the new set.
-    /// The installed chunk's hunks are sliced by the filter too, so the
-    /// diff re-installs even when the selection survives.
+    /// The Tests filter changed — in the sidebar's View section or in
+    /// Settings: recompute the visible chunks and move the selection
+    /// onto a visible one when the current chunk is filtered out. The
+    /// installed chunk's hunks are sliced by the filter too, so the diff
+    /// re-installs even when the selection survives; the sidebar's rows
+    /// derive from the new set at render.
     pub fn apply_tests_filter(&mut self, cx: &mut Context<Self>) {
         let visible = self.visible_chunk_indices(cx);
         if !visible.is_empty() {
@@ -355,7 +227,6 @@ impl ReviewScreen {
             }
             self.install_chunk(cx);
         }
-        self.rebuild_chunks_list(cx);
         cx.notify();
     }
 
@@ -446,13 +317,32 @@ impl ReviewScreen {
         self.install_chunk(cx);
     }
 
-    pub(super) fn toggle_files_collapsed(&mut self, cx: &mut Context<Self>) {
-        self.files_collapsed = !self.files_collapsed;
+    /// One of the sidebar's sections was toggled: its list opens or
+    /// closes on its own — opening one never closes another, and none of
+    /// them overlays the diff; the section simply stays until its button
+    /// closes it.
+    pub(super) fn toggle_sidebar_section(
+        &mut self,
+        section: SidebarSection,
+        cx: &mut Context<Self>,
+    ) {
+        let open = match section {
+            SidebarSection::Patches => &mut self.patches_open,
+            SidebarSection::Files => &mut self.files_open,
+            SidebarSection::Comments => &mut self.comments_open,
+            SidebarSection::View => &mut self.view_open,
+        };
+        *open = !*open;
         cx.notify();
     }
 
-    pub(super) fn toggle_chunks_collapsed(&mut self, cx: &mut Context<Self>) {
-        self.chunks_collapsed = !self.chunks_collapsed;
+    /// The whole sidebar was folded or unfolded: folded, it shrinks to a
+    /// slim rail and the diff takes the window's whole width — the review
+    /// experience undisturbed. The sections' own open/closed state is
+    /// untouched, so unfolding brings every section back exactly as the
+    /// reviewer left it.
+    pub(super) fn toggle_sidebar_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
         cx.notify();
     }
 }

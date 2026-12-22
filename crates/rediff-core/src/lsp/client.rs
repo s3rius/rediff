@@ -391,7 +391,7 @@ impl LSPClient {
     /// Configured server names handling `file`, sorted for determinism.
     fn server_names_for_file(&self, file: &Path) -> Vec<String> {
         let Some(extension) = file.extension().and_then(OsStr::to_str) else {
-            tracing::info!("no server can claim {}: no extension", file.display());
+            tracing::debug!("no server can claim {}: no extension", file.display());
             return Vec::new();
         };
 
@@ -409,7 +409,7 @@ impl LSPClient {
             .collect();
         names.sort();
         if names.is_empty() {
-            tracing::info!(
+            tracing::debug!(
                 "no configured server claims .{extension} — {} gets no answers",
                 file.display()
             );
@@ -621,7 +621,7 @@ impl LSPClient {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, ServerCapabilities::supports_definition) {
-            tracing::info!(
+            tracing::debug!(
                 "definition at {}:{}:{} — '{name}' ({server_id}) does not advertise definitions; skipping",
                 file.display(),
                 position.line,
@@ -644,7 +644,7 @@ impl LSPClient {
 
         // The server found nothing at this position.
         let Some(response) = response else {
-            tracing::info!(
+            tracing::debug!(
                 "'{name}' ({server_id}) answered nothing at {}:{}:{}",
                 file.display(),
                 position.line,
@@ -665,7 +665,7 @@ impl LSPClient {
                 .map(|link| Definition::from_location_link(name, link))
                 .collect(),
         };
-        tracing::info!(
+        tracing::debug!(
             "'{name}' ({server_id}) answered {} definition(s) at {}:{}:{}",
             found.len(),
             file.display(),
@@ -687,7 +687,7 @@ impl LSPClient {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, ServerCapabilities::supports_references) {
-            tracing::info!(
+            tracing::debug!(
                 "references at {}:{}:{} — '{name}' ({server_id}) does not advertise references; skipping",
                 file.display(),
                 position.line,
@@ -714,7 +714,7 @@ impl LSPClient {
             .iter()
             .map(|location| Definition::from_location(name, location))
             .collect();
-        tracing::info!(
+        tracing::debug!(
             "'{name}' ({server_id}) answered {} reference(s) at {}:{}:{}",
             found.len(),
             file.display(),
@@ -737,7 +737,7 @@ impl LSPClient {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, ServerCapabilities::supports_hover) {
-            tracing::info!(
+            tracing::debug!(
                 "hover at {}:{}:{} — '{name}' ({server_id}) does not advertise hover; skipping",
                 file.display(),
                 position.line,
@@ -759,7 +759,7 @@ impl LSPClient {
             .await?;
 
         let docs = hover.map(|hover| HoverDocs::from_contents(&hover.contents));
-        tracing::info!(
+        tracing::debug!(
             "'{name}' ({server_id}) {} at {}:{}:{} (hover)",
             if docs.is_some() {
                 "answered"
@@ -819,7 +819,7 @@ impl LSPClient {
             .get(&state_key)
             .is_some_and(|known| *known == digest)
         {
-            tracing::info!(
+            tracing::trace!(
                 "{} unchanged on {server_id} — not re-syncing",
                 path.display()
             );
@@ -828,12 +828,12 @@ impl LSPClient {
         let synced_before = self.doc_states.insert(state_key, digest).is_some();
 
         if synced_before {
-            tracing::info!("pushed changed {} to {server_id}", path.display());
+            tracing::debug!("pushed changed {} to {server_id}", path.display());
             self.bridge
                 .update_document(server_id, &uri_str, text)
                 .await?;
         } else {
-            tracing::info!("opened {} on {server_id}", path.display());
+            tracing::debug!("opened {} on {server_id}", path.display());
             self.bridge
                 .open_document(server_id, &uri_str, text, language_id)
                 .await?;
@@ -860,7 +860,7 @@ impl LSPClient {
         for (server_id, held) in held_on {
             match self.bridge.close_document(&server_id, held.as_str()).await {
                 Ok(()) => {
-                    tracing::info!(
+                    tracing::debug!(
                         "closed {} on {server_id} — old-side text must not linger",
                         resolved.display()
                     );

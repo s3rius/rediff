@@ -1,34 +1,41 @@
 //! The Review screen: one review session — the review target, its split
-//! iteration, the selection, the two sidebars, and the retained diff
-//! state. The screen owns the whole session: dispatch, outcome, chunk
-//! switching, list rebuilding, the repo watcher that tells the reviewer
-//! when the split went stale, and the re-split that answers it. The
-//! Project screen creates it and pushes it; the page pops itself on its
-//! back button and picks the diff mode up from the UI settings while
+//! iteration, the selection, the unified left sidebar, and the retained
+//! diff state. The screen owns the whole session: dispatch, outcome,
+//! chunk switching, list rebuilding, the repo watcher that tells the
+//! reviewer when the split went stale, and the re-split that answers it.
+//! The Project screen creates it and pushes it; the page pops itself on
+//! its back button and picks the diff mode up from the UI settings while
 //! covered.
+//!
+//! The left sidebar is the session's one panel — four collapsible
+//! sections (patches, files, comments, view) over the copy control and
+//! the re-generate footer. It rides beside the diff in the flex row: it
+//! never overlays the diff, and each section stays open until its own
+//! button closes it. Comments belong to this review alone — the target's
+//! file on disk — and carry the lines' content they were written
+//! against, so a split that moves the content marks them outdated.
 //!
 //! The screen is big, so it is split by concern:
 //!
 //! - [`session`] — the worker dispatch, the progress drain, the repo
 //!   watcher, regenerate/resplit, and the diff-mode policy;
-//! - [`chunks`] — chunk and file selection, the Tests filter, the two
+//! - [`chunks`] — chunk and file selection, the Tests filter, the
 //!   sidebar lists, reveal/copy/detail toggles;
 //! - [`find`] — the diff viewer's find bar: the query over the installed
 //!   diff's lines, its matches and their highlights;
 //! - [`comments`] — the reviewer's comments: the store, its persistence,
-//!   and the inline composer;
+//!   the outdated judgement, and the inline composer;
 //! - [`peek`] — the peek sheets: Ctrl/Cmd+click on a symbol resolves it
 //!   through the language servers and slides the answer in from the
 //!   right, sheet stacking as the reviewer travels deeper;
 //! - [`hover`] — the hover docs card: Ctrl/Cmd+hover over a symbol asks
 //!   the language servers for its docs, and the root raises a card
 //!   beside the mouse with them;
-//! - [`view`] — the elements: header, banner, panes, diff annotations;
-//! - [`delegates`] — the sidebar lists' delegates and row types.
+//! - [`view`] — the elements: header, banner, sidebar, panes, diff
+//!   annotations, and the sidebar's row builders.
 
 mod chunks;
 mod comments;
-mod delegates;
 mod find;
 mod hover;
 mod peek;
@@ -38,13 +45,12 @@ mod view;
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, IntoElement, Render,
+    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, IntoElement, Pixels, Render,
     Subscription, WeakEntity, Window,
     base::{NavMotion, NavStackState},
     component::{
         diff::{DiffFile, DiffMode, DiffSpanHighlight, DiffState},
         input::{InputEvent, InputState},
-        list::ListState,
     },
 };
 use rediff_core::{SplitChunk, observer::SplitEvent};
@@ -77,12 +83,23 @@ mod actions {
 pub use actions::{CancelSplit, FindInDiff, NextChange, PreviousChange, SaveComment};
 
 use comments::DraftComment;
-use delegates::{ChunkListDelegate, FileListDelegate};
 use find::Find;
 use view::render;
 
+/// One collapsible section of the review screen's left sidebar: the
+/// patches list, the current chunk's files, the review's comments, or
+/// the diff viewer's view settings. Each section has its own toggle —
+/// opening one never closes another, and none of them overlays the diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidebarSection {
+    Patches,
+    Files,
+    Comments,
+    View,
+}
+
 /// The Review screen's state. `loading` and `outdated` are independent
-/// session flags; the two pane-collapse toggles are independent UI
+/// session flags; the sidebar's four section toggles are independent UI
 /// state — none of them bundles into a single mode.
 #[expect(clippy::struct_excessive_bools)]
 pub struct ReviewScreen {
@@ -91,8 +108,8 @@ pub struct ReviewScreen {
     /// The navigation stack, shared with the root — the back button pops
     /// it directly.
     stack: Entity<NavStackState>,
-    /// Set by the root right after construction; the sidebar delegates'
-    /// row clicks come back through it.
+    /// Set by the root right after construction; the sidebar rows'
+    /// clicks come back through it.
     weak_self: Option<WeakEntity<Self>>,
     window_handle: AnyWindowHandle,
     worker: WorkerHandle,
@@ -156,8 +173,20 @@ pub struct ReviewScreen {
     /// The review's comments: one per diff position, spanning every
     /// chunk of the split — and every change lands on disk in the
     /// review's comments file, so closing the app keeps them and
-    /// reopening the same review reads them back.
+    /// reopening the same review reads them back. Comments belong to
+    /// this review's target alone; they never cross reviews.
     comments: Vec<crate::comments::DiffComment>,
+    /// The comments whose covered lines no longer read as they did when
+    /// the comment was written — the [`comment_id`](crate::comments::comment_id)s
+    /// of the outdated ones. Recomputed whenever the store or the split
+    /// changes; the cards, the sidebar rows, and the copy control all
+    /// read the verdict from here.
+    comment_outdated: HashSet<String>,
+    /// The comment a jump just landed on: its card flashes for a moment
+    /// so the eye catches it among the diff's lines. Cleared by a timer
+    /// (a newer jump supersedes it, the comparison keeping an older one
+    /// from wiping the fresh flash) — the same shape as `copied_file`.
+    comment_flash: Option<String>,
     /// The file the comments ride: derived from the repo and the target
     /// when the review starts, written on every change. `None` while the
     /// identity is unknown or the platform has no data directory —
@@ -166,20 +195,38 @@ pub struct ReviewScreen {
     /// The open inline composer: at most one position being commented;
     /// the view draws its box beneath that line.
     draft: Option<DraftComment>,
-    chunks_list: Option<Entity<ListState<ChunkListDelegate>>>,
-    files_list: Option<Entity<ListState<FileListDelegate>>>,
-    /// The files pane starts collapsed; its toggle opens it.
-    pub files_collapsed: bool,
-    pub chunks_collapsed: bool,
+    /// The files sidebar's highlighted row: the file the reviewer last
+    /// clicked. A new chunk's files have no row to stay on, so installing
+    /// a chunk clears it.
+    selected_file: Option<usize>,
+    /// The whole sidebar folded away: the diff takes the window's whole
+    /// width and the sidebar shrinks to a slim rail whose one button
+    /// unfolds it again. Folding hides the sidebar without touching the
+    /// sections' own open/closed state — unfolding brings them back
+    /// exactly as they were. Stands open by default.
+    pub sidebar_collapsed: bool,
+    /// The sidebar's width once the reviewer has dragged its resize edge;
+    /// `None` stands for the default `rems(20.)`. Resizing is a session
+    /// matter — it rides the screen, not the stored settings.
+    sidebar_width: Option<Pixels>,
+    /// The press point and the width at the press, recorded when a resize
+    /// drag begins: the drag's moves are measured as a delta from there,
+    /// so the width tracks the pointer instead of jumping to it.
+    resize_origin: Option<(Pixels, Pixels)>,
+    /// The sidebar's four sections, each open or closed on its own
+    /// toggle. The patches list starts open — the review walks its
+    /// patches first; files, comments, and the view settings start
+    /// closed and stay as the reviewer left them.
+    pub patches_open: bool,
+    pub files_open: bool,
+    pub comments_open: bool,
+    pub view_open: bool,
     /// The files whose detail card is open below their diff header. The
     /// header's info toggle drives it; the view builds each card's
     /// content from the parsed files at render time. Cleared when a new
     /// chunk installs — `set_files` resets expansion for the same
     /// reason.
     expanded_files: HashSet<String>,
-    /// Subscriptions to the sidebar lists; replaced with the lists.
-    chunk_sub: Option<Subscription>,
-    files_sub: Option<Subscription>,
     /// The topbar's search input, owned here so typing filters this
     /// screen's chunk list. `None` only while the window handle refused
     /// a creation at birth. Read by the root during its render.
@@ -298,15 +345,19 @@ impl ReviewScreen {
             copied_file: None,
             diff_state,
             comments: Vec::new(),
+            comment_outdated: HashSet::new(),
+            comment_flash: None,
             comment_path: None,
             draft: None,
-            chunks_list: None,
-            files_list: None,
-            files_collapsed: true,
-            chunks_collapsed: false,
+            selected_file: None,
+            sidebar_collapsed: false,
+            sidebar_width: None,
+            resize_origin: None,
+            patches_open: true,
+            files_open: false,
+            comments_open: false,
+            view_open: false,
             expanded_files: HashSet::new(),
-            chunk_sub: None,
-            files_sub: None,
             search,
             chunk_query: String::new(),
             search_sub,
@@ -338,7 +389,7 @@ impl ReviewScreen {
     }
 
     /// The screen's own weak handle, set right after construction — the
-    /// delegates need it before the first render.
+    /// sidebar rows need it before the first render.
     pub fn set_weak_self(&mut self, weak: WeakEntity<Self>) {
         self.weak_self = Some(weak);
     }
@@ -793,6 +844,869 @@ mod tests {
         assert_eq!(loaded[0].start, 10);
         assert_eq!(loaded[0].end, 10);
         assert_eq!(loaded[0].text, "check this");
+        // The line content it was written against rides back too — the
+        // reopened review judges it against the same baseline.
+        assert_eq!(loaded[0].line_content, "TEN");
+    }
+
+    /// A chunk diff for `file` with one replacement at line 2.
+    fn file_chunk(file: &str, marker: &str) -> String {
+        format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n\
+             @@ -1,3 +1,3 @@\n line 1\n-old\n+{marker}\n line 3\n"
+        )
+    }
+
+    /// A chunk diff that renders `file` whole — all `total` lines as
+    /// context except `changed`, which this chunk alone replaces with
+    /// `marker`. The real split runs with enormous context, so every
+    /// chunk carries the whole file and a file scattered over several
+    /// patches renders whole in each: the patch that owns a line's
+    /// change marks it, the others carry it as context.
+    fn whole_file_chunk(file: &str, changed: usize, marker: &str, total: usize) -> String {
+        let mut patch = format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1,{total} +1,{total} @@\n"
+        );
+        for n in 1..=total {
+            let line = if n == changed {
+                format!("-line {n}\n+{marker}\n")
+            } else {
+                format!(" line {n}\n")
+            };
+            patch.push_str(&line);
+        }
+        patch
+    }
+
+    /// The patches sidebar's highlighted row — the row lit because the
+    /// chunk under review stands there. Derived from the selection, so
+    /// it is exactly where a jump or an arrow step landed.
+    fn chunks_highlight(
+        screen: &Entity<ReviewScreen>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<usize> {
+        cx.update(|_window, cx| screen.read(cx).highlighted_chunk_row(cx))
+    }
+
+    /// A comment jump travels to the comment's patch and the patches
+    /// highlight follows: the comment sits on the second patch's file,
+    /// the reviewer stands on the first — the jump selects the second
+    /// and lights its row.
+    #[gpui_kit::test]
+    fn a_comment_jump_moves_the_patches_highlight(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let chunks = [file_chunk("a.txt", "NEW_A"), file_chunk("b.txt", "NEW_B")];
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &chunks);
+        settle(cx);
+        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+        assert_eq!(chunks_highlight(&screen, cx), Some(0));
+
+        // A comment on the second patch's file, jumped to from the first.
+        screen.update(cx, |screen, cx| {
+            screen.save_comment("b.txt".to_owned(), DiffSide::Modified, 2, 2, "look", cx);
+            screen.jump_to_comment("b.txt", DiffSide::Modified, 2, 2, cx);
+        });
+        settle(cx);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            1,
+            "the jump selected the comment's patch"
+        );
+        assert_eq!(
+            chunks_highlight(&screen, cx),
+            Some(1),
+            "the patches highlight followed the jump"
+        );
+    }
+
+    /// A jump lands on the comment and flashes its card: the screen holds
+    /// the landed comment's id while the flash stands, so the card washes
+    /// for a moment and the eye catches it among the diff's lines.
+    #[gpui_kit::test]
+    fn a_comment_jump_flashes_the_landed_card(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let chunks = [file_chunk("a.txt", "NEW_A"), file_chunk("b.txt", "NEW_B")];
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &chunks);
+        settle(cx);
+        // A comment on the second patch's line; nothing flashes yet.
+        screen.update(cx, |screen, cx| {
+            screen.save_comment("b.txt".to_owned(), DiffSide::Modified, 2, 2, "look", cx);
+        });
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).comment_flash.clone()),
+            None,
+            "no card flashes before the jump"
+        );
+        // The jump lands on it: the card's id stands as the flash.
+        screen.update(cx, |screen, cx| {
+            screen.jump_to_comment("b.txt", DiffSide::Modified, 2, 2, cx);
+        });
+        settle(cx);
+        let expected = crate::comments::comment_id("b.txt", DiffSide::Modified, 2, 2);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).comment_flash.clone()),
+            Some(expected),
+            "the jumped-to comment's card is the one that flashes"
+        );
+        // The flash stands while the card renders: the jump installed the
+        // comment's patch, and the flashed card draws under its line.
+        assert!(
+            cx.debug_bounds("comment-card").is_some(),
+            "the flashed card renders in the installed chunk"
+        );
+    }
+
+    /// The flash never shifts the diff's lines: the card's border stands
+    /// reserved — transparent at rest, lit on the jump — so lighting it
+    /// changes the card's colour and nothing else. The card measures the
+    /// same box before the jump and while it flashes.
+    #[gpui_kit::test]
+    fn the_flash_border_never_shifts_the_lines(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        settle(cx);
+        // A comment on the installed chunk's own line: the card renders
+        // at rest, and the jump stays on this chunk — scroll and flash
+        // only, no re-install.
+        screen.update(cx, |screen, cx| {
+            screen.save_comment("f.txt".to_owned(), DiffSide::Modified, 10, 10, "look", cx);
+        });
+        settle(cx);
+        let before = cx
+            .debug_bounds("comment-card")
+            .expect("the card renders at rest");
+        screen.update(cx, |screen, cx| {
+            screen.jump_to_comment("f.txt", DiffSide::Modified, 10, 10, cx);
+        });
+        settle(cx);
+        assert!(
+            cx.update(|_window, cx| screen.read(cx).comment_flash.is_some()),
+            "the jump stands flashed"
+        );
+        let during = cx
+            .debug_bounds("comment-card")
+            .expect("the card renders flashed");
+        assert_eq!(
+            (before.size.width, before.size.height),
+            (during.size.width, during.size.height),
+            "the reserved border keeps the card's box identical: {before:?} -> {during:?}"
+        );
+    }
+
+    /// A file scattered over two patches renders whole in each, so "the
+    /// first patch mentioning the path" would land on the wrong one —
+    /// the jump must land on the patch that owns the commented line's
+    /// change. The comment sits on the second patch's line; the
+    /// reviewer stands on the first.
+    #[gpui_kit::test]
+    fn a_comment_jump_lands_on_the_patch_owning_its_line(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        // Both patches carry f.txt: the first its line-10 change, the
+        // second its line-100 change.
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        settle(cx);
+        // The reviewer stands on the first patch.
+        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+
+        // A comment on the second patch's line, jumped to from the first.
+        screen.update(cx, |screen, cx| {
+            screen.save_comment("f.txt".to_owned(), DiffSide::Modified, 100, 100, "look", cx);
+            screen.jump_to_comment("f.txt", DiffSide::Modified, 100, 100, cx);
+        });
+        settle(cx);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            1,
+            "the jump landed on the patch owning line 100, not the first rendering f.txt"
+        );
+        assert_eq!(
+            chunks_highlight(&screen, cx),
+            Some(1),
+            "the patches highlight followed"
+        );
+    }
+
+    /// The reviewer's scenario, over the real shape: every chunk
+    /// renders the file whole, so a line reads in all of them and only
+    /// the owning patch marks it as its change. A comment sits on the
+    /// third patch's line; the reviewer wanders to the second; the jump
+    /// back must select the third AND light its row — the highlight
+    /// follows the contents, never left behind on the patch they
+    /// wandered to.
+    #[gpui_kit::test]
+    fn a_comment_jump_lights_the_owning_patch_among_whole_file_renders(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        // Three patches, each carrying f.txt whole; each owns one line.
+        let chunks = [
+            whole_file_chunk("f.txt", 3, "NEW_A", 12), // #1 owns line 3
+            whole_file_chunk("f.txt", 6, "NEW_B", 12), // #2 owns line 6
+            whole_file_chunk("f.txt", 9, "NEW_C", 12), // #3 owns line 9
+        ];
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &chunks);
+        settle(cx);
+        // The reviewer stands on the first patch.
+        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+
+        // A comment on the third patch's line — the one it owns.
+        screen.update(cx, |screen, cx| {
+            screen.save_comment("f.txt".to_owned(), DiffSide::Modified, 9, 9, "look", cx);
+        });
+        // The reviewer wanders to the second patch.
+        screen.update(cx, |screen, cx| screen.select_chunk(1, cx));
+        settle(cx);
+        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 1);
+        assert_eq!(chunks_highlight(&screen, cx), Some(1));
+
+        // Jump back to the comment: it must land on the third patch —
+        // the one owning line 9's change — and light its row.
+        screen.update(cx, |screen, cx| {
+            screen.jump_to_comment("f.txt", DiffSide::Modified, 9, 9, cx);
+        });
+        settle(cx);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            2,
+            "the jump selected the patch owning line 9, not the one the reviewer wandered to"
+        );
+        assert_eq!(
+            chunks_highlight(&screen, cx),
+            Some(2),
+            "the patches highlight followed the contents — it did not stay on the second patch"
+        );
+    }
+
+    /// A long title wraps across lines instead of trailing into an
+    /// ellipsis: its row grows to fit the whole title, so the reviewer
+    /// reads it at the sidebar's width. The short-titled row beside it
+    /// stays one line — the difference is the wrap.
+    #[gpui_kit::test]
+    fn a_long_patch_title_wraps_rather_than_truncating(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        // A title far too long for one line at the sidebar's width.
+        screen.update(cx, |screen, _| {
+            if let Some(chunks) = screen.chunks.as_mut() {
+                chunks[0].title =
+                    "Refactor the authentication module to support OAuth and OpenID".to_owned();
+            }
+        });
+        settle(cx);
+        let short = cx
+            .debug_bounds("chunk-row-1")
+            .expect("the short-titled row");
+        let long = cx.debug_bounds("chunk-row-0").expect("the long-titled row");
+        assert!(
+            long.size.height > short.size.height,
+            "the long title wrapped to more lines than the short one ({} vs {})",
+            long.size.height,
+            short.size.height
+        );
+    }
+
+    /// The files sidebar's rows wrap the same way: a deeply nested path
+    /// reads whole across lines instead of trailing into an ellipsis.
+    #[gpui_kit::test]
+    fn a_long_file_path_wraps_rather_than_truncating(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        // One chunk carrying two files: a short path and a nested one.
+        let mut diff = whole_file_chunk("shrt.rs", 3, "NEW_A", 12);
+        diff.push_str(&whole_file_chunk(
+            "some/very/long/directory/path/to/a/deeply/nested/source/file.rs",
+            3,
+            "NEW_B",
+            12,
+        ));
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[diff]);
+        // The files section starts closed; open it to draw its rows.
+        screen.update(cx, |screen, cx| {
+            screen.files_open = true;
+            cx.notify();
+        });
+        settle(cx);
+        let short = cx.debug_bounds("file-row-0").expect("the short-path row");
+        let long = cx.debug_bounds("file-row-1").expect("the long-path row");
+        assert!(
+            long.size.height > short.size.height,
+            "the long path wrapped to more lines than the short one ({} vs {})",
+            long.size.height,
+            short.size.height
+        );
+    }
+
+    /// A comment whose line the split moved is outdated: the store's
+    /// baseline (the line's content at write time) no longer matches the
+    /// split, so the verdict set marks it — and a comment whose file
+    /// leaves the split entirely is outdated as well.
+    #[gpui_kit::test]
+    fn a_comment_is_marked_outdated_when_its_line_moves(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+        });
+        let stale = |screen: &Entity<ReviewScreen>, cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_window, cx| {
+                screen
+                    .read(cx)
+                    .comment_outdated
+                    .contains("comment-f.txt-modified-10-10")
+            })
+        };
+        assert!(
+            !stale(&screen, cx),
+            "a comment on unchanged content stands fresh"
+        );
+
+        // The split moves on: line 10 now reads TEN2. The content the
+        // comment spoke to changed — the verdict follows.
+        screen.update(cx, |screen, cx| {
+            screen.chunks = Some(vec![SplitChunk {
+                title: "chunk 0".to_owned(),
+                diff: chunk_display::fixtures::chunk_patch(10, "TEN2"),
+                hunk_ids: vec![0],
+                test_hunks: Vec::new(),
+            }]);
+            screen.refresh_comment_outdated(cx);
+        });
+        assert!(
+            stale(&screen, cx),
+            "the moved line marks the comment outdated"
+        );
+
+        // And the file leaving the split altogether: the line is gone,
+        // the comment is outdated too.
+        screen.update(cx, |screen, cx| {
+            screen.chunks = Some(Vec::new());
+            screen.refresh_comment_outdated(cx);
+        });
+        assert!(
+            stale(&screen, cx),
+            "a file gone from the split outdatedes its comments"
+        );
+    }
+
+    /// The copy control's scope: this review's comments, minus the
+    /// outdated ones. A comment whose line moved is left out of the
+    /// clipboard; the fresh ones ride with their positions.
+    #[gpui_kit::test]
+    fn the_copy_control_copies_only_fresh_comments(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
+        screen.update(cx, |screen, cx| {
+            // One comment on each chunk's changed line.
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check ten",
+                cx,
+            );
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                100,
+                100,
+                "check hundred",
+                cx,
+            );
+        });
+        let fresh = cx.update(|_window, cx| screen.read(cx).copyable_comments().len());
+        assert_eq!(
+            fresh, 2,
+            "both comments stand fresh while the split reads the same"
+        );
+
+        // The second chunk moves: its comment goes outdated.
+        screen.update(cx, |screen, cx| {
+            screen.chunks = Some(vec![
+                SplitChunk {
+                    title: "chunk 0".to_owned(),
+                    diff: chunk_display::fixtures::chunk_patch(10, "TEN"),
+                    hunk_ids: vec![0],
+                    test_hunks: Vec::new(),
+                },
+                SplitChunk {
+                    title: "chunk 1".to_owned(),
+                    diff: chunk_display::fixtures::chunk_patch(100, "HUNDRED2"),
+                    hunk_ids: vec![0],
+                    test_hunks: Vec::new(),
+                },
+            ]);
+            screen.refresh_comment_outdated(cx);
+        });
+        let (copyable, clipboard) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            (
+                screen.copyable_comments().len(),
+                screen.current_comments_clipboard(),
+            )
+        });
+        assert_eq!(copyable, 1, "the outdated comment is left out");
+        assert!(
+            clipboard.contains("check ten"),
+            "the fresh comment rides: {clipboard}"
+        );
+        assert!(
+            !clipboard.contains("check hundred"),
+            "the outdated one does not: {clipboard}"
+        );
+    }
+
+    /// The sidebar's sections toggle on their own: the patches list
+    /// starts open, files, comments, and the view settings start closed,
+    /// and one section's toggle never moves another's state.
+    #[gpui_kit::test]
+    fn the_sidebar_sections_toggle_on_their_own(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        let sections = |screen: &Entity<ReviewScreen>, cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_window, cx| {
+                let s = screen.read(cx);
+                (s.patches_open, s.files_open, s.comments_open, s.view_open)
+            })
+        };
+        let (patches, files, comments, view) = sections(&screen, cx);
+        assert!(
+            patches && !files && !comments && !view,
+            "the patches list starts open; the other sections start closed"
+        );
+
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_section(SidebarSection::Files, cx);
+        });
+        let (patches, files, comments, view) = sections(&screen, cx);
+        assert!(
+            patches && files && !comments && !view,
+            "opening files leaves the other sections be"
+        );
+
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_section(SidebarSection::Patches, cx);
+        });
+        let (patches, files, comments, view) = sections(&screen, cx);
+        assert!(
+            !patches && files && !comments && !view,
+            "patches close on their own"
+        );
+
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_section(SidebarSection::Comments, cx);
+        });
+        let (_, _, comments, view) = sections(&screen, cx);
+        assert!(comments && !view, "comments open on their own");
+
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_section(SidebarSection::View, cx);
+        });
+        let (patches, files, comments, view) = sections(&screen, cx);
+        assert!(
+            !patches && files && comments && view,
+            "the view settings open on their own"
+        );
+    }
+
+    /// The whole sidebar folds and unfolds: folded by default stands
+    /// open, the fold hides it without touching the sections' own state,
+    /// and unfolding brings every section back exactly as it was.
+    #[gpui_kit::test]
+    fn the_sidebar_folds_away_and_unfolds(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        // Stands open by default, patches section open.
+        let folded = cx.update(|_window, cx| screen.read(cx).sidebar_collapsed);
+        assert!(!folded, "the sidebar starts unfolded");
+
+        // Open the files section, then fold: the section state stands.
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_section(SidebarSection::Files, cx);
+        });
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_collapsed(cx);
+        });
+        let state = cx.update(|_window, cx| {
+            let s = screen.read(cx);
+            (s.sidebar_collapsed, s.patches_open, s.files_open)
+        });
+        assert!(state.0, "the fold flag stands after folding");
+        assert!(
+            state.1 && state.2,
+            "folding leaves the sections' open state untouched"
+        );
+
+        // Unfold: everything comes back as it was.
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_collapsed(cx);
+        });
+        let state = cx.update(|_window, cx| {
+            let s = screen.read(cx);
+            (s.sidebar_collapsed, s.patches_open, s.files_open)
+        });
+        assert!(!state.0, "unfolding clears the fold");
+        assert!(state.1 && state.2, "the sections stand as they were");
+    }
+
+    /// The folded sidebar draws its unfold button and hides the sections;
+    /// unfolded, it draws the fold toggle and the sections again.
+    #[gpui_kit::test]
+    fn the_folded_sidebar_draws_only_its_unfold_button(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        settle(cx);
+        // Unfolded: the fold toggle draws, the unfold button does not.
+        assert!(
+            cx.debug_bounds("sidebar-collapse").is_some(),
+            "the unfolded sidebar draws its fold toggle"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-expand").is_none(),
+            "the unfold button stands folded away"
+        );
+
+        // Fold: the unfold button draws, the sections' toggles do not.
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_collapsed(cx);
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("sidebar-expand").is_some(),
+            "the folded sidebar draws its unfold button"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-patches-toggle").is_none(),
+            "the folded sidebar hides its sections"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-collapse").is_none(),
+            "the fold toggle is gone with the sections"
+        );
+    }
+
+    /// The resize edge rides the sidebar's boundary while it stands open
+    /// and folds away with it — the slim rail carries no handle.
+    #[gpui_kit::test]
+    fn the_resize_band_rides_the_sidebar_edge_and_folds_with_it(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("sidebar-resize-band").is_some(),
+            "the open sidebar carries a resize edge"
+        );
+        screen.update(cx, ReviewScreen::toggle_sidebar_collapsed);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("sidebar-resize-band").is_none(),
+            "the folded rail carries no resize edge"
+        );
+    }
+
+    /// The width the reviewer drags to is the width the sidebar takes:
+    /// the band's drag lands a width on the screen, and the bar renders
+    /// at it — wider here than the default it stood at before.
+    #[gpui_kit::test]
+    fn the_sidebar_takes_the_width_the_reviewer_dragged_to(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        settle(cx);
+        let default_width = cx
+            .debug_bounds("review-sidebar")
+            .expect("the sidebar draws")
+            .size
+            .width;
+        // The drag's landing: a width held on the screen, as the band's
+        // drag-move leaves it.
+        screen.update(cx, |screen, cx| {
+            screen.sidebar_width = Some(gpui_kit::px(500.));
+            cx.notify();
+        });
+        settle(cx);
+        let dragged = cx
+            .debug_bounds("review-sidebar")
+            .expect("the sidebar draws")
+            .size
+            .width;
+        assert!(
+            dragged > default_width,
+            "the dragged width widened the sidebar ({dragged} over {default_width})"
+        );
+    }
+
+    /// The sidebar draws: the four section toggles, the re-generate
+    /// control closing the (open) patches list, and — once the comments
+    /// section opens — the copy control heading it over the review's
+    /// comment rows. A fresh comment carries no tag.
+    #[gpui_kit::test]
+    fn the_sidebar_draws_its_sections_and_comment_rows(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("sidebar-patches-toggle").is_some(),
+            "the patches toggle draws"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-files-toggle").is_some(),
+            "the files toggle draws"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-comments-toggle").is_some(),
+            "the comments toggle draws"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-view-toggle").is_some(),
+            "the view settings toggle draws"
+        );
+        // The re-generate control closes the patches list, open by
+        // default; the copy control heads the comments section, closed
+        // by default — so it does not draw yet.
+        assert!(
+            cx.debug_bounds("regenerate-split").is_some(),
+            "the re-generate control closes the open patches list"
+        );
+        assert!(
+            cx.debug_bounds("copy-comments").is_none(),
+            "the copy control waits behind the closed comments section"
+        );
+
+        // The comments section opens: the copy control heads it, the row
+        // renders, fresh and untagged.
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+            screen.comments_open = true;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("copy-comments").is_some(),
+            "the copy control heads the open comments section"
+        );
+        assert!(
+            cx.debug_bounds("comment-row-comment-f.txt-modified-10-10")
+                .is_some(),
+            "the comment's row draws in the section"
+        );
+        assert!(
+            cx.debug_bounds("comment-outdated-tag").is_none(),
+            "a fresh comment carries no tag"
+        );
+    }
+
+    /// Hosts a review the way the root hosts its pages: the stack
+    /// renders the page, so the screen stands as a real nested view.
+    struct StackHost {
+        stack: Entity<NavStackState>,
+    }
+
+    impl Render for StackHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use gpui_kit::{ParentElement as _, Styled as _, component::v_flex};
+            v_flex().size_full().child(
+                gpui_kit::base::NavStack::new(&self.stack)
+                    .size_full()
+                    .overflow_hidden()
+                    .item(|page, _, _| page.into_any_element()),
+            )
+        }
+    }
+
+    /// The flash end to end through the real event path: a simulated
+    /// mouse click on a sidebar comment row — hit-tested, dispatched,
+    /// handled through the row's own click wiring — lands the jump, sets
+    /// the flash on the landed comment, and renders its card.
+    #[gpui_kit::test]
+    fn a_real_click_on_a_comment_row_flashes_the_card(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let worker = worker::spawn();
+        let stack = cx.new(|_| NavStackState::new());
+        let host_stack = stack.clone();
+        let (_host, cx) = cx.add_window_view(move |_, _| StackHost { stack: host_stack });
+        let screen = cx.update(|window, cx| {
+            let review = cx.new(|cx| {
+                ReviewScreen::new(
+                    None,
+                    stack.clone(),
+                    window.window_handle(),
+                    worker.clone(),
+                    PathBuf::from("."),
+                    ReviewTarget::WorkingTree,
+                    DiffMode::Unified,
+                    cx,
+                )
+            });
+            let weak = review.downgrade();
+            review.update(cx, |review, _| review.set_weak_self(weak));
+            review
+        });
+        let chunks = [file_chunk("a.txt", "NEW_A"), file_chunk("b.txt", "NEW_B")];
+        screen.update(cx, |screen, cx| {
+            screen.loading = false;
+            screen.chunks = Some(
+                chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, diff)| SplitChunk {
+                        title: format!("chunk {ix}"),
+                        diff: diff.clone(),
+                        hunk_ids: vec![0],
+                        test_hunks: Vec::new(),
+                    })
+                    .collect(),
+            );
+            screen.install_chunk(cx);
+            // The comment sits on the second patch's line; the reviewer
+            // stands on the first — the click must travel across.
+            screen.save_comment("b.txt".to_owned(), DiffSide::Modified, 2, 2, "look", cx);
+            screen.comments_open = true;
+            cx.notify();
+        });
+        stack.update(cx, |stack, cx| {
+            stack.push(screen.clone(), NavMotion::Immediate, cx);
+        });
+        settle(cx);
+
+        // The row draws; click it for real, at its center.
+        let row = cx
+            .debug_bounds("comment-row-comment-b.txt-modified-2-2")
+            .expect("the comment row draws");
+        cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+
+        let expected = crate::comments::comment_id("b.txt", DiffSide::Modified, 2, 2);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).comment_flash.clone()),
+            Some(expected),
+            "the real click landed the jump and set the flash"
+        );
+        assert!(
+            cx.debug_bounds("comment-card").is_some(),
+            "the flashed card renders in the installed chunk"
+        );
+    }
+
+    /// The View section carries the diff viewer's settings: the Tests
+    /// and layout dropdowns and the wrap switch — closed by default like
+    /// the other secondary sections, and drawing its rows once open.
+    #[gpui_kit::test]
+    fn the_view_section_draws_its_settings_rows(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        settle(cx);
+        // Closed by default: the rows wait behind the toggle.
+        assert!(
+            cx.debug_bounds("view-tests-dropdown").is_none(),
+            "the settings rows wait behind the closed section"
+        );
+
+        screen.update(cx, |screen, cx| {
+            screen.view_open = true;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("view-tests-dropdown").is_some(),
+            "the Tests dropdown draws in the open section"
+        );
+        assert!(
+            cx.debug_bounds("view-layout-dropdown").is_some(),
+            "the layout dropdown draws in the open section"
+        );
+        assert!(
+            cx.debug_bounds("view-wrap-switch").is_some(),
+            "the wrap switch draws in the open section"
+        );
+    }
+
+    /// The inline card carries the tag once its comment goes outdated —
+    /// the outlined warning mark beside the text and controls.
+    #[gpui_kit::test]
+    fn an_outdated_inline_card_carries_the_warning_tag(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("comment-card").is_some(),
+            "the card renders under its line"
+        );
+        assert!(
+            cx.debug_bounds("comment-outdated-tag").is_none(),
+            "a fresh card carries no tag"
+        );
+
+        // The split moves the line: the verdict lands, the tag follows.
+        screen.update(cx, |screen, cx| {
+            screen.chunks = Some(vec![SplitChunk {
+                title: "chunk 0".to_owned(),
+                diff: chunk_display::fixtures::chunk_patch(10, "TEN2"),
+                hunk_ids: vec![0],
+                test_hunks: Vec::new(),
+            }]);
+            screen.refresh_comment_outdated(cx);
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("comment-outdated-tag").is_some(),
+            "the outdated card carries the outlined warning tag"
+        );
     }
 
     /// The find bar's current match index — `usize::MAX` while the bar

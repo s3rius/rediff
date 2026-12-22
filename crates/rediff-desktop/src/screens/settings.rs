@@ -695,10 +695,10 @@ fn wrap_field(weak_root: Option<&WeakEntity<RediffApp>>) -> SettingField<bool> {
 /// test content — Show (every hunk), Hide (test hunks out; a chunk left
 /// with only test hunks drops out), Only tests (test hunks in; a chunk
 /// without them drops out). Applied and persisted as it changes; the
-/// value is the same one the review page's Options menu writes.
+/// value is the same one the review sidebar's View section writes.
 fn tests_field(weak_root: Option<&WeakEntity<RediffApp>>) -> SettingField<SharedString> {
-    // The labels here are the settings page's own; the Options menu
-    // spells the same values With / Without / Only.
+    // The labels here are the settings page's own; the review sidebar's
+    // dropdown spells the same values With / Without / Only.
     let options = [
         (TestsFilter::With, "Show"),
         (TestsFilter::Without, "Hide"),
