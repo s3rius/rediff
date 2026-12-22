@@ -12,6 +12,7 @@ mod chunk_display;
 mod comments;
 mod config;
 mod entity;
+mod pr_cache;
 mod recent;
 mod screens;
 mod settings;

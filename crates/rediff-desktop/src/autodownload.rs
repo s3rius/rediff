@@ -72,9 +72,13 @@ const CANONICAL_KEYS: [&str; 6] = [
 const VERSION_PLACEHOLDER: &str = "{version}";
 
 /// A message the worker sends the review screen about an install: the
-/// screen toasts it. Errors are the sticky kind; infos fade.
+/// screen toasts the endings and puts the ongoing activity on the
+/// status bar. Errors are the sticky kind; infos fade.
 #[derive(Debug, Clone)]
 pub enum Notice {
+    /// Activity under way — the status bar's text, no toast. The
+    /// screen puts it up until the install ends one way or the other.
+    Busy(String),
     /// Something worth a toast but not worth sticking around for.
     Info(String),
     /// A failure the reviewer should see — copyable, sticky, like every
@@ -91,7 +95,7 @@ impl Notice {
     /// The notice's text.
     pub fn message(&self) -> &str {
         match self {
-            Self::Info(message) | Self::Error(message) => message,
+            Self::Busy(message) | Self::Info(message) | Self::Error(message) => message,
         }
     }
 }
@@ -1152,7 +1156,9 @@ async fn ensure_entry(
         }
         return;
     }
-    // Otherwise install it; the notices channel carries how it ended.
+    // Otherwise install it; the status bar carries the activity while
+    // it runs, and the notices channel carries how it ended.
+    let _ = notices.unbounded_send(Notice::Busy(format!("Downloading `{}`…", reg_entry.name())));
     match install(reg_entry, root).await {
         Ok(placement) => {
             installed.record(reg_entry.name(), reg_entry.version());

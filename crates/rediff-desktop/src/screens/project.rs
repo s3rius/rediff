@@ -33,8 +33,8 @@ use gpui_kit::{
 use rediff_core::{git::WorkingTreeStats, github::PullRequest};
 
 use crate::{
-    app::{RediffApp, Toast},
-    entity,
+    app::{self, RediffApp, Toast},
+    entity, pr_cache,
     screens::review::ReviewScreen,
     settings::DiffModePref,
     worker::{self, Outcome, ProjectInfo, ReviewTarget, WorkerHandle},
@@ -93,7 +93,15 @@ impl ProjectScreen {
     ) -> Self {
         // The delegate's handle to the screen is attached by `set_weak_self`
         // right after construction — the list exists before the screen.
-        let delegate = PickerDelegate::new(None, info);
+        let mut delegate = PickerDelegate::new(None, info);
+        // The stored list stands up at once: entering the project shows
+        // the last fetched pull requests while the fresh fetch runs in
+        // the background — the cache is a floor under the list, never
+        // the list itself.
+        if let Some(cached) = pr_cache::lookup(pr_cache::default_path().as_deref(), &info.repo_root)
+        {
+            delegate.update_pull_requests(&cached);
+        }
         // The search input and the list need the window at hand; they are
         // built once and never replaced — every refresh updates the
         // delegate's rows in place.
@@ -277,21 +285,25 @@ impl ProjectScreen {
     /// Ask the worker for the open pull requests of this project's
     /// GitHub origin — dispatched once, when the project opens. The
     /// answer lands in the picker's Pull Requests section; `Ok(None)` —
-    /// no GitHub origin or no token — empties the rows and hides the
-    /// section, while a failed fetch toasts the reason and leaves the
-    /// rows as they were.
+    /// no GitHub origin or no token — leaves the rows as they stand (a
+    /// fetch that cannot run does not un-remember the stored list),
+    /// while a failed fetch toasts the reason. Returns whether the job
+    /// went out: the caller stands the status bar's entry up when it
+    /// did — this method runs while the project opens, inside the
+    /// root's own update, and updating the root from here would nest
+    /// into the very update that is standing.
     // GPUI's convention hands every method a `&mut Context`; this one
     // only spawns off it (`spawn` takes `&self`) — the same convention
     // clash the picker's other allow-bears carry.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    pub fn fetch_pull_requests(&self, cx: &mut Context<Self>) {
+    pub fn fetch_pull_requests(&self, cx: &mut Context<Self>) -> bool {
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self
             .worker
             .send(worker::Job::FetchPullRequests { repo, reply: tx })
         {
-            return;
+            return false;
         }
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
@@ -300,35 +312,7 @@ impl ProjectScreen {
             }
         })
         .detach();
-    }
-
-    /// A pull-request re-fetch asked for from outside: the config
-    /// changed under the token. Returns the channel the answer rides —
-    /// the root wires it into the reconfigure job's reply slot, because
-    /// the worker's drain keeps one job per wake and drops the rest: a
-    /// second job queued in the same breath could have the reconfigure
-    /// dropped, and a dropped reconfigure is a config change silently
-    /// lost. The answer lands like the open-time fetch's — through
-    /// [`apply_pull_outcome`].
-    // GPUI's convention hands every method a `&mut Context`; this one
-    // only spawns off it (`spawn` takes `&self`) — and needs no `self`
-    // at all: the spawned task carries the screen's weak handle from
-    // the context. The same convention clash the picker's other
-    // allow-bears carry.
-    #[allow(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
-    pub fn request_pull_refresh(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> futures::channel::oneshot::Sender<Outcome> {
-        let (tx, rx) = futures::channel::oneshot::channel();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            if let Some(screen) = this.upgrade() {
-                screen.update(cx, |screen, cx| apply_pull_outcome(screen, outcome, cx));
-            }
-        })
-        .detach();
-        tx
+        true
     }
 
     /// Apply a fresh pull-request answer to the standing list: the
@@ -439,20 +423,29 @@ impl ProjectScreen {
 }
 
 /// Apply a pull-request answer to the standing list — the delivery both
-/// fetch paths share (the open-time fetch and the config-change
-/// re-fetch). Fresh requests swap in; `Ok(None)` — no GitHub origin, no
-/// token — empties the rows, hiding a section a stale fetch had shown.
-/// A failed fetch toasts the reason and leaves the rows as they were;
-/// `None` — the worker is gone or the job was dropped — has nothing to
-/// apply.
+/// fetch paths share. The fetch is over whatever it brought: the status
+/// bar's entry goes first. Fresh requests swap in and replace the
+/// stored list; `Ok(None)` — no GitHub origin, no token — leaves the
+/// rows as they stand (the cache remembers; a fetch that cannot run
+/// does not un-remember it). A failed fetch toasts the reason and
+/// leaves the rows as they were; `None` — the worker is gone or the
+/// job was dropped — has nothing to apply.
 fn apply_pull_outcome(
     screen: &ProjectScreen,
     outcome: Option<Outcome>,
     cx: &mut Context<ProjectScreen>,
 ) {
+    app::busy(screen.weak.as_ref(), app::BUSY_PULL_REQUESTS, None, cx);
     match outcome {
-        Some(Outcome::PullRequests(Ok(pulls))) => {
-            screen.apply_pull_requests(pulls.as_deref().unwrap_or_default(), cx);
+        Some(Outcome::PullRequests(Ok(Some(pulls)))) => {
+            screen.apply_pull_requests(&pulls, cx);
+            // The fresh list replaces the stored one: the next entry
+            // stands up on it at once.
+            pr_cache::store(
+                pr_cache::default_path().as_deref(),
+                &screen.repo_root,
+                &pulls,
+            );
         }
         Some(Outcome::PullRequests(Err(err))) => {
             crate::app::toast(screen.weak.as_ref(), Toast::Error, err, cx);
@@ -1364,5 +1357,62 @@ mod tests {
         // The last row clamps; Up walks the same path back.
         assert_eq!(picker.stepped_selection(Some(pull), true), Some(pull));
         assert_eq!(picker.stepped_selection(Some(pull), false), Some(main));
+    }
+
+    /// Dispatching a pull-request fetch from inside the root's own
+    /// update — exactly what opening a project does — must not nest a
+    /// second root update. The status bar's entry is the root's to set
+    /// (`project_opened` does it directly); the screen's fetch must
+    /// stay out of the root entirely, or gpui panics on the reentrant
+    /// update.
+    #[gpui_kit::test]
+    fn the_pull_request_fetch_does_not_nest_into_the_root_update(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+
+        let stack = cx.update(|_window, cx| cx.new(|_| NavStackState::new()));
+        let worker = worker::spawn();
+        let info = ProjectInfo {
+            repo_root: repo.path().to_path_buf(),
+            ..info(&[], None, None, None, &[])
+        };
+        let project = cx.update(|window, cx| {
+            let window_handle = window.window_handle();
+            let weak = app.downgrade();
+            cx.new(|cx| {
+                ProjectScreen::new(
+                    Some(weak),
+                    stack.clone(),
+                    repo.path().to_path_buf(),
+                    &info,
+                    window_handle,
+                    worker.clone(),
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        // The open's nesting: the root is being updated, and the
+        // project's fetch is dispatched from inside that update.
+        cx.update(|_window, cx| {
+            app.update(cx, |_app, cx| {
+                project.update(cx, |project, cx| {
+                    project.fetch_pull_requests(cx);
+                });
+            });
+        });
+        // Reaching here without a panic is half the assertion: the
+        // fetch must not have updated the root while it stood. The
+        // other half — the fetch left the root's busy state alone —
+        // the bar's entry is the root's own to set.
+        let busy = cx.update(|_window, cx| app.read(cx).busy.clone());
+        assert!(
+            busy.is_empty(),
+            "the fetch must not reach into the root's busy state: {busy:?}"
+        );
     }
 }
