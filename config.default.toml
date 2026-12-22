@@ -77,6 +77,17 @@ root_markers = ["package.json", "jsconfig.json", "tsconfig.json", ".git"]
 # the one the server expects.
 language_ids = { js = "javascript", mjs = "javascript", cjs = "javascript", jsx = "javascriptreact", ts = "typescript", mts = "typescript", cts = "typescript", tsx = "typescriptreact" }
 
+# Vue SFCs. `--stdio` is not optional — the server refuses to start
+# without it. It proxies tsserver commands to the client and blocks until
+# they are answered; rediff answers them with null (no tsserver runs
+# here), which keeps the server on its tsconfig-less language service:
+# structural queries work, TypeScript-dependent ones stay empty.
+[lsp.vue-language-server]
+cmd = ["vue-language-server", "--stdio"]
+file_extensions = ["vue"]
+root_markers = ["package.json", "tsconfig.json", "jsconfig.json", ".git"]
+language_ids = {}
+
 # C, C++, CUDA, Arduino, Objective-C.
 [lsp.clangd]
 cmd = ["clangd"]

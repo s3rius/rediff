@@ -6834,13 +6834,11 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lsp-bridge"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "203557f2bb6f0ed1f1bd8d8a77b60174a151b965912ce221eaefa5b4404abce3"
+version = "0.4.7"
+source = "git+https://github.com/s3rius/lsp-bridge.git?branch=feature%2Fnotification-forwarding#1aecb37f8f2739f21f5265b20f17fa12f98617c3"
 dependencies = [
  "async-trait",
  "dashmap",
- "futures",
  "lsp-types",
  "rand 0.10.5",
  "serde",
