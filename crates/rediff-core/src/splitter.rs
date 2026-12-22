@@ -3,6 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     arranger::DiffArranger,
     error::RediffResult,
@@ -24,7 +26,11 @@ use crate::{
 /// ids promise, and consumers that map ids positionally pass it
 /// through untouched. `test_hunks` is the subset the model classified
 /// as test changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The serde derives carry a chunk across the split cache's
+/// serialization: a cached split is stored whole and comes back
+/// identical.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitChunk {
     pub title: String,
     pub diff: String,

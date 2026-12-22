@@ -23,6 +23,12 @@
 //! down the inactive splitter's servers, and leaving the review page
 //! shuts down both. The splitters and the worktree themselves live
 //! on until the project closes.
+//!
+//! A finished split stands in the [`split_cache`] under the hash of
+//! its diff: a review of unchanged content is served the stored chunks
+//! whole — only the language servers start — while content that moved
+//! re-splits and replaces its entry. A regeneration never reads the
+//! cache: it asked for a fresh grouping.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -35,9 +41,10 @@ use rediff_core::{
     git,
     observer::{SplitEvent, SplitObserver},
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::autodownload::Notice;
+use crate::{autodownload::Notice, split_cache};
 
 /// The repo watcher's polling period: how often each visible
 /// page re-reads the git state behind it — the branch list on the project
@@ -78,7 +85,10 @@ pub struct ProjectInfo {
 
 /// What a review session reviews. A `PullRequest` variant slots
 /// in when the GitHub integration lands.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The serde derives carry the target through the split cache's
+/// serialization: the stored entry names what it was split for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewTarget {
     /// The staged changes: the index against `HEAD`, in the main
     /// workspace — no worktree, the tree itself is what gets reviewed.
@@ -174,7 +184,9 @@ pub enum Job {
     },
     /// The full review flow for a target: resolve its refs, ensure
     /// the language servers it needs, shut down the other splitter's
-    /// servers, and split. `progress` carries the split's events out
+    /// servers, and split — unless the split cache already holds this
+    /// exact diff, in which case the stored chunks stand and only the
+    /// servers start. `progress` carries the split's events out
     /// to the UI; `notices` carries the auto-download's install
     /// notices — both ride out unbounded, the review screen drains
     /// them. `cancel` aborts the flow when the reviewer cancels it.
@@ -285,6 +297,9 @@ struct ProjectSession {
     config: RediffConfig,
     main: Splitter,
     branch: Splitter,
+    /// Where the split cache file lives: `None` where the platform has
+    /// no cache directory — caching off, every review splits.
+    cache_path: Option<PathBuf>,
 }
 
 /// A finished review: the split chunks, the header breadcrumb, and
@@ -538,7 +553,7 @@ fn run(rx: &Receiver<Job>) {
                     |session| {
                         Outcome::Review(runtime.block_on(review_cancellable(
                             &cancel,
-                            review(session, &target, None, progress, &notices),
+                            review(session, &target, None, true, progress, &notices),
                         )))
                     },
                 );
@@ -557,7 +572,16 @@ fn run(rx: &Receiver<Job>) {
                     |session| {
                         Outcome::Review(runtime.block_on(review_cancellable(
                             &cancel,
-                            review(session, &target, comment.as_deref(), progress, &notices),
+                            // A regeneration never reads the cache: it
+                            // asked for a fresh grouping.
+                            review(
+                                session,
+                                &target,
+                                comment.as_deref(),
+                                false,
+                                progress,
+                                &notices,
+                            ),
                         )))
                     },
                 );
@@ -672,6 +696,7 @@ fn open_project(
         repo,
         worktree,
         config,
+        cache_path: split_cache::default_path(),
     };
     if let Some(old) = session.take() {
         teardown_session(runtime, old);
@@ -698,6 +723,10 @@ fn reconfigure(
     });
     session.main = Splitter::new(&session.repo, config.clone()).with_checkout(session.repo.clone());
     session.branch = Splitter::new(&session.worktree, config).with_checkout(session.repo.clone());
+    // The cached splits were computed under the old config — the model
+    // may group differently now. Drop them: the next review splits
+    // fresh and the cache stands again.
+    split_cache::drop_for(session.cache_path.as_deref(), &session.repo);
 }
 
 /// Stop every language server the session's splitters started. The
@@ -894,10 +923,17 @@ async fn review_cancellable(
 /// Before splitting, the other splitter's servers are stopped and
 /// the language servers this diff needs are ensured — a config
 /// rewrite rebuilds both splitters on their existing repos.
+///
+/// `from_cache` says whether an unchanged diff may be served by the
+/// split cache: a review may — the stored chunks stand, the worktree
+/// moves to the reviewed tip, and the servers start — while a
+/// regeneration may not, having asked for a fresh grouping. Either
+/// way, a split that runs stands in the cache under its diff's hash.
 async fn review(
     session: &mut ProjectSession,
     target: &ReviewTarget,
     comment: Option<&str>,
+    from_cache: bool,
     progress: fmpsc::UnboundedSender<SplitEvent>,
     notices: &fmpsc::UnboundedSender<Notice>,
 ) -> Result<ReviewResult, String> {
@@ -933,6 +969,53 @@ async fn review(
     }
 
     let observer = MpscObserver(progress);
+
+    // The diff the review stands on, fetched once up front: its hash
+    // is the cache key. The split re-fetches it on a miss — the hash
+    // is worth the extra git read — while on a hit the fetch is the
+    // review's only git work.
+    let diff_root = match target {
+        ReviewTarget::Branch { .. } => &session.worktree,
+        ReviewTarget::WorkingTree => &session.repo,
+    };
+    let diff =
+        git::get_diff(diff_root, from_ref.as_deref(), &to_ref).map_err(|err| err.to_string())?;
+    let diff_hash = split_cache::diff_hash(&diff);
+
+    // The fast path: this exact diff was split before and its chunks
+    // stand. What the cached review still owes: the worktree moves to
+    // the reviewed tip — the servers and the peek sheets read files
+    // from it — and the language servers the diff needs start.
+    if from_cache
+        && let Some(chunks) = split_cache::lookup(
+            session.cache_path.as_deref(),
+            &session.repo,
+            target,
+            &diff_hash,
+        )
+    {
+        tracing::debug!("the split cache served {target:?} @ {diff_hash}");
+        observer.on_event(&SplitEvent::GettingDiff);
+        if from_ref.is_some() {
+            git::detached_checkout(diff_root, &to_ref).map_err(|err| err.to_string())?;
+        }
+        let files: Vec<&std::path::Path> = file_names.iter().map(std::path::Path::new).collect();
+        let client = match target {
+            ReviewTarget::Branch { .. } => session.branch.lsp(),
+            ReviewTarget::WorkingTree => session.main.lsp(),
+        };
+        client.prewarm(&files, Some(&observer)).await;
+        observer.on_event(&SplitEvent::Completed);
+        return Ok(ReviewResult {
+            chunks,
+            description,
+            fingerprint,
+        });
+    }
+    if from_cache {
+        tracing::debug!("the split cache holds nothing for {target:?} @ {diff_hash} — splitting");
+    }
+
     let splitter = match target {
         ReviewTarget::Branch { .. } => &mut session.branch,
         ReviewTarget::WorkingTree => &mut session.main,
@@ -947,6 +1030,15 @@ async fn review(
         )
         .await
         .map_err(|err| err.to_string())?;
+    // The fresh split stands in the cache: the next review of this
+    // same diff is served it whole.
+    split_cache::store(
+        session.cache_path.as_deref(),
+        &session.repo,
+        target,
+        &diff_hash,
+        &chunks,
+    );
 
     Ok(ReviewResult {
         chunks,
@@ -1228,10 +1320,58 @@ mod tests {
     fn open(dir: &std::path::Path) -> ProjectSession {
         let mut session: Option<ProjectSession> = None;
         match open_project(&runtime(), &mut session, dir, dummy_config()) {
-            Outcome::Project(Ok(_)) => session.expect("a session was built"),
+            Outcome::Project(Ok(_)) => {
+                let mut session = session.expect("a session was built");
+                // Tests never touch the real store: the cache file lives
+                // under the test's own directory, gone with it.
+                session.cache_path = Some(dir.join("rediff-test-cache").join("splits.json"));
+                session
+            }
             Outcome::Project(Err(err)) => panic!("open failed: {err}"),
             _ => panic!("unexpected outcome"),
         }
+    }
+
+    /// A session whose split cache stands in a temp directory beside
+    /// the repo: a cache file inside the reviewed tree would be staged
+    /// by the next `git add -A` and ride every diff after it. The
+    /// returned directory keeps the cache alive for the test's run.
+    fn open_with_cache(repo: &std::path::Path) -> (ProjectSession, tempfile::TempDir) {
+        let mut session = open(repo);
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        session.cache_path = Some(cache_dir.path().join("splits.json"));
+        (session, cache_dir)
+    }
+
+    /// A review target on the `feature` branch.
+    fn feature_target() -> ReviewTarget {
+        ReviewTarget::Branch {
+            branch: "feature".to_owned(),
+        }
+    }
+
+    /// Everything a dispatch's progress channel carries so far — the
+    /// events a review emitted, in order.
+    fn drain_events(rx: &mut fmpsc::UnboundedReceiver<SplitEvent>) -> Vec<SplitEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    /// A repo whose `feature` branch carries a binary commit off `main`
+    /// — a mechanical diff, so the split never reaches the (unreachable)
+    /// dummy model.
+    fn repo_with_feature_blob() -> tempfile::TempDir {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        raw_checkout(repo, "feature");
+        std::fs::write(repo.join("blob.bin"), [0u8, 1, 2, 3]).expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "feature blob"]);
+        raw_checkout(repo, "main");
+        dir
     }
 
     #[test]
@@ -1258,7 +1398,7 @@ mod tests {
         std::fs::write(repo.join("blob.bin"), [0u8, 1, 2, 3]).expect("write");
         run_git(repo, &["add", "blob.bin"]);
 
-        let mut session = open(repo);
+        let (mut session, _cache_dir) = open_with_cache(repo);
         let (progress_tx, _progress_rx) = fmpsc::unbounded::<SplitEvent>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
         let result = runtime()
@@ -1266,6 +1406,7 @@ mod tests {
                 &mut session,
                 &ReviewTarget::WorkingTree,
                 None,
+                true,
                 progress_tx,
                 &notices_tx,
             ))
@@ -1297,7 +1438,7 @@ mod tests {
         run_git(repo, &["commit", "-qm", "feature blob"]);
         raw_checkout(repo, "main");
 
-        let mut session = open(repo);
+        let (mut session, _cache_dir) = open_with_cache(repo);
         let (progress_tx, _progress_rx) = fmpsc::unbounded::<SplitEvent>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
         let result = runtime()
@@ -1307,6 +1448,7 @@ mod tests {
                     branch: "feature".to_owned(),
                 },
                 None,
+                true,
                 progress_tx,
                 &notices_tx,
             ))
@@ -1321,6 +1463,253 @@ mod tests {
         let comparison = result.description.comparison.expect("a comparison");
         assert!(comparison.starts_with("main @ "), "{comparison}");
 
+        teardown_session(&runtime(), session);
+    }
+
+    /// A branch review whose content has not moved is served by the
+    /// split cache: the first review splits, the second stands on the
+    /// stored chunks — no parse, no model, only the servers start —
+    /// and content that moved discards the entry and re-splits.
+    #[test]
+    fn an_unchanged_branch_review_is_served_from_the_cache() {
+        let dir = repo_with_feature_blob();
+        let repo = dir.path();
+        let (mut session, _cache_dir) = open_with_cache(repo);
+        let target = feature_target();
+        let (progress_tx, mut progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
+
+        // The first review: the split runs — the parse event stands.
+        let first = runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                true,
+                progress_tx.clone(),
+                &notices_tx,
+            ))
+            .expect("the first review");
+        let first_events = drain_events(&mut progress_rx);
+        assert!(
+            first_events.contains(&SplitEvent::ParsingDiff),
+            "the split ran: {first_events:?}"
+        );
+
+        // The second: the cache serves it — the diff fetch and the
+        // completion, nothing between.
+        let second = runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                true,
+                progress_tx.clone(),
+                &notices_tx,
+            ))
+            .expect("the cached review");
+        assert_eq!(second.chunks, first.chunks, "the stored chunks stand");
+        let second_events = drain_events(&mut progress_rx);
+        assert_eq!(
+            second_events,
+            vec![SplitEvent::GettingDiff, SplitEvent::Completed],
+            "the cached review only fetches the diff and starts its servers: {second_events:?}"
+        );
+
+        // The content moves: the entry no longer matches — the split
+        // runs again. The moved blob keeps a NUL byte: binary on both
+        // sides, so the diff stays mechanical and the model stays out.
+        raw_checkout(repo, "feature");
+        std::fs::write(repo.join("blob.bin"), [4u8, 0, 5, 6]).expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "feature blob, moved"]);
+        raw_checkout(repo, "main");
+        runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                true,
+                progress_tx,
+                &notices_tx,
+            ))
+            .expect("the re-split review");
+        let third_events = drain_events(&mut progress_rx);
+        assert!(
+            third_events.contains(&SplitEvent::ParsingDiff),
+            "moved content re-splits: {third_events:?}"
+        );
+
+        teardown_session(&runtime(), session);
+    }
+
+    /// A regeneration never reads the cache: even an unchanged diff
+    /// re-splits — the parse event is the proof — while its fresh
+    /// result stands in the cache for the next review.
+    #[test]
+    fn a_regeneration_re_splits_an_unchanged_diff() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        std::fs::write(repo.join("blob.bin"), [0u8, 1, 2, 3]).expect("write");
+        run_git(repo, &["add", "blob.bin"]);
+
+        let (mut session, _cache_dir) = open_with_cache(repo);
+        let target = ReviewTarget::WorkingTree;
+        let (progress_tx, mut progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
+
+        // The review: the split runs and stands in the cache.
+        runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                true,
+                progress_tx.clone(),
+                &notices_tx,
+            ))
+            .expect("the review");
+        let review_events = drain_events(&mut progress_rx);
+        assert!(
+            review_events.contains(&SplitEvent::ParsingDiff),
+            "the review split: {review_events:?}"
+        );
+
+        // The regeneration: the cache is bypassed — it re-splits.
+        runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                false,
+                progress_tx.clone(),
+                &notices_tx,
+            ))
+            .expect("the regeneration");
+        let regen_events = drain_events(&mut progress_rx);
+        assert!(
+            regen_events.contains(&SplitEvent::ParsingDiff),
+            "the regeneration re-split despite the cache: {regen_events:?}"
+        );
+
+        // The review after it: served by what the regeneration stored.
+        runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                true,
+                progress_tx,
+                &notices_tx,
+            ))
+            .expect("the cached review");
+        let cached_events = drain_events(&mut progress_rx);
+        assert_eq!(
+            cached_events,
+            vec![SplitEvent::GettingDiff, SplitEvent::Completed],
+            "the regeneration's result stands in the cache: {cached_events:?}"
+        );
+
+        teardown_session(&runtime(), session);
+    }
+
+    /// The staged target rides the same cache: unchanged staged content
+    /// is served whole — no checkout moves, the tree stands as it is —
+    /// only the servers start.
+    #[test]
+    fn an_unchanged_staged_review_is_served_from_the_cache() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        std::fs::write(repo.join("blob.bin"), [0u8, 1, 2, 3]).expect("write");
+        run_git(repo, &["add", "blob.bin"]);
+
+        let (mut session, _cache_dir) = open_with_cache(repo);
+        let target = ReviewTarget::WorkingTree;
+        let (progress_tx, mut progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
+
+        runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                true,
+                progress_tx.clone(),
+                &notices_tx,
+            ))
+            .expect("the first review");
+        let first_events = drain_events(&mut progress_rx);
+        assert!(
+            first_events.contains(&SplitEvent::ParsingDiff),
+            "the split ran: {first_events:?}"
+        );
+
+        runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                true,
+                progress_tx,
+                &notices_tx,
+            ))
+            .expect("the cached review");
+        let cached_events = drain_events(&mut progress_rx);
+        assert_eq!(
+            cached_events,
+            vec![SplitEvent::GettingDiff, SplitEvent::Completed],
+            "the staged review is served whole: {cached_events:?}"
+        );
+
+        teardown_session(&runtime(), session);
+    }
+
+    /// Reconfiguring drops the project's cached splits: they were
+    /// computed under the old config, and the next review splits fresh.
+    #[test]
+    fn reconfiguring_drops_the_projects_cached_splits() {
+        let dir = repo_with_branches();
+        let (session, _cache_dir) = open_with_cache(dir.path());
+        let target = feature_target();
+        split_cache::store(
+            session.cache_path.as_deref(),
+            &session.repo,
+            &target,
+            "some-hash",
+            &[SplitChunk {
+                title: "stored".to_owned(),
+                diff: String::new(),
+                hunk_ids: vec![],
+                test_hunks: vec![],
+            }],
+        );
+        assert!(
+            split_cache::lookup(
+                session.cache_path.as_deref(),
+                &session.repo,
+                &target,
+                "some-hash",
+            )
+            .is_some(),
+            "the entry stands before the reconfigure"
+        );
+
+        // reconfigure takes the session by its Option — the standing
+        // shape the worker's loop holds.
+        let mut held = Some(session);
+        reconfigure(&runtime(), &mut held, dummy_config());
+        let session = held.expect("the session stands through a reconfigure");
+
+        assert!(
+            split_cache::lookup(
+                session.cache_path.as_deref(),
+                &session.repo,
+                &target,
+                "some-hash",
+            )
+            .is_none(),
+            "the reconfigure dropped the project's entries"
+        );
         teardown_session(&runtime(), session);
     }
 
