@@ -56,6 +56,14 @@ pub struct SplitRef {
     pub target: ReviewTarget,
 }
 
+/// The stored shape's version, written with every entry. A read stands
+/// at a version it does not know simply nothing: the split runs again
+/// and the fresh shape replaces it. Version 1 added the Tests
+/// filter's rendered variants to [`SplitChunk`] — chunks stored before
+/// them carry none, and serving those would show the test hunks the
+/// filter must hide.
+const CACHE_VERSION: u32 = 1;
+
 /// One target's finished split — the file under the repo's directory:
 /// what was reviewed, the hash of the diff it stands on, and the
 /// chunks the split produced.
@@ -64,6 +72,10 @@ pub struct CachedSplit {
     pub repo: PathBuf,
     pub target: ReviewTarget,
     pub diff_hash: String,
+    /// The stored shape's version; entries written before it stood
+    /// read back at 0 — simply nothing standing.
+    #[serde(default)]
+    version: u32,
     pub chunks: Vec<SplitChunk>,
 }
 
@@ -107,10 +119,10 @@ pub fn diff_hash(diff: &str) -> String {
 }
 
 /// The chunks stored for `repo`'s `target` under `diff_hash`, `None`
-/// when the cache holds nothing matching: no file, no entry, or an
-/// entry whose diff hash moved with the content. One review's read
-/// touches its own file — never another project's, never another
-/// target's.
+/// when the cache holds nothing matching: no file, no entry, an entry
+/// whose diff hash moved with the content, or one written at a shape
+/// this build does not read. One review's read touches its own file —
+/// never another project's, never another target's.
 #[must_use]
 pub fn lookup(
     dir: Option<&Path>,
@@ -122,9 +134,14 @@ pub fn lookup(
     let raw = fs::read_to_string(split_file(dir, repo, target)).ok()?;
     let split: CachedSplit = serde_json::from_str(&raw).ok()?;
     // The file stands under the repo's and the target's keys; its
-    // content still names them and carries the matching hash — a
-    // mismatch is simply nothing standing.
-    if split.repo != identity(repo) || split.target != *target || split.diff_hash != diff_hash {
+    // content still names them, carries the matching hash, and was
+    // written at the shape this build reads — a mismatch is simply
+    // nothing standing, and the split runs again over it.
+    if split.version != CACHE_VERSION
+        || split.repo != identity(repo)
+        || split.target != *target
+        || split.diff_hash != diff_hash
+    {
         return None;
     }
     Some(split.chunks)
@@ -154,6 +171,7 @@ pub fn store(
             repo: repo.clone(),
             target: target.clone(),
             diff_hash: diff_hash.to_owned(),
+            version: CACHE_VERSION,
             chunks: chunks.to_vec(),
         },
         "split cache",
@@ -404,6 +422,8 @@ mod tests {
         vec![SplitChunk {
             title: name.to_owned(),
             diff: format!("diff --git a/{name}.txt b/{name}.txt\n+{name}\n"),
+            diff_without_tests: String::new(),
+            diff_only_tests: String::new(),
             hunk_ids: vec![0, 2],
             test_hunks: vec![2],
         }]
@@ -449,6 +469,53 @@ mod tests {
         assert!(lookup(Some(cache), repo, &branch("other"), "hash-a").is_none());
         // Another repo: the same hash means nothing across projects.
         assert!(lookup(Some(cache), Path::new("/repos/beta"), &target, "hash-a").is_none());
+    }
+
+    /// An entry written at a shape this build does not read stands for
+    /// nothing: the split runs again over it. The version field is how
+    /// a pre-variants entry — one whose chunks carry no Tests-filter
+    /// views — fails to stand, rather than serving test hunks the
+    /// filter must hide.
+    #[test]
+    fn an_entry_from_an_older_shape_stands_for_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path();
+        let repo = Path::new("/repos/alpha");
+        let target = branch("feature");
+        store(Some(cache), repo, &target, "hash-a", &chunks("one"));
+
+        // The entry stands as this build wrote it.
+        assert_eq!(
+            lookup(Some(cache), repo, &target, "hash-a"),
+            Some(chunks("one"))
+        );
+
+        // An entry written before the version field stood — the shape
+        // an older build left behind — reads back at version 0.
+        let path = split_file(cache, repo, &target);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("reads")).expect("parses");
+        value.as_object_mut().expect("object").remove("version");
+        fs::write(&path, serde_json::to_string(&value).expect("serializes")).expect("writes");
+        assert!(
+            lookup(Some(cache), repo, &target, "hash-a").is_none(),
+            "a pre-version entry must not stand"
+        );
+
+        // An entry at a version this build does not know stands for
+        // nothing either.
+        store(Some(cache), repo, &target, "hash-b", &chunks("two"));
+        let mut value: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(split_file(cache, repo, &target)).expect("reads"),
+        )
+        .expect("parses");
+        value["version"] = serde_json::json!(99);
+        fs::write(
+            split_file(cache, repo, &target),
+            serde_json::to_string(&value).expect("serializes"),
+        )
+        .expect("writes");
+        assert!(lookup(Some(cache), repo, &target, "hash-b").is_none());
     }
 
     #[test]
@@ -647,6 +714,8 @@ mod tests {
             title: "тесты — «tests»".to_owned(),
             diff: "diff --git a/f.txt b/f.txt\n@@ -1 +1 @@\n-один\n+два\n\"quoted \\ line\"\n"
                 .to_owned(),
+            diff_without_tests: String::new(),
+            diff_only_tests: String::new(),
             hunk_ids: vec![],
             test_hunks: vec![],
         }];

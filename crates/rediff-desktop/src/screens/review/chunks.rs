@@ -9,7 +9,7 @@ use std::time::Duration;
 use gpui_kit::{Context, WeakEntity, component::diff::DiffFile};
 use rediff_core::SplitChunk;
 
-use crate::{app::Toast, chunk_display, entity, settings::TestsFilter};
+use crate::{app::Toast, entity, settings::TestsFilter};
 
 use super::{ReviewScreen, SidebarSection};
 
@@ -35,21 +35,16 @@ impl ReviewScreen {
         else {
             return false;
         };
-        // The Tests filter slices the chunk's diff by hunk: `Without`
-        // hides its test hunks, `Only` keeps just those. The core's
-        // diffs already carry whole-file context, so the viewer's
-        // fold disclosures reveal the entire file.
+        // The Tests filter picks the chunk's diff: `With` stands whole,
+        // `Without` and `Only` take the variants the core rendered at
+        // split time. The core's diffs already carry whole-file
+        // context, so the viewer's fold disclosures reveal the entire
+        // file.
         let filter = self.tests_filter(cx);
         let chunk_diff = match filter {
             TestsFilter::With => chunk.diff.clone(),
-            TestsFilter::Without => {
-                chunk_display::filter_hunks(&chunk.diff, &chunk.hunk_ids, |id| {
-                    !chunk.test_hunks.contains(&id)
-                })
-            }
-            TestsFilter::Only => chunk_display::filter_hunks(&chunk.diff, &chunk.hunk_ids, |id| {
-                chunk.test_hunks.contains(&id)
-            }),
+            TestsFilter::Without => Self::filtered_diff(chunk, false),
+            TestsFilter::Only => Self::filtered_diff(chunk, true),
         };
         let diff_state = self.diff_state.clone();
 
@@ -97,6 +92,31 @@ impl ReviewScreen {
         // under its standing query (the bar, if open, counts the new set).
         self.refresh_find(cx);
         true
+    }
+
+    /// The chunk's diff under a Tests-filter variant: `only_tests`
+    /// picks `Only`'s view, otherwise `Without`'s. The core renders
+    /// both at split time and the chunk carries them — whole-file
+    /// sections with exactly that selection marked, however the
+    /// hunks spread over files, so a file carrying several clusters
+    /// still slices apart cleanly.
+    ///
+    /// A chunk without test hunks carries neither variant: `Without`
+    /// is then the whole diff, and `Only` has nothing to show — the
+    /// filter hides such a chunk anyway.
+    fn filtered_diff(chunk: &SplitChunk, only_tests: bool) -> String {
+        if chunk.test_hunks.is_empty() {
+            return if only_tests {
+                String::new()
+            } else {
+                chunk.diff.clone()
+            };
+        }
+        if only_tests {
+            chunk.diff_only_tests.clone()
+        } else {
+            chunk.diff_without_tests.clone()
+        }
     }
 
     /// The topbar search changed: refilter the chunk rows by title. The
@@ -382,6 +402,8 @@ mod tests {
         SplitChunk {
             title: "chunk".to_owned(),
             diff: String::new(),
+            diff_without_tests: String::new(),
+            diff_only_tests: String::new(),
             hunk_ids: hunks,
             test_hunks,
         }

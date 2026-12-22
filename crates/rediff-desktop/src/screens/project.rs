@@ -1396,6 +1396,14 @@ mod tests {
             })
         });
 
+        // The worker is a real thread: the fetch's answer wakes the
+        // awaiting task from there, and the test scheduler records such
+        // a wake as non-determinism unless parking stands allowed — the
+        // sanctioned mix of deterministic scheduling and real I/O (the
+        // peek tests stand it the same way). Without it the test races
+        // the fetch: a reply landing inside the window panics the
+        // scheduler, a late one passes.
+        cx.cx.dispatcher.allow_parking();
         // The open's nesting: the root is being updated, and the
         // project's fetch is dispatched from inside that update.
         cx.update(|_window, cx| {
