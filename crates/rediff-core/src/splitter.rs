@@ -48,10 +48,12 @@ pub struct Splitter {
 impl Splitter {
     #[must_use]
     pub fn new(repo: &Path, config: crate::config::RediffConfig) -> Self {
+        let mut lsp = LSPClient::new(config.lsp, config.lsp_timeouts, repo);
+        lsp.set_warmup(config.lsp_warmup);
         Self {
             repo: repo.to_path_buf(),
             llm: LLMClient::new(config.llm),
-            lsp: LSPClient::new(config.lsp, config.lsp_timeouts, repo),
+            lsp,
         }
     }
 
@@ -270,7 +272,7 @@ mod tests {
     use super::*;
     use crate::{
         RediffError,
-        config::{LLMApiType, LLMConfig, LspTimeouts, RediffConfig},
+        config::{LLMApiType, LLMConfig, LspTimeouts, LspWarmup, RediffConfig},
         observer::{SplitEvent, SplitObserver},
     };
 
@@ -286,6 +288,7 @@ mod tests {
             },
             lsp: HashMap::new(),
             lsp_timeouts: LspTimeouts::default(),
+            lsp_warmup: LspWarmup::default(),
         }
     }
 

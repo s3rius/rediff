@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     RediffError,
-    config::{LSPConfig, LspTimeouts},
+    config::{LSPConfig, LspTimeouts, LspWarmup},
     error::RediffResult,
     observer::{self, SplitEvent, SplitObserver},
 };
@@ -52,6 +52,9 @@ pub struct LSPClient {
     config: HashMap<String, LSPConfig>,
     /// Timeouts every started server gets; see [`LspTimeouts`].
     timeouts: LspTimeouts,
+    /// Timings of the readiness probe the warmup runs; see
+    /// [`LspWarmup`]. Set through [`Self::set_warmup`], default until then.
+    warmup: LspWarmup,
     /// The lsp-bridge client owning every server process.
     bridge: LspClient,
     /// Started servers, keyed by (server name, root).
@@ -77,6 +80,7 @@ impl LSPClient {
         Self {
             config,
             timeouts,
+            warmup: LspWarmup::default(),
             bridge: LspClient::new(),
             servers: HashMap::new(),
             capabilities: HashMap::new(),
@@ -105,6 +109,14 @@ impl LSPClient {
     /// discovery.
     pub fn set_checkout(&mut self, checkout: Option<PathBuf>) {
         self.checkout = checkout;
+    }
+
+    /// Set the timings the warmup's readiness probe waits by — its
+    /// deadline, per-probe timeout, and inter-probe pause. Until one is
+    /// set the probe stands at [`LspWarmup::default`], the same values
+    /// rediff has always used.
+    pub const fn set_warmup(&mut self, warmup: LspWarmup) {
+        self.warmup = warmup;
     }
 
     /// Start every server the `files` need and wait until each is
@@ -177,8 +189,9 @@ impl LSPClient {
             let Some(server) = self.bridge.get_server(&server_id) else {
                 continue;
             };
+            let warmup = self.warmup;
             waiting.spawn(async move {
-                adapter.wait_ready(&server, &probe).await;
+                adapter.wait_ready(&server, &probe, &warmup).await;
             });
         }
         while let Some(outcome) = waiting.join_next().await {

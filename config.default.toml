@@ -28,6 +28,26 @@ model = ""
 startup_secs = 30.0
 request_secs = 60.0
 
+# Timings of the readiness probe servers run before they answer analysis
+# queries. rust-analyzer — and servers like it — answer a definition,
+# reference, or hover query with an *empty* result while its project
+# index is still loading, so rediff's warmup asks the index about a
+# file's first symbol and waits until it answers before letting queries
+# through. These knobs tune that wait: `timeout_secs` is the overall
+# deadline (rediff stops waiting and lets queries through — possibly to
+# empty answers — when it passes), `probe_timeout_secs` is one probe
+# request's patience (a server busy indexing may not answer within it,
+# which reads as "not yet", not a failure), `probe_delay_secs` is the
+# pause between probes, and `symbolless_rounds` is how many clean but
+# symbol-less rounds in a row convince the probe the file defines nothing
+# to ask about. Raise them on slow machines or for very large projects;
+# lower them to give up on warmup sooner.
+[lsp_warmup]
+timeout_secs = 60.0
+probe_timeout_secs = 5.0
+probe_delay_secs = 0.5
+symbolless_rounds = 3
+
 # Language servers feed the structural summaries the LLM groups. Each
 # `[lsp.<name>]` table is one server: `<name>` is its name (results from
 # every server matching a file are merged in name order), `cmd` is what

@@ -1196,7 +1196,7 @@ mod tests {
 
     use super::*;
     use crate::testutil::{raw_checkout, repo_with_branches, run_git};
-    use rediff_core::config::{LLMApiType, LLMConfig, LspTimeouts};
+    use rediff_core::config::{LLMApiType, LLMConfig, LspTimeouts, LspWarmup};
 
     /// A current-thread runtime for the session tests — the worker's
     /// own shape, minus the thread.
@@ -1221,6 +1221,7 @@ mod tests {
             },
             lsp: HashMap::new(),
             lsp_timeouts: LspTimeouts::default(),
+            lsp_warmup: LspWarmup::default(),
         }
     }
 

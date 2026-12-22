@@ -3,6 +3,8 @@ use std::{future::Future, path::Path, pin::Pin, sync::Arc};
 use lsp_bridge::{LspNotification, LspServer};
 use tokio::sync::RwLock;
 
+use crate::config::LspWarmup;
+
 /// What one server implementation knows that the generic client does
 /// not: the environment its process needs, and the private
 /// notifications it expects answers to. The client asks the adapter its
@@ -33,12 +35,15 @@ pub trait ServerAdapter {
     /// they are still loading their project — rust-analyzer's index,
     /// for one — and a caller that asks once reads that silence as
     /// "no definition here"; this is where such a server waits itself
-    /// ready. The default stands at ready as soon as the `initialize`
-    /// handshake completed, which starting the server already awaited.
+    /// ready. `warmup` carries the configurable patience of that wait —
+    /// its deadline, per-probe timeout, and inter-probe pause. The
+    /// default stands at ready as soon as the `initialize` handshake
+    /// completed, which starting the server already awaited.
     fn wait_ready<'a>(
         &'a self,
         _server: &'a Arc<RwLock<LspServer>>,
         _file: &'a Path,
+        _warmup: &'a LspWarmup,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})
     }

@@ -15,29 +15,18 @@
 //! only the loaded index can answer it — and wait until the answer
 //! stops being empty.
 
-use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, path::Path, pin::Pin, sync::Arc};
 
 use lsp_bridge::LspServer;
 use tokio::sync::RwLock;
 
-use crate::lsp::{
-    client::file_uri,
-    traits::{ServerAdapter, ServerContext},
+use crate::{
+    config::LspWarmup,
+    lsp::{
+        client::file_uri,
+        traits::{ServerAdapter, ServerContext},
+    },
 };
-
-/// How long the probe waits for the index before giving up and
-/// letting the caller through — a review must not hang on a server
-/// that never gets there.
-const WARMUP_TIMEOUT: Duration = Duration::from_secs(60);
-/// One probe request's own patience: a server busy indexing may not
-/// answer within it, which is a "not yet", not a failure.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-/// The pause between probes — an index does not arrive between
-/// microseconds.
-const PROBE_DELAY: Duration = Duration::from_millis(500);
-/// How many clean-but-symbol-less rounds convince the probe the file
-/// defines nothing to ask about, as against a server not there yet.
-const SYMBOLLESS_ROUNDS: usize = 3;
 
 pub struct RustAnalyzer;
 
@@ -66,6 +55,7 @@ impl ServerAdapter for RustAnalyzer {
         &'a self,
         server: &'a Arc<RwLock<LspServer>>,
         file: &'a Path,
+        warmup: &'a LspWarmup,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             // The client synced `file` before asking, so the server
@@ -88,7 +78,7 @@ impl ServerAdapter for RustAnalyzer {
                     // server milliseconds into its start answers
                     // nothing about a file it has not attached yet.
                     let symbols = tokio::time::timeout(
-                        PROBE_TIMEOUT,
+                        warmup.probe_timeout(),
                         server.read().await.request(
                             "textDocument/documentSymbol".to_string(),
                             Some(serde_json::json!({ "textDocument": { "uri": uri } })),
@@ -103,7 +93,7 @@ impl ServerAdapter for RustAnalyzer {
                         // the server not being there yet.
                         if symbols.is_some() {
                             symbolless += 1;
-                            if symbolless >= SYMBOLLESS_ROUNDS {
+                            if symbolless >= warmup.symbolless_rounds() {
                                 tracing::info!(
                                     "rust-analyzer: no symbols to probe on {} — treating the server as ready",
                                     file.display()
@@ -111,11 +101,11 @@ impl ServerAdapter for RustAnalyzer {
                                 return;
                             }
                         }
-                        tokio::time::sleep(PROBE_DELAY).await;
+                        tokio::time::sleep(warmup.probe_delay()).await;
                         continue;
                     };
                     let answer = tokio::time::timeout(
-                        PROBE_TIMEOUT,
+                        warmup.probe_timeout(),
                         server.read().await.request(
                             "workspace/symbol".to_string(),
                             Some(serde_json::json!({ "query": name })),
@@ -131,17 +121,17 @@ impl ServerAdapter for RustAnalyzer {
                             );
                             return;
                         }
-                        _ => tokio::time::sleep(PROBE_DELAY).await,
+                        _ => tokio::time::sleep(warmup.probe_delay()).await,
                     }
                 }
             };
             // The deadline drops the probe when the index never
             // arrives; the caller proceeds with the server as it is.
-            if tokio::time::timeout(WARMUP_TIMEOUT, probe).await.is_err() {
+            if tokio::time::timeout(warmup.timeout(), probe).await.is_err() {
                 tracing::warn!(
                     "rust-analyzer did not get ready for {} within {}s — analysis queries may answer empty while the index loads",
                     file.display(),
-                    WARMUP_TIMEOUT.as_secs(),
+                    warmup.timeout().as_secs(),
                 );
             }
         })

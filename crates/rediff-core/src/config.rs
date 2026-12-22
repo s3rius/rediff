@@ -95,6 +95,103 @@ fn sanitize_secs(secs: f64, default: f64) -> Duration {
     }
 }
 
+/// Readiness-probe deadline fallback, in seconds: the whole wait a
+/// server's index load gets before rediff stops holding queries and lets
+/// them through to a possibly-empty answer.
+pub const DEFAULT_LSP_WARMUP_TIMEOUT_SECS: f64 = 60.0;
+/// One probe request's patience fallback, in seconds.
+pub const DEFAULT_LSP_PROBE_TIMEOUT_SECS: f64 = 5.0;
+/// Pause-between-probes fallback, in seconds.
+pub const DEFAULT_LSP_PROBE_DELAY_SECS: f64 = 0.5;
+/// Clean-but-symbol-less rounds fallback: how many in a row convince the
+/// probe the file defines nothing to ask about.
+pub const DEFAULT_LSP_SYMBOLLESS_ROUNDS: usize = 3;
+
+/// Timings of the readiness probe a server runs before it answers
+/// analysis queries.
+///
+/// Configurable through the `[lsp_warmup]` section; a config without it
+/// stands at the defaults. The probe is what rediff's warmup waits on:
+/// a server still loading its project index answers a query with an
+/// empty result, and a caller that asks once reads that silence as "no
+/// definition here".
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+pub struct LspWarmup {
+    /// Seconds the whole readiness probe gets before rediff gives up
+    /// waiting and lets queries through to a possibly-empty answer.
+    #[serde(default = "default_lsp_warmup_timeout_secs")]
+    pub timeout_secs: f64,
+    /// Seconds a single probe request gets before it counts as "not yet"
+    /// rather than a failure — a server busy indexing may not answer.
+    #[serde(default = "default_lsp_probe_timeout_secs")]
+    pub probe_timeout_secs: f64,
+    /// Seconds between probes — an index does not arrive between
+    /// microseconds.
+    #[serde(default = "default_lsp_probe_delay_secs")]
+    pub probe_delay_secs: f64,
+    /// How many clean-but-symbol-less rounds convince the probe the file
+    /// defines nothing to ask about; a configured value below one counts
+    /// as one.
+    #[serde(default = "default_lsp_symbolless_rounds")]
+    pub symbolless_rounds: usize,
+}
+
+const fn default_lsp_warmup_timeout_secs() -> f64 {
+    DEFAULT_LSP_WARMUP_TIMEOUT_SECS
+}
+
+const fn default_lsp_probe_timeout_secs() -> f64 {
+    DEFAULT_LSP_PROBE_TIMEOUT_SECS
+}
+
+const fn default_lsp_probe_delay_secs() -> f64 {
+    DEFAULT_LSP_PROBE_DELAY_SECS
+}
+
+const fn default_lsp_symbolless_rounds() -> usize {
+    DEFAULT_LSP_SYMBOLLESS_ROUNDS
+}
+
+impl Default for LspWarmup {
+    fn default() -> Self {
+        Self {
+            timeout_secs: DEFAULT_LSP_WARMUP_TIMEOUT_SECS,
+            probe_timeout_secs: DEFAULT_LSP_PROBE_TIMEOUT_SECS,
+            probe_delay_secs: DEFAULT_LSP_PROBE_DELAY_SECS,
+            symbolless_rounds: DEFAULT_LSP_SYMBOLLESS_ROUNDS,
+        }
+    }
+}
+
+impl LspWarmup {
+    /// The overall readiness deadline as a [`Duration`]: a non-positive
+    /// or non-finite configured value falls back to the default rather
+    /// than stalling (or instantly giving up) on the wait.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        sanitize_secs(self.timeout_secs, DEFAULT_LSP_WARMUP_TIMEOUT_SECS)
+    }
+
+    /// One probe request's patience as a [`Duration`], same fallback rule.
+    #[must_use]
+    pub fn probe_timeout(&self) -> Duration {
+        sanitize_secs(self.probe_timeout_secs, DEFAULT_LSP_PROBE_TIMEOUT_SECS)
+    }
+
+    /// The pause between probes as a [`Duration`], same fallback rule.
+    #[must_use]
+    pub fn probe_delay(&self) -> Duration {
+        sanitize_secs(self.probe_delay_secs, DEFAULT_LSP_PROBE_DELAY_SECS)
+    }
+
+    /// How many symbol-less rounds end the probe; a configured zero (or
+    /// anything below one) counts as one.
+    #[must_use]
+    pub fn symbolless_rounds(&self) -> usize {
+        self.symbolless_rounds.max(1)
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct RediffConfig {
     pub llm: LLMConfig,
@@ -106,6 +203,11 @@ pub struct RediffConfig {
     /// the `[lsp_timeouts]` section stands at the defaults.
     #[serde(default)]
     pub lsp_timeouts: LspTimeouts,
+    /// Timings of the readiness probe servers run before answering
+    /// analysis queries; a config without the `[lsp_warmup]` section
+    /// stands at the defaults.
+    #[serde(default)]
+    pub lsp_warmup: LspWarmup,
 }
 
 #[cfg(test)]
@@ -266,5 +368,126 @@ mod tests {
         };
         assert_eq!(timeouts.startup_timeout(), Duration::from_millis(500));
         assert_eq!(timeouts.request_timeout(), Duration::from_secs(7));
+    }
+
+    #[test]
+    fn lsp_warmup_stand_at_the_defaults_when_absent() {
+        let config: RediffConfig = toml::from_str(SAMPLE).unwrap();
+        assert_eq!(config.lsp_warmup, LspWarmup::default());
+        assert_eq!(
+            config.lsp_warmup.timeout(),
+            Duration::from_secs_f64(DEFAULT_LSP_WARMUP_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            config.lsp_warmup.probe_timeout(),
+            Duration::from_secs_f64(DEFAULT_LSP_PROBE_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            config.lsp_warmup.probe_delay(),
+            Duration::from_secs_f64(DEFAULT_LSP_PROBE_DELAY_SECS)
+        );
+        assert_eq!(
+            config.lsp_warmup.symbolless_rounds(),
+            DEFAULT_LSP_SYMBOLLESS_ROUNDS
+        );
+    }
+
+    #[test]
+    fn lsp_warmup_parse_from_the_config_file() {
+        // Integer and fractional literals both land in the f64 fields;
+        // the round count lands in its usize field.
+        let config: RediffConfig = toml::from_str(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://api.example.test/v1"
+            reasoning = "medium"
+            api_key = "sk-test"
+            model = "some-model"
+
+            [lsp_warmup]
+            timeout_secs = 90
+            probe_timeout_secs = 2.5
+            probe_delay_secs = 0.1
+            symbolless_rounds = 5
+            "#,
+        )
+        .expect("the warmup section parses");
+        assert_eq!(config.lsp_warmup.timeout_secs, 90.0);
+        assert_eq!(config.lsp_warmup.probe_timeout_secs, 2.5);
+        assert_eq!(config.lsp_warmup.probe_delay_secs, 0.1);
+        assert_eq!(config.lsp_warmup.symbolless_rounds, 5);
+        assert_eq!(config.lsp_warmup.timeout(), Duration::from_secs(90));
+        assert_eq!(
+            config.lsp_warmup.probe_timeout(),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(config.lsp_warmup.probe_delay(), Duration::from_millis(100));
+        assert_eq!(config.lsp_warmup.symbolless_rounds(), 5);
+    }
+
+    #[test]
+    fn partial_warmup_section_keeps_its_defaults() {
+        let config: RediffConfig = toml::from_str(
+            r#"
+            [llm]
+            api_type = "openai"
+            base_url = "https://api.example.test/v1"
+            reasoning = "medium"
+            api_key = "sk-test"
+            model = "some-model"
+
+            [lsp_warmup]
+            probe_delay_secs = 1.5
+            "#,
+        )
+        .expect("the partial section parses");
+        assert_eq!(
+            config.lsp_warmup.timeout_secs,
+            DEFAULT_LSP_WARMUP_TIMEOUT_SECS
+        );
+        assert_eq!(config.lsp_warmup.probe_delay_secs, 1.5);
+        assert_eq!(
+            config.lsp_warmup.symbolless_rounds,
+            DEFAULT_LSP_SYMBOLLESS_ROUNDS
+        );
+    }
+
+    #[test]
+    fn warmup_accessors_fall_back_on_non_positive_values() {
+        // Zero, negative, and NaN durations stand at the defaults rather
+        // than stalling (or instantly giving up) the wait; a zero round
+        // count counts as one.
+        for bad in [0.0, -5.0, f64::NAN] {
+            let warmup = LspWarmup {
+                timeout_secs: bad,
+                probe_timeout_secs: bad,
+                probe_delay_secs: bad,
+                symbolless_rounds: 0,
+            };
+            assert_eq!(
+                warmup.timeout(),
+                Duration::from_secs_f64(DEFAULT_LSP_WARMUP_TIMEOUT_SECS)
+            );
+            assert_eq!(
+                warmup.probe_timeout(),
+                Duration::from_secs_f64(DEFAULT_LSP_PROBE_TIMEOUT_SECS)
+            );
+            assert_eq!(
+                warmup.probe_delay(),
+                Duration::from_secs_f64(DEFAULT_LSP_PROBE_DELAY_SECS)
+            );
+            assert_eq!(warmup.symbolless_rounds(), 1);
+        }
+        let warmup = LspWarmup {
+            timeout_secs: 12.0,
+            probe_timeout_secs: 1.0,
+            probe_delay_secs: 0.25,
+            symbolless_rounds: 4,
+        };
+        assert_eq!(warmup.timeout(), Duration::from_secs(12));
+        assert_eq!(warmup.probe_timeout(), Duration::from_secs(1));
+        assert_eq!(warmup.probe_delay(), Duration::from_millis(250));
+        assert_eq!(warmup.symbolless_rounds(), 4);
     }
 }
