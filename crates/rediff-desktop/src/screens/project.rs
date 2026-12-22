@@ -98,7 +98,7 @@ impl ProjectScreen {
         // the last fetched pull requests while the fresh fetch runs in
         // the background — the cache is a floor under the list, never
         // the list itself.
-        if let Some(cached) = pr_cache::lookup(pr_cache::default_path().as_deref(), &info.repo_root)
+        if let Some(cached) = pr_cache::lookup(pr_cache::default_dir().as_deref(), &info.repo_root)
         {
             delegate.update_pull_requests(&cached);
         }
@@ -442,7 +442,7 @@ fn apply_pull_outcome(
             // The fresh list replaces the stored one: the next entry
             // stands up on it at once.
             pr_cache::store(
-                pr_cache::default_path().as_deref(),
+                pr_cache::default_dir().as_deref(),
                 &screen.repo_root,
                 &pulls,
             );

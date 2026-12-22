@@ -24,11 +24,12 @@
 //! shuts down both. The splitters and the worktree themselves live
 //! on until the project closes.
 //!
-//! A finished split stands in the [`split_cache`] under the hash of
-//! its diff: a review of unchanged content is served the stored chunks
-//! whole — only the language servers start — while content that moved
-//! re-splits and replaces its entry. A regeneration never reads the
-//! cache: it asked for a fresh grouping.
+//! A finished split stands in the [`split_cache`] — one file per repo
+//! and target — under the hash of its diff: a review of unchanged
+//! content is served the stored chunks whole — only the language
+//! servers start — while content that moved re-splits and replaces its
+//! entry. A regeneration never reads the cache: it asked for a fresh
+//! grouping.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -334,9 +335,10 @@ struct ProjectSession {
     config: RediffConfig,
     main: Splitter,
     branch: Splitter,
-    /// Where the split cache file lives: `None` where the platform has
+    /// Where the split cache stands: a directory under the store, one
+    /// file per repo and target within. `None` where the platform has
     /// no cache directory — caching off, every review splits.
-    cache_path: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
 }
 
 /// A finished review: the split chunks, the header breadcrumb, and
@@ -742,7 +744,7 @@ fn open_project(
         repo,
         worktree,
         config,
-        cache_path: split_cache::default_path(),
+        cache_dir: split_cache::default_dir(),
     };
     if let Some(old) = session.take() {
         teardown_session(runtime, old);
@@ -777,7 +779,7 @@ fn reconfigure(
     // The cached splits were computed under the old config — the model
     // may group differently now. Drop them: the next review splits
     // fresh and the cache stands again.
-    split_cache::drop_for(session.cache_path.as_deref(), &session.repo);
+    split_cache::drop_for(session.cache_dir.as_deref(), &session.repo);
 }
 
 /// Stop every language server the session's splitters started. The
@@ -1144,7 +1146,7 @@ async fn review(
     // from it — and the language servers the diff needs start.
     if from_cache
         && let Some(chunks) = split_cache::lookup(
-            session.cache_path.as_deref(),
+            session.cache_dir.as_deref(),
             &session.repo,
             target,
             &diff_hash,
@@ -1191,7 +1193,7 @@ async fn review(
     // The fresh split stands in the cache: the next review of this
     // same diff is served it whole.
     split_cache::store(
-        session.cache_path.as_deref(),
+        session.cache_dir.as_deref(),
         &session.repo,
         target,
         &diff_hash,
@@ -1485,9 +1487,9 @@ mod tests {
         match open_project(&runtime(), &mut session, dir, dummy_config()) {
             Outcome::Project(Ok(_)) => {
                 let mut session = session.expect("a session was built");
-                // Tests never touch the real store: the cache file lives
-                // under the test's own directory, gone with it.
-                session.cache_path = Some(dir.join("rediff-test-cache").join("splits.json"));
+                // Tests never touch the real store: the cache directory
+                // lives under the test's own directory, gone with it.
+                session.cache_dir = Some(dir.join("rediff-test-cache"));
                 session
             }
             Outcome::Project(Err(err)) => panic!("open failed: {err}"),
@@ -1502,7 +1504,7 @@ mod tests {
     fn open_with_cache(repo: &std::path::Path) -> (ProjectSession, tempfile::TempDir) {
         let mut session = open(repo);
         let cache_dir = tempfile::tempdir().expect("tempdir");
-        session.cache_path = Some(cache_dir.path().join("splits.json"));
+        session.cache_dir = Some(cache_dir.path().to_path_buf());
         (session, cache_dir)
     }
 
@@ -1835,7 +1837,7 @@ mod tests {
         let (session, _cache_dir) = open_with_cache(dir.path());
         let target = feature_target();
         split_cache::store(
-            session.cache_path.as_deref(),
+            session.cache_dir.as_deref(),
             &session.repo,
             &target,
             "some-hash",
@@ -1848,7 +1850,7 @@ mod tests {
         );
         assert!(
             split_cache::lookup(
-                session.cache_path.as_deref(),
+                session.cache_dir.as_deref(),
                 &session.repo,
                 &target,
                 "some-hash",
@@ -1865,7 +1867,7 @@ mod tests {
 
         assert!(
             split_cache::lookup(
-                session.cache_path.as_deref(),
+                session.cache_dir.as_deref(),
                 &session.repo,
                 &target,
                 "some-hash",
