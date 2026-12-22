@@ -70,6 +70,33 @@ fn rust_analyzer_client(project: &std::path::Path) -> LSPClient {
     LSPClient::new(config, timeouts, project)
 }
 
+/// The warmup starts the server and waits for its index, so the first
+/// definition query — which without it can land on a server still
+/// loading and come back empty — is answered right away.
+#[tokio::test]
+#[ignore = "requires rust-analyzer on PATH"]
+async fn prewarm_warms_the_server_for_an_immediate_answer() {
+    let (_dir, main_rs, _lib_rs) = scratch_project();
+    let mut client = rust_analyzer_client(&main_rs);
+
+    client.prewarm(&[main_rs.as_path()], None).await;
+    let definitions = client
+        .go_to_definition(
+            main_rs.as_path(),
+            Position {
+                line: 0,
+                character: 3,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !definitions.is_empty(),
+        "the first query after a warmup must reach an indexed server"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires rust-analyzer on PATH"]
 async fn definitions_in_file_reuses_one_server_across_files() {
@@ -149,6 +176,84 @@ async fn resolves_definition_at_position() {
     // The definition must point back at `fn helper` on line 0.
     assert_eq!(definition.range.start.line, 0);
     assert_eq!(definition.range.start.character, 3); // column of `helper`
+
+    client.shutdown().await;
+}
+
+/// The old side of a renamed file must not leave a document open at the
+/// path the rename moved away from. rust-analyzer resolves `mod lsp;` to
+/// an open `src/lsp.rs` document before the on-disk `src/lsp/mod.rs`, so
+/// a stale old-revision document sitting at the old path orphans every
+/// symbol inside the real module — definitions and references come back
+/// empty forever. `definitions_in_content` closes the document again when
+/// the path is gone from disk, keeping the real module resolvable.
+#[tokio::test]
+#[ignore = "requires rust-analyzer on PATH"]
+async fn old_side_text_at_a_renamed_away_path_does_not_shadow_the_module() {
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let dir = tempfile::tempdir().unwrap();
+    // The post-rename layout: `lsp` is a directory module.
+    std::fs::create_dir_all(dir.path().join("src/lsp")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "pub mod lsp;\n").unwrap();
+    std::fs::write(
+        dir.path().join("src/lsp/mod.rs"),
+        "pub mod client;\npub use client::Widget;\n",
+    )
+    .unwrap();
+    let client_rs = dir.path().join("src/lsp/client.rs");
+    std::fs::write(
+        &client_rs,
+        "pub struct Widget;\n\nimpl Widget {\n    pub fn build() -> Widget {\n        Widget\n    }\n}\n",
+    )
+    .unwrap();
+
+    let mut client = rust_analyzer_client(dir.path());
+
+    // The old side of the rename: `src/lsp.rs` was the module before it
+    // became `src/lsp/mod.rs`, so the path no longer exists on disk. Hand
+    // it the old revision's text — the client must not leave it open.
+    let renamed_away = dir.path().join("src/lsp.rs");
+    client
+        .definitions_in_content(&renamed_away, "pub struct Widget;\n", None)
+        .await
+        .unwrap();
+
+    // Now open the real module and give rust-analyzer a moment to index.
+    client.definitions_in_file(&client_rs, None).await.unwrap();
+
+    // The `Widget` return type inside `build` (zero-based line 3) must
+    // resolve to the `pub struct Widget` declared on line 0. Poll rather
+    // than sleep a fixed beat: the point of the test is that the phantom
+    // document does not *permanently* poison the answer, and a fresh
+    // project's index lands at its own pace.
+    let target = Position {
+        line: 3,
+        character: 24,
+    };
+    let mut definitions = Vec::new();
+    for _ in 0..60 {
+        definitions = client
+            .go_to_definition(&client_rs, target, None)
+            .await
+            .unwrap();
+        if !definitions.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(
+        !definitions.is_empty(),
+        "the phantom old-side document must not shadow the real `lsp` module"
+    );
+    assert_eq!(
+        definitions[0].range.start.line, 0,
+        "the definition must point back at `pub struct Widget`: {definitions:?}"
+    );
 
     client.shutdown().await;
 }

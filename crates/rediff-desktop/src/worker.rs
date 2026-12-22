@@ -667,8 +667,8 @@ fn open_project(
         Err(err) => return Outcome::Project(Err(err.to_string())),
     };
     let built = ProjectSession {
-        main: Splitter::new(&repo.clone(), config.clone()),
-        branch: Splitter::new(&worktree.clone(), config.clone()),
+        main: Splitter::new(&repo, config.clone()).with_checkout(repo.clone()),
+        branch: Splitter::new(&worktree, config.clone()).with_checkout(repo.clone()),
         repo,
         worktree,
         config,
@@ -696,8 +696,8 @@ fn reconfigure(
         session.main.lsp().shutdown().await;
         session.branch.lsp().shutdown().await;
     });
-    session.main = Splitter::new(&session.repo.clone(), config.clone());
-    session.branch = Splitter::new(&session.worktree.clone(), config);
+    session.main = Splitter::new(&session.repo, config.clone()).with_checkout(session.repo.clone());
+    session.branch = Splitter::new(&session.worktree, config).with_checkout(session.repo.clone());
 }
 
 /// Stop every language server the session's splitters started. The
@@ -925,8 +925,10 @@ async fn review(
     if cmds_changed(&session.config, &config) {
         session.main.lsp().shutdown().await;
         session.branch.lsp().shutdown().await;
-        session.main = Splitter::new(&session.repo.clone(), config.clone());
-        session.branch = Splitter::new(&session.worktree.clone(), config.clone());
+        session.main =
+            Splitter::new(&session.repo, config.clone()).with_checkout(session.repo.clone());
+        session.branch =
+            Splitter::new(&session.worktree, config.clone()).with_checkout(session.repo.clone());
         session.config = config;
     }
 
@@ -977,6 +979,7 @@ async fn peek(
     let Some(session) = session else {
         return Err("no project is open".to_owned());
     };
+    let started = std::time::Instant::now();
     // The checkout the sheets open files at — the same root
     // [`peek_file`] reads from, so a preview shows what the sheet will.
     let root = match target {
@@ -1014,6 +1017,14 @@ async fn peek(
         PeekKind::Definition
     };
     attach_peek_context(&root, &mut locations).await;
+    tracing::info!(
+        "peek {}:{}:{} → {kind:?} — {} location(s), outside_project={outside_project} in {:.1}s",
+        file.display(),
+        line,
+        character,
+        locations.len(),
+        started.elapsed().as_secs_f64(),
+    );
     Ok(PeekOutcome {
         kind,
         locations,
@@ -1122,6 +1133,7 @@ async fn hover(
         ReviewTarget::Branch { .. } => session.branch.lsp(),
         ReviewTarget::WorkingTree => session.main.lsp(),
     };
+    let started = std::time::Instant::now();
     let position = rediff_core::Position { line, character };
     let docs = client
         .hover(file, position, None)
@@ -1143,6 +1155,13 @@ async fn hover(
             false
         }
     };
+    tracing::info!(
+        "hover {}:{}:{} — defined={defined} in {:.1}s",
+        file.display(),
+        line,
+        character,
+        started.elapsed().as_secs_f64(),
+    );
     Ok(HoverOutcome { docs, defined })
 }
 
@@ -1177,7 +1196,7 @@ mod tests {
 
     use super::*;
     use crate::testutil::{raw_checkout, repo_with_branches, run_git};
-    use rediff_core::config::{LLMApiType, LLMConfig, LspTimeouts};
+    use rediff_core::config::{LLMApiType, LLMConfig, LspTimeouts, LspWarmup};
 
     /// A current-thread runtime for the session tests — the worker's
     /// own shape, minus the thread.
@@ -1202,6 +1221,7 @@ mod tests {
             },
             lsp: HashMap::new(),
             lsp_timeouts: LspTimeouts::default(),
+            lsp_warmup: LspWarmup::default(),
         }
     }
 

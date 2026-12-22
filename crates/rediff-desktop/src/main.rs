@@ -142,7 +142,7 @@ fn main() {
 /// installs.
 fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new("warn,rediff=info,rediff_core=info")
+        tracing_subscriber::EnvFilter::new("warn,rediff_desktop=info,rediff_core=info")
     });
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

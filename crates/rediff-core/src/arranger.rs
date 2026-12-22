@@ -274,7 +274,7 @@ struct HunkScan {
 impl HunkScan {
     /// Whether a definition from the old file is touched by this
     /// hunk: some deleted line falls inside its old span.
-    fn touches_old_span(&self, def: &crate::lsp::Definition) -> bool {
+    fn touches_old_span(&self, def: &crate::Definition) -> bool {
         let (start, end) = def.span();
         self.changed_old
             .iter()
@@ -314,11 +314,7 @@ impl Hunk {
     /// a change inside a surviving definition's span is a modification;
     /// a hunk that only touches context around the definition is not
     /// a touch.
-    fn classify_symbol(
-        &self,
-        scan: &HunkScan,
-        def: &crate::lsp::Definition,
-    ) -> Option<SymbolChange> {
+    fn classify_symbol(&self, scan: &HunkScan, def: &crate::Definition) -> Option<SymbolChange> {
         let (start, end) = def.span();
         if scan.new_kind.get(&start) == Some(&'+') {
             return Some(SymbolChange::Added);
@@ -915,8 +911,15 @@ impl DiffArranger {
         }
         self.enrich_symbols(lsp, file_index, &definitions, old_contents, observer)
             .await;
-        self.reference_edges(lsp, file_index, new_path, &definitions, observer)
-            .await
+        let edges = self
+            .reference_edges(lsp, file_index, new_path, &definitions, observer)
+            .await;
+        tracing::info!(
+            "enriched {new_path}: {} symbol(s), {} dependency edge(s)",
+            definitions.len(),
+            edges.len()
+        );
+        edges
     }
 
     /// Tag this file's hunks with the symbols they touch: definitions
@@ -927,7 +930,7 @@ impl DiffArranger {
         &mut self,
         lsp: &mut LSPClient,
         file_index: usize,
-        definitions: &[crate::lsp::Definition],
+        definitions: &[crate::Definition],
         old_contents: &HashMap<String, String>,
         observer: Option<&dyn SplitObserver>,
     ) {
@@ -1002,7 +1005,7 @@ impl DiffArranger {
         lsp: &mut LSPClient,
         file_index: usize,
         new_path: &str,
-        definitions: &[crate::lsp::Definition],
+        definitions: &[crate::Definition],
         observer: Option<&dyn SplitObserver>,
     ) -> Vec<(HunkId, HunkId)> {
         let mut edges = Vec::new();
@@ -2024,9 +2027,9 @@ mod tests {
         );
     }
 
-    fn test_def(start: usize, end: usize) -> crate::lsp::Definition {
+    fn test_def(start: usize, end: usize) -> crate::Definition {
         use std::str::FromStr;
-        crate::lsp::Definition {
+        crate::Definition {
             server: "test".to_string(),
             uri: lsp_types::Uri::from_str("file:///proj/f.rs").unwrap(),
             range: lsp_types::Range {

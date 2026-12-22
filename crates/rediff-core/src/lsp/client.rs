@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsStr,
     future::Future,
     path::{Path, PathBuf},
@@ -13,15 +13,18 @@ use lsp_bridge::{
     error::{LspBridgeError, LspError},
     server::ServerId,
 };
-use lsp_types::{
-    DocumentSymbol, GotoDefinitionResponse, HoverContents, Location, LocationLink, MarkedString,
-    MarkupKind, Position, Range, SymbolKind, Uri,
-};
+use lsp_types::{DocumentSymbol, GotoDefinitionResponse, Position, Uri};
 use sha2::{Digest, Sha256};
 
+use super::{
+    definitions::Definition,
+    hover::HoverDocs,
+    servers::{rust_analyzer::RustAnalyzer, ty::Ty, vue::Vue},
+    traits::{ServerAdapter, ServerContext},
+};
 use crate::{
     RediffError,
-    config::{LSPConfig, LspTimeouts},
+    config::{LSPConfig, LspTimeouts, LspWarmup},
     error::RediffResult,
     observer::{self, SplitEvent, SplitObserver},
 };
@@ -32,124 +35,6 @@ const RETRY_DELAY: Duration = Duration::from_millis(250);
 /// How many attempts a query gets before giving up on `ContentModified`.
 const QUERY_ATTEMPTS: usize = 3;
 
-/// A definition collected from a file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Definition {
-    /// Name of the LSP server that produced this definition.
-    pub server: String,
-    /// File the definition lives in.
-    pub uri: Uri,
-    /// Range of the definition inside [`Self::uri`].
-    pub range: Range,
-    /// Symbol name, when the server provided one (plain
-    /// `textDocument/definition` locations carry no name).
-    pub name: Option<String>,
-    /// Symbol kind, when the server provided one.
-    pub kind: Option<SymbolKind>,
-}
-
-impl Definition {
-    /// 1-based, inclusive span of this definition's range. An end at
-    /// column 0 belongs to the preceding line, not this one.
-    pub const fn span(&self) -> (usize, usize) {
-        let start = self.range.start.line as usize + 1;
-        let mut end = self.range.end.line as usize + 1;
-        if end > start && self.range.end.character == 0 {
-            end -= 1;
-        }
-        (start, end)
-    }
-
-    fn from_location(server: &str, location: &Location) -> Self {
-        Self {
-            server: server.to_string(),
-            uri: location.uri.clone(),
-            range: location.range,
-            name: None,
-            kind: None,
-        }
-    }
-
-    fn from_location_link(server: &str, link: &LocationLink) -> Self {
-        Self {
-            server: server.to_string(),
-            uri: link.target_uri.clone(),
-            range: link.target_selection_range,
-            name: None,
-            kind: None,
-        }
-    }
-}
-
-/// The docs a hover answer carries: the server's text about the symbol,
-/// and whether it rides as markdown — fences and all — or plain prose.
-///
-/// What the review's hover card renders is the whole of it; the range
-/// the hover covered stays behind, the card naming the symbol by the
-/// word the reviewer hovers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HoverDocs {
-    pub markdown: bool,
-    pub text: String,
-}
-
-impl HoverDocs {
-    /// One server's hover contents as docs: a markup answer keeps its
-    /// markdown, a marked string rides plain unless it names markdown,
-    /// and several parts join into one text.
-    fn from_contents(contents: &HoverContents) -> Self {
-        match contents {
-            HoverContents::Markup(markup) => Self {
-                markdown: markup.kind == MarkupKind::Markdown,
-                text: markup.value.clone(),
-            },
-            HoverContents::Scalar(scalar) => Self::from_marked_string(scalar),
-            HoverContents::Array(items) => {
-                let parts: Vec<Self> = items.iter().map(Self::from_marked_string).collect();
-                // The parts join as one answer: the markdown flag
-                // stands when any part carries it, the way [`Self::merged`]
-                // joins several servers' answers.
-                Self::merged(parts).unwrap_or(Self {
-                    markdown: false,
-                    text: String::new(),
-                })
-            }
-        }
-    }
-
-    /// One marked string as docs: plain text unless it names markdown —
-    /// a language hint of `markdown` marks the answer as such, and any
-    /// other hint (a code language) leaves it plain: the review colors
-    /// no code of its own here.
-    fn from_marked_string(scalar: &MarkedString) -> Self {
-        match scalar {
-            MarkedString::String(text) => Self {
-                markdown: false,
-                text: text.clone(),
-            },
-            MarkedString::LanguageString(language) => Self {
-                markdown: language.language.eq_ignore_ascii_case("markdown"),
-                text: language.value.clone(),
-            },
-        }
-    }
-
-    /// Several servers' docs as one: every text rides in order, and the
-    /// markdown flag stands when any answer carries markdown.
-    fn merged(docs: Vec<Self>) -> Option<Self> {
-        let mut docs = docs.into_iter();
-        let mut first = docs.next()?;
-        let mut markdown = first.markdown;
-        for doc in docs {
-            markdown |= doc.markdown;
-            first.text.push_str("\n\n");
-            first.text.push_str(&doc.text);
-        }
-        first.markdown = markdown;
-        Some(first)
-    }
-}
-
 /// Collects definitions from files by talking to language servers through
 /// [`lsp_bridge`].
 ///
@@ -158,23 +43,26 @@ impl HoverDocs {
 /// [`LSPClient::go_to_definition`] and [`LSPClient::find_references`].
 pub struct LSPClient {
     project: PathBuf,
+    /// The user's checkout the review tree was materialized from, when
+    /// the caller knows it: the virtualenv closest to each server's
+    /// root — mirrored onto the checkout — is what started servers are
+    /// pointed at through `VIRTUAL_ENV`, so they resolve the project's
+    /// dependencies from the checkout instead of the review tree.
+    checkout: Option<PathBuf>,
     config: HashMap<String, LSPConfig>,
     /// Timeouts every started server gets; see [`LspTimeouts`].
     timeouts: LspTimeouts,
+    /// Timings of the readiness probe the warmup runs; see
+    /// [`LspWarmup`]. Set through [`Self::set_warmup`], default until then.
+    warmup: LspWarmup,
     /// The lsp-bridge client owning every server process.
     bridge: LspClient,
     /// Started servers, keyed by (server name, root).
     servers: HashMap<(String, PathBuf), ServerId>,
     /// Capabilities reported by each started server, fetched once
     /// after startup. Queries the server does not advertise are
-    /// skipped instead of sent into a 30-second hole.
+    /// skipped instead of sent into the timeout hole.
     capabilities: HashMap<ServerId, ServerCapabilities>,
-    /// Servers that timed out on a request: the bridge drops
-    /// server→client requests such as `workspace/configuration`,
-    /// so some servers wait forever for an answer that never comes.
-    /// Once one times out, it is skipped for the rest of the
-    /// session instead of stalling every file it would have served.
-    unresponsive: HashSet<ServerId>,
     /// SHA-256 of the text last synced, per (server, document) — unchanged
     /// files are never pushed to a server twice.
     doc_states: HashMap<(ServerId, Uri), Vec<u8>>,
@@ -192,15 +80,129 @@ impl LSPClient {
         Self {
             config,
             timeouts,
+            warmup: LspWarmup::default(),
             bridge: LspClient::new(),
             servers: HashMap::new(),
             capabilities: HashMap::new(),
-            unresponsive: HashSet::new(),
             doc_states: HashMap::new(),
             responders: Vec::new(),
             project: project.to_path_buf(),
+            checkout: None,
             next_server_id: 0,
         }
+    }
+
+    /// The user's checkout the review tree was materialized from, when
+    /// one was set through [`Self::set_checkout`].
+    #[must_use]
+    pub fn checkout(&self) -> Option<&Path> {
+        self.checkout.as_deref()
+    }
+
+    /// Point the servers started from here at `checkout`: every server
+    /// with an adapter is spawned with the environment that adapter
+    /// names for it — `ty`, for one, gets `VIRTUAL_ENV` pointing at the
+    /// virtualenv closest to where it roots — so dependency resolution,
+    /// and the library docs it feeds, come from the checkout's
+    /// environment instead of whatever the review tree's own discovery
+    /// finds. `None` leaves the servers to their own environment
+    /// discovery.
+    pub fn set_checkout(&mut self, checkout: Option<PathBuf>) {
+        self.checkout = checkout;
+    }
+
+    /// Set the timings the warmup's readiness probe waits by — its
+    /// deadline, per-probe timeout, and inter-probe pause. Until one is
+    /// set the probe stands at [`LspWarmup::default`], the same values
+    /// rediff has always used.
+    pub const fn set_warmup(&mut self, warmup: LspWarmup) {
+        self.warmup = warmup;
+    }
+
+    /// Start every server the `files` need and wait until each is
+    /// ready to answer analysis queries — the warmup a review runs
+    /// before its first question. A server that answers analysis
+    /// queries with an empty result while its project is still
+    /// loading would answer the enrichment, and the first clicks,
+    /// with silence; here every `(server, root)` pair the files map
+    /// to is started, its probe document synced, and the adapters'
+    /// readiness awaited in parallel — one slow server holds up none
+    /// of the others. A server that fails to start is logged and
+    /// skipped: warmup improves the queries, it does not gate them.
+    pub async fn prewarm(&mut self, files: &[&Path], observer: Option<&dyn SplitObserver>) {
+        let started = std::time::Instant::now();
+        // One probe file per started server, in first-seen order: the
+        // pair's first file is enough to ask about.
+        let mut probes: Vec<(ServerId, String, PathBuf)> = Vec::new();
+        for file in files {
+            let Ok(resolved) = self.resolve_path(file) else {
+                continue;
+            };
+            for name in self.server_names_for_file(file) {
+                let Some(config) = self.config.get(name.as_str()) else {
+                    continue;
+                };
+                let root = find_root(&resolved, &self.project, &config.root_markers);
+                let key = (name.clone(), root);
+                if !self.servers.contains_key(&key)
+                    && self.server_for(&name, &resolved, observer).await.is_err()
+                {
+                    tracing::warn!("cannot start LSP server '{name}' for warmup — skipped");
+                    continue;
+                }
+                let Some(server_id) = self.servers.get(&key) else {
+                    continue;
+                };
+                if !probes.iter().any(|(seen, _, _)| seen == server_id) {
+                    probes.push((server_id.clone(), name, resolved.clone()));
+                }
+            }
+        }
+
+        tracing::info!(
+            "warmup: {} server(s) to bring ready for {} file(s)",
+            probes.len(),
+            files.len()
+        );
+        // The probe document open on each server: the readiness probe
+        // asks about a symbol the file defines, so the file has to be
+        // there to ask about.
+        for (server_id, name, probe) in &probes {
+            let language_id = self.language_id(name, probe);
+            if let Err(err) = self.sync_document(server_id, probe, &language_id).await {
+                tracing::warn!(
+                    "cannot open the warmup document {} for '{name}': {err}",
+                    probe.display()
+                );
+            }
+        }
+
+        // Wait for every server in parallel: the probes are I/O waits
+        // on independent processes, and a review should not pay their
+        // sum. A server nobody claims has no readiness beyond the
+        // handshake starting it already awaited — nothing to wait for.
+        let mut waiting = tokio::task::JoinSet::new();
+        for (server_id, name, probe) in probes {
+            let Some(adapter) = adapter_for(name.as_str()) else {
+                continue;
+            };
+            let Some(server) = self.bridge.get_server(&server_id) else {
+                continue;
+            };
+            let warmup = self.warmup;
+            waiting.spawn(async move {
+                adapter.wait_ready(&server, &probe, &warmup).await;
+            });
+        }
+        while let Some(outcome) = waiting.join_next().await {
+            if let Err(err) = outcome {
+                tracing::warn!("a warmup probe did not finish: {err}");
+            }
+        }
+        tracing::info!(
+            "warmup: all servers ready in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
     }
 
     /// Collect every symbol `file` defines.
@@ -256,6 +258,17 @@ impl LSPClient {
                     file.display()
                 ),
             }
+        }
+        // A renamed or deleted file's old path is not a path the checkout
+        // holds, so nothing will ever re-sync the document just opened with
+        // the old text — and while it stays open there it shadows the real
+        // module tree: rust-analyzer resolves `mod foo;` to the open `foo.rs`
+        // document before the on-disk `foo/mod.rs`, orphaning every symbol
+        // inside it. Close it so a revision the tree has moved past cannot
+        // poison the server. A modified or copied file's old path is a real
+        // file the new side re-syncs from disk, so it is left to heal itself.
+        if self.resolve_path(file).is_ok_and(|path| !path.exists()) {
+            self.close_document_everywhere(file).await;
         }
         Ok(definitions)
     }
@@ -370,15 +383,15 @@ impl LSPClient {
             responder.abort();
         }
         // Fresh servers start empty: make sure every document is re-sent,
-        // and capabilities/blacklists from the dead processes go with them.
+        // and the capabilities of the dead processes go with them.
         self.doc_states.clear();
         self.capabilities.clear();
-        self.unresponsive.clear();
     }
 
     /// Configured server names handling `file`, sorted for determinism.
     fn server_names_for_file(&self, file: &Path) -> Vec<String> {
         let Some(extension) = file.extension().and_then(OsStr::to_str) else {
+            tracing::info!("no server can claim {}: no extension", file.display());
             return Vec::new();
         };
 
@@ -395,6 +408,12 @@ impl LSPClient {
             .map(|(name, _)| name.clone())
             .collect();
         names.sort();
+        if names.is_empty() {
+            tracing::info!(
+                "no configured server claims .{extension} — {} gets no answers",
+                file.display()
+            );
+        }
         names
     }
 
@@ -430,15 +449,41 @@ impl LSPClient {
             return Ok(server_id.clone());
         }
 
-        // Every server's notifications ride a channel rediff owns: the
-        // bridge forwards each one so the responder below can complete
-        // round-trips it cannot answer itself — Volar-based servers
-        // (vue-language-server and friends) proxy tsserver commands as
-        // `tsserver/request` notifications and block every query until
-        // a `tsserver/response` comes back.
-        let (notifications_tx, mut notifications_rx) = tokio::sync::mpsc::unbounded_channel();
-        let server_config = build_server_config(name, config, &root, &self.timeouts)?
-            .notification_channel(notifications_tx);
+        // The adapter the server's config key claims, if any: it knows
+        // the environment the process needs and any private
+        // notifications it expects answers to.
+        let adapter = adapter_for(name);
+
+        let mut server_config = build_server_config(name, config, &root, &self.timeouts)?;
+        // Only a server an adapter claims speaks a private protocol the
+        // bridge cannot answer itself: its notifications ride a channel
+        // rediff owns, and the responder below feeds them to the adapter
+        // — Volar-based servers (vue-language-server and friends) proxy
+        // tsserver commands as `tsserver/request` notifications and block
+        // every query until a `tsserver/response` comes back. A server
+        // nobody claims forwards nothing: the bridge handles the
+        // notifications it knows and drops the rest.
+        let notifications = if let Some(adapter) = adapter {
+            // The review tree is a temporary worktree that never carries
+            // the checkout's virtualenvs: the adapter is told where the
+            // server roots, so it can point the process at the
+            // checkout's environment — a monorepo keeps a `.venv` per
+            // app, a plain project one at the root.
+            let context = ServerContext {
+                checkout: self.checkout.as_deref(),
+                anchor: root
+                    .strip_prefix(&self.project)
+                    .unwrap_or_else(|_| Path::new("")),
+            };
+            for (env_key, env_value) in adapter.environment(&context) {
+                server_config = server_config.env(env_key, env_value);
+            }
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            server_config = server_config.notification_channel(tx);
+            Some(rx)
+        } else {
+            None
+        };
 
         let server_id = format!("{name}-{}", self.next_server_id);
         self.next_server_id += 1;
@@ -451,46 +496,16 @@ impl LSPClient {
             .register_server(server_id.clone(), server)
             .await?;
 
-        // Answer the tsserver round-trips the bridge only forwards. Nothing
-        // here runs a tsserver, so every request gets a null result — the
-        // server's documented "no project" fallback, which keeps it on its
-        // tsconfig-less language service instead of deadlocking every file
-        // it would have served.
-        if let Some(server) = self.bridge.get_server(&server_id) {
+        // Feed the adapter every notification its server sends: the
+        // adapter answers what the server blocks on. A failing notify
+        // simply means the server is gone and nothing arrives anymore.
+        if let Some(mut notifications_rx) = notifications
+            && let Some(adapter) = adapter
+            && let Some(server) = self.bridge.get_server(&server_id)
+        {
             let responder = tokio::spawn(async move {
                 while let Some(notification) = notifications_rx.recv().await {
-                    if notification.method != "tsserver/request" {
-                        continue;
-                    }
-                    match tsserver_request(notification.params.as_ref()) {
-                        Some((id, nested)) => {
-                            // The reply mirrors the request's wire shape: the
-                            // two clients of this protocol speak them as a
-                            // pair, and answering in the wrong one deadlocks
-                            // the server.
-                            let reply = if nested {
-                                serde_json::json!([[id, null]])
-                            } else {
-                                serde_json::json!([id, null])
-                            };
-                            // A failing notify means the server is gone and
-                            // there is nothing left to answer; `shutdown`
-                            // aborts the task for the case where it simply
-                            // stops receiving.
-                            if server
-                                .read()
-                                .await
-                                .notify("tsserver/response".to_string(), Some(reply))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        None => {
-                            tracing::warn!("tsserver/request carries no usable id — not answering");
-                        }
-                    }
+                    adapter.notify(&notification, &server).await;
                 }
             });
             self.responders.push(responder);
@@ -520,28 +535,11 @@ impl LSPClient {
         Ok(server_id)
     }
 
-    /// Whether `server_id` may be asked `check`: unknown capabilities
-    /// stay permissive, a server that timed out before is never
-    /// asked again.
+    /// Whether `server_id` may be asked `check`: a query the server
+    /// does not advertise is skipped; unknown capabilities stay
+    /// permissive.
     fn may_ask(&self, server_id: &ServerId, check: impl Fn(&ServerCapabilities) -> bool) -> bool {
-        !self.unresponsive.contains(server_id) && self.capabilities.get(server_id).is_none_or(check)
-    }
-
-    /// Blacklist `server_id` when `err` is a request timeout: the
-    /// bridge drops server→client requests, so some servers wait
-    /// forever on an answer that never comes. Returns whether the
-    /// error was a timeout.
-    fn note_timeout(&mut self, server_id: &ServerId, err: &RediffError) -> bool {
-        let timed_out = matches!(
-            err,
-            RediffError::LSPBridge(lsp_bridge::error::LspBridgeError::Lsp(
-                lsp_bridge::error::LspError::Timeout { .. }
-            ))
-        );
-        if timed_out {
-            self.unresponsive.insert(server_id.clone());
-        }
-        timed_out
+        self.capabilities.get(server_id).is_none_or(check)
     }
 
     /// Resolve `file` against the project root when it is relative.
@@ -576,9 +574,10 @@ impl LSPClient {
 
     /// List the symbols defined in `text`, presented to the servers as
     /// `file`. This is how the old side of a diff is queried: its
-    /// contents come from the old ref, not the working tree. The
-    /// document state left behind is the old text; the next sync of
-    /// the file's on-disk text updates it, so nothing is disturbed.
+    /// contents come from the old ref, not the working tree. The document
+    /// is left holding this text; [`Self::definitions_in_content`] closes
+    /// it again when `file` is a path the checkout no longer holds, so a
+    /// stale old-side document never shadows the real module tree.
     async fn definitions_from_text(
         &mut self,
         name: &str,
@@ -596,21 +595,14 @@ impl LSPClient {
             .await?;
         let uri = file_uri(&file)?;
 
-        let symbols = match self
+        let symbols = self
             .settling(|| async {
                 self.bridge
                     .get_document_symbols(&server_id, uri.as_str())
                     .await
                     .map_err(RediffError::from)
             })
-            .await
-        {
-            Ok(symbols) => symbols,
-            Err(err) => {
-                self.note_timeout(&server_id, &err);
-                return Err(err);
-            }
-        };
+            .await?;
 
         let mut definitions = Vec::new();
         flatten_document_symbols(name, &uri, &symbols, &mut definitions);
@@ -629,33 +621,38 @@ impl LSPClient {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, ServerCapabilities::supports_definition) {
+            tracing::info!(
+                "definition at {}:{}:{} — '{name}' ({server_id}) does not advertise definitions; skipping",
+                file.display(),
+                position.line,
+                position.character
+            );
             return Ok(Vec::new());
         }
         let language_id = self.language_id(name, &file);
         self.sync_document(&server_id, &file, &language_id).await?;
         let uri = file_uri(&file)?;
 
-        let response = match self
+        let response = self
             .settling(|| async {
                 self.bridge
                     .go_to_definition(&server_id, uri.as_str(), position)
                     .await
                     .map_err(RediffError::from)
             })
-            .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                self.note_timeout(&server_id, &err);
-                return Err(err);
-            }
-        };
+            .await?;
 
         // The server found nothing at this position.
         let Some(response) = response else {
+            tracing::info!(
+                "'{name}' ({server_id}) answered nothing at {}:{}:{}",
+                file.display(),
+                position.line,
+                position.character
+            );
             return Ok(Vec::new());
         };
-        Ok(match response {
+        let found = match response {
             GotoDefinitionResponse::Scalar(location) => {
                 vec![Definition::from_location(name, &location)]
             }
@@ -667,7 +664,15 @@ impl LSPClient {
                 .iter()
                 .map(|link| Definition::from_location_link(name, link))
                 .collect(),
-        })
+        };
+        tracing::info!(
+            "'{name}' ({server_id}) answered {} definition(s) at {}:{}:{}",
+            found.len(),
+            file.display(),
+            position.line,
+            position.character
+        );
+        Ok(found)
     }
 
     /// Sync `file` onto server `name`'s process, then list the references to
@@ -682,6 +687,12 @@ impl LSPClient {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, ServerCapabilities::supports_references) {
+            tracing::info!(
+                "references at {}:{}:{} — '{name}' ({server_id}) does not advertise references; skipping",
+                file.display(),
+                position.line,
+                position.character
+            );
             return Ok(Vec::new());
         }
         let language_id = self.language_id(name, &file);
@@ -690,26 +701,27 @@ impl LSPClient {
 
         // `include_declaration` stays off: the declaration itself is not a
         // reference.
-        let locations = match self
+        let locations = self
             .settling(|| async {
                 self.bridge
                     .find_references(&server_id, uri.as_str(), position, false)
                     .await
                     .map_err(RediffError::from)
             })
-            .await
-        {
-            Ok(locations) => locations,
-            Err(err) => {
-                self.note_timeout(&server_id, &err);
-                return Err(err);
-            }
-        };
+            .await?;
 
-        Ok(locations
+        let found: Vec<Definition> = locations
             .iter()
             .map(|location| Definition::from_location(name, location))
-            .collect())
+            .collect();
+        tracing::info!(
+            "'{name}' ({server_id}) answered {} reference(s) at {}:{}:{}",
+            found.len(),
+            file.display(),
+            position.line,
+            position.character
+        );
+        Ok(found)
     }
 
     /// Sync `file` onto server `name`'s process, then read the hover docs
@@ -725,29 +737,40 @@ impl LSPClient {
         let file = self.resolve_path(file)?;
         let server_id = self.server_for(name, &file, observer).await?;
         if !self.may_ask(&server_id, ServerCapabilities::supports_hover) {
+            tracing::info!(
+                "hover at {}:{}:{} — '{name}' ({server_id}) does not advertise hover; skipping",
+                file.display(),
+                position.line,
+                position.character
+            );
             return Ok(None);
         }
         let language_id = self.language_id(name, &file);
         self.sync_document(&server_id, &file, &language_id).await?;
         let uri = file_uri(&file)?;
 
-        let hover = match self
+        let hover = self
             .settling(|| async {
                 self.bridge
                     .get_hover(&server_id, uri.as_str(), position)
                     .await
                     .map_err(RediffError::from)
             })
-            .await
-        {
-            Ok(hover) => hover,
-            Err(err) => {
-                self.note_timeout(&server_id, &err);
-                return Err(err);
-            }
-        };
+            .await?;
 
-        Ok(hover.map(|hover| HoverDocs::from_contents(&hover.contents)))
+        let docs = hover.map(|hover| HoverDocs::from_contents(&hover.contents));
+        tracing::info!(
+            "'{name}' ({server_id}) {} at {}:{}:{} (hover)",
+            if docs.is_some() {
+                "answered"
+            } else {
+                "answered nothing"
+            },
+            file.display(),
+            position.line,
+            position.character
+        );
+        Ok(docs)
     }
 
     /// Repo-relative path for a `file://` URI returned by a server
@@ -796,20 +819,58 @@ impl LSPClient {
             .get(&state_key)
             .is_some_and(|known| *known == digest)
         {
+            tracing::info!(
+                "{} unchanged on {server_id} — not re-syncing",
+                path.display()
+            );
             return Ok(());
         }
         let synced_before = self.doc_states.insert(state_key, digest).is_some();
 
         if synced_before {
+            tracing::info!("pushed changed {} to {server_id}", path.display());
             self.bridge
                 .update_document(server_id, &uri_str, text)
                 .await?;
         } else {
+            tracing::info!("opened {} on {server_id}", path.display());
             self.bridge
                 .open_document(server_id, &uri_str, text, language_id)
                 .await?;
         }
         Ok(())
+    }
+
+    /// Close `file`'s document on every server that currently holds it and
+    /// forget the sync state. Best effort: a failure here only lets a stale
+    /// document linger, exactly as it would have before.
+    async fn close_document_everywhere(&mut self, file: &Path) {
+        let Ok(resolved) = self.resolve_path(file) else {
+            return;
+        };
+        let Ok(uri) = file_uri(&resolved) else {
+            return;
+        };
+        let held_on: Vec<(String, Uri)> = self
+            .doc_states
+            .keys()
+            .filter(|key| key.1.as_str() == uri.as_str())
+            .cloned()
+            .collect();
+        for (server_id, held) in held_on {
+            match self.bridge.close_document(&server_id, held.as_str()).await {
+                Ok(()) => {
+                    tracing::info!(
+                        "closed {} on {server_id} — old-side text must not linger",
+                        resolved.display()
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!("cannot close {} on {server_id}: {err}", resolved.display());
+                }
+            }
+            self.doc_states.remove(&(server_id, held));
+        }
     }
 
     /// Run `operation`, retrying while the server answers `ContentModified` —
@@ -842,6 +903,19 @@ impl LSPClient {
     }
 }
 
+/// The adapter claiming server `name` — its `[lsp.<name>]` config key —
+/// when one of the server implementations knows it. Servers nobody
+/// claims get the generic treatment: the inherited environment and no
+/// notification forwarding. More keys join as servers need handling.
+fn adapter_for(name: &str) -> Option<&'static (dyn ServerAdapter + Sync)> {
+    match name {
+        "rust-analyzer" => Some(&RustAnalyzer),
+        "ty" => Some(&Ty),
+        "vue-language-server" => Some(&Vue),
+        _ => None,
+    }
+}
+
 /// Build the lsp-bridge configuration for server `name` working on `root`.
 ///
 /// The root is also advertised as the workspace folder: some servers
@@ -870,30 +944,6 @@ fn build_server_config(
         .request_timeout(timeouts.request_timeout()))
 }
 
-/// The request id of a `tsserver/request` notification, and whether its
-/// params rode nested — the shape the reply must mirror.
-///
-/// The two clients of this protocol speak their shapes as a pair. A
-/// server driven by `vscode-languageserver-node` (the real
-/// `@vue/language-server`) wraps the round-trip in an extra array: the
-/// request's params are `[[id, command, args]]` — the library spreads a
-/// notification's wire params as the handler's arguments — and the reply
-/// it destructures is correspondingly `[[id, result]]`; a flat reply
-/// reaches its handler as a bare number and crashes the destructuring,
-/// leaving the server blocked forever. Hand-rolled clients (the fake
-/// server in lsp-bridge's notification test, for one) speak the flat
-/// `[id, command, args]` / `[id, result]` pair instead. Answering in
-/// the shape the request arrived in works for both.
-fn tsserver_request(params: Option<&serde_json::Value>) -> Option<(serde_json::Value, bool)> {
-    let first = params?.get(0)?;
-    // Nested: `[[id, command, args]]` — the id sits one level deeper.
-    if let Some(id) = first.get(0) {
-        return Some((id.clone(), true));
-    }
-    // Flat: `[id, command, args]` — the id is the first param itself.
-    first.is_number().then(|| (first.clone(), false))
-}
-
 /// Walk up from `file` until a directory contains any of `markers`; fall back
 /// to the project directory when nothing matches.
 fn find_root(file: &Path, project: &Path, markers: &[String]) -> PathBuf {
@@ -907,7 +957,7 @@ fn find_root(file: &Path, project: &Path, markers: &[String]) -> PathBuf {
     project.to_path_buf()
 }
 
-fn file_uri(path: &Path) -> RediffResult<Uri> {
+pub fn file_uri(path: &Path) -> RediffResult<Uri> {
     if !path.is_absolute() {
         return Err(RediffError::LSPError(format!(
             "file URIs need an absolute path, got {}: resolve it against the project root first",
@@ -954,6 +1004,8 @@ fn flatten_document_symbols(
 
 #[cfg(test)]
 mod tests {
+    use lsp_types::{Range, SymbolKind};
+
     use super::*;
 
     #[test]
@@ -970,33 +1022,6 @@ mod tests {
         // Without a match, the project directory is the fallback.
         let root = find_root(&file, Path::new("/fallback"), &["package.json".to_string()]);
         assert_eq!(root, PathBuf::from("/fallback"));
-    }
-
-    #[test]
-    fn tsserver_request_recognizes_both_wire_shapes() {
-        // The real @vue/language-server: params wrapped by its connection
-        // library — `[[id, command, args]]`, answered `[[id, result]]`.
-        let nested = serde_json::json!([[1, "_vue:projectInfo", {"file": "App.vue"}]]);
-        assert_eq!(
-            tsserver_request(Some(&nested)),
-            Some((serde_json::json!(1), true))
-        );
-
-        // A hand-rolled client's flat `[id, command, args]`.
-        let flat = serde_json::json!([2, "_vue:projectInfo", {"file": "App.vue"}]);
-        assert_eq!(
-            tsserver_request(Some(&flat)),
-            Some((serde_json::json!(2), false))
-        );
-
-        // Garbage carries no usable id: empty params, no params, a
-        // non-numeric head — all skipped rather than answered wrong.
-        assert_eq!(tsserver_request(None), None);
-        assert_eq!(tsserver_request(Some(&serde_json::json!([]))), None);
-        assert_eq!(
-            tsserver_request(Some(&serde_json::json!(["no-id-here"]))),
-            None
-        );
     }
 
     #[test]
@@ -1093,7 +1118,7 @@ mod tests {
                     character: 0,
                 },
                 end: Position {
-                    line: 0,
+                    line: 2,
                     character: 5,
                 },
             },
@@ -1192,49 +1217,6 @@ mod tests {
     fn file_uri_encodes_reserved_characters_per_segment() {
         let uri = file_uri(Path::new("/home/user/a+b#c/d e.rs")).unwrap();
         assert_eq!(uri.as_str(), "file:///home/user/a%2Bb%23c/d%20e.rs");
-    }
-
-    #[test]
-    fn definition_constructors_copy_uri_and_range_without_a_name() {
-        let uri = file_uri(Path::new("/proj/a.txt")).unwrap();
-        let location = Location {
-            uri: uri.clone(),
-            range: Range {
-                start: Position {
-                    line: 0,
-                    character: 3,
-                },
-                end: Position {
-                    line: 0,
-                    character: 8,
-                },
-            },
-        };
-        let def = Definition::from_location("fake", &location);
-        assert_eq!(
-            (def.server.as_str(), def.uri, def.range),
-            ("fake", uri.clone(), location.range)
-        );
-        assert_eq!((def.name, def.kind), (None, None));
-
-        let link = LocationLink {
-            target_uri: uri.clone(),
-            target_range: Range {
-                start: Position {
-                    line: 0,
-                    character: 0,
-                },
-                end: Position {
-                    line: 2,
-                    character: 1,
-                },
-            },
-            target_selection_range: location.range,
-            origin_selection_range: None,
-        };
-        let def = Definition::from_location_link("fake", &link);
-        assert_eq!(def.range, location.range);
-        assert_eq!(def.uri, uri);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1337,6 +1319,27 @@ mod tests {
             build_server_config("rust-analyzer", &empty, Path::new("/repo"), &timeouts),
             Err(RediffError::IncorrectLSPCommand(_))
         ));
+    }
+
+    /// The registry claims the servers rediff treats specially by their
+    /// config key; every other name gets no adapter and the generic
+    /// treatment.
+    #[test]
+    fn adapter_for_claims_the_known_servers() {
+        assert!(adapter_for("rust-analyzer").is_some());
+        assert!(adapter_for("ty").is_some());
+        assert!(adapter_for("vue-language-server").is_some());
+        assert!(adapter_for("gopls").is_none());
+        assert!(adapter_for("").is_none());
+    }
+
+    /// Warmup starts nothing for files no configured server claims —
+    /// an unconfigured review warms no servers and fails no query.
+    #[tokio::test]
+    async fn prewarm_starts_nothing_without_a_matching_server() {
+        let mut client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("."));
+        client.prewarm(&[Path::new("a.txt")], None).await;
+        assert!(client.servers.is_empty());
     }
 
     #[tokio::test]
@@ -1465,100 +1468,5 @@ mod tests {
                 .is_empty(),
             "a server that failed to start must answer empty"
         );
-    }
-
-    /// A hover answer's contents as docs: markdown keeps its flag, a
-    /// marked string rides plain unless it names markdown, an array's
-    /// parts join into one text with the flag standing when any part
-    /// carries it.
-    #[test]
-    fn hover_contents_become_docs() {
-        let markdown = HoverDocs::from_contents(&HoverContents::Markup(lsp_types::MarkupContent {
-            kind: MarkupKind::Markdown,
-            value: "The **symbol**.".to_owned(),
-        }));
-        assert!(markdown.markdown);
-        assert_eq!(markdown.text, "The **symbol**.");
-
-        let plain = HoverDocs::from_contents(&HoverContents::Markup(lsp_types::MarkupContent {
-            kind: MarkupKind::PlainText,
-            value: "the symbol".to_owned(),
-        }));
-        assert!(!plain.markdown);
-        assert_eq!(plain.text, "the symbol");
-
-        let string = HoverDocs::from_contents(&HoverContents::Scalar(MarkedString::String(
-            "a string".to_owned(),
-        )));
-        assert!(!string.markdown);
-        assert_eq!(string.text, "a string");
-
-        let language = HoverDocs::from_contents(&HoverContents::Scalar(
-            MarkedString::LanguageString(lsp_types::LanguageString {
-                language: "rust".to_owned(),
-                value: "fn main() {}".to_owned(),
-            }),
-        ));
-        assert!(!language.markdown);
-        assert_eq!(language.text, "fn main() {}");
-
-        // A marked string naming markdown rides as markdown: the hint
-        // is the server's word that its text is markup.
-        let marked = HoverDocs::from_contents(&HoverContents::Scalar(
-            MarkedString::LanguageString(lsp_types::LanguageString {
-                language: "markdown".to_owned(),
-                value: "See the [docs](https://example.com).".to_owned(),
-            }),
-        ));
-        assert!(marked.markdown);
-        assert_eq!(marked.text, "See the [docs](https://example.com).");
-
-        let array = HoverDocs::from_contents(&HoverContents::Array(vec![
-            MarkedString::String("first".to_owned()),
-            MarkedString::String("second".to_owned()),
-        ]));
-        assert!(!array.markdown);
-        assert_eq!(array.text, "first\n\nsecond");
-
-        // An array whose parts name markdown stands as markdown, and
-        // the texts join in order.
-        let mixed = HoverDocs::from_contents(&HoverContents::Array(vec![
-            MarkedString::LanguageString(lsp_types::LanguageString {
-                language: "markdown".to_owned(),
-                value: "**bold** prose".to_owned(),
-            }),
-            MarkedString::LanguageString(lsp_types::LanguageString {
-                language: "rust".to_owned(),
-                value: "fn main() {}".to_owned(),
-            }),
-        ]));
-        assert!(mixed.markdown, "any part's markdown stands");
-        assert_eq!(mixed.text, "**bold** prose\n\nfn main() {}");
-
-        let empty = HoverDocs::from_contents(&HoverContents::Array(vec![]));
-        assert!(!empty.markdown);
-        assert_eq!(empty.text, "");
-    }
-
-    /// Several servers' docs as one: the texts ride in order, the
-    /// markdown flag stands when any answer carries it, and no docs at
-    /// all merge into nothing.
-    #[test]
-    fn hover_docs_merge_in_order() {
-        let merged = HoverDocs::merged(vec![
-            HoverDocs {
-                markdown: true,
-                text: "first".to_owned(),
-            },
-            HoverDocs {
-                markdown: false,
-                text: "second".to_owned(),
-            },
-        ])
-        .expect("two docs merge");
-        assert!(merged.markdown, "any answer's markdown stands");
-        assert_eq!(merged.text, "first\n\nsecond");
-
-        assert!(HoverDocs::merged(vec![]).is_none(), "nothing merges");
     }
 }

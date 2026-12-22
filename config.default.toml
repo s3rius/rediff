@@ -19,14 +19,34 @@ model = ""
 # Timeouts (seconds) of the language-server lifecycle, applied to every
 # server. `startup_secs` covers the process spawn and the `initialize`
 # handshake — a cold rust-analyzer launch can legitimately take a while.
-# `request_secs` covers every request after startup: a server that
-# exceeds it stops answering for the rest of the session (some servers
-# wait on client replies the bridge does not send — e.g. a
-# `workspace/configuration` request). Lower values make a broken server fail
-# faster; raise them on slow machines or for large projects.
+# `request_secs` covers every request after startup: a cold server can
+# block one query for a long while (rust-analyzer answers analysis
+# requests only once its index is ready), so the default leaves it
+# headroom. Lower values make a broken server fail faster; raise them
+# on slow machines or for large projects.
 [lsp_timeouts]
 startup_secs = 30.0
-request_secs = 10.0
+request_secs = 60.0
+
+# Timings of the readiness probe servers run before they answer analysis
+# queries. rust-analyzer — and servers like it — answer a definition,
+# reference, or hover query with an *empty* result while its project
+# index is still loading, so rediff's warmup asks the index about a
+# file's first symbol and waits until it answers before letting queries
+# through. These knobs tune that wait: `timeout_secs` is the overall
+# deadline (rediff stops waiting and lets queries through — possibly to
+# empty answers — when it passes), `probe_timeout_secs` is one probe
+# request's patience (a server busy indexing may not answer within it,
+# which reads as "not yet", not a failure), `probe_delay_secs` is the
+# pause between probes, and `symbolless_rounds` is how many clean but
+# symbol-less rounds in a row convince the probe the file defines nothing
+# to ask about. Raise them on slow machines or for very large projects;
+# lower them to give up on warmup sooner.
+[lsp_warmup]
+timeout_secs = 60.0
+probe_timeout_secs = 5.0
+probe_delay_secs = 0.5
+symbolless_rounds = 3
 
 # Language servers feed the structural summaries the LLM groups. Each
 # `[lsp.<name>]` table is one server: `<name>` is its name (results from
@@ -42,6 +62,15 @@ request_secs = 10.0
 # for `textDocument/didOpen`; an empty table falls back to the extension
 # itself. Document-store servers (the terraform-ls family) answer queries
 # only for files the client opened, so they need an explicit mapping.
+#
+# Every server rediff starts is pointed at the checkout the review
+# tree was materialized from: the virtualenv closest to the directory
+# it roots at rides as `VIRTUAL_ENV` — a monorepo's per-app `.venv`
+# (found by walking up from the server's root), a plain project's root
+# one — so servers that resolve a project's dependencies through an
+# activated virtualenv, the Python ones for one, read them from the
+# checkout. The review tree itself is a temporary worktree that never
+# carries any.
 
 # Extension-less names (Makefile, a bare Dockerfile) can't match either —
 # routing goes by extension.
