@@ -40,7 +40,7 @@ use crate::{
         settings::SettingsScreen,
     },
     settings::{DiffModePref, TestsFilter, UiSettings},
-    theme, ui,
+    theme, ui, update,
     worker::{self, Outcome, WorkerHandle},
 };
 
@@ -227,8 +227,9 @@ impl RediffApp {
     /// Post-construction bootstrap, called by the window opener: the weak
     /// handles propagate to the pages that exist already (project and
     /// review are built later, once it is set), the theme policy applies,
-    /// the focus-restoration policy is registered, and the startup gate
-    /// runs. Everything after `set_weak` can reach the root through it.
+    /// the focus-restoration policy is registered, the startup gate
+    /// runs, and the update check goes out. Everything after `set_weak`
+    /// can reach the root through it.
     pub fn initialize(
         &mut self,
         weak: WeakEntity<Self>,
@@ -239,6 +240,45 @@ impl RediffApp {
         self.watch_system_appearance(window, cx);
         self.restore_focus_on_loss(window, cx);
         self.startup(window, cx);
+        Self::start_update_check(cx);
+    }
+
+    /// The startup update check: the cached answer when one stands
+    /// within its day (the check itself decides), otherwise the wire's
+    /// — and an available update raises a toast with the release page's
+    /// action. Failures stay silent beyond a log line: an update check
+    /// never blocks or breaks the app it checks. An associated
+    /// function: the check needs no instance of its own, only the
+    /// context to spawn on and the weak handle the answer rides back.
+    fn start_update_check(cx: &Context<Self>) {
+        let rx = update::start_check(true);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = match rx.await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(message)) => {
+                    tracing::warn!("the update check failed: {message}");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("the update check ended without an answer");
+                    return;
+                }
+            };
+            if let update::CheckOutcome::Available {
+                latest,
+                release_url,
+            } = outcome
+            {
+                // The window may have closed underneath the check: a
+                // toast with nowhere to land is no news.
+                let _ = this.update(cx, |app, cx| {
+                    app.notifications
+                        .push_back(ui::notify::update_available(&latest, &release_url));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Focus never dies with the page that held it. When the focused

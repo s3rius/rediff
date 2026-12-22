@@ -23,6 +23,7 @@ mod split_cache;
 mod testutil;
 mod theme;
 mod ui;
+mod update;
 mod worker;
 
 use std::{borrow::Cow, path::PathBuf};
@@ -67,6 +68,11 @@ fn main() {
     // — would stand beside the new layout forever. Remove them.
     split_cache::remove_legacy();
     pr_cache::remove_legacy();
+
+    // An in-place update parks its predecessor beside the running app
+    // — the Windows exe's `.old`, the macOS bundle's `.old` sibling —
+    // until the next start, when nothing holds them any more.
+    update::cleanup_stale_replacements();
 
     // The optional folder argument. Everything past the first is ignored:
     // one window, one project at a time.
