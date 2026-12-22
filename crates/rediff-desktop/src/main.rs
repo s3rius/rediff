@@ -60,6 +60,12 @@ impl AssetSource for AppAssets {
 fn main() {
     init_logging();
 
+    // The caches are per-repository now: the old single files — every
+    // project's splits in one, every repository's pull requests in one
+    // — would stand beside the new layout forever. Remove them.
+    split_cache::remove_legacy();
+    pr_cache::remove_legacy();
+
     // The optional folder argument. Everything past the first is ignored:
     // one window, one project at a time.
     let folder_arg = std::env::args_os().nth(1).map(PathBuf::from);
