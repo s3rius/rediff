@@ -334,7 +334,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -345,7 +345,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -774,6 +774,23 @@ dependencies = [
  "event-listener",
  "event-listener-strategy",
  "pin-project-lite",
+]
+
+[[package]]
+name = "async-lsp"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8b8fd1e175c5ee3108095da452e816519de618beccea23aa053c00cf5e344b9"
+dependencies = [
+ "futures",
+ "lsp-types 0.95.1",
+ "pin-project-lite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tower-layer",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -4059,7 +4076,7 @@ dependencies = [
  "html5ever",
  "itertools 0.14.0",
  "jiff 1.1.1",
- "lsp-types",
+ "lsp-types 0.97.0",
  "markdown",
  "markup5ever_rcdom",
  "num-traits",
@@ -4101,7 +4118,7 @@ dependencies = [
  "itertools 0.14.0",
  "jiff 1.1.1",
  "log",
- "lsp-types",
+ "lsp-types 0.97.0",
  "markdown",
  "notify",
  "num-traits",
@@ -6833,22 +6850,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
-name = "lsp-bridge"
-version = "0.4.7"
-source = "git+https://github.com/s3rius/lsp-bridge.git?branch=feature%2Fnotification-forwarding#1aecb37f8f2739f21f5265b20f17fa12f98617c3"
+name = "lsp-types"
+version = "0.95.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e34d33a8e9b006cd3fc4fe69a921affa097bae4bb65f76271f4644f9a334365"
 dependencies = [
- "async-trait",
- "dashmap",
- "lsp-types",
- "rand 0.10.5",
+ "bitflags 1.3.2",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
+ "serde_repr",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -9149,9 +9160,9 @@ dependencies = [
 name = "rediff-core"
 version = "0.1.0"
 dependencies = [
+ "async-lsp",
  "diffy",
- "lsp-bridge",
- "lsp-types",
+ "lsp-types 0.97.0",
  "reqwest 0.13.1",
  "rig",
  "schemars 1.2.3",
@@ -9162,6 +9173,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "topological-sort",
  "tracing",
@@ -11232,6 +11244,7 @@ checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
 dependencies = [
  "bytes",
  "futures-core",
+ "futures-io",
  "futures-sink",
  "libc",
  "pin-project-lite",
@@ -12071,6 +12084,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]

@@ -8,8 +8,8 @@ workspace = true
 
 [dependencies]
 diffy.workspace = true
-lsp-bridge.workspace = true
 lsp-types.workspace = true
+async-lsp.workspace = true
 # The GitHub API client: the pull-request list rides reqwest, the same
 # HTTP stack the LLM client and the desktop's auto-download use.
 reqwest.workspace = true
@@ -21,6 +21,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 topological-sort.workspace = true
 tracing.workspace = true
 urlencoding.workspace = true

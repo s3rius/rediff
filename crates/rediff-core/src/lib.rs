@@ -10,7 +10,7 @@ pub(crate) mod lsp;
 pub(crate) mod splitter;
 
 pub use error::{RediffError, RediffResult};
-pub use lsp::{LSPClient, definitions::Definition, hover::HoverDocs};
+pub use lsp::{LSPClient, LspProcess, LspProcessConfig, definitions::Definition, hover::HoverDocs};
 pub use splitter::{SplitChunk, Splitter};
 // The LSP units the review page's go-to-definition queries name: a
 // position, the range between two of them, and the URI a location

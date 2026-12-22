@@ -11,11 +11,22 @@ edition = "2024"
 clap = { version = "4", features = ["derive"] }
 diffy = "0.5"
 directories = "6"
-# Core: lsp-bridge drives the language servers (process lifecycle, JSON-RPC,
-# document sync); the `definitions`/`document-symbols` features gate exactly
-# the two requests rediff makes. urlencoding builds file URIs for paths.
-lsp-bridge = { git = "https://github.com/s3rius/lsp-bridge.git", branch = "feature/notification-forwarding", version = "0.4.7", features = ["definitions", "document-symbols"] }
+# Core: the protocol types the query answers deserialize into — positions,
+# ranges, URIs, symbols, locations, hovers. urlencoding builds file URIs for
+# paths.
 lsp-types = "0.97"
+# async-lsp drives the language servers in rediff's own `LspProcess` (which
+# replaced lsp-bridge and its unread-stderr deadlock). Pinned off default
+# features: only the tracing integration is wanted — the server-side
+# `client-monitor`/`stdio` and the `omni-trait` mega-traits are unused.
+# async-lsp re-exports lsp-types 0.95 (oxalica holds it there deliberately —
+# see gluon-lang/lsp-types#284); `LspProcess` keeps that version an internal
+# detail behind a JSON boundary, so the two coexist without either leaking.
+async-lsp = { version = "0.2", default-features = false, features = ["tracing"] }
+# Bridges tokio's ChildStdin/ChildStdout to the futures-io traits async-lsp's
+# `run_buffered` speaks; `compat` carries the adapters. The write side is
+# `compat_write`, not `compat`.
+tokio-util = { version = "0.7", features = ["compat"] }
 rig = { version = "0.47", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
 schemars = { version = "1", features = ["derive"] }
 # HTTP: the GitHub API client and the OAuth device flow's form posts

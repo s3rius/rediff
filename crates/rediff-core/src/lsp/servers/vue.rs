@@ -1,9 +1,8 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin};
 
-use lsp_bridge::{LspNotification, LspServer};
-use tokio::sync::RwLock;
+use async_lsp::AnyNotification;
 
-use crate::lsp::traits::ServerAdapter;
+use crate::lsp::{process::LspProcess, traits::ServerAdapter};
 
 /// A Volar-based Vue server (`vue-language-server` and friends): it
 /// proxies tsserver commands as `tsserver/request` notifications and
@@ -17,14 +16,14 @@ pub struct Vue;
 impl ServerAdapter for Vue {
     fn notify<'a>(
         &'a self,
-        notification: &'a LspNotification,
-        server: &'a Arc<RwLock<LspServer>>,
+        notification: &'a AnyNotification,
+        process: &'a LspProcess,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             if notification.method != "tsserver/request" {
                 return;
             }
-            match tsserver_request(notification.params.as_ref()) {
+            match tsserver_request(Some(&notification.params)) {
                 Some((id, nested)) => {
                     // The reply mirrors the request's wire shape: the two
                     // clients of this protocol speak them as a pair, and
@@ -37,11 +36,7 @@ impl ServerAdapter for Vue {
                     // A failing notify means the server is gone and there
                     // is nothing left to answer; the client's responder
                     // loop simply stops receiving.
-                    let _ = server
-                        .read()
-                        .await
-                        .notify("tsserver/response".to_string(), Some(reply))
-                        .await;
+                    let _ = process.notify_tsserver_response(reply);
                 }
                 None => {
                     tracing::warn!("tsserver/request carries no usable id — not answering");

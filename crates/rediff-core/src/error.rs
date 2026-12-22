@@ -8,8 +8,11 @@ pub enum RediffError {
     IncorrectLSPCommand(String),
     #[error("LSP error: {0}")]
     LSPError(String),
-    #[error("LSP bridge error: {0}")]
-    LSPBridge(#[from] lsp_bridge::error::LspBridgeError),
+    /// A server answered a query with `ContentModified` (-32801): the
+    /// document it was just told about is still settling, and the answer
+    /// may come once it has. The client's settling loop retries on this.
+    #[error("LSP server reports the document still settling: {0}")]
+    LSPContentModified(String),
     #[error("LLM calling error: {0}")]
     RigError(#[from] Box<StructuredOutputError>),
     #[error("IO Error: {0}")]
