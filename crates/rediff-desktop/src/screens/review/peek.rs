@@ -186,6 +186,10 @@ fn preview_language(path: &std::path::Path) -> &'static str {
         "htm" => "html",
         "gql" => "graphql",
         "exs" => "elixir",
+        // The grammars `highlight::register` adds to the registry:
+        // Vue files and OpenTofu's Terraform-syntax HCL.
+        "vue" => "vue",
+        "tofu" => "terraform",
         // Everything else by name or alias — `rs` rides to `rust`,
         // `sh` to `bash`, and the unknown to plain text.
         other => Language::from_str(other).name(),
@@ -1174,6 +1178,7 @@ impl ReviewScreen {
                     let diff_state = body.diff_state.clone();
                     match DiffFile::parse(&file_patch(&path, &file.content)) {
                         Ok(files) => {
+                            let files = crate::highlight::with_extra_languages(files);
                             diff_state.update(cx, |state, cx| {
                                 // Unfolded: the whole file shows at once.
                                 state.set_context_lines(None, cx);
@@ -1621,6 +1626,12 @@ mod tests {
         assert_eq!(preview_language(std::path::Path::new("script.sh")), "bash");
         assert_eq!(preview_language(std::path::Path::new("notes.txt")), "text");
         assert_eq!(preview_language(std::path::Path::new("Dockerfile")), "text");
+        // The registry's own additions: Vue and OpenTofu's HCL.
+        assert_eq!(preview_language(std::path::Path::new("App.vue")), "vue");
+        assert_eq!(
+            preview_language(std::path::Path::new("site.tofu")),
+            "terraform"
+        );
     }
 
     #[test]

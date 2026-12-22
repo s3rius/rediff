@@ -49,7 +49,7 @@ impl ReviewScreen {
         let diff_state = self.diff_state.clone();
 
         let files = match DiffFile::parse(&chunk_diff) {
-            Ok(files) => files,
+            Ok(files) => crate::highlight::with_extra_languages(files),
             Err(err) => {
                 crate::app::toast(
                     self.weak.as_ref(),
