@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use futures::StreamExt as _;
+use futures::{StreamExt as _, channel::oneshot};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, IntoElement, Render, SharedString, WeakEntity,
     Window,
@@ -36,6 +36,7 @@ use crate::{
     config::{self, LspServerDraft},
     entity, github_auth,
     settings::{DiffModePref, TestsFilter},
+    update::{self, CheckOutcome, InstallTarget, UpdateView},
 };
 
 /// The LLM form's pending values: what the fields hold until Save writes
@@ -302,6 +303,9 @@ pub struct SettingsScreen {
     /// The GitHub sign-in state the page shows: seeded from the store
     /// at construction, driven by the sign-in's events after.
     github_auth: GithubAuthView,
+    /// The update check's state the About page shows: idle until the
+    /// page's button (or a failed install) drives it.
+    update: UpdateView,
 }
 
 impl SettingsScreen {
@@ -343,6 +347,7 @@ impl SettingsScreen {
             servers,
             api_key,
             github_auth,
+            update: UpdateView::Idle,
         }
     }
 
@@ -518,6 +523,117 @@ impl SettingsScreen {
         .detach();
     }
 
+    /// The About page's check button: ask GitHub now — the cache does
+    /// not stand in the way of an on-the-spot check. A check already
+    /// running (or an install under way) speaks for itself.
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update,
+            UpdateView::Checking | UpdateView::Installing { .. }
+        ) {
+            return;
+        }
+        self.update = UpdateView::Checking;
+        let rx = update::start_check(false);
+        Self::drain_check(rx, cx);
+        cx.notify();
+    }
+
+    /// Drain one check's answer into the page's state: the verdict
+    /// lands on the Updates row, and the toast carries it beyond the
+    /// page. An available update reads the install target once, here —
+    /// the render itself never touches the disk.
+    fn drain_check(rx: oneshot::Receiver<Result<CheckOutcome, String>>, cx: &Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx
+                .await
+                .unwrap_or_else(|_| Err("the update check ended without an answer".to_owned()));
+            let Some(screen) = this.upgrade() else {
+                return;
+            };
+            screen.update(cx, |screen, cx| match outcome {
+                Ok(CheckOutcome::UpToDate) => {
+                    screen.update = UpdateView::UpToDate;
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Success,
+                        format!("rediff {} is up to date", update::current_version()),
+                        cx,
+                    );
+                }
+                Ok(CheckOutcome::Available {
+                    latest,
+                    release_url,
+                }) => {
+                    let target = update::install_target();
+                    screen.update = UpdateView::Available {
+                        latest: latest.clone(),
+                        release_url,
+                        target,
+                    };
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Info,
+                        format!("{latest} is available — the row below installs it"),
+                        cx,
+                    );
+                }
+                Err(message) => {
+                    screen.update = UpdateView::Failed(message.clone());
+                    crate::app::toast(screen.weak.as_ref(), Toast::Error, message, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The About page's install button: replace the app in place where
+    /// the install site is the app's own to write. The running version
+    /// stands until the restart — every replacement lands beside it.
+    pub fn install_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateView::Available { latest, .. } = self.update.clone() else {
+            return;
+        };
+        self.update = UpdateView::Installing {
+            latest: latest.clone(),
+        };
+        let rx = update::start_install(latest);
+        Self::drain_install(rx, cx);
+        cx.notify();
+    }
+
+    /// Drain one install's answer: the landed version stands on the
+    /// Updates row — the restart picks it up — and the failure names
+    /// itself in the toast.
+    fn drain_install(rx: oneshot::Receiver<Result<String, String>>, cx: &Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx
+                .await
+                .unwrap_or_else(|_| Err("the update install ended without an answer".to_owned()));
+            let Some(screen) = this.upgrade() else {
+                return;
+            };
+            screen.update(cx, |screen, cx| match outcome {
+                Ok(version) => {
+                    screen.update = UpdateView::Installed {
+                        version: version.clone(),
+                    };
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Success,
+                        format!("rediff {version} is installed — restart rediff to run it"),
+                        cx,
+                    );
+                }
+                Err(message) => {
+                    screen.update = UpdateView::Failed(message.clone());
+                    crate::app::toast(screen.weak.as_ref(), Toast::Error, message, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Save the warmup form: validate (the timings finite and not
     /// negative, the rounds at least one), write the `[lsp_warmup]`
     /// section, then let the root reload the config — the open sessions'
@@ -658,7 +774,7 @@ impl Render for SettingsScreen {
                             github_page(self.weak_self.as_ref(), cx),
                             language_servers_page(self.weak_self.as_ref(), cx),
                             ui_page(self.weak.as_ref(), cx),
-                            about_page(cx),
+                            about_page(self.weak_self.as_ref(), cx),
                         ]),
                 ),
             )
@@ -906,22 +1022,22 @@ fn github_account_group(
                 .unwrap_or(GithubAuthView::SignedOut);
 
             match view {
-                GithubAuthView::SignedOut => v_flex().gap_2().child(account_line(
+                GithubAuthView::SignedOut => v_flex().gap_2().child(status_line(
                     "Not signed in",
                     Some(sign_in_button(weak.clone())),
                     muted,
                 )),
-                GithubAuthView::Starting => v_flex().gap_2().child(account_line(
-                    "Starting the GitHub sign-in…",
-                    None,
-                    muted,
-                )),
+                GithubAuthView::Starting => {
+                    v_flex()
+                        .gap_2()
+                        .child(status_line("Starting the GitHub sign-in…", None, muted))
+                }
                 GithubAuthView::Waiting {
                     user_code,
                     verification_uri,
                 } => v_flex()
                     .gap_2()
-                    .child(account_line(
+                    .child(status_line(
                         &format!("Visit {verification_uri} and enter the code"),
                         Some(copy_button(
                             verification_uri,
@@ -957,7 +1073,7 @@ fn github_account_group(
                         || "Signed in".to_owned(),
                         |login| format!("Signed in as @{login}"),
                     );
-                    v_flex().gap_2().child(account_line(
+                    v_flex().gap_2().child(status_line(
                         &status,
                         Some(sign_out_button(weak.clone())),
                         muted,
@@ -977,9 +1093,10 @@ fn github_account_group(
         })
 }
 
-/// The account row's standing shape: the status text and, when one
-/// stands, the control beside it — status left, control right.
-fn account_line(status: &str, control: Option<Button>, muted: gpui_kit::Hsla) -> impl IntoElement {
+/// A row's standing shape: the status text and, when one stands, the
+/// control beside it — status left, control right. The GitHub account
+/// and the updates group both ride it.
+fn status_line(status: &str, control: Option<Button>, muted: gpui_kit::Hsla) -> impl IntoElement {
     h_flex()
         .items_center()
         .justify_between()
@@ -1472,25 +1589,153 @@ fn ui_page(weak_root: Option<&WeakEntity<RediffApp>>, cx: &Context<SettingsScree
 
 /// The About page: the app's identity — moved here from the top menu's
 /// old About dialog. The tagline rides the page description; the version
-/// is the one item the group carries.
-fn about_page(cx: &Context<SettingsScreen>) -> SettingPage {
+/// and the update check stand in their own groups.
+fn about_page(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    cx: &Context<SettingsScreen>,
+) -> SettingPage {
     let muted = cx.theme().muted_foreground;
     SettingPage::new("About")
         .icon(IconName::Info)
         .description(
             "Code review, chunk by chunk — diffs split into LLM-grouped, readable reviews.",
         )
-        .groups(vec![SettingGroup::new().item(SettingItem::new(
-            "Version",
-            SettingField::render(move |_options, _window, _cx| {
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    // build.rs emits REDIFF_VERSION: the release tag in CI,
-                    // the workspace version for plain builds.
-                    .child(env!("REDIFF_VERSION"))
-            }),
-        ))])
+        .groups(vec![
+            SettingGroup::new().item(SettingItem::new(
+                "Version",
+                SettingField::render(move |_options, _window, _cx| {
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        // build.rs emits REDIFF_VERSION: the release tag in CI,
+                        // the workspace version for plain builds.
+                        .child(env!("REDIFF_VERSION"))
+                }),
+            )),
+            updates_group(weak_self, muted),
+        ])
+}
+
+/// The updates group: the check's state and the controls that drive it
+/// — the on-the-spot check, and the install where the app may write
+/// itself. A package-managed install gets the notification alone: the
+/// row points at the release page, and the package manager stays the
+/// one that updates.
+fn updates_group(
+    weak_self: Option<&WeakEntity<SettingsScreen>>,
+    muted: gpui_kit::Hsla,
+) -> SettingGroup {
+    let weak = weak_self.cloned();
+    SettingGroup::new()
+        .title("Updates")
+        .item(SettingItem::render(move |_options, _window, cx| {
+            // Snapshot the state once per frame — the element builds
+            // from owned data, so the handlers can be 'static.
+            let view = entity::read_weak(weak.as_ref(), cx, |screen| screen.update.clone())
+                .unwrap_or(UpdateView::Idle);
+            match view {
+                UpdateView::Idle => v_flex().gap_2().child(status_line(
+                    "Updates are checked against GitHub releases at startup, at most once a day.",
+                    Some(check_update_button(weak.clone(), "Check for updates")),
+                    muted,
+                )),
+                UpdateView::Checking => {
+                    v_flex()
+                        .gap_2()
+                        .child(status_line("Checking for updates…", None, muted))
+                }
+                UpdateView::UpToDate => v_flex().gap_2().child(status_line(
+                    &format!(
+                        "Up to date — rediff {} is the latest.",
+                        update::current_version()
+                    ),
+                    Some(check_update_button(weak.clone(), "Check again")),
+                    muted,
+                )),
+                UpdateView::Available {
+                    latest,
+                    release_url,
+                    target,
+                } => match target {
+                    // A managed install never self-modifies: the row
+                    // names the situation and points at the release.
+                    InstallTarget::Managed => v_flex().gap_2().child(status_line(
+                        &format!(
+                            "{latest} is available — this install is managed by your \
+                             package manager; update it with your system's tools."
+                        ),
+                        Some(view_release_button(release_url)),
+                        muted,
+                    )),
+                    _ => v_flex()
+                        .gap_2()
+                        .child(status_line(
+                            &format!(
+                                "{latest} is available — you are on {}.",
+                                update::current_version()
+                            ),
+                            None,
+                            muted,
+                        ))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(install_update_button(weak.clone(), &latest))
+                                .child(check_update_button(weak.clone(), "Check again")),
+                        ),
+                },
+                UpdateView::Installing { latest } => v_flex().gap_2().child(status_line(
+                    &format!("Installing rediff {latest}…"),
+                    None,
+                    muted,
+                )),
+                UpdateView::Installed { version } => v_flex().gap_2().child(status_line(
+                    &format!("rediff {version} is installed — restart rediff to run it."),
+                    Some(check_update_button(weak.clone(), "Check again")),
+                    muted,
+                )),
+                UpdateView::Failed(message) => v_flex().gap_2().child(status_line(
+                    &message,
+                    Some(check_update_button(weak.clone(), "Try again")),
+                    muted,
+                )),
+            }
+        }))
+}
+
+/// The check button: runs the on-the-spot check through the screen's
+/// handle — cache or no cache, the button asks GitHub now.
+fn check_update_button(weak: Option<WeakEntity<SettingsScreen>>, label: &'static str) -> Button {
+    Button::new("check-for-updates")
+        .label(label)
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                screen.check_for_updates(cx);
+            });
+        })
+}
+
+/// The install button: replaces the app in place through the screen's
+/// handle, where the install site is the app's own to write.
+fn install_update_button(weak: Option<WeakEntity<SettingsScreen>>, latest: &str) -> Button {
+    Button::new("install-update")
+        .label(format!("Install {latest}"))
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                screen.install_update(cx);
+            });
+        })
+}
+
+/// The release-page button: opens the release in the system browser —
+/// the managed install's only move, the package manager doing the rest.
+fn view_release_button(url: String) -> Button {
+    Button::new("view-release-page")
+        .ghost()
+        .label("View release")
+        .on_click(move |_, _, _| {
+            github_auth::open_browser(&url);
+        })
 }
 
 // ----------------------------------------------------------------------
@@ -1902,6 +2147,61 @@ mod tests {
             cx.update(|_window, cx| {
                 screen.update(cx, |screen, cx| {
                     screen.github_auth = state.clone();
+                    cx.notify();
+                });
+            });
+            for _ in 0..2 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    _ = window.draw(cx);
+                });
+            }
+        }
+    }
+
+    /// The updates row draws in every state — including the available
+    /// shape, whose install and check controls own their labels, and
+    /// the managed install, which carries the release-page button
+    /// instead: a panic in any state branch surfaces here.
+    #[gpui_kit::test]
+    fn the_updates_row_draws_in_every_state(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let config = screen_test_config();
+        let (screen, cx) =
+            cx.add_window_view(|window, cx| SettingsScreen::new(&config, None, window, cx));
+        // The row reads the state through the screen's own handle —
+        // without it every render falls back to idle.
+        let weak_self = screen.downgrade();
+        screen.update(cx, |screen, _| screen.set_weak_self(weak_self));
+
+        let states = [
+            UpdateView::Idle,
+            UpdateView::Checking,
+            UpdateView::UpToDate,
+            UpdateView::Available {
+                latest: "0.2.0".to_owned(),
+                release_url: "https://github.com/s3rius/rediff/releases/tag/0.2.0".to_owned(),
+                target: InstallTarget::Binary(std::path::PathBuf::from(
+                    "/home/u/.local/bin/rediff-desktop",
+                )),
+            },
+            UpdateView::Available {
+                latest: "0.2.0".to_owned(),
+                release_url: "https://github.com/s3rius/rediff/releases/tag/0.2.0".to_owned(),
+                target: InstallTarget::Managed,
+            },
+            UpdateView::Installing {
+                latest: "0.2.0".to_owned(),
+            },
+            UpdateView::Installed {
+                version: "0.2.0".to_owned(),
+            },
+            UpdateView::Failed("the GitHub API returned 403".to_owned()),
+        ];
+        for state in states {
+            cx.update(|_window, cx| {
+                screen.update(cx, |screen, cx| {
+                    screen.update = state.clone();
                     cx.notify();
                 });
             });

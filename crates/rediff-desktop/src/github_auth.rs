@@ -332,8 +332,9 @@ fn sign_in_runtime() -> Option<tokio::runtime::Runtime> {
 
 /// Open `url` in the system browser — best-effort: the page already
 /// shows the URI and the code, so a failed open costs the user a copy
-/// and a paste, nothing more.
-fn open_browser(url: &str) {
+/// and a paste, nothing more. The update toast's release-page action
+/// rides it too.
+pub fn open_browser(url: &str) {
     if let Err(err) = try_open_browser(url) {
         tracing::warn!("the verification page `{url}` could not be opened: {err}");
     }

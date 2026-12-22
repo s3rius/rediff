@@ -24,6 +24,32 @@ pub fn success(message: impl Into<String>) -> Notification {
     Notification::success(message.into())
 }
 
+/// An update-available notification: the news stands until dismissed
+/// (the action turns autohide off — an available update must not
+/// evaporate mid-read), with the release page one click away. The
+/// install itself lives on the About page; the toast's job is to be
+/// seen, not to act.
+pub fn update_available(latest: &str, release_url: &str) -> Notification {
+    let message = format!(
+        "rediff {latest} is available — you are running {}. \
+         Install it from Settings → About.",
+        crate::update::current_version()
+    );
+    let url = release_url.to_owned();
+    Notification::info(message).action(move |_notification, _window, _cx| {
+        // The action builder runs per render — the click handler gets
+        // its own copy of the URL to open.
+        let url = url.clone();
+        Button::new("view-release")
+            .small()
+            .ghost()
+            .label("View release")
+            .on_click(move |_, _, _| {
+                crate::github_auth::open_browser(&url);
+            })
+    })
+}
+
 /// An error notification carrying a **Copy** action: the full text goes to
 /// the clipboard, and the toast stays until dismissed (setting an action
 /// turns autohide off — a long git stderr must not evaporate mid-read).
