@@ -15,6 +15,7 @@ mod entity;
 mod recent;
 mod screens;
 mod settings;
+mod split_cache;
 #[cfg(test)]
 mod testutil;
 mod theme;
