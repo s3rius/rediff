@@ -138,6 +138,17 @@ pub struct ReviewScreen {
     /// retry instead of falling through to an empty state. Mutually
     /// exclusive with `loading` — a dispatch in flight clears it.
     failed: Option<String>,
+    /// A review blocked on a base branch the checkout has not fully
+    /// fetched: the message and the branch's name. The center pane
+    /// stands with the fetch button instead of a dead end — the
+    /// reviewer's decision, made in-app — and the review re-runs on
+    /// what the fetch lands. Mutually exclusive with `loading` and
+    /// `failed` — a dispatch in flight clears both.
+    blocked: Option<(String, String)>,
+    /// The blocked pane's fetch is in flight: the button stands down
+    /// until the answer lands — a second click would queue a
+    /// duplicate fetch and a duplicate re-review.
+    base_fetching: bool,
     /// The last progress event the running dispatch's split reported:
     /// the page's loading line reads it. `None` until the first event of
     /// the dispatch arrives.
@@ -334,6 +345,8 @@ impl ReviewScreen {
             description: None,
             loading: true,
             failed: None,
+            blocked: None,
+            base_fetching: false,
             last_event: None,
             chunks: None,
             selected_chunk: 0,
@@ -2146,5 +2159,39 @@ mod tests {
                 .is_some_and(|view| view.downcast::<ReviewScreen>().is_ok())
         });
         assert!(still_review, "the page did not move");
+    }
+
+    /// The blocked pane: a review blocked on an unfetched base stands
+    /// with the fetch button — the reviewer's decision, made in-app —
+    /// instead of a dead-end error; an unblocked review carries no
+    /// such button.
+    #[gpui_kit::test]
+    fn the_blocked_review_offers_the_base_fetch(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        // Not blocked: the diff stands, and no fetch button with it.
+        settle(cx);
+        assert!(
+            cx.debug_bounds("fetch-base-branch").is_none(),
+            "an unblocked review carries no fetch button"
+        );
+        // The block lands: the pane stands with the button.
+        screen.update(cx, |screen, cx| {
+            screen.blocked = Some((
+                "pull request #1 cannot be reviewed yet — the base branch `main` \
+                 has changes that have not been fetched from `origin`; \
+                 `git fetch origin main` lands them"
+                    .to_owned(),
+                "main".to_owned(),
+            ));
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("fetch-base-branch").is_some(),
+            "the fetch button stands on the blocked pane"
+        );
     }
 }

@@ -88,6 +88,12 @@ pub struct ProjectInfo {
     /// The staged state (index vs `HEAD`), `None` when the index is
     /// clean — the picker hides the staged row then.
     pub working_tree: Option<git::WorkingTreeStats>,
+    /// The working tree's uncommitted leftovers beyond the index: how
+    /// many files `git add -A` would stage — unstaged edits and
+    /// deletions of tracked files included, untracked files on top.
+    /// `None` when the read failed: the picker hides the stage-all
+    /// strip then, the same degrade every other label takes.
+    pub unstaged: Option<usize>,
 }
 
 /// What a review session reviews.
@@ -211,6 +217,25 @@ pub enum Job {
         repo: PathBuf,
         reply: oneshot::Sender<Outcome>,
     },
+    /// Stage every uncommitted change of `repo` — `git add -A` from
+    /// the app itself: the picker's stage-all strip fires it while
+    /// leftovers stand outside the index. Replies with the outcome;
+    /// the screen toasts it and refreshes its list.
+    StageAll {
+        repo: PathBuf,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Fetch the pull request's base branch into the checkout —
+    /// `git fetch origin <base>` — the remedy the blocked review
+    /// offers: the branch's latest commits land, the remote-tracking
+    /// ref moves with them, and the review re-runs on the fresh
+    /// base. Replies with the outcome; the screen re-reviews on the
+    /// success.
+    FetchPrBase {
+        repo: PathBuf,
+        base: String,
+        reply: oneshot::Sender<Outcome>,
+    },
     /// The repo watcher's fingerprint query: the target's current git
     /// state — the branch's tip SHA or the staged state's digest —
     /// which the review page compares against the fingerprint its split
@@ -293,7 +318,15 @@ impl Job {
     /// wins, as before.
     const fn priority(&self) -> u8 {
         match self {
-            Self::OpenProject { .. } | Self::Review { .. } | Self::Regenerate { .. } => 2,
+            // Stage-all and the base-branch fetch are waiting
+            // screens' jobs like the others — the screen blocks on
+            // their answer to act on it — and both are instant
+            // either way: a git run, nothing more.
+            Self::OpenProject { .. }
+            | Self::Review { .. }
+            | Self::Regenerate { .. }
+            | Self::StageAll { .. }
+            | Self::FetchPrBase { .. } => 2,
             // A peek is user-initiated but cheap: it queues with the
             // watchers rather than jumping a split — the language
             // servers it queries are the split's, and asking mid-split
@@ -321,6 +354,8 @@ impl Job {
             Self::Reconfigure { .. } => "reconfigure",
             Self::RefreshBranches { .. } => "refresh-branches",
             Self::FetchPullRequests { .. } => "fetch-pull-requests",
+            Self::StageAll { .. } => "stage-all",
+            Self::FetchPrBase { .. } => "fetch-pr-base",
             Self::RepoFingerprint { .. } => "repo-fingerprint",
             Self::Review { .. } => "review",
             Self::Regenerate { .. } => "regenerate",
@@ -348,8 +383,33 @@ struct ProjectSession {
     cache_dir: Option<PathBuf>,
 }
 
+/// Why a review dispatch failed, sorted into what the screen does
+/// with it: the message every failure carries, and — when the app
+/// can fix the failure itself — the remedy the screen offers as a
+/// button, instead of leaving the reviewer at a terminal.
+#[derive(Debug)]
+pub enum ReviewFailure {
+    /// The pull request's base branch has commits the checkout has
+    /// not fetched: `git fetch origin <base>` lands them and the
+    /// review re-runs on the fresh base. The blocked pane's button.
+    BaseNotFetched { base: String, message: String },
+    /// Any other failure — a git error, a dead sign-in, a split
+    /// that gave up. The message is all there is; the pane offers
+    /// its retry.
+    Other(String),
+}
+
+impl From<String> for ReviewFailure {
+    /// The plain-string failures ride in unchanged: every error site
+    /// that is not the base block becomes [`ReviewFailure::Other`].
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 /// A finished review: the split chunks, the header breadcrumb, and
 /// the fingerprint of the repo state the diff was fetched from.
+#[derive(Debug)]
 pub struct ReviewResult {
     pub chunks: Vec<SplitChunk>,
     pub description: ReviewDescription,
@@ -478,6 +538,18 @@ pub struct HoverOutcome {
 pub enum Outcome {
     Project(Result<ProjectInfo, String>),
     Review(Result<ReviewResult, String>),
+    /// A review dispatch blocked on a base branch the checkout has
+    /// not fully fetched: the message, and the branch — the screen
+    /// offers the fetch as a button and re-reviews on what it lands,
+    /// instead of leaving the reviewer at a terminal.
+    ReviewBlocked {
+        message: String,
+        base: String,
+    },
+    /// The base-branch fetch's answer: `Ok` when the fetch landed,
+    /// `Err` with git's complaint — the screen re-reviews on the
+    /// success and toasts the failure.
+    Fetched(Result<(), String>),
     /// The watcher's fingerprint answer: `Ok(None)` is a
     /// branch that no longer exists — a change like any other; `Err` a
     /// git failure the watcher ignores rather than surfaces.
@@ -487,6 +559,9 @@ pub enum Outcome {
     /// picker hides the section then; `Err` when the fetch itself
     /// failed or the sign-in died.
     PullRequests(Result<Option<Vec<PullRequest>>, String>),
+    /// The stage-all job's answer: `Ok` when `git add -A` landed,
+    /// `Err` with git's complaint — the screen toasts either.
+    Staged(Result<(), String>),
     /// A peek query's locations — `Ok` with empty locations when no
     /// server answers the spot, `Err` when the query itself failed.
     Peek(Result<PeekOutcome, String>),
@@ -593,6 +668,14 @@ fn run(rx: &Receiver<Job>) {
                 ));
                 let _ = reply.send(Outcome::PullRequests(outcome));
             }
+            Job::StageAll { repo, reply } => {
+                // No session needed: staging is the repository's own
+                // business, live or not — `git add -A` runs on the
+                // repo path alone.
+                let _ = reply.send(Outcome::Staged(
+                    git::stage_all(&repo).map_err(|err| err.to_string()),
+                ));
+            }
             Job::RepoFingerprint {
                 repo,
                 target,
@@ -610,7 +693,7 @@ fn run(rx: &Receiver<Job>) {
                 let outcome = session.as_mut().map_or_else(
                     || Outcome::Review(Err("no project is open".to_owned())),
                     |session| {
-                        Outcome::Review(runtime.block_on(review_cancellable(
+                        review_outcome(runtime.block_on(review_cancellable(
                             &cancel,
                             review(session, &target, None, true, progress, &notices),
                         )))
@@ -629,7 +712,7 @@ fn run(rx: &Receiver<Job>) {
                 let outcome = session.as_mut().map_or_else(
                     || Outcome::Review(Err("no project is open".to_owned())),
                     |session| {
-                        Outcome::Review(runtime.block_on(review_cancellable(
+                        review_outcome(runtime.block_on(review_cancellable(
                             &cancel,
                             // A regeneration never reads the cache: it
                             // asked for a fresh grouping.
@@ -645,6 +728,15 @@ fn run(rx: &Receiver<Job>) {
                     },
                 );
                 let _ = reply.send(outcome);
+            }
+            Job::FetchPrBase { repo, base, reply } => {
+                // No session needed: the fetch is the repository's
+                // own business — `git fetch origin <base>` runs on
+                // the repo path alone.
+                let _ = reply.send(Outcome::Fetched(
+                    git::fetch_branch(&repo, git::GITHUB_REMOTE, &base)
+                        .map_err(|err| err.to_string()),
+                ));
             }
             Job::StopLsp => stop_lsp(&runtime, &mut session),
             Job::Peek { .. } | Job::PeekFile { .. } | Job::Hover { .. } => {
@@ -865,6 +957,18 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
         );
         Vec::new()
     });
+    // The uncommitted leftovers ride the same degrade: a failed read
+    // hides the stage-all strip rather than blocking the open.
+    let unstaged = match git::unstaged_file_count(repo) {
+        Ok(count) => Some(count),
+        Err(err) => {
+            tracing::warn!(
+                "cannot read the uncommitted state of `{}`: {err}",
+                repo.display()
+            );
+            None
+        }
+    };
     Ok(ProjectInfo {
         repo_root: repo.to_path_buf(),
         branches,
@@ -872,6 +976,7 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
         current: git::current_branch(repo),
         default_branch,
         working_tree,
+        unstaged,
     })
 }
 
@@ -996,7 +1101,7 @@ impl SplitObserver for MpscObserver {
 fn review_refs(
     repo: &std::path::Path,
     target: &ReviewTarget,
-) -> Result<(Option<String>, String, Option<String>, ReviewDescription), String> {
+) -> Result<(Option<String>, String, Option<String>, ReviewDescription), ReviewFailure> {
     match target {
         ReviewTarget::Branch { branch } => {
             let default_ref = git::default_branch_ref(repo)
@@ -1043,14 +1148,18 @@ fn review_refs(
             title,
             base,
         } => {
+            // The base: the PR's base branch when the checkout
+            // carries it, the default branch otherwise. Resolved
+            // before the head fetch — a base the checkout has not
+            // fully fetched refuses the review before anything else
+            // runs.
+            let base_ref = pr_base_ref(repo, base)?;
+            ensure_base_fetched(repo, *number, base, &base_ref)?;
             // The head: GitHub's pull ref for the PR — the fork's
             // head commit included — fetched into rediff's own ref
             // and resolved to its commit.
             let head = git::fetch_pull_ref(repo, git::GITHUB_REMOTE, *number)
                 .map_err(|err| format!("cannot fetch the head of pull request #{number}: {err}"))?;
-            // The base: the PR's base branch when the checkout
-            // carries it, the default branch otherwise.
-            let base_ref = pr_base_ref(repo, base)?;
             let merge_base = git::merge_base(repo, &head, &base_ref).map_err(|err| {
                 format!(
                     "cannot find the branching point between pull request #{number} and \
@@ -1090,6 +1199,63 @@ fn pr_base_ref(repo: &std::path::Path, base: &str) -> Result<String, String> {
     git::default_branch_ref(repo).map_err(|err| format!("cannot resolve the default branch: {err}"))
 }
 
+/// Refuse a pull-request review whose base branch the checkout has
+/// not fully fetched: the remote's tip for the PR's base branch must
+/// equal the commit the local ref names. A base the remote has
+/// outlived weighs the head against a branching point that no longer
+/// exists — the split would ride changes that are not the PR's, or
+/// hide the PR's own behind them — so the review stands until the
+/// fetch lands the base.
+fn ensure_base_fetched(
+    repo: &std::path::Path,
+    number: u64,
+    base: &str,
+    base_ref: &str,
+) -> Result<(), ReviewFailure> {
+    // No base branch named by the PR: the default branch stands in,
+    // and there is no remote branch to weigh it against.
+    if base.is_empty() {
+        return Ok(());
+    }
+    let remote = git::GITHUB_REMOTE;
+    let remote_tip = git::remote_branch_tip(repo, remote, base).map_err(|err| {
+        format!("cannot check the base branch `{base}` against `{remote}`: {err}")
+    })?;
+    // The remote carries no such branch — deleted after the PR
+    // opened, say: nothing to weigh the local base against, and the
+    // review stands on what the checkout has.
+    let Some(remote_tip) = remote_tip else {
+        return Ok(());
+    };
+    let local_tip = git::rev_parse_commit(repo, base_ref)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("the base ref `{base_ref}` does not exist in the checkout"))?;
+    if local_tip != remote_tip {
+        return Err(ReviewFailure::BaseNotFetched {
+            base: base.to_owned(),
+            message: format!(
+                "pull request #{number} cannot be reviewed yet — the base branch \
+                 `{base}` has changes that have not been fetched from `{remote}`; \
+                 `git fetch {remote} {base}` lands them"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// A review flow's answer as the outcome the screen reads: the base
+/// block answers as its own outcome — the screen offers its fetch as
+/// a button — every other failure as the plain error.
+fn review_outcome(result: Result<ReviewResult, ReviewFailure>) -> Outcome {
+    match result {
+        Ok(result) => Outcome::Review(Ok(result)),
+        Err(ReviewFailure::Other(message)) => Outcome::Review(Err(message)),
+        Err(ReviewFailure::BaseNotFetched { base, message }) => {
+            Outcome::ReviewBlocked { message, base }
+        }
+    }
+}
+
 /// The breadcrumb's source for a pull-request review: the number and
 /// the title, the number alone when the PR carries none.
 fn pull_request_source(number: u64, title: &str) -> String {
@@ -1107,15 +1273,15 @@ fn pull_request_source(number: u64, title: &str) -> String {
 /// job either way.
 async fn review_cancellable(
     cancel: &CancelToken,
-    flow: impl std::future::Future<Output = Result<ReviewResult, String>>,
-) -> Result<ReviewResult, String> {
+    flow: impl std::future::Future<Output = Result<ReviewResult, ReviewFailure>>,
+) -> Result<ReviewResult, ReviewFailure> {
     // Biased, cancel first: a fired cancel wins over a flow completing
     // in the same instant — the reviewer's intent stands, and the
     // result it would have landed is discarded by the page's guards
     // anyway.
     tokio::select! {
         biased;
-        () = cancel.wait_cancelled() => Err("the split was cancelled".to_owned()),
+        () = cancel.wait_cancelled() => Err("the split was cancelled".to_owned().into()),
         result = flow => result,
     }
 }
@@ -1141,7 +1307,7 @@ async fn review(
     from_cache: bool,
     progress: fmpsc::UnboundedSender<SplitEvent>,
     notices: &fmpsc::UnboundedSender<Notice>,
-) -> Result<ReviewResult, String> {
+) -> Result<ReviewResult, ReviewFailure> {
     // The refs, fingerprint baseline, and breadcrumb for the target.
     let (from_ref, to_ref, fingerprint, description) = review_refs(&session.repo, target)?;
 
@@ -2121,6 +2287,129 @@ mod tests {
     }
 
     #[test]
+    fn the_base_check_weighs_the_local_ref_against_the_remotes_tip() {
+        let (origin, work) = repo_with_pull_request();
+        let repo = work.path();
+        // The clone's `origin/main` matches the remote: fresh, and
+        // the review stands.
+        ensure_base_fetched(repo, 1, "main", "refs/remotes/origin/main").expect("fresh");
+        // A branch the remote does not carry names nothing to weigh
+        // against — the local base stands unchecked.
+        ensure_base_fetched(repo, 1, "no-such-branch", "refs/remotes/origin/main")
+            .expect("the absent branch passes");
+        // No base named: the default stands, unchecked.
+        ensure_base_fetched(repo, 1, "", "refs/remotes/origin/main").expect("the unnamed base");
+
+        // The remote's `main` moves ahead and the clone never
+        // fetches it: stale — the review refuses, naming the branch
+        // and the fetch that lands it.
+        std::fs::write(origin.path().join("base.txt"), "moved on\n").expect("write");
+        run_git(origin.path(), &["commit", "-aqm", "main moves"]);
+        let err = ensure_base_fetched(repo, 1, "main", "refs/remotes/origin/main")
+            .expect_err("the unfetched base refuses");
+        match err {
+            ReviewFailure::BaseNotFetched { base, message } => {
+                assert_eq!(base, "main");
+                assert!(message.contains("git fetch origin main"), "{message}");
+            }
+            ReviewFailure::Other(message) => {
+                panic!("the block must name the base branch: {message:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreachable_remote_fails_the_base_check() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        // An origin that is no repository: the check fails loudly
+        // rather than passing silently.
+        let ghost = tempfile::tempdir().expect("tempdir");
+        let not_a_repo = ghost.path().join("no-repo-here");
+        run_git(
+            repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                not_a_repo.to_str().expect("utf8 path"),
+            ],
+        );
+        let err = ensure_base_fetched(repo, 1, "main", "refs/heads/main")
+            .expect_err("the unreachable remote fails");
+        match err {
+            ReviewFailure::Other(message) => {
+                assert!(
+                    message.contains("cannot check the base branch"),
+                    "{message}"
+                );
+            }
+            ReviewFailure::BaseNotFetched { .. } => {
+                panic!("an unreachable remote is no base block")
+            }
+        }
+    }
+
+    /// The reviewer's exact complaint as a test: the origin's base
+    /// branch moves ahead and the clone never fetches it — the
+    /// review refuses to weigh the pull request against a base the
+    /// remote has outlived, and opens once the fetch lands.
+    #[test]
+    fn a_pull_request_against_an_unfetched_base_is_refused_until_fetched() {
+        let (origin, work) = repo_with_pull_request();
+        let repo = work.path();
+        // The origin's `main` moves ahead — the clone's `origin/main`
+        // stays where the clone left it.
+        std::fs::write(origin.path().join("base.txt"), "moved on\n").expect("write");
+        run_git(origin.path(), &["commit", "-aqm", "main moves"]);
+
+        let (mut session, _cache_dir) = open_with_cache(repo);
+        let target = pr_target(1);
+        let (progress_tx, _progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
+        let err = runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                true,
+                progress_tx.clone(),
+                &notices_tx,
+            ))
+            .expect_err("the unfetched base refuses the review");
+        match err {
+            ReviewFailure::BaseNotFetched { base, message } => {
+                assert_eq!(base, "main");
+                assert!(message.contains("git fetch origin main"), "{message}");
+            }
+            ReviewFailure::Other(message) => {
+                panic!("the block must name the base branch: {message:?}")
+            }
+        }
+
+        // The fetch button's own remedy lands the base — the review
+        // opens on it.
+        git::fetch_branch(repo, git::GITHUB_REMOTE, "main").expect("the fetch");
+        let result = runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                true,
+                progress_tx,
+                &notices_tx,
+            ))
+            .expect("the review after the fetch");
+        assert_eq!(result.chunks.len(), 1);
+        assert!(
+            result.chunks[0].diff.contains("blob.bin"),
+            "{}",
+            result.chunks[0].diff
+        );
+        teardown_session(&runtime(), session);
+    }
+
+    #[test]
     fn the_pull_request_fingerprint_tracks_the_fetched_head() {
         let (_origin, work) = repo_with_pull_request();
         let repo = work.path();
@@ -2250,6 +2539,33 @@ mod tests {
                 added: 1,
                 deleted: 0,
             })
+        );
+        // The staged file is no leftover — everything sits in the
+        // index already.
+        assert_eq!(info.unstaged, Some(0));
+    }
+
+    #[test]
+    fn the_project_info_carries_the_uncommitted_leftovers() {
+        let dir = repo_with_branches();
+        let repo = dir.path();
+        // A clean tree: nothing outside the index.
+        assert_eq!(project_info(repo).expect("info").unstaged, Some(0));
+
+        std::fs::write(repo.join("tracked.txt"), "base\n").expect("write");
+        run_git(repo, &["add", "-A"]);
+        run_git(repo, &["commit", "-qm", "base"]);
+
+        // An unstaged edit and an untracked file: two leftovers —
+        // the staged row's own stats do not count them, they stand
+        // outside the index.
+        std::fs::write(repo.join("tracked.txt"), "changed\n").expect("write");
+        std::fs::write(repo.join("loose.txt"), "fresh\n").expect("write");
+        let info = project_info(repo).expect("info");
+        assert_eq!(info.unstaged, Some(2));
+        assert_eq!(
+            info.working_tree, None,
+            "the leftovers are not staged — the staged row stays hidden"
         );
     }
 

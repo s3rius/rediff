@@ -124,6 +124,83 @@ impl ReviewScreen {
         }
     }
 
+    /// The blocked pane's fetch button: `git fetch origin <base>`
+    /// through the worker — the base branch's latest commits land,
+    /// and the review re-runs on them at once. One fetch stands at a
+    /// time: a second click while the first runs would queue a
+    /// duplicate. A fetch that fails toasts its complaint and leaves
+    /// the pane standing — the button stays for another try.
+    pub(super) fn fetch_base(&mut self, cx: &mut Context<Self>) {
+        // One fetch at a time: the button stands down until the
+        // answer lands.
+        if self.base_fetching {
+            return;
+        }
+        let Some((_, base)) = self.blocked.clone() else {
+            return;
+        };
+        self.base_fetching = true;
+        cx.notify();
+        let repo = self.repo_root.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::FetchPrBase {
+            repo,
+            base,
+            reply: tx,
+        }) {
+            self.base_fetching = false;
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the review worker is gone — restart the app",
+                cx,
+            );
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| {
+                    screen.base_fetching = false;
+                    match outcome {
+                        // The base landed: the review re-runs on it —
+                        // the pane goes with the dispatch. A worker
+                        // gone in between leaves the pane standing.
+                        Some(Outcome::Fetched(Ok(()))) => {
+                            if !screen.start(cx) {
+                                crate::app::toast(
+                                    screen.weak.as_ref(),
+                                    Toast::Error,
+                                    "the review worker is gone — restart the app",
+                                    cx,
+                                );
+                            }
+                        }
+                        Some(Outcome::Fetched(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("cannot fetch the base branch: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped or the worker went away
+                        // mid-fetch: nothing landed.
+                        _ => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                "the base-branch fetch was lost — try again",
+                                cx,
+                            );
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// A dispatch is on its way: the spinner takes the page and the
     /// failure pane clears, the progress drain feeds the loading line,
     /// the notice drain reports the auto-download's installs, and the
@@ -138,6 +215,9 @@ impl ReviewScreen {
     ) {
         self.loading = true;
         self.failed = None;
+        // The block — if one stood — goes with the new dispatch: its
+        // fetch either landed or is about to be asked for again.
+        self.blocked = None;
         self.last_event = None;
         // A previous dispatch's download could have been orphaned —
         // its job dropped by the drain, its notice channel dead with
@@ -306,6 +386,14 @@ impl ReviewScreen {
                 // fading.
                 self.failed = Some(err.clone());
                 crate::app::toast(self.weak.as_ref(), Toast::Error, err, cx);
+            }
+            Some(Outcome::ReviewBlocked { message, base }) => {
+                // The block is recoverable in-app: the pane stands
+                // with the fetch button — the reviewer's decision,
+                // made on the spot — and the toast is the app-wide
+                // surface for the message, the same as any failure.
+                self.blocked = Some((message.clone(), base));
+                crate::app::toast(self.weak.as_ref(), Toast::Error, message, cx);
             }
             _ => {
                 self.failed = Some("the review was lost — try again".to_owned());
