@@ -40,7 +40,7 @@ use rediff_core::{
     Definition, HoverDocs, LSPClient, SplitChunk, Splitter,
     config::RediffConfig,
     git,
-    github::{self, GithubUser, PullRequest},
+    github::{self, GithubUser, PullRequest, PullRequestComment},
     observer::{SplitEvent, SplitObserver},
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -60,6 +60,13 @@ use crate::{
 /// way of real work: every poll is a handful of git reads on the worker
 /// thread.
 pub const REPO_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The pull-request watcher's polling period: how often the root
+/// re-fetches the open pull-request list to judge what moved — heads,
+/// activity, the list itself. Slower than the repo watcher's git reads:
+/// every poll is a GitHub API call against the account's rate limit,
+/// and the news it carries does not age by the second.
+pub const PR_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The display context every split carries is already whole-file
 /// (`--unified=1000000` in the core), so no widening is needed here.
@@ -221,6 +228,16 @@ pub enum Job {
         repo: PathBuf,
         reply: oneshot::Sender<Outcome>,
     },
+    /// The conversation comments of `repo`'s pull request `number`: the
+    /// ones posted on the request itself — a bot's summary, the review
+    /// discussion — not the diff's inline review comments. The review
+    /// screen's Discussion section reads them; best-effort like every
+    /// GitHub read, the screen staying quiet on the failure.
+    FetchPullRequestComments {
+        repo: PathBuf,
+        number: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
     /// Stage every uncommitted change of `repo` — `git add -A` from
     /// the app itself: the picker's stage-all strip fires it while
     /// leftovers stand outside the index. Replies with the outcome;
@@ -376,6 +393,7 @@ impl Job {
             // but not urgent: a watcher poll never drops them, and
             // neither do they jump a review the reviewer is waiting on.
             | Self::FetchPullRequests { .. }
+            | Self::FetchPullRequestComments { .. }
             | Self::FetchUserAvatar { .. } => 1,
             // Hover rides with the watchers: the docs under the pointer
             // are the most transient job there is — the next hover event
@@ -392,6 +410,7 @@ impl Job {
             Self::Reconfigure { .. } => "reconfigure",
             Self::RefreshBranches { .. } => "refresh-branches",
             Self::FetchPullRequests { .. } => "fetch-pull-requests",
+            Self::FetchPullRequestComments { .. } => "fetch-pr-comments",
             Self::StageAll { .. } => "stage-all",
             Self::FetchPrBase { .. } => "fetch-pr-base",
             Self::SubmitPullRequestReview { .. } => "submit-pr-review",
@@ -612,6 +631,11 @@ pub enum Outcome {
     /// picker hides the section then; `Err` when the fetch itself
     /// failed or the sign-in died.
     PullRequests(Result<Option<Vec<PullRequest>>, String>),
+    /// The conversation comments of a pull request: `Ok` with the
+    /// list — empty when the request carries none — `Err` when the
+    /// fetch itself failed. The review screen's Discussion section
+    /// reads it.
+    PullRequestComments(Result<Vec<PullRequestComment>, String>),
     /// The stage-all job's answer: `Ok` when `git add -A` landed,
     /// `Err` with git's complaint — the screen toasts either.
     Staged(Result<(), String>),
@@ -781,6 +805,18 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
                 github_auth::default_path().as_deref(),
             ));
             let _ = reply.send(Outcome::PullRequests(outcome));
+        }
+        Job::FetchPullRequestComments {
+            repo,
+            number,
+            reply,
+        } => {
+            let outcome = runtime.block_on(fetch_pull_request_comments(
+                &repo,
+                number,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::PullRequestComments(outcome));
         }
         Job::FetchUserAvatar { reply } => {
             // The face is the sign-in's own business — the store's
@@ -1164,6 +1200,21 @@ async fn fetch_pull_requests(
         .list_open_pull_requests(&github_repo)
         .await
         .map(Some)
+        .map_err(|err| err.to_string())
+}
+
+/// The conversation comments of `repo`'s pull request `number`: the
+/// origin URL and the stored sign-in carry the call — the same context
+/// every GitHub read rides — the repo path alone.
+async fn fetch_pull_request_comments(
+    repo: &std::path::Path,
+    number: u64,
+    auth_file: Option<&std::path::Path>,
+) -> Result<Vec<PullRequestComment>, String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .list_pull_request_comments(&github_repo, number)
+        .await
         .map_err(|err| err.to_string())
 }
 

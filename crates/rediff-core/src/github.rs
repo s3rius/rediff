@@ -82,6 +82,18 @@ pub struct PullRequest {
     /// Whether the head lives outside the base repository — a fork —
     /// or GitHub reports no head repository at all.
     pub fork: bool,
+    /// The head commit's SHA — where the PR's head stands. Commits
+    /// pushed to the PR move it: the pull-request watcher compares it
+    /// against the last fetched list to notice the move. `None` when
+    /// GitHub reports no head commit.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// When GitHub last updated the PR — the API's `updated_at`, ISO
+    /// 8601. A new comment, a review, a label change: anything that
+    /// touches the PR moves it. The watcher reads the movement as
+    /// activity the head alone does not tell of.
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 impl PullRequest {
@@ -152,6 +164,28 @@ pub struct ReviewComment {
     pub line: u32,
     /// The comment's text.
     pub body: String,
+}
+
+/// One conversation comment on a pull request — posted on the request
+/// itself rather than on a line of its diff.
+///
+/// A bot's summary, a reviewer's question, anything the Conversation
+/// tab carries: the comments the API's issue endpoint lists for the
+/// request. They stand apart from the diff's inline [`ReviewComment`]s,
+/// which ride lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestComment {
+    /// The comment's ID — GitHub's own, stable across edits.
+    pub id: u64,
+    /// The author's login; empty when GitHub reports no user (a
+    /// deleted account).
+    pub author: String,
+    /// The author's avatar image URL, when GitHub reports one.
+    pub avatar_url: Option<String>,
+    /// The comment's text — Markdown, as GitHub carries it.
+    pub body: String,
+    /// When the comment was posted — the API's `created_at`, ISO 8601.
+    pub created_at: String,
 }
 
 /// The JSON the review-submission API carries: the commit the review
@@ -479,6 +513,55 @@ impl GithubClient {
                 })?;
             let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
             listed.extend(page_listed);
+            if last {
+                break;
+            }
+            page += 1;
+        }
+        Ok(listed)
+    }
+
+    /// The pull request's conversation comments, every page of them:
+    /// the ones posted on the request itself — a bot's summary, the
+    /// review discussion — not the diff's inline review comments. The
+    /// API spells them issue comments: a pull request is an issue
+    /// whose conversation the endpoint carries.
+    pub async fn list_pull_request_comments(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+    ) -> RediffResult<Vec<PullRequestComment>> {
+        let mut listed = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let url = format!(
+                "{API_BASE}/repos/{}/{}/issues/{number}/comments?per_page={PAGE_SIZE}&page={page}",
+                urlencoding::encode(&repo.owner),
+                urlencoding::encode(&repo.name),
+            );
+            let response = self
+                .http
+                .get(&url)
+                .bearer_auth(self.token.expose_secret())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send()
+                .await
+                .map_err(|err| {
+                    RediffError::GitHub(format!("cannot reach the GitHub API: {err}"))
+                })?;
+            let status = response.status();
+            let body = response.text().await.map_err(|err| {
+                RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
+            })?;
+            check_api_status(status, &body)?;
+            let page_listed: Vec<ApiIssueComment> = serde_json::from_str(&body).map_err(|err| {
+                RediffError::GitHub(format!(
+                    "the GitHub API's answer is not a comment list: {err}"
+                ))
+            })?;
+            let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
+            listed.extend(page_listed.into_iter().map(to_pull_request_comment));
             if last {
                 break;
             }
@@ -904,6 +987,65 @@ fn excerpt(body: &str) -> String {
 }
 
 // ----------------------------------------------------------------------
+// The pull-request watcher's diff
+// ----------------------------------------------------------------------
+
+/// What moved between two fetches of a repository's open pull-request
+/// list: the updates the watcher toasts. A request is matched by its
+/// number across the two lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullRequestUpdate {
+    /// The PR's head commit moved — commits were pushed to it.
+    HeadMoved { number: u64 },
+    /// The PR's `updated_at` moved without its head: activity the head
+    /// does not tell of — a new comment, a review, a label change.
+    Updated { number: u64 },
+    /// The PR stands in the fresh list alone: it was opened.
+    Opened { number: u64 },
+    /// The PR stood in the previous list alone: it was merged or
+    /// closed — the open-list fetch no longer carries it.
+    NoLongerOpen { number: u64 },
+}
+
+/// The updates between `previous` and `fresh` — two fetches of the
+/// open pull-request list, either's order standing as the API sent it.
+///
+/// Every PR the fresh list carries is judged against the previous one
+/// by its number: a head that moved answers [`PullRequestUpdate::HeadMoved`],
+/// an `updated_at` that moved without the head
+/// [`PullRequestUpdate::Updated`], a PR the previous list did not carry
+/// [`PullRequestUpdate::Opened`]. Every PR the fresh list dropped
+/// answers [`PullRequestUpdate::NoLongerOpen`]. The fresh list's order
+/// leads; the dropped ones follow in the previous list's order.
+#[must_use]
+pub fn diff_pull_requests(
+    previous: &[PullRequest],
+    fresh: &[PullRequest],
+) -> Vec<PullRequestUpdate> {
+    let mut updates = Vec::new();
+    for pr in fresh {
+        match previous.iter().find(|old| old.number == pr.number) {
+            None => updates.push(PullRequestUpdate::Opened { number: pr.number }),
+            Some(old) if old.head_sha != pr.head_sha => {
+                updates.push(PullRequestUpdate::HeadMoved { number: pr.number });
+            }
+            // The head stands: the activity stamp decides — a moved
+            // one is activity the head does not tell of.
+            Some(old) if old.updated_at != pr.updated_at => {
+                updates.push(PullRequestUpdate::Updated { number: pr.number });
+            }
+            Some(_) => {}
+        }
+    }
+    for pr in previous {
+        if !fresh.iter().any(|new| new.number == pr.number) {
+            updates.push(PullRequestUpdate::NoLongerOpen { number: pr.number });
+        }
+    }
+    updates
+}
+
+// ----------------------------------------------------------------------
 // The API's shapes
 // ----------------------------------------------------------------------
 
@@ -916,6 +1058,10 @@ struct ApiPullRequest {
     number: u64,
     #[serde(default)]
     title: String,
+    /// When GitHub last updated the PR — the activity signal the
+    /// watcher compares between fetches.
+    #[serde(default)]
+    updated_at: String,
     #[serde(default)]
     user: Option<ApiUser>,
     #[serde(default)]
@@ -963,6 +1109,18 @@ fn full_name(side: Option<&ApiHead>) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+/// The head commit's SHA as the API's entry carries it: the head
+/// side's `sha`, trimmed — `None` when the side or the SHA is absent
+/// or blank (a deleted fork's PR reports no head commit).
+fn head_sha(api: &ApiPullRequest) -> Option<String> {
+    api.head
+        .as_ref()
+        .and_then(|head| head.sha.as_deref())
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty())
+        .map(str::to_owned)
+}
+
 /// One API entry as a [`PullRequest`]: the fork flag falls out of the
 /// two sides' repositories — different repositories, a fork; no head
 /// repository reported, the head lived outside the base all the same.
@@ -993,6 +1151,46 @@ fn to_pull_request(api: &ApiPullRequest) -> PullRequest {
             .as_ref()
             .map_or_else(String::new, |base| base.r#ref.clone()),
         fork,
+        head_sha: head_sha(api),
+        updated_at: api.updated_at.trim().to_owned(),
+    }
+}
+
+/// One conversation comment as the API's issue-comment entry carries
+/// it: the ID, the author (a deleted account's comment stands without
+/// one), the text, and the posting time.
+#[derive(serde::Deserialize)]
+struct ApiIssueComment {
+    id: u64,
+    #[serde(default)]
+    user: Option<ApiUser>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    created_at: String,
+}
+
+/// One API entry as a [`PullRequestComment`]: the author and the avatar
+/// ride the entry's user, a deleted account's comment standing without
+/// either.
+fn to_pull_request_comment(api: ApiIssueComment) -> PullRequestComment {
+    PullRequestComment {
+        id: api.id,
+        author: api
+            .user
+            .as_ref()
+            .map(|user| user.login.trim().to_owned())
+            .filter(|login| !login.is_empty())
+            .unwrap_or_default(),
+        avatar_url: api
+            .user
+            .as_ref()
+            .and_then(|user| user.avatar_url.as_deref())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned),
+        body: api.body,
+        created_at: api.created_at.trim().to_owned(),
     }
 }
 
@@ -1135,6 +1333,192 @@ mod tests {
         assert_eq!(pr.label(), "#1");
         // No base repository reported: the head side decides alone.
         assert!(pr.fork);
+        // No head commit reported: the watcher has no head to weigh.
+        assert_eq!(pr.head_sha, None);
+        assert_eq!(pr.updated_at, "");
+    }
+
+    #[test]
+    fn the_pull_request_carries_its_head_commit_and_activity_stamp() {
+        // The watcher's two signals ride the list entry: the head the
+        // PR stands at, and when GitHub last updated it.
+        let pr = to_pull_request(&api_pr(
+            r#"{
+                "number": 42,
+                "title": "Add a thing",
+                "head": { "ref": "feature", "sha": "abc123" },
+                "base": { "ref": "main" },
+                "updated_at": "2026-12-22T23:27:43Z"
+            }"#,
+        ));
+        assert_eq!(pr.head_sha.as_deref(), Some("abc123"));
+        assert_eq!(pr.updated_at, "2026-12-22T23:27:43Z");
+        // A blank SHA stands as none, a blank stamp as empty.
+        let pr = to_pull_request(&api_pr(
+            r#"{ "number": 1, "head": { "ref": "x", "sha": "  " }, "updated_at": "  " }"#,
+        ));
+        assert_eq!(pr.head_sha, None);
+        assert_eq!(pr.updated_at, "");
+    }
+
+    /// A conversation comment entry, the API's own shape.
+    fn api_comment(json: &str) -> PullRequestComment {
+        to_pull_request_comment(serde_json::from_str(json).expect("the comment parses"))
+    }
+
+    #[test]
+    fn a_conversation_comment_carries_its_author_face_and_time() {
+        // The shape the issue-comment list carries: the ID, the user
+        // with login and avatar, the text, the posting time.
+        let comment = api_comment(
+            r#"{
+                "id": 7971446319,
+                "user": {
+                    "login": "Copilot",
+                    "avatar_url": "https://avatars.githubusercontent.com/in/946600?v=4"
+                },
+                "body": "Setup failed:\n\n## Steps\n\nInstall the helper.",
+                "created_at": "2026-12-22T23:15:37Z"
+            }"#,
+        );
+        assert_eq!(comment.id, 7_971_446_319);
+        assert_eq!(comment.author, "Copilot");
+        assert_eq!(
+            comment.avatar_url.as_deref(),
+            Some("https://avatars.githubusercontent.com/in/946600?v=4")
+        );
+        // The body rides Markdown verbatim — the JSON's own escapes
+        // parsed into the text.
+        assert_eq!(
+            comment.body,
+            "Setup failed:\n\n## Steps\n\nInstall the helper."
+        );
+        assert_eq!(comment.created_at, "2026-12-22T23:15:37Z");
+    }
+
+    #[test]
+    fn a_comment_from_a_deleted_account_stands_without_its_author() {
+        // GitHub reports no user for a deleted account's comment: the
+        // comment stands with the empty author and no avatar, never
+        // rejected whole.
+        let comment = api_comment(r#"{ "id": 1, "user": null, "body": "was here" }"#);
+        assert_eq!(comment.id, 1);
+        assert_eq!(comment.author, "");
+        assert_eq!(comment.avatar_url, None);
+        assert_eq!(comment.body, "was here");
+        assert_eq!(comment.created_at, "");
+        // A blank avatar URL stands as none.
+        let comment = api_comment(
+            r#"{ "id": 2, "user": { "login": "x", "avatar_url": "  " }, "body": "b" }"#,
+        );
+        assert_eq!(comment.avatar_url, None);
+    }
+
+    /// A pull request for the diff tests: the number, the head SHA,
+    /// and the activity stamp — the three fields the diff weighs.
+    fn watch_pr(number: u64, head_sha: Option<&str>, updated_at: &str) -> PullRequest {
+        PullRequest {
+            number,
+            title: format!("PR {number}"),
+            author: "someone".to_owned(),
+            head_repo: None,
+            head_ref: format!("pr-{number}"),
+            base_ref: "main".to_owned(),
+            fork: false,
+            head_sha: head_sha.map(str::to_owned),
+            updated_at: updated_at.to_owned(),
+        }
+    }
+
+    #[test]
+    fn an_unchanged_list_carries_no_updates() {
+        let list = vec![watch_pr(1, Some("aaa"), "2026-12-22T23:00:00Z")];
+        assert_eq!(diff_pull_requests(&list, &list), Vec::new());
+    }
+
+    #[test]
+    fn a_moved_head_answers_new_commits() {
+        let previous = vec![watch_pr(1, Some("aaa"), "2026-12-22T23:00:00Z")];
+        // The head moved — commits were pushed. The activity stamp
+        // moved with it; the head is the fuller news, so it stands
+        // alone.
+        let fresh = vec![watch_pr(1, Some("bbb"), "2026-12-22T23:30:00Z")];
+        assert_eq!(
+            diff_pull_requests(&previous, &fresh),
+            vec![PullRequestUpdate::HeadMoved { number: 1 }]
+        );
+        // A head that appeared where none stood counts as moved too.
+        let fresh = vec![watch_pr(1, None, "2026-12-22T23:00:00Z")];
+        assert_eq!(
+            diff_pull_requests(&previous, &fresh),
+            vec![PullRequestUpdate::HeadMoved { number: 1 }]
+        );
+    }
+
+    #[test]
+    fn a_moved_stamp_without_a_moved_head_answers_updated() {
+        let previous = vec![watch_pr(1, Some("aaa"), "2026-12-22T23:00:00Z")];
+        // The head stands; the stamp moved — activity the head does
+        // not tell of: a new comment, a review, a label change.
+        let fresh = vec![watch_pr(1, Some("aaa"), "2026-12-22T23:30:00Z")];
+        assert_eq!(
+            diff_pull_requests(&previous, &fresh),
+            vec![PullRequestUpdate::Updated { number: 1 }]
+        );
+        // Two PRs without heads: the stamp still decides.
+        let previous = vec![watch_pr(2, None, "old")];
+        let fresh = vec![watch_pr(2, None, "new")];
+        assert_eq!(
+            diff_pull_requests(&previous, &fresh),
+            vec![PullRequestUpdate::Updated { number: 2 }]
+        );
+    }
+
+    #[test]
+    fn the_lists_difference_answers_opened_and_no_longer_open() {
+        let previous = vec![
+            watch_pr(1, Some("aaa"), "stamp-1"),
+            watch_pr(2, Some("bbb"), "stamp-2"),
+        ];
+        // PR 1 stands unchanged; PR 2 left the open list (merged or
+        // closed); PR 3 appeared (opened).
+        let fresh = vec![
+            watch_pr(3, Some("ccc"), "stamp-3"),
+            watch_pr(1, Some("aaa"), "stamp-1"),
+        ];
+        assert_eq!(
+            diff_pull_requests(&previous, &fresh),
+            vec![
+                PullRequestUpdate::Opened { number: 3 },
+                PullRequestUpdate::NoLongerOpen { number: 2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_diff_judges_every_pr_and_orders_fresh_first() {
+        let previous = vec![
+            watch_pr(1, Some("aaa"), "stamp-1"),
+            watch_pr(2, Some("bbb"), "stamp-2"),
+            watch_pr(3, Some("ccc"), "stamp-3"),
+        ];
+        // PR 1 moved its head; PR 2's stamp moved; PR 3 left; PR 4 is
+        // new. The fresh list's order (4, 2, 1) leads; the dropped
+        // PR 3 follows in the previous list's order.
+        let fresh = vec![
+            watch_pr(4, Some("ddd"), "stamp-4"),
+            watch_pr(2, Some("bbb"), "stamp-2b"),
+            watch_pr(1, Some("aaa-new"), "stamp-1b"),
+        ];
+        assert_eq!(
+            diff_pull_requests(&previous, &fresh),
+            vec![
+                PullRequestUpdate::Opened { number: 4 },
+                PullRequestUpdate::Updated { number: 2 },
+                PullRequestUpdate::HeadMoved { number: 1 },
+                PullRequestUpdate::NoLongerOpen { number: 3 },
+            ]
+        );
     }
 
     #[test]

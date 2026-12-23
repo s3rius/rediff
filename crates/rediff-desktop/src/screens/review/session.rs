@@ -475,6 +475,20 @@ impl ReviewScreen {
         .detach();
     }
 
+    /// The root's PR watcher raised a head move for the request this
+    /// page reviews: commits were pushed to it since the split ran —
+    /// the diff on screen is outdated exactly like the repo-side move
+    /// is, and the banner's re-split fetches the fresh head and re-runs
+    /// the review on it. A banner already standing needs no second; a
+    /// target that is no pull request has no head to move.
+    pub fn note_pr_head_moved(&mut self, cx: &mut Context<Self>) {
+        if self.pr_number().is_none() || self.outdated {
+            return;
+        }
+        self.outdated = true;
+        cx.notify();
+    }
+
     /// Whether this screen is the page on top of the navigation stack:
     /// the watcher only queries for the page actually showing it.
     fn is_current_page(&self, cx: &Context<Self>) -> bool {

@@ -35,7 +35,10 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
-use rediff_core::{github::ReviewEvent, observer::SplitEvent};
+use rediff_core::{
+    github::{PullRequestComment, ReviewEvent},
+    observer::SplitEvent,
+};
 
 use crate::{
     app::RediffApp,
@@ -46,7 +49,7 @@ use crate::{
     worker::ReviewTarget,
 };
 
-use super::{ReviewScreen, SaveComment, SidebarSection, hover, peek};
+use super::{ReviewScreen, SaveComment, SidebarSection, discussion, hover, peek};
 
 /// The entry: the whole review page.
 pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::AnyElement {
@@ -258,16 +261,19 @@ fn reviewing_title(
 impl ReviewScreen {
     /// The review screen's one sidebar, down the window's left edge: the
     /// fold toggle on the top strip and the four collapsible sections —
-    /// patches, files, comments, view. Each section carries its own
-    /// actions: the re-generate control closes the patches list, the copy
-    /// control heads the comments, and the view section carries the diff
-    /// viewer's settings. It rides in the flex row beside the diff: it
-    /// never overlays the diff, the diff takes the width that is left,
-    /// and every section stays open until its own button closes it. The
-    /// patches list starts open; files, comments, and the view settings
-    /// start closed. Folded — the top strip's toggle — it shrinks to a
-    /// slim rail whose one button unfolds it, and the diff takes the
-    /// window's whole width.
+    /// patches, files, comments, view — plus the two a pull-request
+    /// review carries alone: the discussion and the review controls.
+    /// Each section carries its own actions: the re-generate control
+    /// closes the patches list, the copy control heads the comments,
+    /// the refresh control heads the discussion, and the view section
+    /// carries the diff viewer's settings. It rides in the flex row
+    /// beside the diff: it never overlays the diff, the diff takes the
+    /// width that is left, and every section stays open until its own
+    /// button closes it. The patches list starts open; files, comments,
+    /// the discussion, the view settings, and the review controls start
+    /// closed. Folded — the top strip's toggle — it shrinks to a slim
+    /// rail whose one button unfolds it, and the diff takes the window's
+    /// whole width.
     fn sidebar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let weak = self.weak_self.clone();
         if self.sidebar_collapsed {
@@ -330,6 +336,24 @@ impl ReviewScreen {
                 this.child(copy_comments_strip(self))
                     .child(comment_rows(self, cx))
             })
+            // Discussion: the pull request's conversation comments —
+            // only a pull-request review carries the section. The count
+            // stands once a fetch has landed; before one, the section
+            // carries no number to show.
+            .when(self.pr_number().is_some(), |this| {
+                let count = self.discussion_fetched.then_some(self.pr_discussion.len());
+                this.child(section_header(
+                    SidebarSection::Discussion,
+                    "Discussion",
+                    count,
+                    self.discussion_open,
+                    weak.clone(),
+                    cx,
+                ))
+                .when(self.discussion_open, |this| {
+                    this.child(discussion_rows(self, cx))
+                })
+            })
             // View: the diff viewer's settings — Tests, layout, wrap.
             .child(section_header(
                 SidebarSection::View,
@@ -377,6 +401,7 @@ fn section_header(
         SidebarSection::Patches => "sidebar-patches-toggle",
         SidebarSection::Files => "sidebar-files-toggle",
         SidebarSection::Comments => "sidebar-comments-toggle",
+        SidebarSection::Discussion => "sidebar-discussion-toggle",
         SidebarSection::View => "sidebar-view-toggle",
         SidebarSection::PullRequest => "sidebar-pr-toggle",
     };
@@ -952,6 +977,129 @@ fn published_tag() -> gpui_kit::Div {
     div()
         .debug_selector(|| "comment-published-tag".to_owned())
         .child(Tag::success().outline().small().child("published"))
+}
+
+// ----------------------------------------------------------------------
+// The discussion — the pull request's conversation comments
+// ----------------------------------------------------------------------
+
+/// The Discussion section's rows: the refresh control over the fetched
+/// comments — the author's face and name, the posting time, and the
+/// comment's text — or the states a fetch has not landed yet: its
+/// loading line, or the request that carries none. Read-only throughout:
+/// the section carries what GitHub holds, not what the reviewer writes.
+fn discussion_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    // The refresh control heads the section, over the rows — the same
+    // shape the comments section's copy strip carries.
+    let weak_refresh = screen.weak_self.clone();
+    let strip = div().flex_none().px_2().py_1().child(
+        Button::new("discussion-refresh")
+            .debug_selector(|| "discussion-refresh".to_owned())
+            .ghost()
+            .small()
+            .icon(IconName::RefreshCw)
+            .label("Refresh")
+            .tooltip("Fetch the pull request's comments again")
+            .accessibility_label("Refresh the pull request's comments")
+            .disabled(screen.discussion_fetching)
+            .loading(screen.discussion_fetching)
+            .on_click(move |_, _, cx| {
+                entity::with_weak(weak_refresh.as_ref(), cx, ReviewScreen::fetch_discussion);
+            }),
+    );
+    let body: gpui_kit::AnyElement =
+        if screen.discussion_fetching && screen.pr_discussion.is_empty() {
+            // The first fetch stands up: the loading line, not an empty
+            // request that is still being asked for.
+            div()
+                .flex_1()
+                .min_h_0()
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Loading the comments…"),
+                )
+                .into_any_element()
+        } else if screen.pr_discussion.is_empty() {
+            div()
+                .flex_1()
+                .min_h_0()
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("No comments on this pull request."),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .gap_1()
+                .p_1()
+                .overflow_y_scrollbar()
+                .children(
+                    screen
+                        .pr_discussion
+                        .iter()
+                        .map(|comment| discussion_row(comment, cx)),
+                )
+                .into_any_element()
+        };
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .child(strip)
+        .child(body)
+        .into_any_element()
+}
+
+/// One conversation comment's row: the author's face and name over the
+/// posting time, the comment's text beneath — the reading the comments
+/// section's rows carry, read-only.
+fn discussion_row(comment: &PullRequestComment, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let stamp = discussion::format_timestamp(&comment.created_at);
+    v_flex()
+        .debug_selector(|| format!("discussion-row-{}", comment.id))
+        .min_w_0()
+        .px_2()
+        .py_1()
+        .rounded(cx.theme().radius)
+        .child(
+            // The author's line: the face, the name, and — at the
+            // right — the posting time.
+            h_flex()
+                .gap_1()
+                .items_center()
+                .min_w_0()
+                .child(comment_avatar(
+                    comment.avatar_url.as_deref(),
+                    &comment.author,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(comment.author.clone()),
+                )
+                .child(div().flex_none().text_xs().text_color(muted).child(stamp)),
+        )
+        .child(
+            // The comment itself reads in full-strength foreground;
+            // no ellipsis, so it wraps to whole lines.
+            div().min_w_0().text_sm().child(comment.body.clone()),
+        )
+        .into_any_element()
 }
 
 /// The View section's rows: the diff viewer's settings — the Tests

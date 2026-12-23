@@ -9,7 +9,9 @@
 //!
 //! The left sidebar is the session's one panel — four collapsible
 //! sections (patches, files, comments, view) over the copy control and
-//! the re-generate footer. It rides beside the diff in the flex row: it
+//! the re-generate footer, plus the two a pull-request review carries
+//! alone: the discussion (the request's conversation comments) and the
+//! review controls. It rides beside the diff in the flex row: it
 //! never overlays the diff, and each section stays open until its own
 //! button closes it. Comments belong to this review alone — the target's
 //! file on disk — and carry the lines' content they were written
@@ -25,6 +27,8 @@
 //!   diff's lines, its matches and their highlights;
 //! - [`comments`] — the reviewer's comments: the store, its persistence,
 //!   the outdated judgement, and the inline composer;
+//! - [`discussion`] — the pull request's conversation comments: the
+//!   fetch from GitHub, the section's state, and the watcher's refresh;
 //! - [`github`] — publishing the review's comments to GitHub: the
 //!   approve/reject review and the comment-only sync;
 //! - [`peek`] — the peek sheets: Ctrl/Cmd+click on a symbol resolves it
@@ -38,6 +42,7 @@
 
 mod chunks;
 mod comments;
+mod discussion;
 mod find;
 mod github;
 mod hover;
@@ -100,6 +105,9 @@ pub(super) enum SidebarSection {
     Patches,
     Files,
     Comments,
+    /// The pull request's conversation comments — the ones posted on
+    /// the request itself. Only a pull-request review carries it.
+    Discussion,
     View,
     /// The pull-request review controls: the verdict buttons and the
     /// review comment. Only a pull-request review carries it.
@@ -244,6 +252,21 @@ pub struct ReviewScreen {
     /// controls at the sidebar's bottom. Only a pull-request review
     /// draws the section; the flag stands for it alone.
     pub pr_open: bool,
+    /// The pull request's conversation comments — the ones posted on
+    /// the request itself: a bot's summary, the review discussion.
+    /// Fetched when the Discussion section first opens and refreshed
+    /// by its control and the PR watcher; empty until one lands.
+    pr_discussion: Vec<rediff_core::github::PullRequestComment>,
+    /// Whether a discussion fetch has landed since the session
+    /// started — the section stands up on its first open, and the
+    /// watcher's refresh reads whether one ever did.
+    discussion_fetched: bool,
+    /// A discussion fetch is in flight: the section shows its loading
+    /// line, and a second fetch does not queue behind it.
+    discussion_fetching: bool,
+    /// The Discussion section's own toggle — starts closed like every
+    /// list section; only a pull-request review draws it.
+    pub discussion_open: bool,
     /// The reviewer behind the comments: the repository's git identity
     /// and the signed-in GitHub account's face, read once when the
     /// session starts. Every comment the screen writes is stamped with
@@ -400,8 +423,12 @@ impl ReviewScreen {
             patches_open: true,
             files_open: false,
             comments_open: false,
+            discussion_open: false,
             view_open: false,
             pr_open: false,
+            pr_discussion: Vec::new(),
+            discussion_fetched: false,
+            discussion_fetching: false,
             reviewer,
             pending_deletions: Vec::new(),
             // The window-bound pieces: the deferred build stands them
@@ -577,7 +604,7 @@ fn resolve_diff_style(pref: DiffModePref, files: &[DiffFile]) -> DiffMode {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::diff::DiffSide;
-    use rediff_core::github::{ReviewCommentSide, ReviewEvent};
+    use rediff_core::github::{PullRequestComment, ReviewCommentSide, ReviewEvent};
 
     use crate::{chunk_display, settings::TestsFilter};
 
@@ -2416,6 +2443,152 @@ mod tests {
         // It starts closed like the other secondary sections.
         let open = cx.update(|_window, cx| screen.read(cx).pr_open);
         assert!(!open, "the pull-request section starts closed");
+    }
+
+    /// The Discussion section exists for pull-request reviews alone —
+    /// the shape the pull-request section carries — and its first open
+    /// stands it up: the fetch for the request's comments goes out at
+    /// once.
+    #[gpui_kit::test]
+    fn the_discussion_section_stands_up_on_its_first_open(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        // The working-tree review: no Discussion section at all.
+        let (_screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            std::slice::from_ref(&first),
+        );
+        settle(cx);
+        assert!(
+            cx.debug_bounds("sidebar-discussion-toggle").is_none(),
+            "a working-tree review carries no discussion section"
+        );
+        // The pull-request review: the section stands, closed…
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("sidebar-discussion-toggle").is_some(),
+            "a pull-request review carries the section"
+        );
+        let open = cx.update(|_window, cx| screen.read(cx).discussion_open);
+        assert!(!open, "the discussion section starts closed");
+        // …and its first open asks for the comments: the fetch stands
+        // up at once — a section never opened never asks.
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_section(SidebarSection::Discussion, cx);
+        });
+        let (open, fetching) = cx.update(|_window, cx| {
+            (
+                screen.read(cx).discussion_open,
+                screen.read(cx).discussion_fetching,
+            )
+        });
+        assert!(open, "the toggle opened the section");
+        assert!(fetching, "the first open dispatched the fetch");
+    }
+
+    /// The Discussion section's fetch states: a section that has
+    /// fetched stands on its own — the root's update refreshes it only
+    /// once a fetch has landed, and a refresh in flight is not queued
+    /// behind.
+    #[gpui_kit::test]
+    fn the_discussion_fetch_states_stand_the_section_up(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            // Never fetched: the root's update has nothing to refresh.
+            screen.note_pr_discussion_updated(cx);
+            assert!(
+                !screen.discussion_fetching,
+                "an unfetched section is not refreshed"
+            );
+            // Fetched: the update dispatches a refresh…
+            screen.discussion_fetched = true;
+            screen.note_pr_discussion_updated(cx);
+            assert!(
+                screen.discussion_fetching,
+                "the update refreshed the fetched section"
+            );
+            // …and a refresh in flight is not queued behind: a second
+            // update stands down.
+            screen.note_pr_discussion_updated(cx);
+            assert!(screen.discussion_fetching, "the in-flight refresh stands");
+        });
+    }
+
+    /// The root's head-move news raises the outdated banner on the
+    /// review page — a banner already standing needs no second raise,
+    /// and a target that is no pull request has no head to move.
+    #[gpui_kit::test]
+    fn a_head_move_raises_the_outdated_banner(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over_target(
+            cx,
+            DiffMode::Unified,
+            pr_target(),
+            &display,
+            std::slice::from_ref(&first),
+        );
+        screen.update(cx, |screen, cx| {
+            screen.note_pr_head_moved(cx);
+            assert!(screen.outdated, "the head move raised the banner");
+            // A banner already standing needs no second raise.
+            screen.note_pr_head_moved(cx);
+            assert!(screen.outdated, "the standing banner stands");
+        });
+        // A working-tree review has no head to move.
+        let (screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            std::slice::from_ref(&first),
+        );
+        screen.update(cx, |screen, cx| {
+            screen.note_pr_head_moved(cx);
+            assert!(!screen.outdated, "a non-pull-request review stands");
+        });
+    }
+
+    /// The Discussion section's rows: the fetched comments render —
+    /// the author over the posting time, the text beneath — once the
+    /// section opens, over the refresh control.
+    #[gpui_kit::test]
+    fn the_discussion_rows_render_the_fetched_comments(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.discussion_open = true;
+            screen.discussion_fetched = true;
+            screen.pr_discussion = vec![PullRequestComment {
+                id: 7,
+                author: "Copilot".to_owned(),
+                avatar_url: None,
+                body: "Summary\n\nThe PR does things.".to_owned(),
+                created_at: "2026-12-22T23:15:37Z".to_owned(),
+            }];
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-row-7").is_some(),
+            "the fetched comment renders as a row"
+        );
+        assert!(
+            cx.debug_bounds("discussion-refresh").is_some(),
+            "the refresh control heads the section"
+        );
     }
 
     /// The pull-request section's controls: the review comment box, the

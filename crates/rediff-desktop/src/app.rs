@@ -29,10 +29,14 @@ use gpui_kit::{
     deferred, div,
     prelude::*,
 };
-use rediff_core::{HoverDocs, config::RediffConfig};
+use rediff_core::{
+    HoverDocs,
+    config::RediffConfig,
+    github::{PullRequest, PullRequestUpdate, diff_pull_requests},
+};
 
 use crate::{
-    config, entity,
+    config, entity, pr_cache,
     screens::{
         project::ProjectScreen,
         recent::RecentScreen,
@@ -128,6 +132,23 @@ pub struct RediffApp {
     /// opens.
     current_project: Option<Entity<ProjectScreen>>,
 
+    /// The PR watcher's baseline: the last fetched open pull-request
+    /// list. The first fetch stands it up without toasting — what moved
+    /// before the app opened is news the watcher never saw — and every
+    /// fetch after it is judged against this. `None` until the first
+    /// fetch lands, and again whenever the project changes or the
+    /// integration falls away.
+    pr_watch_baseline: Option<Vec<PullRequest>>,
+    /// The repo of the pull-request fetch in flight: a tick with one
+    /// standing skips — the replies must not interleave, and a slow API
+    /// must not queue polls behind it. The repo rides so a reply that
+    /// lands after the project changed is no longer this project's news.
+    pr_watch_in_flight: Option<PathBuf>,
+    /// The watcher toasted its error streak's first failure: a fetch
+    /// that keeps failing stays quiet until one lands — the streak's
+    /// complaint would otherwise re-toast every tick.
+    pr_watch_error_toasted: bool,
+
     worker: WorkerHandle,
     /// Stamps every open job; results for superseded generations are
     /// ignored.
@@ -201,6 +222,9 @@ impl RediffApp {
             recent,
             settings,
             current_project: None,
+            pr_watch_baseline: None,
+            pr_watch_in_flight: None,
+            pr_watch_error_toasted: false,
             worker,
             generation: 0,
             notifications: VecDeque::new(),
@@ -240,6 +264,12 @@ impl RediffApp {
         self.watch_system_appearance(window, cx);
         self.restore_focus_on_loss(window, cx);
         self.startup(window, cx);
+        // The PR watcher rides the app itself: every
+        // [`PR_WATCH_INTERVAL`](worker::PR_WATCH_INTERVAL) it fetches
+        // the open project's pull-request list and toasts what moved —
+        // on whatever page shows, the news is the app's, not the
+        // page's. Inert until a project opens.
+        Self::spawn_pr_watch(cx);
         // The check rides a thread of its own and answers over a
         // oneshot: the answer wakes the task below from that thread,
         // which the test scheduler reads as non-determinism — a late
@@ -636,6 +666,13 @@ impl RediffApp {
         // current-project item navigates back to it even after the
         // projects list replaced it on the stack.
         self.current_project = Some(project.clone());
+        // The PR watcher starts over on the new project: the old
+        // project's baseline is no news for this one, and a fetch of
+        // the old one in flight is no longer this project's business —
+        // its reply is dropped by the in-flight guard when it lands.
+        self.pr_watch_baseline = None;
+        self.pr_watch_in_flight = None;
+        self.pr_watch_error_toasted = false;
         let stack = self.stack.clone();
         stack.update(cx, |stack, cx| {
             stack.clear(cx);
@@ -698,6 +735,198 @@ impl RediffApp {
         };
         if project.update(cx, |project, cx| project.fetch_pull_requests(cx)) {
             self.set_busy(BUSY_PULL_REQUESTS, Some("Fetching pull requests…"), cx);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The pull-request watcher
+    // ------------------------------------------------------------------
+
+    /// The watcher's loop: every [`PR_WATCH_INTERVAL`](worker::PR_WATCH_INTERVAL)
+    /// it wakes, upgrades its handle, and lets
+    /// [`pr_watch_tick`](Self::pr_watch_tick) judge whether a project
+    /// stands to watch. The loop rides the root entity: it dies with
+    /// the app, and a tick with no project open simply sleeps again.
+    fn spawn_pr_watch(cx: &Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(worker::PR_WATCH_INTERVAL)
+                    .await;
+                let Some(app) = this.upgrade() else {
+                    return;
+                };
+                app.update(cx, Self::pr_watch_tick);
+            }
+        })
+        .detach();
+    }
+
+    /// One watcher tick: fetch the open project's pull-request list —
+    /// when a project stands and no fetch is already in flight — and
+    /// let [`on_pr_watch_outcome`](Self::on_pr_watch_outcome) judge the
+    /// answer. The fetch rides the same job the picker's open-time
+    /// fetch does; the watcher simply asks on its own cadence, and its
+    /// answer is its own — the status bar's entry stays the screen's.
+    fn pr_watch_tick(&mut self, cx: &mut Context<Self>) {
+        // No project open, or one standing up: nothing to watch yet.
+        if self.opening.is_some() {
+            return;
+        }
+        let Some(project) = self.current_project.clone() else {
+            return;
+        };
+        // A fetch in flight speaks for itself: the replies must not
+        // interleave, and a slow API must not queue polls behind it.
+        if self.pr_watch_in_flight.is_some() {
+            return;
+        }
+        let repo = project.read(cx).repo_root().to_path_buf();
+        self.pr_watch_in_flight = Some(repo.clone());
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::FetchPullRequests {
+            repo: repo.clone(),
+            reply: tx,
+        }) {
+            self.pr_watch_in_flight = None;
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            let Some(app) = this.upgrade() else {
+                return;
+            };
+            app.update(cx, |app, cx| app.on_pr_watch_outcome(&repo, outcome, cx));
+        })
+        .detach();
+    }
+
+    /// The watcher's fetch answered. The first successful fetch stands
+    /// the baseline up without toasting — what moved before the app
+    /// opened is news the watcher never saw — and every fetch after it
+    /// is judged against the baseline: the updates toast, the review
+    /// page on top reacts to the request it reviews, and the picker's
+    /// list stands fresh. A failed fetch toasts its streak's first
+    /// complaint and stays quiet until one lands; an answer that is no
+    /// list — the integration fell away, the job was dropped — leaves
+    /// the state as it stands.
+    fn on_pr_watch_outcome(
+        &mut self,
+        repo: &std::path::Path,
+        outcome: Option<Outcome>,
+        cx: &mut Context<Self>,
+    ) {
+        // The reply of a fetch the watcher has moved past — a project
+        // switch dropped its in-flight state — is no longer this
+        // project's news.
+        if self.pr_watch_in_flight.as_deref() != Some(repo) {
+            return;
+        }
+        self.pr_watch_in_flight = None;
+        match outcome {
+            Some(Outcome::PullRequests(Ok(Some(fresh)))) => {
+                self.pr_watch_error_toasted = false;
+                let previous = self.pr_watch_baseline.take();
+                self.pr_watch_baseline = Some(fresh.clone());
+                // The first fetch: the baseline stands, no news. Every
+                // fetch after it is judged against the last one.
+                if let Some(previous) = previous {
+                    let updates = diff_pull_requests(&previous, &fresh);
+                    if !updates.is_empty() {
+                        self.notify_pull_request_updates(&updates, cx);
+                    }
+                }
+                self.forward_pull_requests(&fresh, cx);
+            }
+            Some(Outcome::PullRequests(Ok(None))) => {
+                // The integration fell away — no origin, no sign-in:
+                // the baseline falls with it, and the next fetch that
+                // lands stands a fresh one without toasting its own
+                // arrival.
+                self.pr_watch_baseline = None;
+            }
+            Some(Outcome::PullRequests(Err(err))) => {
+                tracing::warn!("the pull-request watch fetch failed: {err}");
+                // The streak's first complaint toasts; the rest of the
+                // streak stays quiet — a fetch that keeps failing would
+                // otherwise re-toast every tick.
+                if !self.pr_watch_error_toasted {
+                    self.pr_watch_error_toasted = true;
+                    self.notify(Toast::Error, err, cx);
+                }
+            }
+            // The job was dropped or the worker went away mid-fetch:
+            // the next tick asks again.
+            _ => {}
+        }
+    }
+
+    /// The watcher's updates as toasts — one per request that moved —
+    /// and the reactions the review page on top owes them: a head move
+    /// raises its outdated banner (the re-split fetches the fresh head
+    /// and re-runs the review on it), an update refreshes the discussion
+    /// of the request it reviews.
+    fn notify_pull_request_updates(
+        &mut self,
+        updates: &[PullRequestUpdate],
+        cx: &mut Context<Self>,
+    ) {
+        let review = self.current_page::<ReviewScreen>(cx);
+        for update in updates {
+            let (message, moved) = match update {
+                PullRequestUpdate::HeadMoved { number } => {
+                    (format!("New commits on pull request #{number}"), *number)
+                }
+                PullRequestUpdate::Updated { number } => {
+                    (format!("Pull request #{number} was updated"), *number)
+                }
+                PullRequestUpdate::Opened { number } => {
+                    (format!("New pull request #{number}"), *number)
+                }
+                PullRequestUpdate::NoLongerOpen { number } => (
+                    format!("Pull request #{number} was merged or closed"),
+                    *number,
+                ),
+            };
+            self.notify(Toast::Info, message, cx);
+            // Only the review page on top reacts — and only to the
+            // request it reviews.
+            let Some(review) = review.as_ref() else {
+                continue;
+            };
+            let theirs = matches!(
+                &review.read(cx).target,
+                worker::ReviewTarget::PullRequest { number, .. } if *number == moved
+            );
+            if !theirs {
+                continue;
+            }
+            match update {
+                PullRequestUpdate::HeadMoved { .. } => {
+                    review.update(cx, ReviewScreen::note_pr_head_moved);
+                }
+                PullRequestUpdate::Updated { .. } => {
+                    review.update(cx, ReviewScreen::note_pr_discussion_updated);
+                }
+                PullRequestUpdate::Opened { .. } | PullRequestUpdate::NoLongerOpen { .. } => {}
+            }
+        }
+    }
+
+    /// Stand the picker's list up on the watcher's fresh fetch — and
+    /// the cache with it. The rows swap only when what they show moved:
+    /// a list differing only in the head or the activity stamp leaves
+    /// the picker — and its selection — undisturbed.
+    fn forward_pull_requests(&self, pulls: &[PullRequest], cx: &mut Context<Self>) {
+        let Some(project) = self.current_project.clone() else {
+            return;
+        };
+        let repo = project.read(cx).repo_root().to_path_buf();
+        let swapped = project.update(cx, |project, cx| project.apply_pulled_requests(pulls, cx));
+        if swapped {
+            // The fresh list stands in the cache too: the next entry
+            // stands up on it at once.
+            pr_cache::store(pr_cache::default_dir().as_deref(), &repo, pulls);
         }
     }
 
