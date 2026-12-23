@@ -74,6 +74,10 @@ pub const BUSY_LSP_DOWNLOADS: &str = "lsp-downloads";
 /// conversation rides it, from the open's fetch through the watcher's
 /// refreshes.
 pub const BUSY_DISCUSSION: &str = "discussion";
+/// A pull request's reviews fetch in flight: the review page's Reviews
+/// tab and its header's verdict badge ride it, from the open's fetch
+/// through the watcher's refreshes.
+pub const BUSY_REVIEWS: &str = "reviews";
 /// A conversation comment on its way to GitHub: the discussion pane's
 /// post rides the worker from its click to its answer.
 pub const BUSY_POST_COMMENT: &str = "comment-post";
@@ -1253,7 +1257,7 @@ impl RediffApp {
                 }
                 PullRequestUpdate::Updated { .. } => {
                     cx.defer(move |cx| {
-                        review.update(cx, ReviewScreen::note_pr_discussion_updated);
+                        review.update(cx, ReviewScreen::note_pr_request_updated);
                     });
                 }
                 PullRequestUpdate::Opened { .. } | PullRequestUpdate::NoLongerOpen { .. } => {}
@@ -3039,8 +3043,9 @@ mod tests {
     /// `gg` jump the conversation's ends, and Ctrl+Tab cycles the
     /// review page's tabs — the bindings dispatched from the root
     /// focus, no input holding the caret. The cycle proves itself
-    /// through the step: on the Diff tab `j` walks the chunks instead,
-    /// leaving the conversation's selection where it stands.
+    /// through the step: on the Reviews tab `j` steps nothing, on the
+    /// Diff tab it walks the chunks instead — either way leaving the
+    /// conversation's selection where it stands.
     #[gpui_kit::test]
     fn the_root_routes_the_conversations_keys(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -3086,8 +3091,19 @@ mod tests {
         cx.simulate_keystrokes("g g");
         settle(cx);
         assert_eq!(selected(cx), Some(7), "`gg` reaches the first comment");
-        // Ctrl+Tab stands the Diff tab up: `j` walks the chunks there —
+        // Ctrl+Tab stands the Reviews tab up: `j` there steps nothing —
         // the conversation's selection stands where it was.
+        cx.simulate_keystrokes("ctrl-tab");
+        settle(cx);
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(
+            selected(cx),
+            Some(7),
+            "on the Reviews tab `j` leaves the conversation's selection alone"
+        );
+        // …and the next stands the Diff tab up: `j` walks the chunks
+        // there — the conversation's selection stands where it was.
         cx.simulate_keystrokes("ctrl-tab");
         settle(cx);
         cx.simulate_keystrokes("j");
@@ -3097,7 +3113,8 @@ mod tests {
             Some(7),
             "on the Diff tab `j` leaves the conversation's selection alone"
         );
-        // …and cycles back: `j` steps the conversation again.
+        // …and the cycle comes back round: `j` steps the conversation
+        // again.
         cx.simulate_keystrokes("ctrl-tab");
         settle(cx);
         cx.simulate_keystrokes("j");
@@ -3183,16 +3200,16 @@ mod tests {
         cx.update(|_window, cx| app.read(cx).busy.iter().any(|(entry, _)| entry == key))
     }
 
-    /// The discussion fetch rides the status bar: the pull-request
-    /// review's open sets the entry synchronously — while the fetch
-    /// dispatches — the bar stands on it, and the fetch's landing
-    /// carries both down.
+    /// The fetches ride the status bar: the pull-request review's open
+    /// sets the discussion's and the reviews' entries synchronously —
+    /// while the jobs dispatch — the bar stands on them, and the
+    /// fetches' landings carry them all down.
     #[gpui_kit::test]
     fn the_discussion_fetch_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
         let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
-        // The open rides the fetch: the entry stands from its start,
-        // set synchronously while the job dispatches — and the bar
-        // stands on it.
+        // The open rides the fetches: the entries stand from their
+        // starts, set synchronously while the jobs dispatch — and the
+        // bar stands on them.
         cx.update(|_window, cx| {
             review.update(cx, |review, cx| {
                 assert!(
@@ -3203,19 +3220,27 @@ mod tests {
         });
         assert!(
             busy_entry(&app, BUSY_DISCUSSION, cx),
-            "the fetch's start stands the status bar's entry"
+            "the discussion fetch's start stands the status bar's entry"
+        );
+        assert!(
+            busy_entry(&app, BUSY_REVIEWS, cx),
+            "the reviews fetch rides the open too"
         );
         assert!(
             cx.debug_bounds("status-busy").is_some(),
-            "the bar stands on the fetch's entry"
+            "the bar stands on the fetches' entries"
         );
-        // The landing carries the entry — and the bar with it — down:
-        // the worker's answer arrives from its own thread, parking
-        // stands allowed for the wake the reply triggers.
+        // The landings carry the entries — and the bar with them —
+        // down: the worker's answers arrive from their own thread,
+        // parking stands allowed for the wakes the replies trigger.
         cx.cx.dispatcher.allow_parking();
         assert!(
             wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
-            "the fetch's landing carries the status bar's entry down"
+            "the discussion fetch's landing carries its entry down"
+        );
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_REVIEWS, cx)),
+            "the reviews fetch's landing carries its entry down"
         );
         assert!(
             cx.debug_bounds("status-busy").is_none(),
@@ -3233,9 +3258,12 @@ mod tests {
     fn the_split_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
         let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
         // The Diff tab's stand dispatches the review: the entry stands
-        // from the dispatch's first word.
+        // from the dispatch's first word. The cycle stands the tabs up
+        // — Discussion over Reviews over Diff — and the Diff tab's
+        // stand is the second step.
         cx.update(|window, cx| {
             review.update(cx, |review, cx| {
+                review.cycle_review_tab(window, cx);
                 review.cycle_review_tab(window, cx);
             });
         });

@@ -10,9 +10,10 @@
 //! the last fetched conversation, [`crate::discussion_cache`]'s —
 //! stands at the open and the fetch replaces it when it lands. The
 //! root's PR watcher raises
-//! [`note_pr_discussion_updated`](Self::note_pr_discussion_updated)
+//! [`note_pr_request_updated`](ReviewScreen::note_pr_request_updated)
 //! when the request the page reviews moves: a fetch already landed
-//! refreshes, so the pane reads the fresh list.
+//! refreshes, so the pane reads the fresh list. The reviews' own life
+//! rides [`super::reviews`].
 
 use std::borrow::Cow;
 
@@ -159,13 +160,18 @@ impl ReviewScreen {
     }
 
     /// The root's PR watcher raised an update for the request this
-    /// page reviews: a fetch already landed refreshes — the pane reads
-    /// the fresh list — while one never landed stands until the start's
-    /// fetch does anyway. A fetch in flight is left to land; its answer
-    /// is the fresh list all the same.
-    pub fn note_pr_discussion_updated(&mut self, cx: &mut Context<Self>) {
+    /// page reviews: each section whose fetch already landed refreshes
+    /// — the pane reads the fresh list — while one that never landed
+    /// stands until the start's fetch does anyway. A fetch in flight
+    /// is left to land; its answer is the fresh list all the same. The
+    /// conversation and the reviews refresh on their own footing: one
+    /// section's state never gates the other's.
+    pub fn note_pr_request_updated(&mut self, cx: &mut Context<Self>) {
         if self.discussion_fetched && !self.discussion_fetching {
             self.fetch_discussion(cx);
+        }
+        if self.reviews_fetched && !self.reviews_fetching {
+            self.fetch_reviews(cx);
         }
     }
 
@@ -270,11 +276,13 @@ impl ReviewScreen {
 
     /// The review page's keyboard step — the arrow keys and vim's
     /// `j`/`k`: the conversation's comments while the discussion pane
-    /// stands, the diff's chunks otherwise. The same step either way.
+    /// stands, the diff's chunks otherwise. The reviews pane stands
+    /// still: its rows carry no selection to step — the pane rides the
+    /// wheel. The same step either way.
     pub fn navigate(&mut self, down: bool, cx: &mut Context<Self>) {
         if self.discussion_visible() {
             self.navigate_comments(down, cx);
-        } else {
+        } else if !self.reviews_visible() {
             self.navigate_chunks(down, cx);
         }
     }

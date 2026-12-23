@@ -33,7 +33,10 @@ use gpui_kit::{
     prelude::*,
 };
 
-use rediff_core::{git::WorkingTreeStats, github::PullRequest};
+use rediff_core::{
+    git::WorkingTreeStats,
+    github::{PullRequest, ReviewDecision},
+};
 
 use crate::{
     app::{self, RediffApp, Toast},
@@ -991,9 +994,10 @@ fn filter_branch_rows(rows: &[BranchRow], query: &str) -> Vec<usize> {
 
 /// What a picker row shows of a pull request: the number and title in
 /// the label, the author, the fork flag and the repository or branch
-/// the head rides in, and the base. The head SHA and the activity stamp
-/// are the watcher's business, not the row's — a list differing only in
-/// them shows the same rows.
+/// the head rides in, the base, and the verdict's badge. The head SHA
+/// and the activity stamp are the watcher's business, not the row's —
+/// a list differing only in them shows the same rows; a moved verdict
+/// is the row's own news — the badge stands or falls with it.
 #[derive(PartialEq, Eq)]
 struct RowIdentity {
     number: u64,
@@ -1003,6 +1007,7 @@ struct RowIdentity {
     head_ref: String,
     base_ref: String,
     fork: bool,
+    review_decision: Option<ReviewDecision>,
 }
 
 fn row_identity(pr: &PullRequest) -> RowIdentity {
@@ -1014,6 +1019,7 @@ fn row_identity(pr: &PullRequest) -> RowIdentity {
         head_ref: pr.head_ref.clone(),
         base_ref: pr.base_ref.clone(),
         fork: pr.fork,
+        review_decision: pr.review_decision,
     }
 }
 
@@ -1365,6 +1371,24 @@ impl PickerDelegate {
                     .items_center()
                     .overflow_hidden()
                     .child(div().text_ellipsis().child(label))
+                    // The verdict's badge right after the label: the
+                    // answer the request carries is what the row is
+                    // read for — approved, or changes requested. A
+                    // request carrying no verdict stands no badge.
+                    .when_some(pr.review_decision, |this, decision| {
+                        let (tag, verdict) = match decision {
+                            ReviewDecision::Approved => (Tag::success().small(), "approved"),
+                            ReviewDecision::ChangesRequested => {
+                                (Tag::danger().small(), "changes requested")
+                            }
+                        };
+                        this.child(
+                            div()
+                                .debug_selector(|| "pr-row-verdict".to_owned())
+                                .flex_none()
+                                .child(tag.child(verdict)),
+                        )
+                    })
                     .when(pr.fork, |this| {
                         this.child(Tag::color(ColorName::Purple).small().child("fork"))
                     })
@@ -1864,6 +1888,7 @@ mod tests {
             fork: true,
             head_sha: None,
             updated_at: String::new(),
+            review_decision: None,
         }
     }
 
@@ -1956,6 +1981,36 @@ mod tests {
         );
         // The very same list differs from nothing.
         assert!(!picker.pull_requests_differ(std::slice::from_ref(&standing)));
+    }
+
+    /// A moved verdict is the row's own news: the badge stands or
+    /// falls with it, so a list differing in nothing but the verdict
+    /// swaps the rows — while the same verdict standing, or no verdict
+    /// on either side, leaves them undisturbed.
+    #[test]
+    fn a_moved_verdict_swaps_the_rows() {
+        let standing = pr(12, "Add a thing");
+        let picker = delegate_with_prs(std::slice::from_ref(&standing));
+        // The approval arriving: the badge stands — a different row.
+        let mut approved = standing.clone();
+        approved.review_decision = Some(ReviewDecision::Approved);
+        assert!(
+            picker.pull_requests_differ(std::slice::from_ref(&approved)),
+            "the approval arriving swaps the rows"
+        );
+        // The same verdict standing: no difference.
+        let picker = delegate_with_prs(std::slice::from_ref(&approved));
+        assert!(!picker.pull_requests_differ(std::slice::from_ref(&approved)));
+        // The verdict moving to a request for changes: a different
+        // row — the badge's own news.
+        let mut changes = approved;
+        changes.review_decision = Some(ReviewDecision::ChangesRequested);
+        assert!(picker.pull_requests_differ(std::slice::from_ref(&changes)));
+        // The verdict falling away: the badge falls — a different row.
+        assert!(
+            picker.pull_requests_differ(std::slice::from_ref(&standing)),
+            "the verdict falling away swaps the rows"
+        );
     }
 
     /// Dispatching a pull-request fetch from inside the root's own
@@ -2083,6 +2138,67 @@ mod tests {
             })
         });
         assert_eq!(active, ProjectTab::Remote);
+    }
+
+    /// The verdict's badge stands on the pull-request row: the approval
+    /// or the request for changes the row carries — GitHub's own
+    /// decision, the list's answer to "was it approved?" — and a row
+    /// carrying no verdict stands no badge.
+    #[gpui_kit::test]
+    fn the_pr_row_carries_its_verdict_badge(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        let stack = cx.new(|_| NavStackState::new());
+        let worker = worker::spawn();
+        let info = info(&["feature", "main"], Some("main"), Some("main"), None, &[]);
+        let repo_path = repo.path().to_path_buf();
+        let (screen, cx) = cx.add_window_view(move |window, cx| {
+            ProjectScreen::new(
+                None,
+                stack.clone(),
+                repo_path.clone(),
+                &info,
+                window.window_handle(),
+                worker.clone(),
+                window,
+                cx,
+            )
+        });
+        // The rows stand: #12 approved, #7 carrying no verdict — the
+        // Pull Requests tab picked over them.
+        let mut approved = pr(12, "Add a thing");
+        approved.review_decision = Some(ReviewDecision::Approved);
+        let requests = {
+            let mut changes = pr(7, "Fix");
+            changes.review_decision = Some(ReviewDecision::ChangesRequested);
+            changes
+        };
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.apply_pulled_requests(&[approved, requests], cx);
+                screen.set_active_tab(ProjectTab::PullRequests, window, cx);
+            });
+        });
+        settle(cx);
+        // The badge stands on the rows…
+        assert!(
+            cx.debug_bounds("pr-row-verdict").is_some(),
+            "the verdict's badge stands on the row"
+        );
+        // …and a list carrying no verdict stands none: #12 and #7
+        // both without their decisions.
+        let bare = [pr(12, "Add a thing"), pr(7, "Fix")];
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.apply_pulled_requests(&bare, cx);
+                screen.set_active_tab(ProjectTab::PullRequests, window, cx);
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("pr-row-verdict").is_none(),
+            "a row carrying no verdict stands no badge"
+        );
     }
 
     /// The pinned staged row stands while the tree carries uncommitted

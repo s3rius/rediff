@@ -33,6 +33,8 @@
 //!   the outdated judgement, and the inline composer;
 //! - [`discussion`] — the pull request's discussion: the fetch from
 //!   GitHub, the pane's state, and the watcher's refresh;
+//! - [`reviews`] — the pull request's submitted reviews: their fetch,
+//!   the pane's state, and the verdict the header's badge reads;
 //! - [`github`] — publishing the review's comments to GitHub: the
 //!   approve/reject review, carrying the deletion queue beside its
 //!   inline comments;
@@ -52,6 +54,7 @@ mod find;
 mod github;
 mod hover;
 mod peek;
+mod reviews;
 mod session;
 mod view;
 
@@ -128,8 +131,8 @@ pub(super) enum SidebarSection {
 }
 
 /// The review page's tabs: the pull request's discussion — title,
-/// description, conversation — or the diff itself. Only a
-/// pull-request review carries tabs, and it carries them from the
+/// description, conversation — its reviews, or the diff itself. Only
+/// a pull-request review carries tabs, and it carries them from the
 /// open: a conversation that is empty or that fails to load stands
 /// the pane's own message up, and the diff tab stands behind it
 /// always.
@@ -142,6 +145,9 @@ pub(super) enum ReviewTab {
     /// The pull request's discussion: the title over the description
     /// and the conversation comments.
     Discussion,
+    /// The pull request's submitted reviews: each review's verdict
+    /// over its message and the inline comments it carries.
+    Reviews,
 }
 
 /// Whether the pull request carries something to discuss: a description
@@ -309,6 +315,24 @@ pub struct ReviewScreen {
     /// timeline's place. An answer standing, cached or fresh, keeps
     /// the pane on it; the failure only toasts.
     discussion_failed: bool,
+    /// The pull request's submitted reviews — each over the verdict it
+    /// carries and the inline comments it rides. The cache stands the
+    /// last fetched answer up at the open, the session's fetch
+    /// replaces it when it lands, and the PR watcher's refresh stands
+    /// a fresh one up too; `None` until one stands. The header's
+    /// verdict badge reads them on every tab.
+    pr_reviews: Option<Vec<rediff_core::github::PullRequestReview>>,
+    /// Whether a reviews fetch has landed since the session started —
+    /// the watcher's refresh reads whether one ever did.
+    reviews_fetched: bool,
+    /// A reviews fetch is in flight: the pane shows its loading line,
+    /// and a second fetch does not queue behind it.
+    reviews_fetching: bool,
+    /// The session's reviews fetch failed and nothing stands in its
+    /// place: the pane's complaint — with its retry — takes the
+    /// timeline's place. An answer standing, cached or fresh, keeps
+    /// the pane on it; the failure only toasts.
+    reviews_failed: bool,
     /// The tab the review page stands on — the pull request review's
     /// discussion or the diff. A pull-request review starts on the
     /// Discussion: its tabs stand from the open, whatever the
@@ -337,12 +361,13 @@ pub struct ReviewScreen {
     /// until the answer lands, and a second post does not queue behind
     /// one.
     posting_comment: bool,
-    /// The `<details>` blocks' stand: the conversation's collapsible
-    /// sections, keyed by the item they ride — `0` for the description,
-    /// the comment's ID for a comment row — and the block's index
-    /// within it. An absent key stands at the block's own default:
-    /// GitHub's `<details>` opens collapsed unless it carries `open`.
-    details_open: HashMap<(u64, usize), bool>,
+    /// The `<details>` blocks' stand: the conversation's and the
+    /// reviews' collapsible sections, keyed by what names the block —
+    /// the pane it rides, the item's ID, and the block's index within
+    /// it (`discussion-0-1`, `review-80-0`, and kin). An absent key
+    /// stands at the block's own default: GitHub's `<details>` opens
+    /// collapsed unless it carries `open`.
+    details_open: HashMap<String, bool>,
     /// The conversation comment the keyboard selection stands on —
     /// its GitHub ID, stable across the query's filtering: a comment
     /// the query filters out simply carries no outline, and the next
@@ -354,6 +379,9 @@ pub struct ReviewScreen {
     /// step or a jump brings the selected comment into view through
     /// it.
     discussion_scroll: gpui_kit::ScrollHandle,
+    /// The reviews pane's scroll container: the pane's own scroll, the
+    /// discussion's shape stood up for the reviews' rows.
+    reviews_scroll: gpui_kit::ScrollHandle,
     /// The reviewer behind the comments: the repository's git identity
     /// and the signed-in GitHub account's face, read once when the
     /// session starts. Every comment the screen writes is stamped with
@@ -525,6 +553,10 @@ impl ReviewScreen {
             discussion_fetched: false,
             discussion_fetching: false,
             discussion_failed: false,
+            pr_reviews: None,
+            reviews_fetched: false,
+            reviews_fetching: false,
+            reviews_failed: false,
             review_tab,
             split_started: false,
             reviewer,
@@ -538,6 +570,7 @@ impl ReviewScreen {
             details_open: HashMap::new(),
             selected_comment: None,
             discussion_scroll: gpui_kit::ScrollHandle::default(),
+            reviews_scroll: gpui_kit::ScrollHandle::default(),
             publishing: false,
             expanded_files: HashSet::new(),
             search: None,
@@ -585,17 +618,19 @@ impl ReviewScreen {
         }
     }
 
-    /// Ctrl+Tab's step: the next tab — Discussion over Diff and back.
-    /// The tab bar must stand: only a pull-request review carries tabs,
-    /// whatever its conversation holds. The search's label follows the
-    /// tab, the same as the bar's click — and the Diff tab's first
-    /// stand calls the deferred split through [`set_review_tab`].
+    /// Ctrl+Tab's step: the next tab — Discussion over Reviews over
+    /// Diff and back. The tab bar must stand: only a pull-request
+    /// review carries tabs, whatever its conversation holds. The
+    /// search's label follows the tab, the same as the bar's click —
+    /// and the Diff tab's first stand calls the deferred split through
+    /// [`Self::set_review_tab`].
     pub fn cycle_review_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs_stand() {
             return;
         }
         let next = match self.review_tab {
-            ReviewTab::Discussion => ReviewTab::Diff,
+            ReviewTab::Discussion => ReviewTab::Reviews,
+            ReviewTab::Reviews => ReviewTab::Diff,
             ReviewTab::Diff => ReviewTab::Discussion,
         };
         self.set_review_tab(next, cx);
@@ -615,11 +650,22 @@ impl ReviewScreen {
     /// Whether the discussion pane stands over the diff: a
     /// pull-request review before its split has run — the conversation
     /// loading or standing — or the Discussion tab picked once the
-    /// tabs stand. The search reads it: the query filters the
-    /// conversation's comments while the pane stands, the chunks
-    /// otherwise.
+    /// tabs stand. The Reviews tab stands over it either way: picking
+    /// it before the split takes the page off the conversation. The
+    /// search reads it: the query filters the conversation's comments
+    /// while the pane stands, the chunks otherwise.
     pub(super) fn discussion_visible(&self) -> bool {
-        self.discussion_stands() || (self.tabs_stand() && self.review_tab == ReviewTab::Discussion)
+        self.review_tab != ReviewTab::Reviews
+            && (self.discussion_stands()
+                || (self.tabs_stand() && self.review_tab == ReviewTab::Discussion))
+    }
+
+    /// Whether the reviews pane stands: the Reviews tab picked on a
+    /// pull-request review — the tabs standing from the open, the pane
+    /// stands whatever the fetch carries. The search reads it: the
+    /// query filters the reviews while the pane stands.
+    pub(super) fn reviews_visible(&self) -> bool {
+        self.tabs_stand() && self.review_tab == ReviewTab::Reviews
     }
 
     /// The search input's placeholder, with the window at hand: the
@@ -656,10 +702,13 @@ impl ReviewScreen {
     }
 
     /// The placeholder the search's context stands: the conversation's
-    /// comments while the discussion stands, the chunks otherwise.
+    /// comments while the discussion stands, the reviews while the
+    /// reviews pane does, the chunks otherwise.
     fn search_placeholder(&self) -> gpui_kit::SharedString {
         if self.discussion_visible() {
             "Search comments…".into()
+        } else if self.reviews_visible() {
+            "Search reviews…".into()
         } else {
             "Search chunks…".into()
         }
@@ -670,12 +719,7 @@ impl ReviewScreen {
     /// closes from `default`, the stand its markup carries (GitHub's
     /// `<details>` opens collapsed unless it carries `open`). The
     /// reviewer's click stands over the default from then on.
-    pub(super) fn toggle_details(
-        &mut self,
-        key: (u64, usize),
-        default: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn toggle_details(&mut self, key: String, default: bool, cx: &mut Context<Self>) {
         let open = self.details_open.get(&key).copied().unwrap_or(default);
         self.details_open.insert(key, !open);
         cx.notify();
@@ -862,7 +906,8 @@ fn resolve_diff_style(pref: DiffModePref, files: &[DiffFile]) -> DiffMode {
 mod tests {
     use gpui_kit::component::diff::DiffSide;
     use rediff_core::github::{
-        PullRequestComment, PullRequestDiscussion, ReviewCommentSide, ReviewEvent,
+        PullRequestComment, PullRequestDiscussion, PullRequestReview, ReviewCommentSide,
+        ReviewEvent, ReviewState, ReviewThreadComment,
     };
 
     use crate::{chunk_display, settings::TestsFilter};
@@ -2732,6 +2777,11 @@ mod tests {
                 !screen.discussion_fetching,
                 "a working-tree review fetches no discussion"
             );
+            screen.fetch_reviews(cx);
+            assert!(
+                !screen.reviews_fetching,
+                "a working-tree review fetches no reviews"
+            );
         });
         // The pull-request review: the fetch goes out…
         let (screen, cx) =
@@ -2750,6 +2800,15 @@ mod tests {
             // …and a second call with one in flight stands down.
             screen.fetch_discussion(cx);
             assert!(screen.discussion_fetching, "the in-flight fetch stands");
+            // The reviews ride the open the same way: the fetch goes
+            // out, and a second call with one in flight stands down.
+            screen.fetch_reviews(cx);
+            assert!(screen.reviews_fetching, "the reviews fetch went out");
+            screen.fetch_reviews(cx);
+            assert!(
+                screen.reviews_fetching,
+                "the in-flight reviews fetch stands"
+            );
         });
     }
 
@@ -2780,15 +2839,23 @@ mod tests {
         screen.update(cx, |screen, _| {
             screen.repo_root = repo.path().to_path_buf();
         });
-        let (started, fetching) = screen.update(cx, |screen, cx| {
+        let (started, fetching, reviews_fetching) = screen.update(cx, |screen, cx| {
             assert!(
                 screen.start(cx),
                 "the open stands — the fetch took the session"
             );
-            (screen.split_started, screen.discussion_fetching)
+            (
+                screen.split_started,
+                screen.discussion_fetching,
+                screen.reviews_fetching,
+            )
         });
         assert!(!started, "nothing is split until the reviewer asks for it");
         assert!(fetching, "the discussion fetch rides the open");
+        assert!(
+            reviews_fetching,
+            "the reviews fetch rides the open too — the header's badge reads them"
+        );
         // Every other review splits at once: the working-tree review's
         // open dispatches the review job — the spinner takes the page.
         let (screen, cx) = review_over(
@@ -2866,9 +2933,11 @@ mod tests {
         assert!(started, "the Diff tab's click calls for the split");
     }
 
-    /// The discussion pane's fetch states: a pane that has fetched
-    /// stands on its own — the root's update refreshes it only once a
-    /// fetch has landed, and a refresh in flight is not queued behind.
+    /// The panes' fetch states: a pane that has fetched stands on its
+    /// own — the root's update refreshes it only once a fetch has
+    /// landed, and a refresh in flight is not queued behind. The
+    /// conversation and the reviews stand on their own footing: one's
+    /// state never gates the other's.
     #[gpui_kit::test]
     fn the_discussion_fetch_states_stand_the_section_up(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -2884,22 +2953,40 @@ mod tests {
         });
         screen.update(cx, |screen, cx| {
             // Never fetched: the root's update has nothing to refresh.
-            screen.note_pr_discussion_updated(cx);
+            screen.note_pr_request_updated(cx);
             assert!(
                 !screen.discussion_fetching,
                 "an unfetched section is not refreshed"
             );
+            assert!(!screen.reviews_fetching, "neither is an unfetched one");
             // Fetched: the update dispatches a refresh…
             screen.discussion_fetched = true;
-            screen.note_pr_discussion_updated(cx);
+            screen.note_pr_request_updated(cx);
             assert!(
                 screen.discussion_fetching,
                 "the update refreshed the fetched section"
             );
+            assert!(
+                !screen.reviews_fetching,
+                "the unfetched reviews stand until their fetch lands"
+            );
             // …and a refresh in flight is not queued behind: a second
             // update stands down.
-            screen.note_pr_discussion_updated(cx);
+            screen.note_pr_request_updated(cx);
             assert!(screen.discussion_fetching, "the in-flight refresh stands");
+            // The reviews ride their own footing: once fetched, the
+            // same update refreshes them while the conversation's
+            // refresh stands in flight.
+            screen.reviews_fetched = true;
+            screen.note_pr_request_updated(cx);
+            assert!(
+                screen.reviews_fetching,
+                "the update refreshed the fetched reviews"
+            );
+            assert!(
+                screen.discussion_fetching,
+                "the conversation's refresh stands"
+            );
         });
     }
 
@@ -3123,6 +3210,245 @@ mod tests {
         );
     }
 
+    /// One review for the pane's tests: the verdict, the message, and
+    /// the comments it carries — the fixture's shape the fetch would
+    /// land from GitHub.
+    fn review_fixture(
+        id: u64,
+        state: ReviewState,
+        body: &str,
+        comments: Vec<ReviewThreadComment>,
+    ) -> PullRequestReview {
+        PullRequestReview {
+            id,
+            author: "octo".to_owned(),
+            avatar_url: None,
+            state,
+            body: body.to_owned(),
+            submitted_at: Some("2026-12-01T10:00:00Z".to_owned()),
+            comments,
+        }
+    }
+
+    /// One of a review's inline comments for the fixture.
+    fn thread_comment(id: u64, body: &str) -> ReviewThreadComment {
+        ReviewThreadComment {
+            id,
+            author: "octo".to_owned(),
+            avatar_url: None,
+            body: body.to_owned(),
+            created_at: "2026-12-02T10:00:00Z".to_owned(),
+            path: "src/main.rs".to_owned(),
+            line: Some(42),
+            side: ReviewCommentSide::Modified,
+        }
+    }
+
+    /// The Reviews pane's states: the wait stands the loading line, a
+    /// fetch that fell over stands its complaint and retry over a cache
+    /// with nothing beneath it, and a request carrying no review stands
+    /// the quiet line — the tab standing regardless.
+    #[gpui_kit::test]
+    fn the_reviews_pane_stands_its_states(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, _| {
+            screen.review_tab = ReviewTab::Reviews;
+        });
+        // The wait: no answer, no failure — the loading line.
+        settle(cx);
+        assert!(
+            cx.debug_bounds("reviews-loading").is_some(),
+            "the pane's loading line takes the wait"
+        );
+        // The fetch fell over with nothing standing beneath it: the
+        // pane's complaint and its retry take the rows' place.
+        screen.update(cx, |screen, _| {
+            screen.reviews_failed = true;
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("reviews-failed").is_some(),
+            "the complaint stands over a cache with nothing beneath it"
+        );
+        assert!(
+            cx.debug_bounds("retry-reviews").is_some(),
+            "the retry stands with the complaint"
+        );
+        // The quiet line: an answer standing, carrying no review.
+        screen.update(cx, |screen, cx| {
+            screen.reviews_failed = false;
+            screen.note_reviews_landed(Vec::new(), cx);
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("reviews-empty").is_some(),
+            "a request carrying no review stands the quiet line"
+        );
+        assert!(
+            cx.debug_bounds("reviews-loading").is_none(),
+            "the answer takes the loading line down"
+        );
+    }
+
+    /// The pane's rows: each review stands in the conversation item's
+    /// shape — the verdict's tag on the author line, the message
+    /// beneath — and the review's comments ride beneath, padded to the
+    /// right of the message so the review's words and its comments
+    /// read apart.
+    #[gpui_kit::test]
+    fn the_review_renders_its_verdict_and_comments(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.review_tab = ReviewTab::Reviews;
+            screen.note_reviews_landed(
+                vec![review_fixture(
+                    80,
+                    ReviewState::ChangesRequested,
+                    "Please fix the thing.",
+                    vec![thread_comment(7, "Here.")],
+                )],
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("review-item-80").is_some(),
+            "the review stands as an item"
+        );
+        assert!(
+            cx.debug_bounds("review-comments-80").is_some(),
+            "the review's comment list stands beneath it"
+        );
+        assert!(
+            cx.debug_bounds("review-comment-item-7").is_some(),
+            "the review's comment renders within the list"
+        );
+        // The comments stand to the right of the review's message: the
+        // list's left edge — margin and rule and all — sits right of
+        // the message block's own left edge, so the two read apart.
+        let message = cx
+            .debug_bounds("review-message-80")
+            .expect("the review's message renders");
+        let comments = cx
+            .debug_bounds("review-comments-80")
+            .expect("the comment list stands");
+        assert!(
+            comments.origin.x > message.origin.x,
+            "the comment list stands right of the message: message {message:?}, comments {comments:?}"
+        );
+    }
+
+    /// The header's verdict badge: the request's verdict stands on
+    /// every tab — an approval, or the blocking request for changes —
+    /// and a request carrying no verdict stands no badge.
+    #[gpui_kit::test]
+    fn the_header_carries_the_request_verdict(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // No reviews yet: no verdict to show.
+        settle(cx);
+        assert!(
+            cx.debug_bounds("pr-verdict-tag").is_none(),
+            "a request carrying no review stands no verdict"
+        );
+        // An approval: the badge stands — on the conversation tab, the
+        // page's standing one.
+        screen.update(cx, |screen, cx| {
+            screen.note_reviews_landed(
+                vec![review_fixture(
+                    80,
+                    ReviewState::Approved,
+                    "Looks good.",
+                    Vec::new(),
+                )],
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("pr-verdict-tag").is_some(),
+            "the approval stands the header's badge"
+        );
+        // A request for changes beside it: the blocking verdict wins —
+        // GitHub's merge box doing the same.
+        screen.update(cx, |screen, cx| {
+            screen.note_reviews_landed(
+                vec![
+                    review_fixture(80, ReviewState::Approved, "Looks good.", Vec::new()),
+                    review_fixture(81, ReviewState::ChangesRequested, "Fix it.", Vec::new()),
+                ],
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("pr-verdict-tag").is_some(),
+            "the blocking verdict stands the badge all the same"
+        );
+    }
+
+    /// The search's query filters the reviews: a review matches when
+    /// it — its author or its message — or any comment riding it
+    /// carries the query. The pane's quiet line falls with the
+    /// filter's empty match.
+    #[gpui_kit::test]
+    fn the_search_filters_the_reviews(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.review_tab = ReviewTab::Reviews;
+            screen.note_reviews_landed(
+                vec![
+                    review_fixture(80, ReviewState::Approved, "Looks good.", Vec::new()),
+                    review_fixture(
+                        81,
+                        ReviewState::Commented,
+                        "",
+                        vec![thread_comment(7, "nit: the naming")],
+                    ),
+                ],
+                cx,
+            );
+            // The query's filter: a review matching its own words…
+            screen.chunk_query = "looks good".to_owned();
+            let visible = screen.visible_reviews();
+            assert_eq!(visible.len(), 1, "the review carrying the query stands");
+            assert_eq!(visible[0].id, 80);
+            // …or a comment riding it.
+            screen.chunk_query = "naming".to_owned();
+            let visible = screen.visible_reviews();
+            assert_eq!(visible.len(), 1, "the review's comment carries the query");
+            assert_eq!(visible[0].id, 81);
+            // A query matching nothing filters every review out — the
+            // pane's no-match line stands over the rows.
+            screen.chunk_query = "zzz".to_owned();
+            assert_eq!(
+                screen.visible_reviews().len(),
+                0,
+                "the query matches no review"
+            );
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("review-item-80").is_none(),
+            "the filter takes the unmatched reviews down"
+        );
+    }
+
     /// The open stands the cached conversation up: the request's last
     /// fetched answer renders at once — the session's fetch replacing
     /// it when it lands — and an answer already standing outranks the
@@ -3194,6 +3520,79 @@ mod tests {
         assert_eq!(
             body.as_deref(),
             Some("Fixes the thing, for real."),
+            "the session's answer outranks the cache"
+        );
+    }
+
+    /// The open stands the cached reviews up: the request's last
+    /// fetched reviews render at once — the session's fetch replacing
+    /// them when they land — and an answer already standing outranks
+    /// the cache: this session's fetch is fresher than the last one
+    /// stored.
+    #[gpui_kit::test]
+    fn the_cached_reviews_stand_up_at_the_open(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
+        // The stored answer: the request's last fetched reviews.
+        crate::reviews_cache::store(
+            Some(dir.path()),
+            repo.path(),
+            12,
+            &[review_fixture(
+                80,
+                ReviewState::Approved,
+                "Looks good.",
+                Vec::new(),
+            )],
+        );
+        // The open's cache read stands them up at once.
+        screen.update(cx, |screen, _| {
+            screen.load_cached_reviews(Some(dir.path()));
+        });
+        let verdict = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .pr_reviews
+                .as_ref()
+                .and_then(|reviews| rediff_core::github::review_verdict(reviews))
+        });
+        assert_eq!(
+            verdict,
+            Some(rediff_core::github::PullRequestVerdict::Approved),
+            "the cached reviews stand at the open — the header's badge reads them"
+        );
+        // The session's fetch lands with a fresher answer — and the
+        // cache no longer replaces it: a standing answer outranks it.
+        screen.update(cx, |screen, cx| {
+            screen.note_reviews_landed(
+                vec![review_fixture(
+                    81,
+                    ReviewState::ChangesRequested,
+                    "Fix it.",
+                    Vec::new(),
+                )],
+                cx,
+            );
+            screen.load_cached_reviews(Some(dir.path()));
+        });
+        let verdict = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .pr_reviews
+                .as_ref()
+                .and_then(|reviews| rediff_core::github::review_verdict(reviews))
+        });
+        assert_eq!(
+            verdict,
+            Some(rediff_core::github::PullRequestVerdict::ChangesRequested),
             "the session's answer outranks the cache"
         );
     }
@@ -3494,8 +3893,8 @@ mod tests {
     }
 
     /// Ctrl+Tab's cycle: the tabs stand on a pull-request review whose
-    /// conversation landed — Discussion over Diff and back. A review
-    /// carrying no tabs stands still.
+    /// conversation landed — Discussion over Reviews over Diff and
+    /// back. A review carrying no tabs stands still.
     #[gpui_kit::test]
     fn ctrl_tab_cycles_the_review_tabs(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -3551,6 +3950,14 @@ mod tests {
         });
         assert_eq!(
             cx.update(|_window, cx| screen.read(cx).review_tab),
+            ReviewTab::Reviews,
+            "the cycle stands the Reviews tab up"
+        );
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| screen.cycle_review_tab(window, cx));
+        });
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).review_tab),
             ReviewTab::Diff,
             "the cycle stands the Diff tab up"
         );
@@ -3599,7 +4006,7 @@ mod tests {
         // before the block rides index 0 — the block itself stands at
         // index 1.
         assert!(
-            cx.debug_bounds("details-toggle-7-1").is_some(),
+            cx.debug_bounds("discussion-details-toggle-7-1").is_some(),
             "the summary's header stands"
         );
         assert!(
@@ -3608,7 +4015,7 @@ mod tests {
         );
         // The click opens it…
         let toggle = cx
-            .debug_bounds("details-toggle-7-1")
+            .debug_bounds("discussion-details-toggle-7-1")
             .expect("the header stands");
         cx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
         settle(cx);
@@ -3618,7 +4025,7 @@ mod tests {
         );
         // …and a second click closes it again.
         let toggle = cx
-            .debug_bounds("details-toggle-7-1")
+            .debug_bounds("discussion-details-toggle-7-1")
             .expect("the header stands");
         cx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
         settle(cx);

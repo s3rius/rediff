@@ -10,7 +10,7 @@ use rediff_core::observer::SplitEvent;
 use crate::{
     app::{self, RediffApp, Toast},
     autodownload::Notice,
-    discussion_cache,
+    discussion_cache, reviews_cache,
     settings::DiffModePref,
     worker::{self, CancelToken, Outcome},
 };
@@ -38,9 +38,13 @@ impl ReviewScreen {
             // The conversation stands first: the cache stands the last
             // fetched answer up at once, the fetch rides behind it and
             // replaces it when it lands, and the split waits for the
-            // reviewer's Diff tab.
+            // reviewer's Diff tab. The reviews stand behind the
+            // conversation the same way — the header's verdict badge
+            // reads them on every tab.
             self.load_cached_discussion(discussion_cache::default_dir().as_deref());
             self.fetch_discussion(cx);
+            self.load_cached_reviews(reviews_cache::default_dir().as_deref());
+            self.fetch_reviews(cx);
             cx.notify();
             return true;
         }

@@ -265,6 +265,7 @@ mod tests {
             fork: false,
             head_sha: None,
             updated_at: String::new(),
+            review_decision: None,
         }
     }
 

@@ -49,6 +49,22 @@ pub const DEVICE_FLOW_SCOPE: &str = "repo";
 /// requests — a repository past that trims its list at the fetch, the
 /// picker shows what it was given.
 const PAGE_SIZE: u32 = 100;
+/// The GraphQL query the review decisions ride: the repository's open
+/// pull requests, newest first — the REST list's own shape — each over
+/// its number and the review decision GitHub computes. One call
+/// answers the whole list; a repository past the hundred trims the
+/// same way the REST list does, its extra rows standing without the
+/// badge.
+const REVIEW_DECISIONS_QUERY: &str = r"query ReviewDecisions($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 100, states: OPEN, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes {
+        number
+        reviewDecision
+      }
+    }
+  }
+}";
 
 /// A GitHub repository: the two path segments every repository URL
 /// carries under the host.
@@ -94,6 +110,14 @@ pub struct PullRequest {
     /// activity the head alone does not tell of.
     #[serde(default)]
     pub updated_at: String,
+    /// The verdict GitHub computes for the request — approved, or
+    /// changes requested — `None` when no verdict stands (no review
+    /// yet, reviews carrying none, or the decisions' read failed):
+    /// the picker's row carries no badge then. The REST list itself
+    /// carries none — the decisions' GraphQL read fills it in; the
+    /// serde default stands the cache's older files up without it.
+    #[serde(default)]
+    pub review_decision: Option<ReviewDecision>,
 }
 
 impl PullRequest {
@@ -107,6 +131,24 @@ impl PullRequest {
             format!("#{} {}", self.number, self.title)
         }
     }
+}
+
+/// The review verdict GitHub computes for a pull request — the answer
+/// the picker's row reads at a glance: approved, or changes requested.
+///
+/// GitHub's own decision, not a derivation from the raw reviews: the
+/// dismissals, the stale reviews (commits pushed after the review
+/// landed), and the repository's required-review rules all stand
+/// behind it. The serde derive rides the picker's cache with the row's
+/// own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewDecision {
+    /// An approving review stands and no outstanding one requests
+    /// changes.
+    Approved,
+    /// An outstanding review requests changes.
+    ChangesRequested,
 }
 
 /// The event a submitted pull-request review carries: the verdict the
@@ -133,11 +175,13 @@ impl ReviewEvent {
 /// The side of a diff an inline review comment rides: the original
 /// (the PR's base side, the API's `LEFT`) or the modified (the head
 /// side, `RIGHT`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReviewCommentSide {
     /// The comment sits on a line of the original side.
+    #[serde(rename = "LEFT")]
     Original,
     /// The comment sits on a line of the modified side.
+    #[serde(rename = "RIGHT")]
     Modified,
 }
 
@@ -215,6 +259,149 @@ pub struct PullRequestDiscussion {
     /// The conversation comments, oldest first — the ones posted on
     /// the request itself.
     pub comments: Vec<PullRequestComment>,
+}
+
+/// The state a submitted review carries — the API's own spelling.
+///
+/// The verdict the reviewer left: [`ReviewState::Approved`] or
+/// [`ReviewState::ChangesRequested`]; a review that only commented
+/// carries neither. A dismissed review stood once but its verdict no
+/// longer counts; a pending one has not landed yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewState {
+    /// Approve the pull request.
+    Approved,
+    /// Request changes — the API's word for rejecting a review.
+    ChangesRequested,
+    /// Comment without a verdict.
+    Commented,
+    /// The review was dismissed — its verdict no longer stands.
+    Dismissed,
+    /// The review has not been submitted yet.
+    Pending,
+}
+
+impl ReviewState {
+    /// The state read from the API's own string: the five spellings
+    /// map themselves, and any state the API has not spelled yet stands
+    /// as [`ReviewState::Commented`] — a state we cannot name carries
+    /// no verdict we could render, and one review's unknown must not
+    /// fail the whole list.
+    fn from_api(state: &str) -> Self {
+        match state.trim().to_uppercase().as_str() {
+            "APPROVED" => Self::Approved,
+            "CHANGES_REQUESTED" => Self::ChangesRequested,
+            "DISMISSED" => Self::Dismissed,
+            "PENDING" => Self::Pending,
+            // COMMENTED — and anything unspelled — stands as a comment.
+            _ => Self::Commented,
+        }
+    }
+
+    /// Whether the state carries a verdict: an approval or a request
+    /// for changes. A comment, a dismissal, and a pending review carry
+    /// none — the verdict they stood has gone or has not landed.
+    #[must_use]
+    pub const fn is_verdict(self) -> bool {
+        matches!(self, Self::Approved | Self::ChangesRequested)
+    }
+}
+
+/// The verdict a pull request's reviews stand — the answer the header
+/// gives at a glance: approved, or changes requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullRequestVerdict {
+    /// An outstanding approval stands — and no outstanding request for
+    /// changes.
+    Approved,
+    /// An outstanding request for changes stands: the blocking verdict
+    /// outranks the approving one, GitHub's merge box doing the same.
+    ChangesRequested,
+}
+
+/// The verdict `reviews` stand: a request for changes when an
+/// outstanding one does, an approval when an outstanding one does and
+/// no request stands.
+///
+/// Dismissed reviews carry no verdict — theirs was withdrawn — and
+/// neither do comments or pending reviews. An empty list, or one
+/// carrying no verdict, stands nothing.
+#[must_use]
+pub fn review_verdict(reviews: &[PullRequestReview]) -> Option<PullRequestVerdict> {
+    let mut approved = false;
+    let mut changes_requested = false;
+    for review in reviews {
+        match review.state {
+            ReviewState::Approved => approved = true,
+            ReviewState::ChangesRequested => changes_requested = true,
+            _ => {}
+        }
+    }
+    match (approved, changes_requested) {
+        (_, true) => Some(PullRequestVerdict::ChangesRequested),
+        (true, false) => Some(PullRequestVerdict::Approved),
+        _ => None,
+    }
+}
+
+/// One inline comment riding a review — anchored at a file and a line
+/// of its diff, unlike the conversation's own [`PullRequestComment`]s,
+/// which ride the request itself.
+///
+/// The review page's Reviews tab lists a review's comments beneath
+/// its message. The serde derives ride the review's own: the cache stands reviews
+/// between sessions (see the desktop's `reviews_cache`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReviewThreadComment {
+    /// The comment's ID — GitHub's own, stable across edits.
+    pub id: u64,
+    /// The author's login; empty when GitHub reports no user (a
+    /// deleted account).
+    pub author: String,
+    /// The author's avatar image URL, when GitHub reports one.
+    pub avatar_url: Option<String>,
+    /// The comment's text — Markdown, as GitHub carries it.
+    pub body: String,
+    /// When the comment was posted — the API's `created_at`, ISO 8601.
+    pub created_at: String,
+    /// The repository-relative file path the comment speaks to.
+    pub path: String,
+    /// The anchor line on the side the comment rides — `None` when
+    /// GitHub reports none (the anchor moved or went out-of-date).
+    pub line: Option<u32>,
+    /// The side of the diff the comment rides.
+    pub side: ReviewCommentSide,
+}
+
+/// One submitted review of a pull request: the verdict the reviewer
+/// left, the optional message that rode it, and the review's inline
+/// comments — oldest first.
+///
+/// The serde derives carry the review cache: the last fetched reviews
+/// stand on disk between sessions (see the desktop's `reviews_cache`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PullRequestReview {
+    /// The review's ID — GitHub's own; the review comments key under
+    /// it.
+    pub id: u64,
+    /// The reviewer's login; empty when GitHub reports no user (a
+    /// deleted account).
+    pub author: String,
+    /// The reviewer's avatar image URL, when GitHub reports one.
+    pub avatar_url: Option<String>,
+    /// The verdict the review carries.
+    pub state: ReviewState,
+    /// The review's message — Markdown, as GitHub carries it; empty
+    /// when the reviewer left the body blank.
+    pub body: String,
+    /// When the review was submitted — the API's `submitted_at`, ISO
+    /// 8601; `None` while the review stands pending (the list endpoint
+    /// answers submitted ones, but the shape allows it).
+    pub submitted_at: Option<String>,
+    /// The review's inline comments, oldest first — the ones anchored
+    /// at lines of the request's diff.
+    pub comments: Vec<ReviewThreadComment>,
 }
 
 /// The JSON the review-submission API carries: the commit the review
@@ -375,6 +562,49 @@ impl GithubClient {
             ))
         })?;
         Ok(pulls.iter().map(to_pull_request).collect())
+    }
+
+    /// The review verdicts GitHub computes for `repo`'s open pull
+    /// requests, by number: one GraphQL call answers the whole list —
+    /// `reviewDecision` is GitHub's own verdict, the dismissals, the
+    /// stale reviews, and the repository's required-review rules
+    /// accounted for. The picker's rows read it: whether a request was
+    /// approved, at a glance from the list.
+    ///
+    /// GraphQL answers its errors with 200 — the envelope decides: an
+    /// `errors` entry fails the read in as many words, and a node
+    /// whose decision the API does not spell (`REVIEW_REQUIRED` — no
+    /// verdict yet — and kin) stands out of the answer: the row
+    /// carries no badge for it.
+    pub async fn fetch_review_decisions(
+        &self,
+        repo: &GithubRepo,
+    ) -> RediffResult<Vec<(u64, ReviewDecision)>> {
+        let payload = serde_json::json!({
+            "query": REVIEW_DECISIONS_QUERY,
+            "variables": { "owner": repo.owner, "name": repo.name },
+        });
+        let response = self
+            .http
+            .post(format!("{API_BASE}/graphql"))
+            .bearer_auth(self.token.expose_secret())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
+        let status = response.status();
+        let body = response.text().await.map_err(|err| {
+            RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
+        })?;
+        check_api_status(status, &body)?;
+        let envelope: ApiDecisionEnvelope = serde_json::from_str(&body).map_err(|err| {
+            RediffError::GitHub(format!(
+                "the GitHub API's answer is not a decisions answer: {err}"
+            ))
+        })?;
+        decisions_from_envelope(envelope)
     }
 
     /// The head commit SHA of pull request `number` — the commit a
@@ -646,6 +876,118 @@ impl GithubClient {
             created_at: details.created_at,
             comments,
         })
+    }
+
+    /// The submitted reviews of pull request `number`, every page of
+    /// them, each over the inline comments it carries: the review list
+    /// and the comment list ride two reads, and the API's own
+    /// `pull_request_review_id` groups the comments under the reviews
+    /// they ride. The reviews stand oldest first — the submission
+    /// time decides, the ID breaking ties — the reading order the
+    /// review page's pane carries. Either read failing fails the
+    /// whole, the caller standing with whatever it held before.
+    pub async fn fetch_pull_request_reviews(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+    ) -> RediffResult<Vec<PullRequestReview>> {
+        let mut listed: Vec<PullRequestReview> = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let url = format!(
+                "{API_BASE}/repos/{}/{}/pulls/{number}/reviews?per_page={PAGE_SIZE}&page={page}",
+                urlencoding::encode(&repo.owner),
+                urlencoding::encode(&repo.name),
+            );
+            let response = self
+                .http
+                .get(&url)
+                .bearer_auth(self.token.expose_secret())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send()
+                .await
+                .map_err(|err| {
+                    RediffError::GitHub(format!("cannot reach the GitHub API: {err}"))
+                })?;
+            let status = response.status();
+            let body = response.text().await.map_err(|err| {
+                RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
+            })?;
+            check_api_status(status, &body)?;
+            let page_listed: Vec<ApiPullRequestReview> =
+                serde_json::from_str(&body).map_err(|err| {
+                    RediffError::GitHub(format!(
+                        "the GitHub API's answer is not a review list: {err}"
+                    ))
+                })?;
+            let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
+            listed.extend(page_listed.into_iter().map(to_pull_request_review));
+            if last {
+                break;
+            }
+            page += 1;
+        }
+        // The reading order: the submission time decides, the ID
+        // breaking ties. ISO 8601 stamps sort as strings — the same
+        // shape throughout, UTC and all.
+        listed.sort_by(|a, b| {
+            a.submitted_at
+                .as_deref()
+                .unwrap_or_default()
+                .cmp(b.submitted_at.as_deref().unwrap_or_default())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let comments = self.list_api_review_comments(repo, number).await?;
+        Ok(attach_review_comments(listed, comments))
+    }
+
+    /// The pull request's inline review comments, every page of them —
+    /// the API's own list, review IDs and all: the grouping under the
+    /// reviews they ride happens once, here in the fetch.
+    async fn list_api_review_comments(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+    ) -> RediffResult<Vec<ApiReviewThreadComment>> {
+        let mut listed = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let url = format!(
+                "{API_BASE}/repos/{}/{}/pulls/{number}/comments?per_page={PAGE_SIZE}&page={page}",
+                urlencoding::encode(&repo.owner),
+                urlencoding::encode(&repo.name),
+            );
+            let response = self
+                .http
+                .get(&url)
+                .bearer_auth(self.token.expose_secret())
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send()
+                .await
+                .map_err(|err| {
+                    RediffError::GitHub(format!("cannot reach the GitHub API: {err}"))
+                })?;
+            let status = response.status();
+            let body = response.text().await.map_err(|err| {
+                RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
+            })?;
+            check_api_status(status, &body)?;
+            let page_listed: Vec<ApiReviewThreadComment> =
+                serde_json::from_str(&body).map_err(|err| {
+                    RediffError::GitHub(format!(
+                        "the GitHub API's answer is not a review-comment list: {err}"
+                    ))
+                })?;
+            let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
+            listed.extend(page_listed);
+            if last {
+                break;
+            }
+            page += 1;
+        }
+        Ok(listed)
     }
 
     /// Post one conversation comment on pull request `number` — the
@@ -1147,6 +1489,19 @@ pub fn diff_pull_requests(
 // The API's shapes
 // ----------------------------------------------------------------------
 
+/// A string GitHub may send as `null` — a pull request without a
+/// description, a review without a body — reading as `null` rather
+/// than `""`. `serde(default)` covers the missing field; this covers
+/// the null one: the field stands at its empty default, never rejected
+/// whole. Every string the API's shapes carry rides it — one unspelled
+/// null must not fail the whole answer.
+fn null_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Option<String> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// One entry of the pull-request list, exactly as the API sends it:
 /// every field the review needs, with the shapes GitHub may leave out
 /// (a deleted account's `user`, a deleted fork's `head.repo`) as
@@ -1154,11 +1509,11 @@ pub fn diff_pull_requests(
 #[derive(serde::Deserialize)]
 struct ApiPullRequest {
     number: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     title: String,
     /// When GitHub last updated the PR — the activity signal the
     /// watcher compares between fetches.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     updated_at: String,
     #[serde(default)]
     user: Option<ApiUser>,
@@ -1170,12 +1525,14 @@ struct ApiPullRequest {
 
 /// The JSON the pull-request-details API carries — the fields the
 /// discussion reads: the description, the opening time, and the author.
+/// The description reads `null` for a request left blank — the empty
+/// default stands in its place.
 #[derive(serde::Deserialize)]
 struct ApiPullRequestDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     body: String,
     /// When the pull request was opened — ISO 8601.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     created_at: String,
     #[serde(default)]
     user: Option<ApiUser>,
@@ -1183,7 +1540,7 @@ struct ApiPullRequestDetails {
 
 #[derive(serde::Deserialize)]
 struct ApiUser {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     login: String,
     /// The avatar image's URL — absent for an account without one.
     #[serde(default)]
@@ -1194,7 +1551,7 @@ struct ApiUser {
 /// commit it names, and the repository holding it.
 #[derive(serde::Deserialize)]
 struct ApiHead {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     r#ref: String,
     /// The commit the side names — the head's is what a review is
     /// anchored at.
@@ -1206,7 +1563,7 @@ struct ApiHead {
 
 #[derive(serde::Deserialize)]
 struct ApiRepo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     full_name: String,
 }
 
@@ -1264,6 +1621,10 @@ fn to_pull_request(api: &ApiPullRequest) -> PullRequest {
         fork,
         head_sha: head_sha(api),
         updated_at: api.updated_at.trim().to_owned(),
+        // The REST list carries no verdict: the decisions' GraphQL
+        // read fills it in, the row standing without its badge until
+        // it does.
+        review_decision: None,
     }
 }
 
@@ -1275,9 +1636,9 @@ struct ApiIssueComment {
     id: u64,
     #[serde(default)]
     user: Option<ApiUser>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     created_at: String,
 }
 
@@ -1303,6 +1664,232 @@ fn to_pull_request_comment(api: ApiIssueComment) -> PullRequestComment {
         body: api.body,
         created_at: api.created_at.trim().to_owned(),
     }
+}
+
+/// One submitted review as the API's list carries it: the ID, the
+/// reviewer (a deleted account's review stands without one), the
+/// state's own spelling, the message — `null` for a review left
+/// without one — and the submission time, absent while the review
+/// stands pending.
+#[derive(serde::Deserialize)]
+struct ApiPullRequestReview {
+    id: u64,
+    #[serde(default)]
+    user: Option<ApiUser>,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    state: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    body: String,
+    #[serde(default)]
+    submitted_at: Option<String>,
+}
+
+/// One inline review comment as the API's list carries it: the anchor
+/// (the file, the side, the line), the author, the text, and the
+/// review the comment rides — absent when no review carries it.
+#[derive(serde::Deserialize)]
+struct ApiReviewThreadComment {
+    id: u64,
+    #[serde(default)]
+    user: Option<ApiUser>,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    body: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    created_at: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    path: String,
+    #[serde(default)]
+    line: Option<u32>,
+    /// The side's own spelling — `LEFT` or `RIGHT`.
+    #[serde(default)]
+    side: Option<String>,
+    /// The review the comment rides — absent when no review carries
+    /// it: the comment rides no review's thread.
+    #[serde(default)]
+    pull_request_review_id: Option<u64>,
+}
+
+/// The GraphQL answer's envelope: `data` stands when the query ran
+/// and `errors` names what failed — GitHub answers both with 200, so
+/// the envelope decides.
+#[derive(serde::Deserialize)]
+struct ApiDecisionEnvelope {
+    #[serde(default)]
+    data: Option<ApiDecisionData>,
+    #[serde(default)]
+    errors: Vec<ApiGraphQLError>,
+}
+
+/// One error the GraphQL answer carries — its message names the
+/// complaint.
+#[derive(serde::Deserialize)]
+struct ApiGraphQLError {
+    #[serde(default, deserialize_with = "null_as_empty")]
+    message: String,
+}
+
+/// The decisions query's `data`: the repository the query named.
+#[derive(serde::Deserialize)]
+struct ApiDecisionData {
+    #[serde(default)]
+    repository: Option<ApiDecisionRepository>,
+}
+
+/// The repository's open pull-request connection — GraphQL's own
+/// camelCase spelling.
+#[derive(serde::Deserialize)]
+struct ApiDecisionRepository {
+    #[serde(rename = "pullRequests", default)]
+    pull_requests: Option<ApiDecisionNodes>,
+}
+
+/// The connection's page: the nodes, each a request's number and the
+/// decision GitHub computes for it.
+#[derive(serde::Deserialize)]
+struct ApiDecisionNodes {
+    #[serde(default)]
+    nodes: Vec<ApiDecisionNode>,
+}
+
+/// One request's node: its number and the decision's own spelling —
+/// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED` — absent when
+/// the API reports none. GraphQL's camelCase spelling rides the
+/// struct.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiDecisionNode {
+    number: u64,
+    #[serde(default)]
+    review_decision: Option<String>,
+}
+
+/// GitHub's decision as the row reads it: the two verdicts stand;
+/// `REVIEW_REQUIRED` — no verdict yet — and anything unspelled stand
+/// nothing: the row carries no badge for them.
+fn review_decision(spelling: Option<&str>) -> Option<ReviewDecision> {
+    match spelling.unwrap_or_default().trim().to_uppercase().as_str() {
+        "APPROVED" => Some(ReviewDecision::Approved),
+        "CHANGES_REQUESTED" => Some(ReviewDecision::ChangesRequested),
+        _ => None,
+    }
+}
+
+/// The decisions answer read into the verdicts by number: the errors
+/// fail the read in as many words — GraphQL carries them with 200 —
+/// and a node whose decision the API does not spell stands out of the
+/// answer: the row carries no badge for it. An answer carrying neither
+/// data nor errors stands nothing — the query ran, the repository
+/// simply reported no requests.
+fn decisions_from_envelope(
+    envelope: ApiDecisionEnvelope,
+) -> RediffResult<Vec<(u64, ReviewDecision)>> {
+    if let Some(error) = envelope.errors.first() {
+        return Err(RediffError::GitHub(format!(
+            "the GitHub API's GraphQL answer carries an error: {}",
+            error.message
+        )));
+    }
+    let nodes = envelope
+        .data
+        .and_then(|data| data.repository)
+        .and_then(|repository| repository.pull_requests)
+        .map_or_else(Vec::new, |nodes| nodes.nodes);
+    Ok(nodes
+        .into_iter()
+        .filter_map(|node| {
+            Some((
+                node.number,
+                review_decision(node.review_decision.as_deref())?,
+            ))
+        })
+        .collect())
+}
+
+/// One API entry as a [`PullRequestReview`]: the reviewer and the face
+/// ride the entry's user, a deleted account's review standing without
+/// either; the state reads through [`ReviewState::from_api`], an
+/// unspelled one standing as a comment.
+fn to_pull_request_review(api: ApiPullRequestReview) -> PullRequestReview {
+    PullRequestReview {
+        id: api.id,
+        author: api
+            .user
+            .as_ref()
+            .map(|user| user.login.trim().to_owned())
+            .filter(|login| !login.is_empty())
+            .unwrap_or_default(),
+        avatar_url: api
+            .user
+            .as_ref()
+            .and_then(|user| user.avatar_url.as_deref())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned),
+        state: ReviewState::from_api(&api.state),
+        body: api.body,
+        submitted_at: api
+            .submitted_at
+            .map(|stamp| stamp.trim().to_owned())
+            .filter(|stamp| !stamp.is_empty()),
+        comments: Vec::new(),
+    }
+}
+
+/// One API entry as a [`ReviewThreadComment`]: the anchor's side reads
+/// through [`review_side`], and the author and the face ride the
+/// entry's user.
+fn to_review_thread_comment(api: ApiReviewThreadComment) -> ReviewThreadComment {
+    ReviewThreadComment {
+        id: api.id,
+        author: api
+            .user
+            .as_ref()
+            .map(|user| user.login.trim().to_owned())
+            .filter(|login| !login.is_empty())
+            .unwrap_or_default(),
+        avatar_url: api
+            .user
+            .as_ref()
+            .and_then(|user| user.avatar_url.as_deref())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned),
+        body: api.body,
+        created_at: api.created_at.trim().to_owned(),
+        path: api.path.trim().to_owned(),
+        line: api.line,
+        side: review_side(api.side.as_deref()),
+    }
+}
+
+/// The comment's side from the API's own spelling: `LEFT` stands as
+/// the original side, and `RIGHT` — like anything unspelled — as the
+/// modified side, GitHub's own anchor for an inline comment.
+fn review_side(side: Option<&str>) -> ReviewCommentSide {
+    match side.unwrap_or_default().trim().to_uppercase().as_str() {
+        "LEFT" => ReviewCommentSide::Original,
+        _ => ReviewCommentSide::Modified,
+    }
+}
+
+/// Group the API's inline comments under the reviews they ride: each
+/// review stands with its own comments, in the order the list carried
+/// them — oldest first. A comment no review carries stands aside —
+/// it rides no review's thread — and one whose review the list never
+/// answered stands aside the same.
+fn attach_review_comments(
+    mut reviews: Vec<PullRequestReview>,
+    listed: Vec<ApiReviewThreadComment>,
+) -> Vec<PullRequestReview> {
+    for comment in listed {
+        let Some(review_id) = comment.pull_request_review_id else {
+            continue;
+        };
+        if let Some(review) = reviews.iter_mut().find(|review| review.id == review_id) {
+            review.comments.push(to_review_thread_comment(comment));
+        }
+    }
+    reviews
 }
 
 #[cfg(test)]
@@ -1340,6 +1927,330 @@ mod tests {
         assert_eq!(bare.body, "");
         assert_eq!(bare.created_at, "");
         assert!(bare.user.is_none());
+
+        // A request left blank: GitHub sends the description as
+        // `null`, not `""` — the empty default stands in its place,
+        // the page never rejected whole.
+        let blank: ApiPullRequestDetails = serde_json::from_str(
+            r#"{"number": 123, "body": null, "created_at": "2026-12-01T10:00:00Z"}"#,
+        )
+        .expect("the blank page parses");
+        assert_eq!(blank.body, "", "a null description stands empty");
+    }
+
+    /// The decisions answer reads into the verdicts by number: the
+    /// two verdicts stand by their spellings, `REVIEW_REQUIRED` — no
+    /// verdict yet — and a null or unspelled decision stand out of
+    /// the answer, and an `errors` entry fails the read in as many
+    /// words. GraphQL carries its errors with 200: the envelope
+    /// decides.
+    #[test]
+    fn the_decisions_answer_reads_into_the_verdicts() {
+        let envelope: ApiDecisionEnvelope = serde_json::from_str(
+            r#"{
+                "data": {
+                    "repository": {
+                        "pullRequests": {
+                            "nodes": [
+                                { "number": 12, "reviewDecision": "APPROVED" },
+                                { "number": 7, "reviewDecision": "CHANGES_REQUESTED" },
+                                { "number": 5, "reviewDecision": "REVIEW_REQUIRED" },
+                                { "number": 3, "reviewDecision": null },
+                                { "number": 1 }
+                            ]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("the answer parses");
+        let decisions = decisions_from_envelope(envelope).expect("the answer stands");
+        assert_eq!(
+            decisions,
+            vec![
+                (12, ReviewDecision::Approved),
+                (7, ReviewDecision::ChangesRequested),
+            ],
+            "the verdicts stand by number; the rest stand out"
+        );
+
+        // The errors entry fails the read in as many words.
+        let envelope: ApiDecisionEnvelope =
+            serde_json::from_str(r#"{"errors": [{"message": "Something broke"}], "data": null}"#)
+                .expect("the answer parses");
+        let err = decisions_from_envelope(envelope).expect_err("the error fails the read");
+        assert!(
+            err.to_string().contains("Something broke"),
+            "the complaint names itself: {err}"
+        );
+
+        // An answer carrying neither data nor errors stands nothing.
+        let envelope: ApiDecisionEnvelope =
+            serde_json::from_str(r#"{"data": {"repository": null}}"#).expect("the answer parses");
+        assert_eq!(
+            decisions_from_envelope(envelope).expect("stands").len(),
+            0,
+            "the empty answer stands nothing"
+        );
+    }
+
+    /// The row's serde rides the picker's cache: a verdict round-trips
+    /// in its own spelling, and a cached list from before the verdict
+    /// stood up — a file carrying no `review_decision` — reads as
+    /// rows without their badges, never rejected whole.
+    #[test]
+    fn the_row_rides_the_cache_with_and_without_its_verdict() {
+        let with = PullRequest {
+            number: 12,
+            title: "Add a thing".to_owned(),
+            author: "contributor".to_owned(),
+            head_repo: None,
+            head_ref: "feature".to_owned(),
+            base_ref: "main".to_owned(),
+            fork: false,
+            head_sha: None,
+            updated_at: String::new(),
+            review_decision: Some(ReviewDecision::ChangesRequested),
+        };
+        let raw = serde_json::to_string(&with).expect("serializes");
+        assert!(
+            raw.contains("\"CHANGES_REQUESTED\""),
+            "the verdict stands in its own spelling: {raw}"
+        );
+        let back: PullRequest = serde_json::from_str(&raw).expect("deserializes");
+        assert_eq!(back, with);
+
+        // The older file: no verdict in it — the row stands without
+        // its badge, the cache never rejects it.
+        let older = serde_json::from_str::<PullRequest>(
+            r#"{
+                "number": 7, "title": "Fix", "author": "contributor",
+                "head_repo": null, "head_ref": "feature", "base_ref": "main",
+                "fork": true
+            }"#,
+        )
+        .expect("the older row parses");
+        assert_eq!(older.number, 7);
+        assert_eq!(
+            older.review_decision, None,
+            "the older row stands without its badge"
+        );
+    }
+
+    /// The review list's JSON reads into the fields the reviews carry:
+    /// the states map themselves, the reviewer and the face ride the
+    /// entry's user, the submission stamp stands. A bare review — no
+    /// user, no state, no body, no stamp — stands empty rather than
+    /// failing, and a state the API has not spelled reads as a
+    /// comment: one unknown must not fail the whole list.
+    #[test]
+    fn the_reviews_json_reads_into_its_fields() {
+        let listed: Vec<ApiPullRequestReview> = serde_json::from_str(
+            r#"[
+                {
+                    "id": 80,
+                    "user": { "login": "octo", "avatar_url": "https://avatars.example/1" },
+                    "state": "APPROVED",
+                    "body": "Looks good to me.",
+                    "submitted_at": "2026-12-01T10:00:00Z"
+                },
+                { "id": 81, "state": "CHANGES_REQUESTED", "submitted_at": null },
+                { "id": 82, "state": "SOMETHING_NEW" },
+                { "id": 83 }
+            ]"#,
+        )
+        .expect("the list parses");
+        let reviews: Vec<PullRequestReview> =
+            listed.into_iter().map(to_pull_request_review).collect();
+        assert_eq!(reviews[0].author, "octo");
+        assert_eq!(
+            reviews[0].avatar_url.as_deref(),
+            Some("https://avatars.example/1")
+        );
+        assert_eq!(reviews[0].state, ReviewState::Approved);
+        assert_eq!(reviews[0].body, "Looks good to me.");
+        assert_eq!(
+            reviews[0].submitted_at.as_deref(),
+            Some("2026-12-01T10:00:00Z")
+        );
+        assert_eq!(reviews[1].state, ReviewState::ChangesRequested);
+        assert!(
+            reviews[1].author.is_empty(),
+            "a deleted account stands without one"
+        );
+        assert!(reviews[1].submitted_at.is_none());
+        assert_eq!(
+            reviews[2].state,
+            ReviewState::Commented,
+            "an unspelled state stands as a comment"
+        );
+        assert_eq!(
+            reviews[3].state,
+            ReviewState::Commented,
+            "a bare review stands"
+        );
+        assert_eq!(reviews[3].body, "", "a bare review's message stands empty");
+        assert!(reviews.iter().all(|review| review.comments.is_empty()));
+    }
+
+    /// The API's review comment reads into its anchor: the side's own
+    /// spelling maps — `LEFT` the original side, `RIGHT` the modified
+    /// one — and an unspelled or absent side stands as the modified
+    /// side, GitHub's own anchor.
+    #[test]
+    fn the_review_comment_reads_its_anchor() {
+        let listed: Vec<ApiReviewThreadComment> = serde_json::from_str(
+            r#"[
+                { "id": 7, "user": { "login": "octo" }, "body": "Here.", "created_at": "2026-12-02T10:00:00Z", "path": "src/main.rs", "line": 42, "side": "LEFT", "pull_request_review_id": 80 },
+                { "id": 8, "body": "There.", "path": "src/lib.rs", "side": "RIGHT" },
+                { "id": 9, "body": "Where." }
+            ]"#,
+        )
+        .expect("the list parses");
+        let comments: Vec<ReviewThreadComment> =
+            listed.into_iter().map(to_review_thread_comment).collect();
+        assert_eq!(comments[0].side, ReviewCommentSide::Original);
+        assert_eq!(comments[0].line, Some(42));
+        assert_eq!(comments[0].path, "src/main.rs");
+        assert_eq!(comments[0].author, "octo");
+        assert_eq!(comments[1].side, ReviewCommentSide::Modified);
+        assert_eq!(
+            comments[1].line, None,
+            "an anchor the API omits stands none"
+        );
+        assert_eq!(comments[2].side, ReviewCommentSide::Modified);
+    }
+
+    /// The comments group under the reviews they ride, in the order
+    /// the list carried them; a comment no review carries — one the
+    /// API reports without a review, one whose review the list never
+    /// answered — stands aside.
+    #[test]
+    fn the_review_comments_group_under_their_reviews() {
+        let reviews = vec![
+            PullRequestReview {
+                id: 80,
+                author: "octo".to_owned(),
+                avatar_url: None,
+                state: ReviewState::Approved,
+                body: String::new(),
+                submitted_at: None,
+                comments: Vec::new(),
+            },
+            PullRequestReview {
+                id: 81,
+                author: "bot".to_owned(),
+                avatar_url: None,
+                state: ReviewState::ChangesRequested,
+                body: String::new(),
+                submitted_at: None,
+                comments: Vec::new(),
+            },
+        ];
+        let listed: Vec<ApiReviewThreadComment> = serde_json::from_str(
+            r#"[
+                { "id": 1, "body": "First.", "pull_request_review_id": 80 },
+                { "id": 2, "body": "Second.", "pull_request_review_id": 81 },
+                { "id": 3, "body": "Third.", "pull_request_review_id": 80 },
+                { "id": 4, "body": "Riderless." },
+                { "id": 5, "body": "Orphaned.", "pull_request_review_id": 99 }
+            ]"#,
+        )
+        .expect("the list parses");
+        let grouped = attach_review_comments(reviews, listed);
+        assert_eq!(
+            grouped[0].comments.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![1, 3],
+            "the review's comments stand in the list's order"
+        );
+        assert_eq!(
+            grouped[1].comments.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+
+    /// The verdict reads the reviews: an outstanding approval stands
+    /// approved, an outstanding request for changes stands blocking —
+    /// it outranks the approval when both stand — and dismissed,
+    /// commented, and pending reviews carry no verdict. An empty list
+    /// stands nothing.
+    #[test]
+    fn the_verdict_reads_the_reviews() {
+        let review = |state| PullRequestReview {
+            id: 1,
+            author: "octo".to_owned(),
+            avatar_url: None,
+            state,
+            body: String::new(),
+            submitted_at: None,
+            comments: Vec::new(),
+        };
+        assert_eq!(review_verdict(&[]), None, "no reviews stand no verdict");
+        assert_eq!(
+            review_verdict(&[review(ReviewState::Commented)]),
+            None,
+            "a comment carries no verdict"
+        );
+        assert_eq!(
+            review_verdict(&[review(ReviewState::Approved)]),
+            Some(PullRequestVerdict::Approved)
+        );
+        assert_eq!(
+            review_verdict(&[review(ReviewState::ChangesRequested)]),
+            Some(PullRequestVerdict::ChangesRequested)
+        );
+        assert_eq!(
+            review_verdict(&[
+                review(ReviewState::Approved),
+                review(ReviewState::ChangesRequested),
+            ]),
+            Some(PullRequestVerdict::ChangesRequested),
+            "the blocking verdict outranks the approving one"
+        );
+        assert_eq!(
+            review_verdict(&[
+                review(ReviewState::Dismissed),
+                review(ReviewState::Approved)
+            ]),
+            Some(PullRequestVerdict::Approved),
+            "a dismissal carries no verdict of its own"
+        );
+        assert!(
+            !ReviewState::Dismissed.is_verdict() && !ReviewState::Pending.is_verdict(),
+            "a dismissal and a pending review carry no verdict"
+        );
+    }
+
+    /// The review's serde round trip: the cache stands reviews between
+    /// sessions exactly as they fell — the states and the sides in
+    /// their own spellings.
+    #[test]
+    fn the_reviews_round_trip_through_the_cache() {
+        let reviews = vec![PullRequestReview {
+            id: 80,
+            author: "octo".to_owned(),
+            avatar_url: Some("https://avatars.example/1".to_owned()),
+            state: ReviewState::ChangesRequested,
+            body: "Fix the thing.".to_owned(),
+            submitted_at: Some("2026-12-01T10:00:00Z".to_owned()),
+            comments: vec![ReviewThreadComment {
+                id: 7,
+                author: "octo".to_owned(),
+                avatar_url: None,
+                body: "Here.".to_owned(),
+                created_at: "2026-12-02T10:00:00Z".to_owned(),
+                path: "src/main.rs".to_owned(),
+                line: Some(42),
+                side: ReviewCommentSide::Original,
+            }],
+        }];
+        let raw = serde_json::to_string(&reviews).expect("serializes");
+        assert!(
+            raw.contains("\"CHANGES_REQUESTED\"") && raw.contains("\"LEFT\""),
+            "the states and the sides stand in their own spellings: {raw}"
+        );
+        let back: Vec<PullRequestReview> = serde_json::from_str(&raw).expect("deserializes");
+        assert_eq!(back, reviews);
     }
 
     #[test]
@@ -1571,6 +2482,7 @@ mod tests {
             fork: false,
             head_sha: head_sha.map(str::to_owned),
             updated_at: updated_at.to_owned(),
+            review_decision: None,
         }
     }
 

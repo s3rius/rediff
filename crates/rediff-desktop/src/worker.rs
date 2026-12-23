@@ -40,7 +40,7 @@ use rediff_core::{
     Definition, HoverDocs, LSPClient, SplitChunk, Splitter,
     config::RediffConfig,
     git,
-    github::{self, GithubUser, PullRequest, PullRequestDiscussion},
+    github::{self, GithubUser, PullRequest, PullRequestDiscussion, PullRequestReview},
     observer::{SplitEvent, SplitObserver},
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -227,6 +227,17 @@ pub enum Job {
         number: u64,
         reply: oneshot::Sender<Outcome>,
     },
+    /// The submitted reviews of `repo`'s pull request `number`: each
+    /// review over the verdict it carries and the inline comments it
+    /// rides. The review page's Reviews tab reads them — and the
+    /// header's verdict badge — best-effort like every GitHub read,
+    /// the screen toasting the failure and standing with whatever it
+    /// held before.
+    FetchPullRequestReviews {
+        repo: PathBuf,
+        number: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
     /// Post one conversation comment on `repo`'s pull request
     /// `number` — the discussion pane's comment box rides it: the
     /// text goes to GitHub as a comment on the request itself, not on
@@ -384,6 +395,7 @@ impl Job {
             // neither do they jump a review the reviewer is waiting on.
             | Self::FetchPullRequests { .. }
             | Self::FetchPullRequestDiscussion { .. }
+            | Self::FetchPullRequestReviews { .. }
             | Self::FetchUserAvatar { .. } => 1,
             // Hover rides with the watchers: the docs under the pointer
             // are the most transient job there is — the next hover event
@@ -401,6 +413,7 @@ impl Job {
             Self::RefreshBranches { .. } => "refresh-branches",
             Self::FetchPullRequests { .. } => "fetch-pull-requests",
             Self::FetchPullRequestDiscussion { .. } => "fetch-pr-discussion",
+            Self::FetchPullRequestReviews { .. } => "fetch-pr-reviews",
             Self::StageAll { .. } => "stage-all",
             Self::FetchPrBase { .. } => "fetch-pr-base",
             Self::SubmitPullRequestReview { .. } => "submit-pr-review",
@@ -625,6 +638,12 @@ pub enum Outcome {
     /// list when the request carries none — `Err` when the fetch
     /// itself failed. The review screen's Discussion tab reads it.
     PullRequestDiscussion(Result<PullRequestDiscussion, String>),
+    /// The pull request's submitted reviews: `Ok` with each review
+    /// over the verdict it carries and its inline comments — an empty
+    /// list when the request carries no review — `Err` when the fetch
+    /// itself failed. The review screen's Reviews tab and its header's
+    /// verdict badge read them.
+    PullRequestReviews(Result<Vec<PullRequestReview>, String>),
     /// The comment box's post: `Ok` when the conversation comment
     /// landed on the request, `Err` with the API's complaint — the
     /// screen refreshes the discussion on success and toasts the
@@ -792,46 +811,14 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
         Job::RefreshBranches { repo, reply } => {
             let _ = reply.send(Outcome::Project(project_info(&repo)));
         }
-        Job::FetchPullRequests { repo, reply } => {
-            let outcome = runtime.block_on(fetch_pull_requests(
-                session.as_ref(),
-                &repo,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::PullRequests(outcome));
-        }
-        Job::FetchPullRequestDiscussion {
-            repo,
-            number,
-            reply,
-        } => {
-            let outcome = runtime.block_on(fetch_pull_request_discussion(
-                &repo,
-                number,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::PullRequestDiscussion(outcome));
-        }
-        Job::PostPullRequestComment {
-            repo,
-            number,
-            body,
-            reply,
-        } => {
-            let outcome = runtime.block_on(post_pull_request_comment(
-                &repo,
-                number,
-                &body,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::CommentPosted(outcome));
-        }
-        Job::FetchUserAvatar { reply } => {
-            // The face is the sign-in's own business — the store's
-            // default path, the API's answer, nothing of the repo's.
-            let outcome =
-                runtime.block_on(fetch_user_avatar(github_auth::default_path().as_deref()));
-            let _ = reply.send(Outcome::UserAvatar(outcome));
+        Job::FetchPullRequests { .. }
+        | Job::FetchPullRequestDiscussion { .. }
+        | Job::FetchPullRequestReviews { .. }
+        | Job::PostPullRequestComment { .. }
+        | Job::FetchUserAvatar { .. } => {
+            // GitHub's own business — the origin URL and the stored
+            // sign-in carry it, the repo path alone.
+            dispatch_github_job(runtime, session.as_ref(), job);
         }
         Job::StageAll { .. }
         | Job::RepoFingerprint { .. }
@@ -876,6 +863,74 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
         Job::Peek { .. } | Job::PeekFile { .. } | Job::Hover { .. } => {
             run_peek_job(runtime, session, job);
         }
+    }
+}
+
+/// The GitHub reads: the pull-request list, the request's conversation,
+/// its reviews, the comment box's post, and the sign-in's face. Each
+/// rides the origin URL and the stored sign-in — the repo path alone —
+/// and answers its reply; the loop routes them here so the
+/// session-bound arms stay the loop's whole business.
+fn dispatch_github_job(
+    runtime: &tokio::runtime::Runtime,
+    session: Option<&ProjectSession>,
+    job: Job,
+) {
+    match job {
+        Job::FetchPullRequests { repo, reply } => {
+            let outcome = runtime.block_on(fetch_pull_requests(
+                session,
+                &repo,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::PullRequests(outcome));
+        }
+        Job::FetchPullRequestDiscussion {
+            repo,
+            number,
+            reply,
+        } => {
+            let outcome = runtime.block_on(fetch_pull_request_discussion(
+                &repo,
+                number,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::PullRequestDiscussion(outcome));
+        }
+        Job::FetchPullRequestReviews {
+            repo,
+            number,
+            reply,
+        } => {
+            let outcome = runtime.block_on(fetch_pull_request_reviews(
+                &repo,
+                number,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::PullRequestReviews(outcome));
+        }
+        Job::PostPullRequestComment {
+            repo,
+            number,
+            body,
+            reply,
+        } => {
+            let outcome = runtime.block_on(post_pull_request_comment(
+                &repo,
+                number,
+                &body,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::CommentPosted(outcome));
+        }
+        Job::FetchUserAvatar { reply } => {
+            // The face is the sign-in's own business — the store's
+            // default path, the API's answer, nothing of the repo's.
+            let outcome =
+                runtime.block_on(fetch_user_avatar(github_auth::default_path().as_deref()));
+            let _ = reply.send(Outcome::UserAvatar(outcome));
+        }
+        _ => unreachable!("only the GitHub reads arrive"),
     }
 }
 
@@ -1193,11 +1248,29 @@ async fn fetch_pull_requests(
         github_repo.owner,
         github_repo.name
     );
-    client
+    let mut pulls = client
         .list_open_pull_requests(&github_repo)
         .await
-        .map(Some)
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    // The verdicts ride best-effort: the decisions' call failing
+    // leaves the rows standing, their badges simply absent — the
+    // list itself is the news, the verdicts its garnish. One GraphQL
+    // call answers the whole list; the join keys by the request's
+    // number.
+    match client.fetch_review_decisions(&github_repo).await {
+        Ok(decisions) => {
+            for pr in &mut pulls {
+                pr.review_decision = decisions
+                    .iter()
+                    .find(|(number, _)| *number == pr.number)
+                    .map(|(_, decision)| *decision);
+            }
+        }
+        Err(err) => {
+            tracing::warn!("the review decisions could not be fetched: {err}");
+        }
+    }
+    Ok(Some(pulls))
 }
 
 /// The conversation comments of `repo`'s pull request `number`: the
@@ -1211,6 +1284,21 @@ async fn fetch_pull_request_discussion(
     let (client, github_repo) = github_context(repo, auth_file).await?;
     client
         .fetch_pull_request_discussion(&github_repo, number)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The submitted reviews of `repo`'s pull request `number`: the origin
+/// URL and the stored sign-in carry the call — the same context every
+/// GitHub read rides — the repo path alone.
+async fn fetch_pull_request_reviews(
+    repo: &std::path::Path,
+    number: u64,
+    auth_file: Option<&std::path::Path>,
+) -> Result<Vec<PullRequestReview>, String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .fetch_pull_request_reviews(&github_repo, number)
         .await
         .map_err(|err| err.to_string())
 }

@@ -19,6 +19,7 @@ mod highlight;
 mod http_client;
 mod pr_cache;
 mod recent;
+mod reviews_cache;
 mod root_guard;
 mod screens;
 mod settings;

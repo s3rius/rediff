@@ -63,6 +63,7 @@ pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_
     // Discussion tab, once stood up, takes the window's whole width
     // over the diff.
     let discussion_up = screen.discussion_visible();
+    let reviews_up = screen.reviews_visible();
     let tabs_stand = screen.tabs_stand();
     v_flex()
         .size_full()
@@ -76,6 +77,8 @@ pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_
         .when(tabs_stand, |this| this.child(screen.review_tab_bar(cx)))
         .child(if discussion_up {
             screen.discussion_pane(cx)
+        } else if reviews_up {
+            screen.reviews_pane(cx)
         } else {
             // `h_flex` centers its children across the cross axis
             // (gpui-base), so every pane carries an explicit `h_full` to
@@ -149,7 +152,10 @@ impl ReviewScreen {
     /// The header row: back to the picker + what is being reviewed —
     /// directly above the sidebar. The diff viewer's settings live in
     /// the sidebar's View section now: they belong beside the review's
-    /// own panels, not in a corner icon far from them.
+    /// own panels, not in a corner icon far from them. A pull request's
+    /// verdict rides the row too — approved or changes requested, on
+    /// every tab: the answer the request carries is the review page's
+    /// first question.
     fn header(&self) -> gpui_kit::AnyElement {
         // The handler outlives the render — own the handle.
         let weak_back = self.weak_self.clone();
@@ -173,6 +179,30 @@ impl ReviewScreen {
                 div()
                     .font_weight(FontWeight::MEDIUM)
                     .child(reviewing_title(&self.target)),
+            )
+            .when_some(
+                self.pr_reviews
+                    .as_ref()
+                    .and_then(|reviews| rediff_core::github::review_verdict(reviews)),
+                |this, verdict| {
+                    // The request's verdict at a glance: the approval or
+                    // the request for changes the reviews stand — the
+                    // blocking one winning, GitHub's merge box doing the
+                    // same.
+                    let (tag, label) = match verdict {
+                        rediff_core::github::PullRequestVerdict::Approved => {
+                            (Tag::success().outline().small(), "Approved")
+                        }
+                        rediff_core::github::PullRequestVerdict::ChangesRequested => {
+                            (Tag::danger().outline().small(), "Changes requested")
+                        }
+                    };
+                    this.child(
+                        div()
+                            .debug_selector(|| "pr-verdict-tag".to_owned())
+                            .child(tag.child(label)),
+                    )
+                },
             )
             .into_any_element()
     }
@@ -966,16 +996,17 @@ fn published_tag() -> gpui_kit::Div {
 // ----------------------------------------------------------------------
 
 impl ReviewScreen {
-    /// The review's tab bar: Discussion over Diff — standing on every
-    /// pull-request review from its open, whatever the discussion
-    /// carries: a cached answer, an empty pane, or the fetch's
-    /// complaint. The click stands the picked tab up: the discussion
-    /// pane takes the window's whole width, the diff's sidebar and
-    /// panes ride beneath the Diff tab.
+    /// The review's tab bar: Discussion over Reviews over Diff —
+    /// standing on every pull-request review from its open, whatever
+    /// the discussion carries: a cached answer, an empty pane, or the
+    /// fetch's complaint. The click stands the picked tab up: the
+    /// discussion and reviews panes take the window's whole width,
+    /// the diff's sidebar and panes ride beneath the Diff tab.
     pub(super) fn review_tab_bar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let selected = match self.review_tab {
             ReviewTab::Discussion => 0,
-            ReviewTab::Diff => 1,
+            ReviewTab::Reviews => 1,
+            ReviewTab::Diff => 2,
         };
         // The click handler outlives the render — own the handle.
         let weak = self.weak_self.clone();
@@ -990,10 +1021,10 @@ impl ReviewScreen {
                     .underline()
                     .selected_index(selected)
                     .on_click(move |ix, window, cx| {
-                        let tab = if *ix == 0 {
-                            ReviewTab::Discussion
-                        } else {
-                            ReviewTab::Diff
+                        let tab = match *ix {
+                            0 => ReviewTab::Discussion,
+                            1 => ReviewTab::Reviews,
+                            _ => ReviewTab::Diff,
                         };
                         // The window rides the click: the search's
                         // label follows the tab, and its setter takes
@@ -1005,7 +1036,11 @@ impl ReviewScreen {
                             screen.sync_search_placeholder(window, cx);
                         });
                     })
-                    .children([Tab::new().label("Discussion"), Tab::new().label("Diff")]),
+                    .children([
+                        Tab::new().label("Discussion"),
+                        Tab::new().label("Reviews"),
+                        Tab::new().label("Diff"),
+                    ]),
             )
             .into_any_element()
     }
@@ -1289,7 +1324,7 @@ impl ReviewScreen {
                     .items_center()
                     .min_w_0()
                     .child(comment_avatar(avatar_url, author, cx))
-                    .child(author_name(item_id, author, cx))
+                    .child(author_name("discussion", item_id, author, cx))
                     .child(
                         div()
                             .id(format!("discussion-time-{item_id}"))
@@ -1312,7 +1347,9 @@ impl ReviewScreen {
                     discussion::split_discussion_blocks(&body)
                         .into_iter()
                         .enumerate()
-                        .map(|(ix, block)| self.discussion_block(item_id, ix, &block, cx)),
+                        .map(|(ix, block)| {
+                            self.discussion_block("discussion", item_id, ix, &block, cx)
+                        }),
                 ),
             )
             .into_any_element()
@@ -1324,8 +1361,15 @@ impl ReviewScreen {
     /// into links; a `<details>` block as a collapsible — the summary's
     /// header toggles the body's stand, and the body's own text rides the
     /// same Markdown view.
+    ///
+    /// The `scope` names the pane the block rides — `discussion`,
+    /// `review`, `review-comment`: every id and selector the block
+    /// carries names its scope, so the reviews' items never collide
+    /// with the conversation's on GitHub's own ids — a review and a
+    /// comment carrying the same number stand as different blocks.
     fn discussion_block(
         &self,
+        scope: &str,
         item_id: u64,
         ix: usize,
         block: &discussion::DiscussionBlock,
@@ -1333,7 +1377,7 @@ impl ReviewScreen {
     ) -> gpui_kit::AnyElement {
         match block {
             discussion::DiscussionBlock::Prose(text) => {
-                discussion_markdown(format!("discussion-prose-{item_id}-{ix}"), text)
+                discussion_markdown(format!("{scope}-prose-{item_id}-{ix}"), text)
                     .into_any_element()
             }
             discussion::DiscussionBlock::Details {
@@ -1341,19 +1385,21 @@ impl ReviewScreen {
                 body,
                 open,
             } => {
-                let key = (item_id, ix);
+                let key = format!("{scope}-{item_id}-{ix}");
                 let default = *open;
                 let is_open = self.details_open.get(&key).copied().unwrap_or(default);
                 let weak_toggle = self.weak_self.clone();
                 let mut element = v_flex()
-                    .debug_selector(move || format!("discussion-details-{item_id}-{ix}"))
+                    .debug_selector(move || format!("{scope}-details-{item_id}-{ix}"))
                     .min_w_0()
                     .rounded(cx.theme().radius)
                     .border_1()
                     .border_color(cx.theme().border)
                     .child(
-                        Button::new(format!("details-toggle-{item_id}-{ix}"))
-                            .debug_selector(move || format!("details-toggle-{item_id}-{ix}"))
+                        Button::new(format!("{scope}-details-toggle-{item_id}-{ix}"))
+                            .debug_selector(move || {
+                                format!("{scope}-details-toggle-{item_id}-{ix}")
+                            })
                             .ghost()
                             .small()
                             .w_full()
@@ -1364,7 +1410,8 @@ impl ReviewScreen {
                             })
                             .label(summary.clone())
                             .on_click(move |_, _, cx| {
-                                entity::with_weak(weak_toggle.as_ref(), cx, |screen, cx| {
+                                let key = key.clone();
+                                entity::with_weak(weak_toggle.as_ref(), cx, move |screen, cx| {
                                     screen.toggle_details(key, default, cx);
                                 });
                             }),
@@ -1372,13 +1419,11 @@ impl ReviewScreen {
                 if is_open {
                     element = element.child(
                         div()
-                            .debug_selector(move || {
-                                format!("discussion-details-body-{item_id}-{ix}")
-                            })
+                            .debug_selector(move || format!("{scope}-details-body-{item_id}-{ix}"))
                             .px_3()
                             .pb_2()
                             .child(discussion_markdown(
-                                format!("discussion-details-body-{item_id}-{ix}"),
+                                format!("{scope}-details-body-{item_id}-{ix}"),
                                 body,
                             )),
                     );
@@ -1389,17 +1434,383 @@ impl ReviewScreen {
     }
 }
 
+// ----------------------------------------------------------------------
+// The reviews — the pull request's submitted reviews, the tab's pane
+// ----------------------------------------------------------------------
+
+impl ReviewScreen {
+    /// The Reviews pane: the pull request's submitted reviews in
+    /// GitHub's shape — each review's verdict over its message, and
+    /// the review's inline comments beneath it, padded to the right of
+    /// the message so the review's words and its comments read apart.
+    /// It takes the window's whole width: the discussion pane's shape
+    /// stood up for the reviews' rows. While the answer rides the pane
+    /// stands on its loading line; a fetch that fell over stands the
+    /// complaint and its retry over a cache with nothing beneath it; a
+    /// request carrying no review stands the quiet line. The search's
+    /// query filters the reviews while the pane stands.
+    pub(super) fn reviews_pane(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let muted = cx.theme().muted_foreground;
+        // The pane stands on whatever the reviews hold: the answer
+        // (cached or fresh) renders; without one, the fetch's
+        // complaint stands over nothing — a failed refresh beneath a
+        // standing answer keeps the answer rendering, its complaint
+        // only toasting.
+        let body: gpui_kit::AnyElement = match self.pr_reviews.as_ref() {
+            None if self.reviews_failed => {
+                let weak_retry = self.weak_self.clone();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "reviews-failed".to_owned())
+                            .text_sm()
+                            .text_color(muted)
+                            .child("The reviews could not be loaded."),
+                    )
+                    .child(
+                        Button::new("retry-reviews")
+                            .debug_selector(|| "retry-reviews".to_owned())
+                            .label("Retry")
+                            .on_click(move |_, _, cx| {
+                                entity::with_weak(weak_retry.as_ref(), cx, |screen, cx| {
+                                    screen.fetch_reviews(cx);
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            }
+            // The wait: the answer rides, and the pane's loading line
+            // takes it.
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .debug_selector(|| "reviews-loading".to_owned())
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Loading the reviews…"),
+                )
+                .into_any_element(),
+            Some(reviews) => self.reviews_timeline(reviews, cx),
+        };
+        v_flex().flex_1().min_h_0().child(body).into_any_element()
+    }
+
+    /// The reviews' rows, oldest submission first — the order the fetch
+    /// stands them in. The pane's own scroll container, the discussion
+    /// pane's shape stood up for the reviews: the scrollbar overlay
+    /// rides the same handle. A query that matches no review says so;
+    /// a request carrying no review stands the quiet line, the tab
+    /// standing regardless.
+    fn reviews_timeline(
+        &self,
+        reviews: &[rediff_core::github::PullRequestReview],
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement {
+        let muted = cx.theme().muted_foreground;
+        // The query filters the reviews — the same list the pane draws.
+        let visible = self.visible_reviews();
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .child(
+                v_flex()
+                    .id("reviews-scroll")
+                    .size_full()
+                    .track_scroll(&self.reviews_scroll)
+                    .overflow_y_scroll()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .children(visible.iter().map(|review| self.review_item(review, cx)))
+                    // A query that matches no review says so.
+                    .when(visible.is_empty() && !reviews.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .flex_none()
+                                .child("No reviews match."),
+                        )
+                    })
+                    // A request carrying no review — the pane's quiet
+                    // line over nothing else.
+                    .when(reviews.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .debug_selector(|| "reviews-empty".to_owned())
+                                .text_sm()
+                                .text_color(muted)
+                                .flex_none()
+                                .child("No reviews yet."),
+                        )
+                    }),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&self.reviews_scroll)
+                        .id("reviews-scrollbar")
+                        .viewport_from_layout(),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// One review as the pane draws it — the conversation item's shape:
+    /// the reviewer's face and name over the posting time, the verdict's
+    /// tag closing the author line, the review's message beneath
+    /// indented to stand with the username's start. The review's inline
+    /// comments ride beneath, padded to the right of the message — a
+    /// rule between them and their own indentation — so the review's
+    /// message and its comment list read apart at a glance.
+    fn review_item(
+        &self,
+        review: &rediff_core::github::PullRequestReview,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement {
+        // The submission time reads at a glance — `3 days ago` — and
+        // the tooltip carries the absolute stamp's own words. A pending
+        // review carries no stamp yet: no time stands.
+        let relative = review
+            .submitted_at
+            .as_deref()
+            .map_or_else(String::new, discussion::relative_time);
+        let absolute = review
+            .submitted_at
+            .as_deref()
+            .map_or_else(String::new, discussion::format_timestamp);
+        // GitHub's shape: the emoji shortcodes stand up as the emoji
+        // themselves before the Markdown reads them.
+        let body = discussion::replace_emoji_shortcodes(&review.body);
+        v_flex()
+            .debug_selector(move || format!("review-item-{}", review.id))
+            .min_w_0()
+            // The scroll container's children keep their natural
+            // height — the pane scrolls them rather than squeezing
+            // them into the viewport.
+            .flex_none()
+            .gap_1()
+            // The author line: the face, the name — a link to the
+            // profile — the posting time after it, and the verdict's
+            // tag closing the row.
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .min_w_0()
+                    .child(comment_avatar(
+                        review.avatar_url.as_deref(),
+                        &review.author,
+                        cx,
+                    ))
+                    .child(author_name("review", review.id, &review.author, cx))
+                    .when(!relative.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id(format!("review-time-{}", review.id))
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| {
+                                        gpui_kit::component::tooltip::Tooltip::new(absolute.clone())
+                                    })
+                                    .into()
+                                })
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(relative),
+                        )
+                    })
+                    .child(review_state_tag(review.state, cx)),
+            )
+            // The review's message: indented to stand with the
+            // username's start, beneath the author line. A review
+            // carrying no message stands the tag and the comments
+            // alone.
+            .when(!review.body.trim().is_empty(), |this| {
+                this.child(
+                    div()
+                        .debug_selector(move || format!("review-message-{}", review.id))
+                        .pl_6()
+                        .min_w_0()
+                        .children(
+                            discussion::split_discussion_blocks(&body)
+                                .into_iter()
+                                .enumerate()
+                                .map(|(ix, block)| {
+                                    self.discussion_block("review", review.id, ix, &block, cx)
+                                }),
+                        ),
+                )
+            })
+            // The review's comments: padded to the right of the
+            // message — a rule between them and their own
+            // indentation — so the review's message and its comment
+            // list read apart.
+            .when(!review.comments.is_empty(), |this| {
+                this.child(
+                    div()
+                        .debug_selector(move || format!("review-comments-{}", review.id))
+                        .ml_10()
+                        .border_l_1()
+                        .border_color(cx.theme().border)
+                        .pl_3()
+                        .flex_none()
+                        .gap_2()
+                        .children(
+                            review
+                                .comments
+                                .iter()
+                                .map(|comment| self.review_comment_item(comment, cx)),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// One of a review's inline comments as the pane draws it — the
+    /// conversation item's shape at the review's indentation: the
+    /// commenter's face and name over the posting time, the anchor —
+    /// the file and the line the comment rides — right after them, and
+    /// the comment's text beneath.
+    fn review_comment_item(
+        &self,
+        comment: &rediff_core::github::ReviewThreadComment,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let relative = discussion::relative_time(&comment.created_at);
+        let absolute = discussion::format_timestamp(&comment.created_at);
+        // GitHub's shape: the emoji shortcodes stand up as the emoji
+        // themselves before the Markdown reads them.
+        let body = discussion::replace_emoji_shortcodes(&comment.body);
+        // The anchor: the file and the line the comment rides — the
+        // path alone when GitHub reports no line (the anchor moved or
+        // went out-of-date).
+        let anchor = comment.line.map_or_else(
+            || comment.path.clone(),
+            |line| format!("{}:{}", comment.path, line),
+        );
+        v_flex()
+            .debug_selector(move || format!("review-comment-item-{}", comment.id))
+            .min_w_0()
+            .flex_none()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .min_w_0()
+                    .child(comment_avatar(
+                        comment.avatar_url.as_deref(),
+                        &comment.author,
+                        cx,
+                    ))
+                    .child(author_name(
+                        "review-comment",
+                        comment.id,
+                        &comment.author,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id(format!("review-comment-time-{}", comment.id))
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| {
+                                    gpui_kit::component::tooltip::Tooltip::new(absolute.clone())
+                                })
+                                .into()
+                            })
+                            .text_xs()
+                            .text_color(muted)
+                            .child(relative),
+                    )
+                    .child(
+                        div()
+                            .id(format!("review-comment-anchor-{}", comment.id))
+                            .ml_auto()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(anchor),
+                    ),
+            )
+            .child(
+                div().pl_6().min_w_0().children(
+                    discussion::split_discussion_blocks(&body)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, block)| {
+                            self.discussion_block("review-comment", comment.id, ix, &block, cx)
+                        }),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+/// The review's state as the pane's tag reads it: the verdict the
+/// approval or the request for changes carries — the same colors the
+/// header's badge rides — a comment standing as one, a dismissal as
+/// another, and a pending review as quiet text: nothing has landed to
+/// tag.
+fn review_state_tag(
+    state: rediff_core::github::ReviewState,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    match state {
+        rediff_core::github::ReviewState::Approved => Tag::success()
+            .outline()
+            .small()
+            .child("Approved")
+            .into_any_element(),
+        rediff_core::github::ReviewState::ChangesRequested => Tag::danger()
+            .outline()
+            .small()
+            .child("Changes requested")
+            .into_any_element(),
+        rediff_core::github::ReviewState::Commented => Tag::info()
+            .outline()
+            .small()
+            .child("Commented")
+            .into_any_element(),
+        rediff_core::github::ReviewState::Dismissed => Tag::warning()
+            .outline()
+            .small()
+            .child("Dismissed")
+            .into_any_element(),
+        rediff_core::github::ReviewState::Pending => div()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child("Pending")
+            .into_any_element(),
+    }
+}
+
 /// The author's name as the conversation draws it: a link to their
 /// GitHub profile — the click opens it in the browser. A name GitHub
 /// reports none for (a deleted account) stands as plain text: there
-/// is no profile to open.
-fn author_name(item_id: u64, author: &str, _cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+/// is no profile to open. The `scope` names the pane the link rides —
+/// the conversation's and the reviews' items never collide on GitHub's
+/// own ids.
+fn author_name(
+    scope: &str,
+    item_id: u64,
+    author: &str,
+    _cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
     if author.is_empty() {
         return div().text_sm().into_any_element();
     }
     let url = format!("https://github.com/{author}");
-    Button::new(format!("author-link-{item_id}"))
-        .debug_selector(move || format!("author-link-{item_id}"))
+    Button::new(format!("{scope}-author-link-{item_id}"))
+        .debug_selector(move || format!("{scope}-author-link-{item_id}"))
         .link()
         .small()
         .label(author.to_owned())
