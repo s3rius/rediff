@@ -2912,6 +2912,13 @@ mod tests {
             screen.repo_root = repo.path().to_path_buf();
         });
         settle(cx);
+        // The fetches ride the real worker: their answers wake the
+        // awaiting tasks from the worker's own thread, and the test
+        // scheduler records such a wake as non-determinism unless
+        // parking stands allowed. The repo has no origin, so the fetches
+        // fail fast — without this the test races them: a reply landing
+        // inside the window panics the scheduler, a late one passes.
+        cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
             screen.fetch_discussion(cx);
             assert!(screen.discussion_fetching, "the fetch went out");
@@ -2957,6 +2964,13 @@ mod tests {
         screen.update(cx, |screen, _| {
             screen.repo_root = repo.path().to_path_buf();
         });
+        // The open's fetches — and the working-tree open's review job
+        // below — ride the real worker: their answers wake the awaiting
+        // tasks from the worker's own thread, which the test scheduler
+        // records as non-determinism unless parking stands allowed. The
+        // repo has no origin, so the fetches fail fast — without this
+        // the test races them.
+        cx.cx.dispatcher.allow_parking();
         let (started, fetching, reviews_fetching) = screen.update(cx, |screen, cx| {
             assert!(
                 screen.start(cx),
@@ -3044,6 +3058,11 @@ mod tests {
             "the tabs stand through the landing"
         );
         // …until the Diff tab's click calls for it: the review job rides.
+        // The job rides the real worker: its answer wakes the awaiting
+        // task from the worker's own thread, and the test scheduler
+        // records such a wake as non-determinism unless parking stands
+        // allowed.
+        cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
             screen.set_review_tab(ReviewTab::Diff, cx);
         });
@@ -3069,6 +3088,13 @@ mod tests {
         screen.update(cx, |screen, _| {
             screen.repo_root = repo.path().to_path_buf();
         });
+        // The refreshes ride the real worker: their answers wake the
+        // awaiting tasks from the worker's own thread, and the test
+        // scheduler records such a wake as non-determinism unless
+        // parking stands allowed. The repo has no origin, so the fetches
+        // fail fast — without this the test races them: a reply landing
+        // inside the window panics the scheduler, a late one passes.
+        cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
             // Never fetched: the root's update has nothing to refresh.
             screen.note_pr_request_updated(cx);
@@ -3813,6 +3839,11 @@ mod tests {
         });
         let visible = cx.update(|_window, cx| screen.read(cx).discussion_visible());
         assert!(visible, "the landed conversation stands");
+        // The Diff tab's stand calls the deferred split: the review job
+        // rides the real worker, and its answer wakes the awaiting task
+        // from the worker's own thread — parking stands allowed for that
+        // wake, or the scheduler records the test as non-deterministic.
+        cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
             screen.set_review_tab(ReviewTab::Diff, cx);
         });
@@ -4385,7 +4416,12 @@ mod tests {
             ReviewTab::Discussion,
             "the first landing picks Discussion"
         );
-        // …the reviewer moves to the diff…
+        // …the reviewer moves to the diff… the stand calls the deferred
+        // split: the review job rides the real worker, and its answer
+        // wakes the awaiting task from the worker's own thread — parking
+        // stands allowed for that wake, or the scheduler records the test
+        // as non-deterministic.
+        cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
             screen.set_review_tab(ReviewTab::Diff, cx);
         });
