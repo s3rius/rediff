@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use rediff_core::config::{LLMApiType, RediffConfig};
+use rediff_core::config::{ContextMode, LLMApiType, RediffConfig};
 use rig::completion::Effort as Reasoning;
 use secrecy::{ExposeSecret, SecretString};
 
@@ -243,6 +243,7 @@ pub fn save_llm(
     reasoning: Reasoning,
     api_key: &str,
     model: &str,
+    context_mode: ContextMode,
 ) -> Result<(), ConfigError> {
     if !path.exists() {
         generate_default(path);
@@ -270,11 +271,13 @@ pub fn save_llm(
     // back — no hand-rolled strings here.
     let api_type = toml_value(&api_type, path)?;
     let reasoning = toml_value(&reasoning, path)?;
+    let context_mode = toml_value(&context_mode, path)?;
     llm.insert("api_type".to_owned(), api_type);
     llm.insert("base_url".to_owned(), toml::Value::from(base_url));
     llm.insert("reasoning".to_owned(), reasoning);
     llm.insert("api_key".to_owned(), toml::Value::from(api_key));
     llm.insert("model".to_owned(), toml::Value::from(model));
+    llm.insert("context_mode".to_owned(), context_mode);
 
     let serialized = toml::to_string(&document).map_err(|err| ConfigError::Write {
         path: path.to_path_buf(),
@@ -538,6 +541,9 @@ mod tests {
         assert_eq!(config.llm.model, "any-lol");
         assert_eq!(config.llm.base_url, "https://chat.example.stream/v1");
         assert_eq!(config.llm.reasoning, Reasoning::Low);
+        // …and the keys the user did not mention keep the template's
+        // values — `context_mode` included.
+        assert_eq!(config.llm.context_mode, ContextMode::Minimal);
         // …and every default language server comes along.
         assert!(
             !config.lsp.is_empty(),
@@ -644,6 +650,7 @@ language_ids = {}
             Reasoning::High,
             "new-key",
             "new-model",
+            ContextMode::Full,
         )
         .expect("saves");
 
@@ -655,6 +662,7 @@ language_ids = {}
         assert_eq!(config.llm.reasoning, Reasoning::High);
         assert_eq!(config.llm.base_url, "https://new.example/v1");
         assert_eq!(config.llm.model, "new-model");
+        assert_eq!(config.llm.context_mode, ContextMode::Full);
         // The `[lsp.rust-analyzer]` table rides through untouched.
         assert_eq!(
             config.lsp["rust-analyzer"].cmd,

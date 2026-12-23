@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     arranger::DiffArranger,
+    config::ContextMode,
     error::RediffResult,
     git,
     llm::LLMClient,
@@ -61,6 +62,7 @@ pub struct SplitChunk {
 /// diff never reaches the next split's prompt.
 pub struct Splitter {
     repo: PathBuf,
+    context_mode: ContextMode,
     llm: crate::llm::LLMClient,
     lsp: crate::lsp::LSPClient,
 }
@@ -72,6 +74,7 @@ impl Splitter {
         lsp.set_warmup(config.lsp_warmup);
         Self {
             repo: repo.to_path_buf(),
+            context_mode: config.llm.context_mode,
             llm: LLMClient::new(config.llm),
             lsp,
         }
@@ -119,6 +122,10 @@ impl Splitter {
     /// from the diff as it stands now instead of revising from stale
     /// history.
     ///
+    /// `context_mode` overrides the session's configured context mode
+    /// for this split alone — a one-shot switch the caller does not
+    /// persist; `None` stands with the configured mode.
+    ///
     /// Groupings that fail validation are sent back to the model for a
     /// revision, up to `max_attempts` times (at least one attempt is
     /// always made, so `0` behaves as `1`); if the model still cannot
@@ -131,6 +138,7 @@ impl Splitter {
         to_ref: &str,
         max_attempts: usize,
         comment: Option<&str>,
+        context_mode: Option<ContextMode>,
         observer: Option<&dyn SplitObserver>,
     ) -> RediffResult<Vec<SplitChunk>> {
         let max_attempts = max_attempts.max(1);
@@ -181,7 +189,7 @@ impl Splitter {
             observer::report(observer, &SplitEvent::Completed);
             return Ok(arranger.structured(&arranger.mechanical_stack()));
         }
-        let mut prompt = arranger.summary();
+        let mut prompt = arranger.summary(context_mode.unwrap_or(self.context_mode));
         if let Some(comment) = comment {
             prompt.push_str(
                 "\n\nReviewer feedback on the previous grouping — revise the \
@@ -295,19 +303,20 @@ mod tests {
     use super::*;
     use crate::{
         RediffError,
-        config::{LLMApiType, LLMConfig, LspTimeouts, LspWarmup, RediffConfig},
+        config::{ContextMode, LLMApiType, LLMConfig, LspTimeouts, LspWarmup, RediffConfig},
         observer::{SplitEvent, SplitObserver},
     };
 
     fn dummy_config() -> RediffConfig {
         RediffConfig {
             llm: LLMConfig {
-                api_type: LLMApiType::OpenAI,
+                api_type: LLMApiType::default(),
                 base_url: "http://127.0.0.1:9/v1".to_string(),
                 reasoning: rig::completion::Effort::Low,
                 api_key: SecretString::from("test-key"),
                 model: "test-model".to_string(),
                 temperature: None,
+                context_mode: ContextMode::default(),
             },
             lsp: HashMap::new(),
             lsp_timeouts: LspTimeouts::default(),
@@ -406,7 +415,7 @@ mod tests {
             events: std::sync::Mutex::new(Vec::new()),
         };
         let stack = splitter
-            .split(Some(&first), &second, 3, None, Some(&observer))
+            .split(Some(&first), &second, 3, None, None, Some(&observer))
             .await
             .unwrap();
         assert_eq!(stack.len(), 1);
@@ -450,7 +459,7 @@ mod tests {
             events: std::sync::Mutex::new(Vec::new()),
         };
         let stack = splitter
-            .split(None, "HEAD", 3, None, Some(&observer))
+            .split(None, "HEAD", 3, None, None, Some(&observer))
             .await
             .unwrap();
         assert_eq!(stack.len(), 1);
@@ -480,7 +489,7 @@ mod tests {
         };
         assert!(
             splitter
-                .split(Some(&head), &head, 1, None, Some(&observer))
+                .split(Some(&head), &head, 1, None, None, Some(&observer))
                 .await
                 .unwrap()
                 .is_empty(),
@@ -509,7 +518,7 @@ mod tests {
             events: std::sync::Mutex::new(Vec::new()),
         };
         let err = splitter
-            .split(Some("no-such-ref"), &head, 1, None, Some(&observer))
+            .split(Some("no-such-ref"), &head, 1, None, None, Some(&observer))
             .await
             .unwrap_err();
         assert!(matches!(err, RediffError::Git(_)), "got {err}");

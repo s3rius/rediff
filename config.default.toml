@@ -13,6 +13,9 @@ reasoning = "medium"
 api_key = ""
 # Model name, e.g. 'gpt-5.1' or 'claude-sonnet-4-5'.
 model = ""
+# How much diff context each hunk carries into the grouping prompt:
+# 'minimal' (touched symbols only) or 'full' (the diff lines as well).
+context_mode = "minimal"
 # Sampling temperature; absent means the provider default.
 # temperature = 0.2
 

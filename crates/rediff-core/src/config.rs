@@ -2,11 +2,20 @@ use std::{collections::HashMap, time::Duration};
 
 use secrecy::SecretString;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LLMApiType {
+    #[default]
     OpenAI,
     Antropic,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextMode {
+    #[default]
+    Minimal,
+    Full,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -17,6 +26,11 @@ pub struct LLMConfig {
     pub api_key: SecretString,
     pub model: String,
     pub temperature: Option<f64>,
+    /// How much diff context the grouping prompt carries per hunk.
+    /// Defaults to [`ContextMode::default`] — a config written before
+    /// the key existed keeps parsing and stands at the minimal mode.
+    #[serde(default)]
+    pub context_mode: ContextMode,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -284,6 +298,27 @@ mod tests {
     fn unknown_api_type_is_rejected() {
         let result: Result<RediffConfig, _> =
             toml::from_str(&SAMPLE.replace("\"openai\"", "\"gemini\""));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn context_mode_parses_and_defaults_to_minimal() {
+        // A config predating the key stands at the default — the old
+        // behavior — instead of failing to parse.
+        let config: RediffConfig = toml::from_str(SAMPLE).unwrap();
+        assert_eq!(config.llm.context_mode, ContextMode::default());
+        assert_eq!(config.llm.context_mode, ContextMode::Minimal);
+
+        let config: RediffConfig =
+            toml::from_str(&SAMPLE.replace("temperature = 0.2", "context_mode = \"full\""))
+                .unwrap();
+        assert_eq!(config.llm.context_mode, ContextMode::Full);
+    }
+
+    #[test]
+    fn unknown_context_mode_is_rejected() {
+        let result: Result<RediffConfig, _> =
+            toml::from_str(&SAMPLE.replace("temperature = 0.2", "context_mode = \"lots\""));
         assert!(result.is_err());
     }
 

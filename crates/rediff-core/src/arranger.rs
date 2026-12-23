@@ -6,6 +6,7 @@ use std::{
 
 use crate::{
     LSPClient,
+    config::ContextMode,
     llm::GroupResponse,
     observer::{self, SplitEvent, SplitObserver},
 };
@@ -1131,7 +1132,7 @@ impl DiffArranger {
         clusters
     }
 
-    pub fn summary(&self) -> String {
+    pub fn summary(&self, context_mode: ContextMode) -> String {
         use std::fmt::Write as _;
 
         let clusters = self.candidates();
@@ -1160,15 +1161,25 @@ impl DiffArranger {
                     out.push(' ');
                     out.push_str(ctx);
                 }
-                if !hunk.symbols.is_empty() {
-                    let rendered: Vec<String> = hunk
-                        .symbols
-                        .iter()
-                        .map(|symbol| symbol.render_for(file.kind))
-                        .collect();
-                    let _ = write!(out, " [symbols: {}]", rendered.join(", "));
+                match context_mode {
+                    ContextMode::Minimal => {
+                        if !hunk.symbols.is_empty() {
+                            let rendered: Vec<String> = hunk
+                                .symbols
+                                .iter()
+                                .map(|symbol| symbol.render_for(file.kind))
+                                .collect();
+                            let _ = write!(out, " [symbols: {}]", rendered.join(", "));
+                        }
+                        out.push('\n');
+                    }
+                    ContextMode::Full => {
+                        out.push('\n');
+                        for line in &hunk.lines {
+                            line.render_into(&mut out);
+                        }
+                    }
                 }
-                out.push('\n');
             }
         }
         if !mechanical.is_empty() {
@@ -1769,7 +1780,7 @@ mod tests {
     fn summary_lists_dependencies_before_dependents() {
         let mut arranger = DiffArranger::parse(&combined()).unwrap();
         arranger.hunks[2].depends_on = vec![HunkId(0)];
-        let text = arranger.summary();
+        let text = arranger.summary(ContextMode::Minimal);
         assert!(text.find("#0 ").unwrap() < text.find("#2 ").unwrap());
     }
 
@@ -1813,7 +1824,7 @@ mod tests {
     #[test]
     fn summary_excludes_mechanical_files() {
         let arranger = parse_fixture("combined.diff");
-        let text = arranger.summary();
+        let text = arranger.summary(ContextMode::Minimal);
         assert!(text.contains("#0 f.txt"));
         assert!(text.contains("synth-bin.dat"));
         assert!(text.contains("Mechanical"));
@@ -1886,7 +1897,7 @@ mod tests {
         assert!(arranger.files.is_empty() && arranger.hunks.is_empty());
         assert!(
             arranger
-                .summary()
+                .summary(ContextMode::Minimal)
                 .contains("0 files, 0 code hunks in 0 cluster(s)")
         );
         assert_eq!(
@@ -2012,7 +2023,7 @@ mod tests {
             vec![TouchedSymbol::new("shared", SymbolChange::Modified, None)];
         arranger.hunks[3].symbols =
             vec![TouchedSymbol::new("shared", SymbolChange::Modified, None)];
-        let text = arranger.summary();
+        let text = arranger.summary(ContextMode::Minimal);
         assert!(
             text.contains("2 files, 4 code hunks in 2 cluster(s)"),
             "{text}"
@@ -2045,7 +2056,7 @@ mod tests {
         // A symbol stored on the deleted-file hunk renders as
         // deleted whatever change it was stored with.
         arranger.hunks[1].symbols = vec![TouchedSymbol::new("gone", SymbolChange::Modified, None)];
-        let text = arranger.summary();
+        let text = arranger.summary(ContextMode::Minimal);
         // Hunk #1 deleted gone.txt: shown from the old side, not as
         // `<deleted>:0-0`.
         assert!(text.contains("  #1 gone.txt:1-2"), "{text}");
@@ -2098,7 +2109,7 @@ mod tests {
             TouchedSymbol::new("piss", SymbolChange::Added, Some(SymbolKind::INTERFACE)),
             TouchedSymbol::new("bare", SymbolChange::Deleted, None),
         ];
-        let text = arranger.summary();
+        let text = arranger.summary(ContextMode::Minimal);
         assert!(
             text.contains("[symbols: ~function shit, +interface piss, -bare]"),
             "{text}"
@@ -2106,29 +2117,50 @@ mod tests {
     }
 
     #[test]
+    fn summary_full_mode_carries_the_hunk_lines() {
+        let diff = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";
+        let arranger = DiffArranger::parse(diff).unwrap();
+        // Full mode renders the cluster's diff lines into the prompt.
+        let text = arranger.summary(ContextMode::Full);
+        assert!(text.contains("#0 f.txt:1-2"), "{text}");
+        assert!(text.contains("-old"), "{text}");
+        assert!(text.contains("+new"), "{text}");
+        // Minimal mode leaves them out — the range and symbols only.
+        let minimal = arranger.summary(ContextMode::Minimal);
+        assert!(!minimal.contains("-old"), "{minimal}");
+        assert!(!minimal.contains("+new"), "{minimal}");
+    }
+
+    #[test]
     fn summary_shows_created_and_pure_deletion_hunks_from_the_side_with_lines() {
         let arranger = parse_fixture("new-file.diff");
         assert!(
-            arranger.summary().contains("  #0 new.txt:1-2"),
+            arranger
+                .summary(ContextMode::Minimal)
+                .contains("  #0 new.txt:1-2"),
             "{}",
-            arranger.summary()
+            arranger.summary(ContextMode::Minimal)
         );
         // A hunk whose new side still has lines shows the new range.
         let diff = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,2 @@\n keep\n-old\n keep2\n";
         let arranger = DiffArranger::parse(diff).unwrap();
         assert!(
-            arranger.summary().contains("  #0 f.txt:1-2"),
+            arranger
+                .summary(ContextMode::Minimal)
+                .contains("  #0 f.txt:1-2"),
             "{}",
-            arranger.summary()
+            arranger.summary(ContextMode::Minimal)
         );
         // A pure deletion has no new lines, so the old range is the
         // meaningful one.
         let diff = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -2 +1,0 @@\n-old\n";
         let arranger = DiffArranger::parse(diff).unwrap();
         assert!(
-            arranger.summary().contains("  #0 f.txt:2-2"),
+            arranger
+                .summary(ContextMode::Minimal)
+                .contains("  #0 f.txt:2-2"),
             "{}",
-            arranger.summary()
+            arranger.summary(ContextMode::Minimal)
         );
     }
 
@@ -2400,7 +2432,7 @@ mod tests {
             ),
             (7, 4)
         );
-        let text = arranger.summary();
+        let text = arranger.summary(ContextMode::Minimal);
         assert!(
             text.contains("1 files, 2 code hunks in 2 cluster(s)"),
             "{text}"

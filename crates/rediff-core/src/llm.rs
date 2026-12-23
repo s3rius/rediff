@@ -8,43 +8,49 @@ use secrecy::ExposeSecret;
 use crate::{config::LLMConfig, error::RediffResult};
 
 const PREAMBLE: &str = r"
-You receive structural summaries of a large git diff and group them into
-the most reviewable units: each patch should be a coherent change a reviewer 
-can understand and approve on its own.
+You receive a structural summary of a large git diff. Group its hunks into
+patches: each patch must be one coherent change a reviewer can understand
+and approve on its own.
 
-Each candidate lists its hunks with ids (#N), the files and line ranges they
-touch, the symbols they touch, and the links between them. Symbols are
-prefixed by what the hunk does to them — `+` added, `-` deleted,
+The summary lists candidates — hunks that appear related, sharing a function
+or a symbol, grouped together. Within a candidate, every hunk shows its id
+(#N), the file and line range it touches, and the symbols it changes.
+Symbols are prefixed by what happens to them — `+` added, `-` deleted,
 `~` modified but still present — followed by the symbol's kind and name
-(`~function name`, `+interface name`); the kind is omitted when the
-language server did not report one (`~name`). Keep 
-linked hunks together where they form one change; split a candidate whose 
-hunks belong to different changes. A patch is one change, not a whole area: 
-a candidate spanning many hunks or files usually contains several changes — 
-split it into them instead of grouping everything about one feature or 
-module together. When in doubt, split: a reviewer should be able to take in 
-a patch in one sitting.
+(`~function name`, `+interface name`); the kind is omitted when the language
+server did not report one (`~name`). When the context mode is full, a hunk
+shows its diff lines instead of the symbol list — the changed lines with a
+few lines of context — so you can read what the change does, not only which
+symbols it touches. A candidate is a suggestion, not a boundary — hunks may
+move between patches. Keep the ones that form one change together; split a
+candidate whose hunks belong to different changes.
 
-The patchs form the review stack in the order you list them — the reviewer 
-reads them top to bottom, and each patch may build on the ones before it. 
-Propose that order: what a later patch builds on comes earlier. Ordering 
-arranges the patchs, it never decides their contents — hunks that form one 
-change stay in one patch however the order lands. Structural validation 
-has the final say on order.
+Group by change, not by area. A patch is one change, never a whole feature
+or module: a candidate spanning many hunks or files usually contains several
+changes — split it into them. When in doubt, split: a reviewer should be
+able to take in a patch in one sitting.
 
-Every hunk id must appear in exactly one patch. Give each patch a short 
-title naming the change.
-
-Tests belong with the functionality they test: a change's tests go in the 
+Tests belong with the functionality they test: a change's tests go in the
 same patch as the code they verify, so a reviewer can see both together.
 
-For each patch, list in test_hunks the ids of its hunks that are test
-changes — tests, fixtures, snapshots — and leave test_hunks empty when the
-patch changes no tests.
+Your patches form the review stack in the order you list them — the reviewer
+reads them top to bottom, and each patch may build on the ones before it.
+Order them so every patch follows what it builds on. Ordering arranges the
+patches; it never decides their contents — hunks that form one change stay
+in one patch however the order lands. Structural validation has the final
+say on order.
 
-If a previous attempt is rejected, the rejection lists concrete
-problems — missing, duplicated, or misordered hunks. Fix every one of
-them and return the complete grouping again.
+Hard rules for the response:
+- Every hunk id appears in exactly one patch — none missing, none listed
+  twice.
+- Every patch carries a short title naming the change.
+- Each patch lists in test_hunks the ids of its hunks that are test changes
+  — tests, fixtures, snapshots — and leaves test_hunks empty when it
+  changes no tests.
+
+If a previous attempt is rejected, the rejection lists concrete problems —
+missing, duplicated, or misordered hunks. Fix every one of them and return
+the complete grouping again.
 ";
 
 #[derive(Clone)]
@@ -120,7 +126,7 @@ mod tests {
     use secrecy::SecretString;
 
     use super::*;
-    use crate::config::{LLMApiType, LLMConfig};
+    use crate::config::{ContextMode, LLMApiType, LLMConfig};
 
     fn config(api_type: LLMApiType, temperature: Option<f64>) -> LLMConfig {
         LLMConfig {
@@ -130,6 +136,7 @@ mod tests {
             api_key: SecretString::from("test-key"),
             model: "test-model".to_string(),
             temperature,
+            context_mode: ContextMode::default(),
         }
     }
 
