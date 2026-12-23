@@ -4035,6 +4035,147 @@ mod tests {
         );
     }
 
+    /// The `<summary>` block's own content stands rendered as the
+    /// conversation's Markdown — markup in the summary stands as the
+    /// view renders it, never as raw text — and the toggle still
+    /// toggles with the markup standing in its header.
+    #[gpui_kit::test]
+    fn the_summary_block_stands_rendered_and_toggles(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: String::new(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: vec![PullRequestComment {
+                        id: 7,
+                        author: "Copilot".to_owned(),
+                        avatar_url: None,
+                        body: "<details>\n<summary>Toggle <b>me!</b></summary>\n\nThe body rides.\n\n</details>"
+                            .to_owned(),
+                        created_at: "2026-12-22T23:15:37Z".to_owned(),
+                    }],
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        settle(cx);
+        // The markup summary stands in the toggle's header — and the
+        // click still opens the body.
+        let toggle = cx
+            .debug_bounds("discussion-details-toggle-7-0")
+            .expect("the toggle stands under its markup summary");
+        cx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-details-body-7-0").is_some(),
+            "the toggle with a markup summary still toggles"
+        );
+    }
+
+    /// The `<details>` blocks nest the way GitHub's do: a block standing
+    /// inside another collapses within it — its header stands inside
+    /// the open outer body, its own selectors carrying the path one
+    /// index deeper — and whatever stood after the closing tag on its
+    /// line joins the prose, never lost.
+    #[gpui_kit::test]
+    fn the_nested_details_collapses_within_the_outer(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: String::new(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: vec![PullRequestComment {
+                        id: 7,
+                        author: "Copilot".to_owned(),
+                        avatar_url: None,
+                        body: "Before.\n\n<details>\n<summary>Outer</summary>\n\n<details>\n<summary>In</summary>\ninner\n</details>\n\n</details> tail"
+                            .to_owned(),
+                        created_at: "2026-12-22T23:15:37Z".to_owned(),
+                    }],
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        settle(cx);
+        // The prose before the block rides index 0 — the outer block
+        // stands at index 1, collapsed to start.
+        assert!(
+            cx.debug_bounds("discussion-details-toggle-7-1").is_some(),
+            "the outer header stands"
+        );
+        assert!(
+            cx.debug_bounds("discussion-details-body-7-1").is_none(),
+            "the outer body starts collapsed"
+        );
+        // The click opens the outer body — the nested block's header
+        // stands within it, still collapsed, under its own path.
+        let toggle = cx
+            .debug_bounds("discussion-details-toggle-7-1")
+            .expect("the outer header stands");
+        cx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-details-body-7-1").is_some(),
+            "the click opened the outer body"
+        );
+        assert!(
+            cx.debug_bounds("discussion-details-toggle-7-1-0").is_some(),
+            "the nested header stands within the open body"
+        );
+        assert!(
+            cx.debug_bounds("discussion-details-body-7-1-0").is_none(),
+            "the nested body starts collapsed"
+        );
+        // The nested click opens the nested body — its prose stands
+        // within, one index deeper still.
+        let toggle = cx
+            .debug_bounds("discussion-details-toggle-7-1-0")
+            .expect("the nested header stands");
+        cx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-details-body-7-1-0").is_some(),
+            "the nested click opened the nested body"
+        );
+        assert!(
+            cx.debug_bounds("discussion-prose-7-1-0-0").is_some(),
+            "the nested body's prose stands within"
+        );
+        // What stood after the closing tag on its line joins the prose
+        // — the block stands at index 1, the trailing prose at 2.
+        assert!(
+            cx.debug_bounds("discussion-prose-7-2").is_some(),
+            "the text after the closing tag stands as prose"
+        );
+        // Closing the outer again carries the nested stand away with
+        // it — the nested body no longer stands.
+        let toggle = cx
+            .debug_bounds("discussion-details-toggle-7-1")
+            .expect("the outer header stands");
+        cx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-details-body-7-1-0").is_none(),
+            "closing the outer carries the nested stand away"
+        );
+    }
+
     /// The comment box's post: the textarea's text rides the worker,
     /// one post stands at a time — a second click while the first runs
     /// stands down — and the failure leaves the text standing for

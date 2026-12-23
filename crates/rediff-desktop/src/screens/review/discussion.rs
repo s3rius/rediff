@@ -525,6 +525,13 @@ const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 // The conversation's Markdown: `<details>` blocks and bare URLs
 // ----------------------------------------------------------------------
 
+/// The length of the opening tag's name — `<details`.
+const OPEN_TAG_LEN: usize = "<details".len();
+/// The length of the closing tag's name — `</details`.
+const CLOSE_TAG_LEN: usize = "</details".len();
+/// The length of the summary's closing tag — `</summary>`.
+const CLOSE_SUMMARY_LEN: usize = "</summary>".len();
+
 /// One block of a conversation item's Markdown as the pane renders it:
 /// prose standing as Markdown, or a `<details>` block standing as a
 /// collapsible — GitHub's own shape for long output.
@@ -533,21 +540,25 @@ pub(super) enum DiscussionBlock {
     /// Prose — the Markdown as it stands.
     Prose(String),
     /// A `<details>` block: the summary's text as its header, the
-    /// content beneath as Markdown, and the stand its `open` attribute
-    /// carries — GitHub's blocks open collapsed unless they carry it.
+    /// content beneath as blocks of its own — prose and nested
+    /// `<details>` alike, GitHub's own nesting — and the stand its
+    /// `open` attribute carries: GitHub's blocks open collapsed unless
+    /// they carry it.
     Details {
         summary: String,
-        body: String,
+        blocks: Vec<Self>,
         open: bool,
     },
 }
 
 /// Split a conversation item's Markdown into prose and `<details>`
 /// blocks, in the order they stand. The scan rides the line shapes
-/// GitHub's own Markdown carries: `<details>` opens a block,
-/// `</details>` closes it, and a `<summary>` tag's text stands as the
-/// header. A block that never closes runs to the Markdown's end; the
-/// blocks do not nest — the first closing tag closes.
+/// GitHub's own Markdown carries: a line-opening `<details>` opens a
+/// block, and a `<summary>` tag's text stands as the header. The
+/// blocks nest the way GitHub's do: the content between a block's tags
+/// is read again as blocks of its own, so a `<details>` standing
+/// inside one collapses within it. A block that never closes runs to
+/// the Markdown's end.
 pub(super) fn split_discussion_blocks(markdown: &str) -> Vec<DiscussionBlock> {
     let lines: Vec<&str> = markdown.lines().collect();
     let mut blocks: Vec<DiscussionBlock> = Vec::new();
@@ -559,7 +570,7 @@ pub(super) fn split_discussion_blocks(markdown: &str) -> Vec<DiscussionBlock> {
         // The lowercased line maps onto the original's bytes: ASCII
         // folding never moves a byte boundary.
         let lower = line.to_ascii_lowercase();
-        if !lower.trim_start().starts_with("<details") {
+        if !opens_details(&lower) {
             prose.push_str(line);
             prose.push('\n');
             continue;
@@ -571,32 +582,152 @@ pub(super) fn split_discussion_blocks(markdown: &str) -> Vec<DiscussionBlock> {
         // the block stands beside it on the same line.
         let tag_end = lower.find('>').map_or(lower.len(), |end| end + 1);
         let open = has_open_attribute(&lower[..tag_end]);
-        let rest = &line[tag_end..];
-        let rest_lower = &lower[tag_end..];
-        let mut parts: Vec<&str> = Vec::new();
-        if let Some(close) = rest_lower.find("</details>") {
-            parts.push(&rest[..close]);
-        } else {
-            if !rest.trim().is_empty() {
-                parts.push(rest);
-            }
-            while ix < lines.len() {
-                let inner = lines[ix];
-                ix += 1;
-                let inner_lower = inner.to_ascii_lowercase();
-                if let Some(close) = inner_lower.find("</details>") {
-                    parts.push(&inner[..close]);
-                    break;
-                }
-                parts.push(inner);
-            }
+        // The content rides the depth-aware collection: the nested
+        // tags balance, and the closing one that empties the depth is
+        // the block's own.
+        let (inner, rest) = collect_details_content(&lines, &mut ix, &line[tag_end..]);
+        blocks.push(parse_details_inner(&inner, open));
+        // Whatever stands after the closing tag on its line is the
+        // outer content's — prose it joins.
+        if !rest.trim().is_empty() {
+            prose.push_str(&rest);
+            prose.push('\n');
         }
-        blocks.push(parse_details_inner(&parts.join("\n"), open));
     }
     if !prose.trim().is_empty() {
         blocks.push(DiscussionBlock::Prose(prose));
     }
     blocks
+}
+
+/// Whether the line opens a `<details>` block: the tag stands at the
+/// line's start — leading whitespace aside, GitHub's own rule for the
+/// collapsible — with a boundary after the name, so `<detailsfoo`
+/// stands as ordinary text.
+fn opens_details(lower: &str) -> bool {
+    let trimmed = lower.trim_start();
+    let offset = lower.len() - trimmed.len();
+    trimmed.starts_with("<details") && tag_boundary(lower, offset + OPEN_TAG_LEN)
+}
+
+/// Collect one `<details>` block's content — what stands between its
+/// opening tag and its closing one — with the depth standing on the
+/// nested tags: every well-formed opening tag opens one more level,
+/// every closing one closes a level, and the closing tag that empties
+/// the depth is the block's own. Tags mid-line count like any other,
+/// GitHub's HTML allowing them wherever they stand. Returns the
+/// content and whatever of the closing line stands after the closing
+/// tag — the outer content's first chunk.
+fn collect_details_content(lines: &[&str], ix: &mut usize, opener_rest: &str) -> (String, String) {
+    let mut depth = 1usize;
+    let mut inner = String::new();
+    // The opener line's remainder stands as the content's first chunk;
+    // the lines join it as the scan walks on. Two positions walk the
+    // chunk: `scanned`, where the tag search stands — carrying past
+    // each line as it joins — and `consumed`, where the content stood
+    // when it last stood in the block: everything between them is
+    // content the next tag's arrival carries into the block.
+    let mut chunk = String::from(opener_rest);
+    let mut lower = chunk.to_ascii_lowercase();
+    let mut scanned = 0usize;
+    let mut consumed = 0usize;
+    loop {
+        if let Some((pos, closing, tag_len)) = next_details_tag(&lower, scanned) {
+            // The content between the consumed point and this tag
+            // stands in the block's content.
+            inner.push_str(&chunk[consumed..pos]);
+            if closing && depth == 1 {
+                // The block's own closing tag: the chunk's remainder
+                // stands after it — the outer content's first chunk.
+                let rest = chunk[pos + tag_len..].to_owned();
+                return (inner, rest);
+            }
+            if closing {
+                // A nested block's closing tag: it belongs to the
+                // nested content — the read that follows matches it
+                // with the opener standing before it.
+                depth -= 1;
+                inner.push_str(&chunk[pos..pos + tag_len]);
+            } else {
+                // An opening tag: its name stands in the content — the
+                // read that follows takes the tag as its own,
+                // attributes and angle included.
+                depth += 1;
+                inner.push_str(&chunk[pos..pos + OPEN_TAG_LEN]);
+            }
+            // The tag's text has stood in the content; the scan and
+            // the consumed point carry past it together.
+            scanned = pos + if closing { tag_len } else { OPEN_TAG_LEN };
+            consumed = scanned;
+        } else {
+            // No tag stands in the chunk's remainder: the next line
+            // joins it, the scan carrying on where it left off.
+            scanned = chunk.len();
+            let Some(line) = lines.get(*ix) else {
+                // The Markdown ended: the block never closes — it runs
+                // to its end.
+                inner.push_str(&chunk[consumed..]);
+                return (inner, String::new());
+            };
+            *ix += 1;
+            chunk.push('\n');
+            chunk.push_str(line);
+            lower.push('\n');
+            lower.push_str(&line.to_ascii_lowercase());
+        }
+    }
+}
+
+/// The next well-formed details tag in `lower` at or after `from`: its
+/// position, whether it closes, and the length of the tag text the
+/// scan carries past. A closing tag's text runs through its angle —
+/// `</details >` and kin stand whole; an opening tag's name is what
+/// the scan carries past, its attributes and angle belonging to the
+/// nested content's text.
+fn next_details_tag(lower: &str, from: usize) -> Option<(usize, bool, usize)> {
+    let open = first_tag_at(lower, from, "<details");
+    let close = first_tag_at(lower, from, "</details");
+    match (open, close) {
+        (Some(o), Some(c)) if c < o => Some((c, true, closing_tag_len(lower, c))),
+        (Some(o), _) => Some((o, false, OPEN_TAG_LEN)),
+        (None, Some(c)) => Some((c, true, closing_tag_len(lower, c))),
+        (None, None) => None,
+    }
+}
+
+/// The first well-formed occurrence of `tag`'s name at or after
+/// `from`: a boundary after the name — the angle closing it, or
+/// whitespace before its attributes — so a name running into other
+/// letters (`<detailsfoo`) is no tag at all.
+fn first_tag_at(lower: &str, from: usize, tag: &str) -> Option<usize> {
+    let mut pos = from;
+    while let Some(found) = lower[pos..].find(tag) {
+        let at = pos + found;
+        if tag_boundary(lower, at + tag.len()) {
+            return Some(at);
+        }
+        pos = at + 1;
+    }
+    None
+}
+
+/// A closing tag's full text: the name through its angle — `</details >`
+/// stands whole, whitespace and all. A malformed tag without its angle
+/// carries past the name alone.
+fn closing_tag_len(lower: &str, at: usize) -> usize {
+    let after = at + CLOSE_TAG_LEN;
+    lower[after..]
+        .find('>')
+        .map_or(CLOSE_TAG_LEN, |angle| CLOSE_TAG_LEN + angle + 1)
+}
+
+/// Whether the byte at `i` stands as a tag name's boundary — the angle
+/// closing the name, or whitespace between name and attributes.
+fn tag_boundary(lower: &str, i: usize) -> bool {
+    matches!(
+        lower.as_bytes().get(i),
+        Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')
+    )
 }
 
 /// Whether a `<details>` opening tag carries the `open` attribute —
@@ -608,36 +739,44 @@ fn has_open_attribute(tag: &str) -> bool {
 }
 
 /// Read one `<details>` block's inner content — what stands between
-/// the opening tag and the closing one — into its summary, body, and
-/// the `open` stand. The summary tag's text is the header; content
-/// standing beside the tag — before it or after the closing one —
-/// joins the body. A block carrying no summary stands under a plain
-/// "Details" header.
+/// the opening tag and the closing one — into its summary, its body's
+/// blocks, and the `open` stand. The content reads again as blocks of
+/// its own — prose and nested `<details>` alike — so the nesting
+/// GitHub allows collapses within the block. A block carrying no
+/// summary stands under a plain "Details" header.
 fn parse_details_inner(inner: &str, open: bool) -> DiscussionBlock {
+    let (summary, body) = split_summary(inner);
+    DiscussionBlock::Details {
+        summary: summary
+            .filter(|summary| !summary.trim().is_empty())
+            .unwrap_or_else(|| "Details".to_owned()),
+        blocks: split_discussion_blocks(&body),
+        open,
+    }
+}
+
+/// The summary tag's text and the block's body. The summary stands as
+/// the header only when its tag precedes any nested block's: a nested
+/// `<details>` standing first means the outer block carries no summary
+/// of its own — the plain header takes its place, and the nested
+/// block's own header stands within. Content standing beside the
+/// summary tag — before it or after the closing one — joins the body.
+fn split_summary(inner: &str) -> (Option<String>, String) {
     let lower = inner.to_ascii_lowercase();
-    if let Some(start) = lower.find("<summary")
-        && let Some(tag_end) = lower[start..].find('>').map(|end| start + end + 1)
-        && let Some(close) = lower[tag_end..].find("</summary>")
+    let nested = first_tag_at(&lower, 0, "<details");
+    if let Some(start) = first_tag_at(&lower, 0, "<summary")
+        && nested.is_none_or(|nested| start < nested)
+        && let Some(angle) = lower[start..].find('>')
+        && let Some(close) = lower[start + angle + 1..].find("</summary>")
     {
+        let tag_end = start + angle + 1;
         let summary_end = tag_end + close;
         let summary = inner[tag_end..summary_end].trim().to_owned();
         let before = inner[..start].trim();
-        let after = inner[summary_end + "</summary>".len()..].trim();
-        return DiscussionBlock::Details {
-            summary: if summary.is_empty() {
-                "Details".to_owned()
-            } else {
-                summary
-            },
-            body: join_trimmed(before, after),
-            open,
-        };
+        let after = inner[summary_end + CLOSE_SUMMARY_LEN..].trim();
+        return (Some(summary), join_trimmed(before, after));
     }
-    DiscussionBlock::Details {
-        summary: "Details".to_owned(),
-        body: inner.trim().to_owned(),
-        open,
-    }
+    (None, inner.trim().to_owned())
 }
 
 /// Two trimmed halves of a details block's content, joined as the
@@ -657,6 +796,47 @@ mod tests {
         DAY, DiscussionBlock, HOUR, MINUTE, format_timestamp, relative_age,
         replace_emoji_shortcodes, split_discussion_blocks, stamp_epoch_secs,
     };
+
+    /// The conversation's Markdown view stands markup as rendering, not
+    /// as text — the guarantee the `<summary>` block's rendered header
+    /// rides on: the words stand, the markup stands no more.
+    #[gpui_kit::test]
+    fn the_markdown_view_stands_markup_as_rendering(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        cx.update(gpui_kit::init);
+        let md = cx
+            .new(|cx| gpui_kit::component::text::TextViewState::markdown("Toggle <b>me!</b>", cx));
+        for _ in 0..8 {
+            cx.run_until_parked();
+        }
+        let rendered = cx.update(|cx| md.read(cx).rendered_text().as_str().to_owned());
+        assert_eq!(
+            rendered.trim(),
+            "Toggle me!",
+            "the markup stands as rendering"
+        );
+        // The whole inline armory rides the same view: code, a link,
+        // an image — the words stand, the tags stand no more.
+        let md = cx.new(|cx| {
+            gpui_kit::component::text::TextViewState::markdown(
+                "use <code>foo()</code> and <a href=\"u\">a link</a>",
+                cx,
+            )
+        });
+        for _ in 0..8 {
+            cx.run_until_parked();
+        }
+        let rendered = cx.update(|cx| md.read(cx).rendered_text().as_str().to_owned());
+        assert!(rendered.contains("foo()"), "the code stands: {rendered:?}");
+        assert!(
+            rendered.contains("a link"),
+            "the link's words stand: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('<'),
+            "no markup stands raw: {rendered:?}"
+        );
+    }
 
     /// The shortcodes stand up as the emoji themselves — the name and
     /// its aliases alike — and the text around them stands as it was.
@@ -774,7 +954,7 @@ mod tests {
 
     /// The prose around a `<details>` block stands as prose, the block
     /// between its tags as a collapsible: the summary's text as the
-    /// header, the content beneath as the body.
+    /// header, the content beneath as the body's blocks.
     #[test]
     fn the_blocks_split_prose_from_details() {
         let markdown = "Before.\n\n<details>\n<summary>Full log</summary>\n\n```\nthe log\n```\n\n</details>\n\nAfter.";
@@ -784,14 +964,22 @@ mod tests {
             DiscussionBlock::Prose(text) => assert_eq!(text.trim(), "Before."),
             DiscussionBlock::Details { .. } => panic!("expected prose, got details"),
         }
-        assert_eq!(
-            blocks[1],
+        match &blocks[1] {
             DiscussionBlock::Details {
-                summary: "Full log".to_owned(),
-                body: "```\nthe log\n```".to_owned(),
-                open: false,
+                summary,
+                blocks,
+                open,
+            } => {
+                assert_eq!(summary, "Full log");
+                assert!(!open);
+                assert_eq!(blocks.len(), 1, "the log stands as one prose block");
+                match &blocks[0] {
+                    DiscussionBlock::Prose(text) => assert_eq!(text.trim(), "```\nthe log\n```"),
+                    DiscussionBlock::Details { .. } => panic!("expected prose, got details"),
+                }
             }
-        );
+            DiscussionBlock::Prose(_) => panic!("expected details, got prose"),
+        }
         match &blocks[2] {
             DiscussionBlock::Prose(text) => assert_eq!(text.trim(), "After."),
             DiscussionBlock::Details { .. } => panic!("expected prose, got details"),
@@ -810,7 +998,7 @@ mod tests {
             open[0],
             DiscussionBlock::Details {
                 summary: "S".to_owned(),
-                body: "B".to_owned(),
+                blocks: vec![DiscussionBlock::Prose("B\n".to_owned())],
                 open: true,
             }
         );
@@ -820,7 +1008,7 @@ mod tests {
             single,
             vec![DiscussionBlock::Details {
                 summary: "S".to_owned(),
-                body: "B".to_owned(),
+                blocks: vec![DiscussionBlock::Prose("B\n".to_owned())],
                 open: false,
             }]
         );
@@ -830,7 +1018,7 @@ mod tests {
             headerless,
             vec![DiscussionBlock::Details {
                 summary: "Details".to_owned(),
-                body: "just the body".to_owned(),
+                blocks: vec![DiscussionBlock::Prose("just the body\n".to_owned())],
                 open: false,
             }]
         );
@@ -840,10 +1028,148 @@ mod tests {
             unclosed,
             vec![DiscussionBlock::Details {
                 summary: "S".to_owned(),
-                body: "B".to_owned(),
+                blocks: vec![DiscussionBlock::Prose("B\n".to_owned())],
                 open: false,
             }]
         );
+    }
+
+    /// The blocks nest the way GitHub's do: a `<details>` standing
+    /// inside one collapses within it, its own summary its own header
+    /// — and the depth balances, so the outer block's closing tag is
+    /// the one that stands after the nested one. No stray closing tag
+    /// leaks into the prose.
+    #[test]
+    fn the_details_blocks_nest() {
+        let markdown = "<details>\n<summary>Outer</summary>\n\n<details>\n<summary>In</summary>\ninner\n</details>\n\n</details>";
+        let blocks = split_discussion_blocks(markdown);
+        assert_eq!(blocks.len(), 1, "the nesting stands as one block");
+        match &blocks[0] {
+            DiscussionBlock::Details {
+                summary,
+                blocks,
+                open,
+            } => {
+                assert_eq!(summary, "Outer");
+                assert!(!open);
+                assert_eq!(blocks.len(), 1, "the nested block stands within");
+                match &blocks[0] {
+                    DiscussionBlock::Details {
+                        summary,
+                        blocks,
+                        open,
+                    } => {
+                        assert_eq!(summary, "In");
+                        assert!(!open);
+                        assert_eq!(*blocks, vec![DiscussionBlock::Prose("inner\n".to_owned())]);
+                    }
+                    DiscussionBlock::Prose(_) => panic!("expected the nested details"),
+                }
+            }
+            DiscussionBlock::Prose(_) => panic!("expected the outer details"),
+        }
+    }
+
+    /// A mid-line nested tag balances the depth like any other: the
+    /// closing tag that empties it is the block's own, and whatever
+    /// stands after that closing tag on its line joins the prose —
+    /// never lost.
+    #[test]
+    fn the_mid_line_tags_balance_and_the_rest_joins_the_prose() {
+        let markdown =
+            "<details>\n<summary>S</summary>\na <details>b</details> c\n</details> trailing";
+        let blocks = split_discussion_blocks(markdown);
+        assert_eq!(blocks.len(), 2, "the block, then the prose after it");
+        match &blocks[0] {
+            DiscussionBlock::Details {
+                summary, blocks, ..
+            } => {
+                assert_eq!(summary, "S");
+                // The mid-line nested tag stands as content's text —
+                // not a line-opening block — but it balanced the depth,
+                // so the body carries it whole.
+                match &blocks[0] {
+                    DiscussionBlock::Prose(text) => {
+                        assert!(text.contains("a <details>b</details> c"), "{text:?}");
+                    }
+                    DiscussionBlock::Details { .. } => panic!("expected prose"),
+                }
+            }
+            DiscussionBlock::Prose(_) => panic!("expected the block"),
+        }
+        match &blocks[1] {
+            DiscussionBlock::Prose(text) => assert_eq!(text.trim(), "trailing"),
+            DiscussionBlock::Details { .. } => panic!("expected the trailing prose"),
+        }
+    }
+
+    /// The summary stands as the header only when it precedes any
+    /// nested block's: a nested `<details>` standing first leaves the
+    /// outer block without one — the plain header stands, and the
+    /// stray summary tag rides the body's text.
+    #[test]
+    fn the_summary_stands_only_before_a_nested_block() {
+        let nested_first = split_discussion_blocks(
+            "<details>\n<details>\n<summary>In</summary>\ninner\n</details>\n</details>",
+        );
+        match &nested_first[0] {
+            DiscussionBlock::Details { summary, .. } => {
+                assert_eq!(summary, "Details", "the outer block carries no summary");
+            }
+            DiscussionBlock::Prose(_) => panic!("expected the outer details"),
+        }
+
+        // The empty summary tag stands under the plain header too.
+        let empty = split_discussion_blocks("<details>\n<summary></summary>\nB\n</details>");
+        match &empty[0] {
+            DiscussionBlock::Details { summary, .. } => assert_eq!(summary, "Details"),
+            DiscussionBlock::Prose(_) => panic!("expected the details"),
+        }
+    }
+
+    /// The body's HTML rides through as content's text — tables, bold,
+    /// the whole armory: the parse keeps it whole, and the Markdown
+    /// view beneath stands it up as HTML the way the pane renders the
+    /// conversation's own.
+    #[test]
+    fn the_html_rides_the_body_whole() {
+        let markdown = "<details>\n<summary>Log</summary>\n\n<table><tr><td>cell</td></tr></table>\n\nsee <b>bold</b>\n\n</details>";
+        let blocks = split_discussion_blocks(markdown);
+        match &blocks[0] {
+            DiscussionBlock::Details {
+                summary, blocks, ..
+            } => {
+                assert_eq!(summary, "Log");
+                // The body stands as its prose — the HTML within it
+                // rides whole for the Markdown view to stand up.
+                assert_eq!(blocks.len(), 1);
+                match &blocks[0] {
+                    DiscussionBlock::Prose(text) => {
+                        assert!(
+                            text.contains("<table><tr><td>cell</td></tr></table>"),
+                            "{text:?}"
+                        );
+                        assert!(text.contains("see <b>bold</b>"), "{text:?}");
+                    }
+                    DiscussionBlock::Details { .. } => panic!("expected prose"),
+                }
+            }
+            DiscussionBlock::Prose(_) => panic!("expected the details"),
+        }
+    }
+
+    /// A tag name running into other letters is no tag at all:
+    /// `<detailsfoo` stands as ordinary prose, and the block beneath a
+    /// real `<details>` is untouched by it.
+    #[test]
+    fn a_name_running_into_other_letters_is_no_tag() {
+        let blocks = split_discussion_blocks(
+            "<detailsfoo>\n\n<details>\n<summary>S</summary>\nB\n</details>",
+        );
+        assert!(
+            matches!(&blocks[0], DiscussionBlock::Prose(text) if text.contains("<detailsfoo>"))
+        );
+        assert!(matches!(&blocks[1], DiscussionBlock::Details { summary, .. } if summary == "S"));
     }
 
     /// Plain Markdown stands as a single prose block — the common

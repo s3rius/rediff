@@ -1348,7 +1348,8 @@ impl ReviewScreen {
                         .into_iter()
                         .enumerate()
                         .map(|(ix, block)| {
-                            self.discussion_block("discussion", item_id, ix, &block, cx)
+                            let path = ix.to_string();
+                            self.discussion_block("discussion", item_id, &path, &block, cx)
                         }),
                 ),
             )
@@ -1367,38 +1368,59 @@ impl ReviewScreen {
     /// carries names its scope, so the reviews' items never collide
     /// with the conversation's on GitHub's own ids — a review and a
     /// comment carrying the same number stand as different blocks.
+    /// The `path` names the block's stand within its item — the index
+    /// chain through the nesting, `1` for a top-level block, `1-0` for
+    /// the first block within the one at `1`: every id and selector
+    /// the block carries names the path, so nested blocks never
+    /// collide with the ones standing above or around them.
     fn discussion_block(
         &self,
         scope: &str,
         item_id: u64,
-        ix: usize,
+        path: &str,
         block: &discussion::DiscussionBlock,
         cx: &gpui_kit::App,
     ) -> gpui_kit::AnyElement {
         match block {
             discussion::DiscussionBlock::Prose(text) => {
-                discussion_markdown(format!("{scope}-prose-{item_id}-{ix}"), text)
+                // The Markdown view carries the block's id; the wrapper
+                // stands its selector so the test harness can see the
+                // block's stand, the details' selectors alike.
+                let id = format!("{scope}-prose-{item_id}-{path}");
+                let selector = id.clone();
+                div()
+                    .debug_selector(move || selector)
+                    .min_w_0()
+                    .child(discussion_markdown(id, text))
                     .into_any_element()
             }
             discussion::DiscussionBlock::Details {
                 summary,
-                body,
+                blocks,
                 open,
             } => {
-                let key = format!("{scope}-{item_id}-{ix}");
+                let key = format!("{scope}-{item_id}-{path}");
                 let default = *open;
                 let is_open = self.details_open.get(&key).copied().unwrap_or(default);
                 let weak_toggle = self.weak_self.clone();
                 let mut element = v_flex()
-                    .debug_selector(move || format!("{scope}-details-{item_id}-{ix}"))
+                    .debug_selector(move || format!("{scope}-details-{item_id}-{path}"))
                     .min_w_0()
                     .rounded(cx.theme().radius)
                     .border_1()
                     .border_color(cx.theme().border)
-                    .child(
-                        Button::new(format!("{scope}-details-toggle-{item_id}-{ix}"))
+                    .child({
+                        // The summary's content stands rendered as the
+                        // conversation's own Markdown — HTML and inline
+                        // markup alike, GitHub's own shape for the
+                        // `<summary>` block — rather than as plain text:
+                        // the button's accessibility label carries the
+                        // summary's words for the screen reader, the
+                        // Markdown view carries what the eye sees.
+                        let summary_id = format!("{scope}-details-summary-{item_id}-{path}");
+                        Button::new(format!("{scope}-details-toggle-{item_id}-{path}"))
                             .debug_selector(move || {
-                                format!("{scope}-details-toggle-{item_id}-{ix}")
+                                format!("{scope}-details-toggle-{item_id}-{path}")
                             })
                             .ghost()
                             .small()
@@ -1408,24 +1430,30 @@ impl ReviewScreen {
                             } else {
                                 IconName::ChevronRight
                             })
-                            .label(summary.clone())
+                            .accessibility_label(summary.clone())
+                            .child(discussion_markdown(summary_id, summary))
                             .on_click(move |_, _, cx| {
                                 let key = key.clone();
                                 entity::with_weak(weak_toggle.as_ref(), cx, move |screen, cx| {
                                     screen.toggle_details(key, default, cx);
                                 });
-                            }),
-                    );
+                            })
+                    });
                 if is_open {
+                    // The body's blocks render as blocks of their own —
+                    // prose and nested `<details>` alike — each carrying
+                    // the path one index deeper, GitHub's own nesting.
                     element = element.child(
                         div()
-                            .debug_selector(move || format!("{scope}-details-body-{item_id}-{ix}"))
+                            .debug_selector(move || {
+                                format!("{scope}-details-body-{item_id}-{path}")
+                            })
                             .px_3()
                             .pb_2()
-                            .child(discussion_markdown(
-                                format!("{scope}-details-body-{item_id}-{ix}"),
-                                body,
-                            )),
+                            .children(blocks.iter().enumerate().map(|(nix, block)| {
+                                let nested = format!("{path}-{nix}");
+                                self.discussion_block(scope, item_id, &nested, block, cx)
+                            })),
                     );
                 }
                 element.into_any_element()
@@ -1645,7 +1673,8 @@ impl ReviewScreen {
                                 .into_iter()
                                 .enumerate()
                                 .map(|(ix, block)| {
-                                    self.discussion_block("review", review.id, ix, &block, cx)
+                                    let path = ix.to_string();
+                                    self.discussion_block("review", review.id, &path, &block, cx)
                                 }),
                         ),
                 )
@@ -1747,7 +1776,8 @@ impl ReviewScreen {
                         .into_iter()
                         .enumerate()
                         .map(|(ix, block)| {
-                            self.discussion_block("review-comment", comment.id, ix, &block, cx)
+                            let path = ix.to_string();
+                            self.discussion_block("review-comment", comment.id, &path, &block, cx)
                         }),
                 ),
             )

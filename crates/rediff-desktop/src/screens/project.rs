@@ -1304,7 +1304,12 @@ impl PickerDelegate {
                     // setup.
                     .child(div().text_ellipsis().child(name))
                     .when(row.current, |this| {
-                        this.child(Tag::color(ColorName::Green).small().child("current"))
+                        this.child(
+                            Tag::color(ColorName::Green)
+                                .outline()
+                                .small()
+                                .child("current"),
+                        )
                     })
                     .when_some(row.base.as_ref(), |this, base| {
                         this.child(
@@ -1375,11 +1380,17 @@ impl PickerDelegate {
                     // answer the request carries is what the row is
                     // read for — approved, or changes requested. A
                     // request carrying no verdict stands no badge.
+                    // The app's labels stand outlined, every one — the
+                    // verdict rides the same rule the review page's
+                    // header badge does, the list and the page reading
+                    // alike.
                     .when_some(pr.review_decision, |this, decision| {
                         let (tag, verdict) = match decision {
-                            ReviewDecision::Approved => (Tag::success().small(), "approved"),
+                            ReviewDecision::Approved => {
+                                (Tag::success().outline().small(), "approved")
+                            }
                             ReviewDecision::ChangesRequested => {
-                                (Tag::danger().small(), "changes requested")
+                                (Tag::danger().outline().small(), "changes requested")
                             }
                         };
                         this.child(
@@ -1390,7 +1401,12 @@ impl PickerDelegate {
                         )
                     })
                     .when(pr.fork, |this| {
-                        this.child(Tag::color(ColorName::Purple).small().child("fork"))
+                        this.child(
+                            Tag::color(ColorName::Purple)
+                                .outline()
+                                .small()
+                                .child("fork"),
+                        )
                     })
                     .when(!detail.is_empty(), |this| {
                         this.child(
