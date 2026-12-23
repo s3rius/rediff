@@ -173,9 +173,11 @@ impl ReviewScreen {
     /// through the worker — the base branch's latest commits land,
     /// and the review re-runs on them at once. One fetch stands at a
     /// time: a second click while the first runs would queue a
-    /// duplicate. A fetch that fails toasts its complaint and leaves
+    /// duplicate. The status bar carries the fetch from its start to
+    /// its end. A fetch that fails toasts its complaint and leaves
     /// the pane standing — the button stays for another try.
-    pub(super) fn fetch_base(&mut self, cx: &mut Context<Self>) {
+    /// Crate-visible: the root's status-bar test fetches through it.
+    pub(crate) fn fetch_base(&mut self, cx: &mut Context<Self>) {
         // One fetch at a time: the button stands down until the
         // answer lands.
         if self.base_fetching {
@@ -185,6 +187,12 @@ impl ReviewScreen {
             return;
         };
         self.base_fetching = true;
+        crate::app::busy(
+            self.weak.as_ref(),
+            app::BUSY_BASE_FETCH,
+            Some("Fetching the base branch…"),
+            cx,
+        );
         cx.notify();
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -194,6 +202,7 @@ impl ReviewScreen {
             reply: tx,
         }) {
             self.base_fetching = false;
+            crate::app::busy(self.weak.as_ref(), app::BUSY_BASE_FETCH, None, cx);
             crate::app::toast(
                 self.weak.as_ref(),
                 Toast::Error,
@@ -202,54 +211,68 @@ impl ReviewScreen {
             );
             return;
         }
+        // The root's handle rides the fetch: should the page go before
+        // the answer lands, the status bar's entry still clears.
+        let root = self.weak.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
-            if let Some(screen) = this.upgrade() {
-                screen.update(cx, |screen, cx| {
-                    screen.base_fetching = false;
-                    match outcome {
-                        // The base landed: the review re-runs on it —
-                        // the pane goes with the dispatch. A worker
-                        // gone in between leaves the pane standing.
-                        Some(Outcome::Fetched(Ok(()))) => {
-                            if !screen.start(cx) {
+            match this.upgrade() {
+                Some(screen) => {
+                    screen.update(cx, |screen, cx| {
+                        // The fetch's business ends with the answer,
+                        // whatever the answer was.
+                        crate::app::busy(screen.weak.as_ref(), app::BUSY_BASE_FETCH, None, cx);
+                        screen.base_fetching = false;
+                        match outcome {
+                            // The base landed: the review re-runs on it —
+                            // the pane goes with the dispatch. A worker
+                            // gone in between leaves the pane standing.
+                            Some(Outcome::Fetched(Ok(()))) => {
+                                if !screen.start(cx) {
+                                    crate::app::toast(
+                                        screen.weak.as_ref(),
+                                        Toast::Error,
+                                        "the review worker is gone — restart the app",
+                                        cx,
+                                    );
+                                }
+                            }
+                            Some(Outcome::Fetched(Err(err))) => {
                                 crate::app::toast(
                                     screen.weak.as_ref(),
                                     Toast::Error,
-                                    "the review worker is gone — restart the app",
+                                    format!("cannot fetch the base branch: {err}"),
+                                    cx,
+                                );
+                            }
+                            // The job was dropped or the worker went away
+                            // mid-fetch: nothing landed.
+                            _ => {
+                                crate::app::toast(
+                                    screen.weak.as_ref(),
+                                    Toast::Error,
+                                    "the base-branch fetch was lost — try again",
                                     cx,
                                 );
                             }
                         }
-                        Some(Outcome::Fetched(Err(err))) => {
-                            crate::app::toast(
-                                screen.weak.as_ref(),
-                                Toast::Error,
-                                format!("cannot fetch the base branch: {err}"),
-                                cx,
-                            );
-                        }
-                        // The job was dropped or the worker went away
-                        // mid-fetch: nothing landed.
-                        _ => {
-                            crate::app::toast(
-                                screen.weak.as_ref(),
-                                Toast::Error,
-                                "the base-branch fetch was lost — try again",
-                                cx,
-                            );
-                        }
-                    }
-                });
+                    });
+                }
+                None => {
+                    // The page is gone: the bar's entry clears
+                    // through the root.
+                    crate::app::busy(root.as_ref(), app::BUSY_BASE_FETCH, None, cx);
+                }
             }
         })
         .detach();
     }
 
     /// A dispatch is on its way: the spinner takes the page and the
-    /// failure pane clears, the progress drain feeds the loading line,
-    /// the notice drain reports the auto-download's installs, and the
-    /// outcome lands through the generation guard.
+    /// failure pane clears, the progress drain feeds the loading line
+    /// and the status bar's split entry, the notice drain reports the
+    /// auto-download's installs, and the outcome lands through the
+    /// generation guard.
     fn begin_dispatch(
         &mut self,
         generation: u64,
@@ -267,40 +290,69 @@ impl ReviewScreen {
         // A previous dispatch's download could have been orphaned —
         // its job dropped by the drain, its notice channel dead with
         // it — and the bar's entry never got its ending word. Start
-        // clean: this dispatch's downloads set their own.
+        // clean: this dispatch's downloads set their own. The split
+        // entry starts clean the same way: this dispatch's events set
+        // their own, the first word standing until they do.
         crate::app::busy(self.weak.as_ref(), app::BUSY_LSP_DOWNLOADS, None, cx);
+        crate::app::busy(self.weak.as_ref(), app::BUSY_SPLIT, Some("Reviewing…"), cx);
         cx.notify();
-        Self::drain_progress(progress, generation, cx);
+        Self::drain_progress(progress, generation, self.weak.clone(), cx);
         Self::drain_notices(notices, self.weak.clone(), cx);
+        // The root's handle rides the outcome: should the page go
+        // before the answer lands, the bar's split entry still clears.
+        let root = self.weak.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
-            if let Some(screen) = this.upgrade() {
-                screen.update(cx, |screen, cx| {
-                    screen.on_review_outcome(generation, outcome, cx);
-                });
+            match this.upgrade() {
+                Some(screen) => {
+                    screen.update(cx, |screen, cx| {
+                        screen.on_review_outcome(generation, outcome, cx);
+                    });
+                }
+                None => {
+                    // The page is gone: the dispatch's business ends
+                    // anyway — the bar's split entry clears through
+                    // the root.
+                    crate::app::busy(root.as_ref(), app::BUSY_SPLIT, None, cx);
+                }
             }
         })
         .detach();
     }
 
-    /// Drain a dispatch's progress channel into the loading line: every
-    /// event lands on the screen until the dispatch is superseded (then
-    /// the drain stops) or the screen dies. The generation stamp is the
-    /// same one the outcome carries — a stale dispatch's events are not
-    /// this screen's business.
+    /// Drain a dispatch's progress channel into the loading line and
+    /// the status bar's split entry: every event lands on the screen —
+    /// the bar reading the very line the loading line does — until the
+    /// dispatch is superseded (then the drain stops, leaving the entry
+    /// to the dispatch that stands) or the screen dies (the entry
+    /// clearing with it, the root's handle riding along for exactly
+    /// that). The generation stamp is the same one the outcome carries
+    /// — a stale dispatch's events are not this screen's business.
     fn drain_progress(
         mut progress: futures::channel::mpsc::UnboundedReceiver<SplitEvent>,
         generation: u64,
+        weak_root: Option<WeakEntity<RediffApp>>,
         cx: &Context<Self>,
     ) {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             while let Some(event) = progress.next().await {
                 let Some(screen) = this.upgrade() else {
+                    // The page is gone: the bar's split entry is
+                    // still this drain's to manage — it clears.
+                    crate::app::busy(weak_root.as_ref(), app::BUSY_SPLIT, None, cx);
                     break;
                 };
                 let live = screen.update(cx, |screen, cx| {
                     if screen.generation != generation {
                         return false;
+                    }
+                    // The split finished: the bar's entry goes — the
+                    // outcome lands right behind it. Until then, the
+                    // bar carries the dispatch's stages.
+                    if event == SplitEvent::Completed {
+                        crate::app::busy(screen.weak.as_ref(), app::BUSY_SPLIT, None, cx);
+                    } else if let Some(line) = super::view::split_status_line(Some(&event)) {
+                        crate::app::busy(screen.weak.as_ref(), app::BUSY_SPLIT, Some(&line), cx);
                     }
                     screen.last_event = Some(event);
                     cx.notify();
@@ -389,10 +441,15 @@ impl ReviewScreen {
         outcome: Option<Outcome>,
         cx: &mut Context<Self>,
     ) {
-        // Stale results are ignored: a newer branch took over.
+        // Stale results are ignored: a newer branch took over — and the
+        // newer dispatch owns the bar's split entry, so the stale
+        // outcome leaves it alone.
         if generation != self.generation {
             return;
         }
+        // The dispatch is over: the bar's split entry goes, whatever
+        // the answer was — and wherever the page stands.
+        crate::app::busy(self.weak.as_ref(), app::BUSY_SPLIT, None, cx);
         // The reviewer left the page mid-flight — a newer review took the
         // stack, or this one was abandoned. Its reply was either dropped
         // by the worker's latest-wins drain or belongs to a screen nobody

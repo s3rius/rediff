@@ -31,6 +31,7 @@ use gpui_kit::{
     },
     deferred, div,
     prelude::*,
+    rems,
 };
 use rediff_core::{
     HoverDocs,
@@ -65,14 +66,27 @@ mod actions {
 pub use actions::{FocusSearch, OpenCommandPalette, Quit};
 
 /// The status bar's entry keys: each ongoing activity owns one, and
-/// the bar shows every entry that stands. The pull-request fetch and
-/// the language-server downloads are the app's two busy-makers today.
+/// the bar shows every entry that stands — the entries are what makes
+/// the standing bar say something.
 pub const BUSY_PULL_REQUESTS: &str = "pull-requests";
 pub const BUSY_LSP_DOWNLOADS: &str = "lsp-downloads";
 /// A pull request's discussion fetch in flight: the review page's
 /// conversation rides it, from the open's fetch through the watcher's
 /// refreshes.
 pub const BUSY_DISCUSSION: &str = "discussion";
+/// A conversation comment on its way to GitHub: the discussion pane's
+/// post rides the worker from its click to its answer.
+pub const BUSY_POST_COMMENT: &str = "comment-post";
+/// A pull request's base branch on its way into the checkout: the
+/// blocked pane's fetch rides the worker from its click to its answer.
+pub const BUSY_BASE_FETCH: &str = "base-fetch";
+/// A publish on its way to GitHub: the review verdict, its comments,
+/// and the deletion queue ride the worker from the click to the answer.
+pub const BUSY_PUBLISH: &str = "publish";
+/// A review's split in flight: the dispatch's progress events stand on
+/// the bar — the stages the page's loading line reads, app-wide — from
+/// the dispatch through the outcome.
+pub const BUSY_SPLIT: &str = "split";
 
 /// How a notification reads: errors stick with a Copy action — a long git
 /// stderr must not evaporate mid-read; hints and confirmations fade on
@@ -1061,7 +1075,13 @@ impl RediffApp {
                 let Some(app) = this.upgrade() else {
                     return;
                 };
-                app.update(cx, Self::pr_watch_tick);
+                // The tick stands the re-entrancy wire up for its
+                // duration (`crate::root_guard`): the guard lives
+                // inside the update, where the root's lease does.
+                app.update(cx, |app, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    app.pr_watch_tick(cx);
+                });
             }
         })
         .detach();
@@ -1073,7 +1093,7 @@ impl RediffApp {
     /// answer. The fetch rides the same job the picker's open-time
     /// fetch does; the watcher simply asks on its own cadence, and its
     /// answer is its own — the status bar's entry stays the screen's.
-    fn pr_watch_tick(&mut self, cx: &mut Context<Self>) {
+    fn pr_watch_tick(&mut self, cx: &Context<Self>) {
         // No project open, or one standing up: nothing to watch yet.
         if self.opening.is_some() {
             return;
@@ -1101,7 +1121,17 @@ impl RediffApp {
             let Some(app) = this.upgrade() else {
                 return;
             };
-            app.update(cx, |app, cx| app.on_pr_watch_outcome(&repo, outcome, cx));
+            app.update(cx, |app, cx| {
+                // The answer stands the re-entrancy wire up for its
+                // duration (`crate::root_guard`): a synchronous reach
+                // back to the root through a screen's handle trips
+                // here with the sanctioned patterns named, instead of
+                // panicking the entity map opaquely. The page's
+                // reactions ride `cx.defer` — they run at the flush,
+                // past the guard and the lease alike.
+                let _guard = root_guard::RootUpdateGuard::new();
+                app.on_pr_watch_outcome(&repo, outcome, cx);
+            });
         })
         .detach();
     }
@@ -1206,12 +1236,25 @@ impl RediffApp {
             if !theirs {
                 continue;
             }
+            // The reactions ride the end of the effect cycle, not
+            // this update: the watcher's answer lands inside a root
+            // update, and the page's reaction — the discussion
+            // refresh's status entry reaches the root — would panic
+            // the entity map reaching the root through a screen's
+            // handle while the root stands leased. The deferral runs
+            // them once the root's lease is over: `cx.defer` is the
+            // documented escape hatch (`crate::root_guard`).
+            let review = review.clone();
             match update {
                 PullRequestUpdate::HeadMoved { .. } => {
-                    review.update(cx, ReviewScreen::note_pr_head_moved);
+                    cx.defer(move |cx| {
+                        review.update(cx, ReviewScreen::note_pr_head_moved);
+                    });
                 }
                 PullRequestUpdate::Updated { .. } => {
-                    review.update(cx, ReviewScreen::note_pr_discussion_updated);
+                    cx.defer(move |cx| {
+                        review.update(cx, ReviewScreen::note_pr_discussion_updated);
+                    });
                 }
                 PullRequestUpdate::Opened { .. } | PullRequestUpdate::NoLongerOpen { .. } => {}
             }
@@ -2054,33 +2097,40 @@ impl Render for RediffApp {
                     }
                 }),
         );
-        // The status bar: what the app is busy with — a pull-request
-        // fetch, a language-server download — standing at the window's
-        // bottom. It exists only while an entry does: an idle bar is a
-        // bar taking space to say nothing.
-        let root = if self.busy.is_empty() {
-            root
-        } else {
-            let line = self
-                .busy
+        // The status bar: the app's footer at the window's bottom,
+        // standing on every screen whether work runs or not. While
+        // something is busy the bar carries it — a GitHub request, a
+        // language server's start, a download, a publish — one entry
+        // per activity, spinner and all; idle, it stands quiet. The
+        // bar's left region stands always — the bar's own stand — and
+        // the entries ride it while work does.
+        let busy_line = (!self.busy.is_empty()).then(|| {
+            self.busy
                 .iter()
                 .map(|(_, text)| text.as_str())
                 .collect::<Vec<_>>()
-                .join("  ·  ");
-            root.child(
-                StatusBar::new().left(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Spinner::new().with_size(Size::Small))
-                        .child(
+                .join("  ·  ")
+        });
+        let root = root.child(
+            StatusBar::new().left(
+                h_flex()
+                    .debug_selector(|| "status-bar".to_owned())
+                    // The region's stand is fixed: the entries
+                    // arrive and leave without the bar jumping under
+                    // them — idle, it holds the height the busy
+                    // content would take.
+                    .h(rems(1.25))
+                    .gap_2()
+                    .items_center()
+                    .when_some(busy_line, |this, line| {
+                        this.child(Spinner::new().with_size(Size::Small)).child(
                             div()
                                 .debug_selector(|| "status-busy".to_owned())
                                 .child(line),
-                        ),
-                ),
-            )
-        };
+                        )
+                    }),
+            ),
+        );
         // The hover docs card rides the root — last, over every page —
         // anchored at the mouse's window coordinates. Deferred so it
         // paints above the component's sheet layer: a card raised
@@ -3059,16 +3109,33 @@ mod tests {
         );
     }
 
-    /// The discussion fetch rides the status bar: the pull-request
-    /// review's open sets the entry synchronously — while the fetch
-    /// dispatches — the bar stands on it, and the fetch's landing
-    /// carries both down. A repository with no origin fails the fetch
-    /// at the git read, before any network: the failure is the landing
-    /// this test waits for. The window stands under the component
-    /// root — the failure's toast drains through the root's render,
-    /// the same wrapper `gpui_kit::open_window` installs.
-    #[gpui_kit::test]
-    fn the_discussion_fetch_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+    /// A pull-request review target for the status-bar tests: the
+    /// shape the picker hands the review page for a request's row.
+    fn pr_target_12() -> crate::worker::ReviewTarget {
+        crate::worker::ReviewTarget::PullRequest {
+            number: 12,
+            title: "Add a thing".to_owned(),
+            base: "main".to_owned(),
+        }
+    }
+
+    /// The stage the status-bar busy tests share: a component-rooted
+    /// window over the root — the failures' toasts drain through the
+    /// root's render, the same wrapper `gpui_kit::open_window`
+    /// installs — and a review screen carrying the root's handle over
+    /// a repository with no origin: every GitHub job fails at the git
+    /// read, before any network, and the failure is the landing the
+    /// tests wait for. The tempdir keeps the repo alive; the returned
+    /// visual context stands where the window's own does.
+    fn status_bar_review_stage(
+        cx: &mut gpui_kit::TestAppContext,
+        target: crate::worker::ReviewTarget,
+    ) -> (
+        Entity<RediffApp>,
+        Entity<ReviewScreen>,
+        tempfile::TempDir,
+        &mut gpui_kit::VisualTestContext,
+    ) {
         cx.update(gpui_kit::init);
         let app_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let slot = app_slot.clone();
@@ -3083,7 +3150,6 @@ mod tests {
             app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
         });
         settle(cx);
-        // A pull-request review over a repository with no origin.
         let repo = crate::testutil::repo_with_branches();
         let review = cx.update(|window, cx| {
             let worker = crate::worker::spawn();
@@ -3095,11 +3161,7 @@ mod tests {
                     window.window_handle(),
                     worker,
                     repo.path().to_path_buf(),
-                    crate::worker::ReviewTarget::PullRequest {
-                        number: 12,
-                        title: "Add a thing".to_owned(),
-                        base: "main".to_owned(),
-                    },
+                    target,
                     gpui_kit::component::diff::DiffMode::Unified,
                     crate::comments::Reviewer::default(),
                     cx,
@@ -3109,6 +3171,25 @@ mod tests {
             review.update(cx, |review, _| review.set_weak_self(weak_review));
             review
         });
+        (app, review, repo, cx)
+    }
+
+    /// Whether the status bar carries an entry under `key`.
+    fn busy_entry(
+        app: &Entity<RediffApp>,
+        key: &str,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> bool {
+        cx.update(|_window, cx| app.read(cx).busy.iter().any(|(entry, _)| entry == key))
+    }
+
+    /// The discussion fetch rides the status bar: the pull-request
+    /// review's open sets the entry synchronously — while the fetch
+    /// dispatches — the bar stands on it, and the fetch's landing
+    /// carries both down.
+    #[gpui_kit::test]
+    fn the_discussion_fetch_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
         // The open rides the fetch: the entry stands from its start,
         // set synchronously while the job dispatches — and the bar
         // stands on it.
@@ -3120,15 +3201,10 @@ mod tests {
                 );
             });
         });
-        let entry = |cx: &mut gpui_kit::VisualTestContext| {
-            cx.update(|_window, cx| {
-                app.read(cx)
-                    .busy
-                    .iter()
-                    .any(|(key, _)| key == BUSY_DISCUSSION)
-            })
-        };
-        assert!(entry(cx), "the fetch's start stands the status bar's entry");
+        assert!(
+            busy_entry(&app, BUSY_DISCUSSION, cx),
+            "the fetch's start stands the status bar's entry"
+        );
         assert!(
             cx.debug_bounds("status-busy").is_some(),
             "the bar stands on the fetch's entry"
@@ -3138,12 +3214,213 @@ mod tests {
         // stands allowed for the wake the reply triggers.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !entry(cx)),
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
             "the fetch's landing carries the status bar's entry down"
         );
         assert!(
             cx.debug_bounds("status-busy").is_none(),
-            "the bar vanishes with its last entry"
+            "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The split rides the status bar: the review's dispatch sets the
+    /// entry synchronously — the dispatch's first word — and the
+    /// outcome carries it down, however the split ended. The Diff
+    /// tab's stand calls the deferred split; the pull request's GitHub
+    /// read fails on the repository with no origin, and the failure
+    /// is the landing this test waits for.
+    #[gpui_kit::test]
+    fn the_split_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        // The Diff tab's stand dispatches the review: the entry stands
+        // from the dispatch's first word.
+        cx.update(|window, cx| {
+            review.update(cx, |review, cx| {
+                review.cycle_review_tab(window, cx);
+            });
+        });
+        assert!(
+            busy_entry(&app, BUSY_SPLIT, cx),
+            "the dispatch stands the status bar's entry"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands on the split's entry"
+        );
+        // The outcome carries the entry down: the worker's answer
+        // arrives from its own thread, parking stands allowed for the
+        // wake the reply triggers.
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_SPLIT, cx)),
+            "the outcome carries the status bar's entry down"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The publish rides the status bar: the review's submit sets the
+    /// entry synchronously — while the job dispatches — and the
+    /// answer's landing carries it down. The repository with no
+    /// origin fails the publish at the git read, before any network.
+    #[gpui_kit::test]
+    fn the_publish_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        cx.update(|_window, cx| {
+            review.update(cx, |review, cx| {
+                review.submit_review(rediff_core::github::ReviewEvent::Approve, cx);
+            });
+        });
+        assert!(
+            busy_entry(&app, BUSY_PUBLISH, cx),
+            "the submit stands the status bar's entry"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands on the publish's entry"
+        );
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_PUBLISH, cx)),
+            "the publish's landing carries the status bar's entry down"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The comment post rides the status bar: the pane's post sets the
+    /// entry synchronously — while the job dispatches — and the
+    /// answer's landing carries it down. The repository with no
+    /// origin fails the post at the git read, before any network.
+    #[gpui_kit::test]
+    fn the_post_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        // The pane's comment box, over a real window, with text in it.
+        cx.update(|window, cx| {
+            review.update(cx, |review, cx| {
+                let input = cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx));
+                input.update(cx, |input, cx| input.set_value("ship it", window, cx));
+                review.discussion_input = Some(input);
+            });
+        });
+        cx.update(|_window, cx| {
+            review.update(cx, |review, cx| {
+                review.post_discussion_comment(cx);
+            });
+        });
+        assert!(
+            busy_entry(&app, BUSY_POST_COMMENT, cx),
+            "the post stands the status bar's entry"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands on the post's entry"
+        );
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_POST_COMMENT, cx)),
+            "the post's landing carries the status bar's entry down"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The base-branch fetch rides the status bar: the blocked pane's
+    /// fetch sets the entry synchronously — while the job dispatches —
+    /// and the answer's landing carries it down. The repository with
+    /// no origin fails `git fetch origin` at the remote read, before
+    /// any network.
+    #[gpui_kit::test]
+    fn the_base_fetch_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        // The review stands blocked on a base the checkout lacks.
+        cx.update(|_window, cx| {
+            review.update(cx, |review, _| {
+                review.blocked = Some(("blocked".to_owned(), "main".to_owned()));
+            });
+        });
+        cx.update(|_window, cx| {
+            review.update(cx, |review, cx| {
+                review.fetch_base(cx);
+            });
+        });
+        assert!(
+            busy_entry(&app, BUSY_BASE_FETCH, cx),
+            "the fetch stands the status bar's entry"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands on the fetch's entry"
+        );
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_BASE_FETCH, cx)),
+            "the fetch's landing carries the status bar's entry down"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The watcher's page reactions ride the end of the effect cycle:
+    /// the watcher's answer lands inside a root update, and the
+    /// review page's reaction — the discussion refresh, whose status
+    /// entry reaches the root — ran synchronously before and panicked
+    /// the entity map ("cannot update `RediffApp` while it is already
+    /// being updated"). The deferral runs the reaction once the
+    /// root's lease is over: the refresh dispatches, its entry stands,
+    /// and its landing carries it down.
+    #[gpui_kit::test]
+    fn the_watcher_reactions_ride_the_end_of_the_cycle(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        // The review page on top with a discussion fetched — the
+        // watcher's update of the request it reviews refreshes it.
+        cx.update(|_window, cx| {
+            review.update(cx, |review, cx| {
+                review.note_discussion_landed(
+                    rediff_core::github::PullRequestDiscussion {
+                        body: "Fixes the thing.".to_owned(),
+                        author: "octo".to_owned(),
+                        author_avatar: None,
+                        created_at: "2026-12-01T10:00:00Z".to_owned(),
+                        comments: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+            let stack = app.read(cx).stack.clone();
+            stack.update(cx, |stack, cx| {
+                stack.push(review.clone(), NavMotion::Immediate, cx);
+            });
+        });
+        settle(cx);
+        // The watcher's answer lands inside a root update — the very
+        // lease the synchronous reaction used to re-enter.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                let _guard = root_guard::RootUpdateGuard::new();
+                app.notify_pull_request_updates(&[PullRequestUpdate::Updated { number: 12 }], cx);
+            });
+        });
+        // The reaction rode the update's flush — past the root's
+        // lease — and the refresh dispatched: its status entry stands.
+        assert!(
+            busy_entry(&app, BUSY_DISCUSSION, cx),
+            "the deferred refresh dispatched its fetch"
+        );
+        // The refresh's landing carries the entry down: the repository
+        // with no origin fails it at the git read, before any network.
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
+            "the refresh's landing carries the status bar's entry down"
         );
     }
 
@@ -3500,19 +3777,27 @@ mod tests {
         );
     }
 
-    /// The status bar stands at the window's bottom while something is
-    /// busy and vanishes with it: the entry's text renders while it
-    /// stands, and the bar takes no space once its last entry does.
+    /// The status bar stands at the window's bottom on every screen —
+    /// idle included: it is the app's footer, and it never takes itself
+    /// down. What rides it is the work: the entries' text stands while
+    /// an entry does, and the bar stands quiet once its last one goes.
     #[gpui_kit::test]
-    fn the_status_bar_shows_busy_work_and_vanishes_with_it(cx: &mut gpui_kit::TestAppContext) {
+    fn the_status_bar_stands_on_every_screen_and_carries_busy_work(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
         cx.update(gpui_kit::init);
         let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
         settle(cx);
-        // Idle: the bar takes no space to say nothing.
+        // Idle: the bar stands, saying nothing.
+        assert!(
+            cx.debug_bounds("status-bar").is_some(),
+            "the idle app stands its status bar"
+        );
         assert!(
             cx.debug_bounds("status-busy").is_none(),
-            "an idle app stands no status bar"
+            "an idle bar carries no busy text"
         );
+        let idle_bounds = cx.debug_bounds("status-bar");
         // Busy: the entry's text stands on the bar.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
@@ -3521,8 +3806,23 @@ mod tests {
         });
         settle(cx);
         assert!(
+            cx.debug_bounds("status-bar").is_some(),
+            "the bar stands under the busy entry"
+        );
+        assert!(
             cx.debug_bounds("status-busy").is_some(),
             "the busy entry renders on the bar"
+        );
+        // The bar's height is the same whether idle or busy: the
+        // entries arrive and leave without the layout jumping under
+        // them. (The widths differ — the idle region carries no
+        // text — the jump is vertical, so the height is what stands
+        // equal.)
+        let busy_bounds = cx.debug_bounds("status-bar");
+        assert_eq!(
+            busy_bounds.map(|bounds| bounds.size.height),
+            idle_bounds.map(|bounds| bounds.size.height),
+            "the bar's height holds steady: {idle_bounds:?} -> {busy_bounds:?}"
         );
         // A second activity stands beside the first.
         cx.update(|_window, cx| {
@@ -3535,7 +3835,7 @@ mod tests {
             cx.debug_bounds("status-busy").is_some(),
             "the second entry joins the bar"
         );
-        // Cleared one by one: the bar stands until the last entry goes.
+        // Cleared one by one: the text stands while an entry does.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
                 app.set_busy(BUSY_PULL_REQUESTS, None, cx);
@@ -3544,7 +3844,7 @@ mod tests {
         settle(cx);
         assert!(
             cx.debug_bounds("status-busy").is_some(),
-            "the bar stands while an entry does"
+            "the bar carries the text while an entry does"
         );
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
@@ -3554,7 +3854,11 @@ mod tests {
         settle(cx);
         assert!(
             cx.debug_bounds("status-busy").is_none(),
-            "the bar vanishes with its last entry"
+            "the text vanishes with its last entry"
+        );
+        assert!(
+            cx.debug_bounds("status-bar").is_some(),
+            "the idle bar stands all the same"
         );
     }
 

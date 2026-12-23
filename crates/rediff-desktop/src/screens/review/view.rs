@@ -747,9 +747,9 @@ fn comment_row(
 
 /// A pending deletion's row: the comment the reviewer deleted locally
 /// and GitHub may still carry — struck through, tagged `deleted`, with
-/// the restore control on the author's line. The queue stands until the
-/// sync deletes the comment from GitHub; until then this row offers it
-/// back. The row does not travel to the diff — the comment left it —
+/// the restore control on the author's line. The queue stands until a
+/// publish deletes the comment from GitHub; until then this row offers
+/// it back. The row does not travel to the diff — the comment left it —
 /// only restores.
 fn deleted_comment_row(
     screen: &ReviewScreen,
@@ -820,7 +820,7 @@ fn deleted_comment_row(
 }
 
 /// The outlined danger tag over a deleted comment's row: the comment
-/// left the store, and GitHub carries it until the sync lands.
+/// left the store, and GitHub carries it until a publish lands.
 fn deleted_tag() -> gpui_kit::Div {
     div()
         .debug_selector(|| "comment-deleted-tag".to_owned())
@@ -829,9 +829,10 @@ fn deleted_tag() -> gpui_kit::Div {
 
 /// The deleted row's restore control: the comment goes back into the
 /// store — published, its ID and its face whole — and leaves the queue,
-/// so the next sync leaves it on GitHub. It stands down while a publish
-/// is in flight: the queue stands still until the sync lands. Labeled,
-/// not iconed — the card's Edit and Delete stand the same way.
+/// so the next publish leaves it on GitHub. It stands down while a
+/// publish is in flight: the queue stands still until the publish
+/// lands. Labeled, not iconed — the card's Edit and Delete stand the
+/// same way.
 fn restore_deletion_button(
     weak: Option<WeakEntity<ReviewScreen>>,
     ix: usize,
@@ -842,7 +843,7 @@ fn restore_deletion_button(
         .ghost()
         .xsmall()
         .label("Restore")
-        .tooltip("Restore the comment — it returns to the list, and the sync leaves it on GitHub")
+        .tooltip("Restore the comment — it returns to the list, and the next publish leaves it on GitHub")
         .accessibility_label("Restore the deleted comment")
         .disabled(publishing)
         .on_click(move |_, _, cx| {
@@ -950,10 +951,10 @@ fn outdated_tag() -> gpui_kit::Div {
         .child(Tag::warning().outline().small().child("outdated"))
 }
 
-/// The outlined tag over a comment GitHub already carries: the sync's
-/// verdict made visible, so the rows say which comments have no business
-/// riding the next publish — "nothing new to sync" reads as truth beside
-/// it, not as a contradiction.
+/// The outlined tag over a comment GitHub already carries: the
+/// publish's verdict made visible, so the rows say which comments have
+/// no business riding the next publish — the published ones stand on
+/// GitHub already, and the next publish carries only what is new.
 fn published_tag() -> gpui_kit::Div {
     div()
         .debug_selector(|| "comment-published-tag".to_owned())
@@ -1632,15 +1633,12 @@ fn sidebar_top_strip(
 /// The comments section's heading control: copies this review's comments
 /// — and only the ones that are not outdated; another review's comments
 /// are not in this store to begin with. It heads the section, over the
-/// rows. A pull-request review carries the sync control beside it: the
-/// section's comments published to GitHub without a review.
+/// rows. Publishing rides the review itself: the verdict's buttons carry
+/// the new comments and the deletion queue to GitHub — there is no sync
+/// control of its own anymore.
 fn copy_comments_strip(screen: &ReviewScreen) -> gpui_kit::AnyElement {
     let weak_copy = screen.weak_self.clone();
-    let mut row = h_flex().gap_1().child(copy_comments_button(weak_copy));
-    if screen.pr_number().is_some() {
-        let weak_sync = screen.weak_self.clone();
-        row = row.child(sync_comments_button(weak_sync));
-    }
+    let row = h_flex().gap_1().child(copy_comments_button(weak_copy));
     div()
         .flex_none()
         .px_2()
@@ -2295,12 +2293,16 @@ fn span_highlights(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> Vec<Dif
 /// The loading line a split event reads as: the stage's label, a counted
 /// tick, or the note verbatim. `None` before the first event of the
 /// dispatch arrives — the caller falls back to its own text until then.
-fn split_status_line(event: Option<&SplitEvent>) -> Option<String> {
+/// The status bar's split entry reads the very same line: the page's
+/// loading line and the bar carry the dispatch's stages together.
+/// Crate-visible: the session's progress drain rides it for the bar.
+pub(super) fn split_status_line(event: Option<&SplitEvent>) -> Option<String> {
     match event {
         None => None,
         Some(SplitEvent::GettingDiff) => Some("Getting the diff…".to_owned()),
         Some(SplitEvent::ParsingDiff) => Some("Parsing the diff…".to_owned()),
         Some(SplitEvent::LSPServerStarted { server, .. }) => Some(format!("{server} started")),
+        Some(SplitEvent::LSPWaiting { server }) => Some(format!("Waiting for {server}…")),
         Some(SplitEvent::GettingLSPReferences {
             processed, total, ..
         }) => Some(format!("Analyzing files {processed}/{total}")),
@@ -2844,8 +2846,8 @@ fn render_comment_card(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         // The author's line: the face and the name, receding as muted
         // grey above the comment they wrote — and the two verdict tags
-        // side by side: the sync's verdict and the outdated mark read
-        // together, not across two rows.
+        // side by side: the publish's verdict and the outdated mark
+        // read together, not across two rows.
         .child(
             h_flex()
                 .gap_1()
@@ -2939,26 +2941,6 @@ fn copy_comments_button(weak: Option<WeakEntity<ReviewScreen>>) -> Button {
         })
 }
 
-/// The sidebar's sync control: this review's comments published to
-/// GitHub — the ones it does not carry yet, each posted on its own at
-/// the pull request's head, no review standing between. It rides the
-/// comments section's heading on a pull-request review alone: a branch
-/// or working-tree review has nothing to publish to.
-fn sync_comments_button(weak: Option<WeakEntity<ReviewScreen>>) -> Button {
-    Button::new("sync-comments")
-        .debug_selector(|| "sync-comments".to_owned())
-        .ghost()
-        .small()
-        .flex_1()
-        .icon(IconName::Github)
-        .label("Sync comments")
-        .tooltip("Publish this review's new comments to GitHub — without a review")
-        .accessibility_label("Sync this review's comments to GitHub")
-        .on_click(move |_, _, cx| {
-            entity::with_weak(weak.as_ref(), cx, ReviewScreen::sync_comments);
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2995,6 +2977,58 @@ mod tests {
         assert_eq!(
             reviewing_title(&ReviewTarget::WorkingTree),
             "Reviewing staged changes"
+        );
+    }
+
+    /// The loading line reads every split stage — the bar's split
+    /// entry reads the very same line: the readiness wait names the
+    /// server it waits for, and no event stands no line.
+    #[test]
+    fn the_split_stages_read_on_the_bar() {
+        assert_eq!(split_status_line(None), None, "no event stands no line");
+        assert_eq!(
+            split_status_line(Some(&SplitEvent::GettingDiff)),
+            Some("Getting the diff…".to_owned())
+        );
+        assert_eq!(
+            split_status_line(Some(&SplitEvent::ParsingDiff)),
+            Some("Parsing the diff…".to_owned())
+        );
+        assert_eq!(
+            split_status_line(Some(&SplitEvent::LSPServerStarted {
+                server: "rust-analyzer".to_owned(),
+                root: std::path::PathBuf::default(),
+            })),
+            Some("rust-analyzer started".to_owned())
+        );
+        assert_eq!(
+            split_status_line(Some(&SplitEvent::LSPWaiting {
+                server: "rust-analyzer".to_owned(),
+            })),
+            Some("Waiting for rust-analyzer…".to_owned()),
+            "the readiness wait names the server"
+        );
+        assert_eq!(
+            split_status_line(Some(&SplitEvent::GettingLSPReferences {
+                current: "f.rs".to_owned(),
+                processed: 3,
+                total: 12,
+            })),
+            Some("Analyzing files 3/12".to_owned())
+        );
+        assert_eq!(
+            split_status_line(Some(&SplitEvent::PromptingModel)),
+            Some("Asking the model…".to_owned())
+        );
+        assert_eq!(
+            split_status_line(Some(&SplitEvent::SplitRejected {
+                reason: "the hunks crossed".to_owned()
+            })),
+            Some("Revising the grouping…".to_owned())
+        );
+        assert_eq!(
+            split_status_line(Some(&SplitEvent::Completed)),
+            Some("Done".to_owned())
         );
     }
 

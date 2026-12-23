@@ -1,19 +1,24 @@
 //! The GitHub side of the review screen: publishing the review's
 //! comments — and the review's verdict — to the pull request being
 //! reviewed, and the reviewer's own avatar — asked of the API when the
-//! stored sign-in carries no image yet. Two publishes ride from here:
+//! stored sign-in carries no image yet. One publish rides from here:
 //! the approve/reject review, which carries every unpublished comment
-//! as inline review comments under the verdict, and the comment-only
-//! sync, which posts the unpublished comments on their own without a
-//! review. A publish in flight stands the buttons down until its answer
-//! lands; the comments it carried are marked published — by their very
-//! identity, so a comment written mid-flight is never swept along — and
-//! persisted, so the next publish carries exactly what is new.
+//! as inline review comments under the verdict, and the pending
+//! deletions beside them — the sync happens upon the publish, there is
+//! no sync of its own. A publish in flight stands the buttons down
+//! until its answer lands; the comments it carried are marked
+//! published — by their very identity, so a comment written mid-flight
+//! is never swept along — and persisted, so the next publish carries
+//! exactly what is new.
 
 use gpui_kit::{Context, WeakEntity};
 use rediff_core::github::{ReviewComment, ReviewCommentSide, ReviewEvent};
 
-use crate::{app::Toast, comments::DiffComment, worker};
+use crate::{
+    app::{RediffApp, Toast},
+    comments::DiffComment,
+    worker,
+};
 
 use super::ReviewScreen;
 
@@ -102,10 +107,12 @@ impl ReviewScreen {
 
     /// The approve/reject button: submit the review for the pull
     /// request — the verdict event, the review comment the section's box
-    /// collected, and every unpublished comment riding as an inline
-    /// review comment. The review body is optional: an approval without
-    /// one stands as GitHub accepts it.
-    pub(super) fn submit_review(&mut self, event: ReviewEvent, cx: &mut Context<Self>) {
+    /// collected, every unpublished comment riding as an inline review
+    /// comment, and the pending deletions riding beside them: the sync
+    /// happens upon the publish. The review body is optional: an
+    /// approval without one stands as GitHub accepts it. Crate-visible:
+    /// the root's status-bar test publishes through it.
+    pub(crate) fn submit_review(&mut self, event: ReviewEvent, cx: &mut Context<Self>) {
         let Some(number) = self.pr_number() else {
             return;
         };
@@ -121,6 +128,7 @@ impl ReviewScreen {
             .filter(|body| !body.is_empty());
         let comments = self.review_comments();
         let ids = self.unpublished_comment_ids();
+        let deletions = self.pending_deletions.clone();
         self.begin_publish(cx);
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -129,51 +137,6 @@ impl ReviewScreen {
             number,
             event,
             body,
-            comments,
-            reply: tx,
-        }) {
-            self.end_publish(cx);
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-            return;
-        }
-        Self::await_publish(ids, rx, true, cx);
-    }
-
-    /// The sync button: publish the review's comments without a review —
-    /// every unpublished comment posted on its own at the pull request's
-    /// head — and carry the pending deletions: the comments GitHub holds
-    /// that the reviewer deleted locally. Nothing to publish and nothing
-    /// to delete: a hint, not a dispatch.
-    pub(super) fn sync_comments(&mut self, cx: &mut Context<Self>) {
-        let Some(number) = self.pr_number() else {
-            return;
-        };
-        if self.publishing {
-            return;
-        }
-        let comments = self.review_comments();
-        let deletions = self.pending_deletions.clone();
-        if comments.is_empty() && deletions.is_empty() {
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Info,
-                "No new comments to sync",
-                cx,
-            );
-            return;
-        }
-        let ids = self.unpublished_comment_ids();
-        self.begin_publish(cx);
-        let repo = self.repo_root.clone();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::SyncPullRequestComments {
-            repo,
-            number,
             comments,
             deletions,
             reply: tx,
@@ -187,52 +150,62 @@ impl ReviewScreen {
             );
             return;
         }
-        Self::await_publish(ids, rx, false, cx);
+        Self::await_publish(ids, rx, true, self.weak.clone(), cx);
     }
 
     /// The publish is under way: the buttons stand down until the
-    /// answer lands.
+    /// answer lands, and the status bar carries it.
     fn begin_publish(&mut self, cx: &mut Context<Self>) {
         self.publishing = true;
+        crate::app::busy(
+            self.weak.as_ref(),
+            crate::app::BUSY_PUBLISH,
+            Some("Publishing to GitHub…"),
+            cx,
+        );
         cx.notify();
     }
 
-    /// The publish is over: the buttons stand up again.
+    /// The publish is over: the buttons stand up again, and the status
+    /// bar's entry goes with them.
     fn end_publish(&mut self, cx: &mut Context<Self>) {
         self.publishing = false;
+        crate::app::busy(self.weak.as_ref(), crate::app::BUSY_PUBLISH, None, cx);
         cx.notify();
     }
 
     /// Wait for the publish's answer off the worker: the success marks
     /// the comments it carried — by the identities dispatched with it —
-    /// published and toasts what landed; a review's success also clears
-    /// the review comment box, the form reset after the submission
-    /// landed. The failure toasts the API's complaint and leaves the
-    /// comments unpublished — and the box standing — so the next
-    /// publish retries them.
+    /// published, empties the deletion queue the publish carried, and
+    /// toasts what landed; the review's success also clears the review
+    /// comment box, the form reset after the submission landed. The
+    /// failure toasts the API's complaint and leaves the comments
+    /// unpublished — and the box standing — so the next publish retries
+    /// them.
     fn await_publish(
         ids: Vec<String>,
         rx: futures::channel::oneshot::Receiver<worker::Outcome>,
         review: bool,
+        weak_root: Option<WeakEntity<RediffApp>>,
         cx: &Context<Self>,
     ) {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
             let Some(screen) = this.upgrade() else {
+                // The page is gone: the publish's business ends
+                // anyway — the status bar's entry clears through the
+                // root's handle, which rides along.
+                crate::app::busy(weak_root.as_ref(), crate::app::BUSY_PUBLISH, None, cx);
                 return;
             };
             screen.update(cx, |screen, cx| {
                 screen.end_publish(cx);
                 match outcome {
                     Some(worker::Outcome::Published(Ok(report))) => {
-                        // The sync's deletions are done: the queue
-                        // empties before the store persists, so the
-                        // emptied queue stands on disk too. A review
-                        // carries no deletions — its queue stands for
-                        // the sync to carry.
-                        if !review {
-                            screen.pending_deletions.clear();
-                        }
+                        // The publish carried the deletion queue:
+                        // the queue empties before the store persists,
+                        // so the emptied queue stands on disk too.
+                        screen.pending_deletions.clear();
                         screen.mark_published(&ids, &report.ids, cx);
                         if review {
                             // The review landed: the box resets — the
@@ -251,7 +224,7 @@ impl ReviewScreen {
                         crate::app::toast(
                             screen.weak.as_ref(),
                             Toast::Success,
-                            publish_message(review, ids.len(), report.deleted),
+                            publish_message(ids.len(), report.deleted),
                             cx,
                         );
                     }
@@ -309,11 +282,10 @@ impl ReviewScreen {
     }
 }
 
-/// The success toast a publish lands with: the review's own word when a
-/// review stood — its comment count riding beside it — the plain count
-/// when the sync posted comments on their own, and the deletions' count
-/// beside whatever the sync published.
-fn publish_message(review: bool, published: usize, deleted: usize) -> String {
+/// The success toast a publish lands with: the review's own word, the
+/// published comments' count riding beside it, and the deletions'
+/// count beside whatever it published — the review rides both.
+fn publish_message(published: usize, deleted: usize) -> String {
     let comments = if published == 1 {
         "1 comment".to_owned()
     } else {
@@ -324,20 +296,11 @@ fn publish_message(review: bool, published: usize, deleted: usize) -> String {
     } else {
         format!("{deleted} comments deleted")
     };
-    if review {
-        // A review carries no deletions: the sync is the action that
-        // empties the queue.
-        if published == 0 {
-            "Review submitted to GitHub".to_owned()
-        } else {
-            format!("Review submitted to GitHub — {comments} published")
-        }
-    } else if published == 0 {
-        format!("{deletions} from GitHub")
-    } else if deleted == 0 {
-        format!("{comments} published to GitHub")
-    } else {
-        format!("{comments} published to GitHub — {deletions}")
+    match (published, deleted) {
+        (0, 0) => "Review submitted to GitHub".to_owned(),
+        (_, 0) => format!("Review submitted to GitHub — {comments} published"),
+        (0, _) => format!("Review submitted to GitHub — {deletions}"),
+        (_, _) => format!("Review submitted to GitHub — {comments} published — {deletions}"),
     }
 }
 
@@ -349,36 +312,28 @@ mod tests {
     fn the_success_toast_names_what_landed() {
         // A review with comments carries the count beside its word.
         assert_eq!(
-            publish_message(true, 3, 0),
+            publish_message(3, 0),
             "Review submitted to GitHub — 3 comments published"
         );
         assert_eq!(
-            publish_message(true, 1, 0),
+            publish_message(1, 0),
             "Review submitted to GitHub — 1 comment published"
         );
         // A review without comments stands on its own word.
-        assert_eq!(publish_message(true, 0, 0), "Review submitted to GitHub");
-        // The sync's toast is the plain count…
+        assert_eq!(publish_message(0, 0), "Review submitted to GitHub");
+        // The deletions' count rides beside the review's word…
         assert_eq!(
-            publish_message(false, 2, 0),
-            "2 comments published to GitHub"
+            publish_message(0, 1),
+            "Review submitted to GitHub — 1 comment deleted"
         );
         assert_eq!(
-            publish_message(false, 1, 0),
-            "1 comment published to GitHub"
+            publish_message(0, 3),
+            "Review submitted to GitHub — 3 comments deleted"
         );
-        // …with the deletions' count beside whatever it published.
+        // …and beside whatever it published.
         assert_eq!(
-            publish_message(false, 0, 1),
-            "1 comment deleted from GitHub"
-        );
-        assert_eq!(
-            publish_message(false, 0, 3),
-            "3 comments deleted from GitHub"
-        );
-        assert_eq!(
-            publish_message(false, 2, 1),
-            "2 comments published to GitHub — 1 comment deleted"
+            publish_message(2, 1),
+            "Review submitted to GitHub — 2 comments published — 1 comment deleted"
         );
     }
 }

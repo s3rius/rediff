@@ -34,7 +34,8 @@
 //! - [`discussion`] — the pull request's discussion: the fetch from
 //!   GitHub, the pane's state, and the watcher's refresh;
 //! - [`github`] — publishing the review's comments to GitHub: the
-//!   approve/reject review and the comment-only sync;
+//!   approve/reject review, carrying the deletion queue beside its
+//!   inline comments;
 //! - [`peek`] — the peek sheets: Ctrl/Cmd+click on a symbol resolves it
 //!   through the language servers and slides the answer in from the
 //!   right, sheet stacking as the reviewer travels deeper;
@@ -195,8 +196,9 @@ pub struct ReviewScreen {
     /// stands with the fetch button instead of a dead end — the
     /// reviewer's decision, made in-app — and the review re-runs on
     /// what the fetch lands. Mutually exclusive with `loading` and
-    /// `failed` — a dispatch in flight clears both.
-    blocked: Option<(String, String)>,
+    /// `failed` — a dispatch in flight clears both. Crate-visible:
+    /// the root's status-bar test blocks with it.
+    pub(crate) blocked: Option<(String, String)>,
     /// The blocked pane's fetch is in flight: the button stands down
     /// until the answer lands — a second click would queue a
     /// duplicate fetch and a duplicate re-review.
@@ -325,7 +327,8 @@ pub struct ReviewScreen {
     /// textarea under the timeline, window-bound like the search input
     /// and the review comment box. `None` until the deferred build
     /// lands it and on every review that is no pull request.
-    discussion_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    /// Crate-visible: the root's status-bar test posts through it.
+    pub(crate) discussion_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
     /// The comment box's subscription; kept alive for the screen's
     /// lifetime — dropping it detaches the wiring. Every change
     /// re-draws the pane so the post button follows the text.
@@ -357,20 +360,20 @@ pub struct ReviewScreen {
     /// it.
     reviewer: Reviewer,
     /// Comments deleted locally that GitHub may still carry — the
-    /// queue the sync empties: every entry's ID deletes directly, and
-    /// an entry without one matches the file, the anchor, and the text
-    /// against the pull request's comments. Stands beside the comments
-    /// in the file: a crash between the deletion and the sync leaves
-    /// the queue to delete on the next one.
+    /// queue the publish empties: every entry's ID deletes directly,
+    /// and an entry without one matches the file, the anchor, and the
+    /// text against the pull request's comments. Stands beside the
+    /// comments in the file: a crash between the deletion and the
+    /// publish leaves the queue to delete on the next one.
     pending_deletions: Vec<crate::comments::PendingDeletion>,
     /// The review comment the pull-request section collects — the body
     /// the approve/reject review carries. `None` outside a pull-request
     /// review, which has no section to collect one in — and until the
     /// deferred build lands it (see [`spawn_window_bound`](Self::spawn_window_bound)).
     review_body: Option<Entity<gpui_kit::component::input::TextareaState>>,
-    /// A GitHub publish is in flight: the approve/reject and sync
-    /// buttons stand down until the answer lands — a second click would
-    /// queue a duplicate publish.
+    /// A GitHub publish is in flight: the approve/reject buttons stand
+    /// down until the answer lands — a second click would queue a
+    /// duplicate publish.
     publishing: bool,
     /// The files whose detail card is open below their diff header. The
     /// header's info toggle drives it; the view builds each card's
@@ -3856,18 +3859,16 @@ mod tests {
         );
     }
 
-    /// The sync control rides the comments section's heading on a
-    /// pull-request review alone: the PR review draws it beside the copy
-    /// control, the working-tree review does not.
+    /// The comments section's heading carries the copy control alone —
+    /// on a pull-request review included: publishing rides the review
+    /// itself, so there is no sync control of its own anymore.
     #[gpui_kit::test]
-    fn the_sync_control_rides_the_comments_strip_on_pull_requests(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
+    fn the_comments_strip_heads_with_the_copy_control_alone(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
-        // The pull-request review: the comments section opens, and the
-        // sync control stands beside the copy control.
+        // The pull-request review: the comments section opens over the
+        // diff.
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
@@ -3884,8 +3885,8 @@ mod tests {
             "the copy control heads the open section"
         );
         assert!(
-            cx.debug_bounds("sync-comments").is_some(),
-            "the sync control stands beside it on a pull request"
+            cx.debug_bounds("sync-comments").is_none(),
+            "the sync control is gone — publishing rides the review"
         );
     }
 
@@ -4114,7 +4115,7 @@ mod tests {
 
     /// Deleting a comment GitHub carries queues its deletion: the
     /// deleted comment's identity and text stand in the queue — its ID
-    /// beside them when the publish captured one — for the sync to
+    /// beside them when the publish captured one — for the publish to
     /// delete from GitHub. An unpublished comment was never GitHub's
     /// to delete: the store simply loses it, nothing queues.
     #[gpui_kit::test]
@@ -4215,7 +4216,7 @@ mod tests {
         assert_eq!(comments[0].text, "check this");
         assert!(
             comments[0].published,
-            "GitHub carries it until the sync lands"
+            "GitHub carries it until a publish lands"
         );
         assert_eq!(comments[0].github_id, Some(4242), "its ID came back whole");
     }
@@ -4328,16 +4329,23 @@ mod tests {
         );
     }
 
-    /// The sync carries the deletion queue: with only deletions
-    /// standing — nothing new to publish — the sync still dispatches,
-    /// for the queue is work GitHub waits on.
+    /// The publish carries the deletion queue: with only deletions
+    /// standing — no new comment to publish — the review's submit
+    /// still dispatches, for the queue is work GitHub waits on. The
+    /// sync happens upon the publish; there is no sync of its own.
     #[gpui_kit::test]
-    fn the_sync_carries_the_deletion_queue(cx: &mut gpui_kit::TestAppContext) {
+    fn the_publish_carries_the_deletion_queue(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // A repository with no origin: the publish fails before any
+        // network — the git read alone refuses it.
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
         screen.update(cx, |screen, cx| {
             screen.save_comment(
                 "f.txt".to_owned(),
@@ -4362,80 +4370,11 @@ mod tests {
         // The worker is a real thread: its answer's wake allowed.
         cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
-            screen.sync_comments(cx);
+            screen.submit_review(ReviewEvent::Approve, cx);
         });
         assert!(
             cx.update(|_window, cx| screen.read(cx).publishing),
-            "the sync dispatched for the queue — the buttons stand down"
-        );
-    }
-
-    /// The sync of nothing new is a hint, not a dispatch: no
-    /// unpublished comment stands, and the sync says so without
-    /// queueing a job — the buttons never stand down.
-    #[gpui_kit::test]
-    fn the_sync_of_nothing_new_is_a_hint(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(gpui_kit::init);
-        let display = chunk_display::fixtures::display_patch();
-        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
-        let (screen, cx) =
-            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
-        screen.update(cx, |screen, cx| {
-            screen.sync_comments(cx);
-        });
-        assert!(
-            !cx.update(|_window, cx| screen.read(cx).publishing),
-            "the hint queued no publish"
-        );
-    }
-
-    /// The sync of comments that stand dispatches for real: the hint
-    /// is for nothing else — every unpublished comment rides the job,
-    /// and the buttons stand down for it. The repository stands without
-    /// an origin, so the publish fails before any network; what the
-    /// test holds is the dispatch itself.
-    #[gpui_kit::test]
-    fn the_sync_of_comments_dispatches(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(gpui_kit::init);
-        let display = chunk_display::fixtures::display_patch();
-        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
-        let (screen, cx) =
-            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
-        screen.update(cx, |screen, cx| {
-            screen.save_comment(
-                "f.txt".to_owned(),
-                DiffSide::Modified,
-                10,
-                10,
-                "check this",
-                cx,
-            );
-        });
-        // The worker is a real thread: its answer's wake allowed, as
-        // the publish tests stand it.
-        cx.cx.dispatcher.allow_parking();
-        screen.update(cx, |screen, cx| {
-            screen.sync_comments(cx);
-        });
-        assert!(
-            cx.update(|_window, cx| screen.read(cx).publishing),
-            "the sync dispatched the comments — the buttons stand down"
-        );
-        // The worker's failure lands: the screen stands back up, and
-        // the comment stands unpublished for the next try.
-        wait_for(cx, |cx| {
-            !cx.update(|_window, cx| screen.read(cx).publishing)
-        });
-        let published = cx.update(|_window, cx| {
-            screen
-                .read(cx)
-                .comments
-                .iter()
-                .any(|comment| comment.published)
-        });
-        assert!(
-            !published,
-            "the failure left the comment unpublished for the next try"
+            "the review dispatched for the queue — the buttons stand down"
         );
     }
 

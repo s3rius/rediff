@@ -47,8 +47,8 @@ use gpui_kit::component::diff::DiffSide;
 /// name and the [`DiffComment::avatar_url`] image stamped when the
 /// comment was written — the reviewer's identity at write time, kept
 /// with the comment for as long as it stands. [`DiffComment::published`]
-/// says whether GitHub already carries the comment: the sync publishes
-/// exactly the ones that stand unpublished.
+/// says whether GitHub already carries the comment: the publish
+/// carries exactly the ones that stand unpublished.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffComment {
     pub path: String,
@@ -71,15 +71,15 @@ pub struct DiffComment {
     /// account carries one — `None` renders the author's initial in its
     /// place.
     pub avatar_url: Option<String>,
-    /// Whether GitHub already carries this comment: the sync publishes
-    /// the unpublished ones and marks them so after it lands.
+    /// Whether GitHub already carries this comment: the publish
+    /// carries the unpublished ones and marks them so after it lands.
     pub published: bool,
     /// The ID GitHub's comment carries — the deletion's key, captured
     /// when a publish posts the comment on its own. `None` for a
     /// comment GitHub carries without a captured ID (a review's inline
-    /// comments, a publish from before the ID was captured): the sync
-    /// matches the file, the anchor, and the text against the pull
-    /// request's comments to find it then.
+    /// comments, a publish from before the ID was captured): the
+    /// publish matches the file, the anchor, and the text against the
+    /// pull request's comments to find it then.
     pub github_id: Option<u64>,
 }
 
@@ -173,11 +173,12 @@ pub const fn side_name(side: DiffSide) -> &'static str {
 /// A comment deleted locally that GitHub may still carry: the deleted
 /// comment's identity — the range it spoke to, its text, and its face —
 /// plus the GitHub comment's ID when the publish captured one. The ID
-/// deletes directly; without one, the sync matches the file, the
+/// deletes directly; without one, the publish matches the file, the
 /// anchor, and the text against the pull request's comments and deletes
-/// what it finds. The queue stands until the sync lands: a crash
-/// between the deletion and the sync leaves it to delete on the next
-/// one — and until then, the list offers the comment's restoration.
+/// what it finds. The queue stands until a publish lands: a crash
+/// between the deletion and the publish leaves it to delete on the
+/// next one — and until then, the list offers the comment's
+/// restoration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDeletion {
     /// The commented file's repository-relative path.
@@ -290,7 +291,7 @@ struct StoredDeletion {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct CommentFile {
     comments: Vec<StoredComment>,
-    /// The deletions GitHub may still carry — the queue the sync
+    /// The deletions GitHub may still carry — the queue the publish
     /// empties. A file written before them reads with none standing in.
     #[serde(default)]
     deleted: Vec<StoredDeletion>,
@@ -689,7 +690,7 @@ mod tests {
         // A published comment's GitHub ID and the deletions GitHub may
         // still carry stand beside the comments across a round trip —
         // the deletion queue survives a crash between the deletion and
-        // the sync that empties it.
+        // the publish that empties it.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("comments.json");
         let mut published = comment("f.txt", DiffSide::Modified, 10, 10, "check this");

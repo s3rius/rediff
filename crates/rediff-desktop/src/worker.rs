@@ -258,26 +258,16 @@ pub enum Job {
         reply: oneshot::Sender<Outcome>,
     },
     /// Submit a review for pull request `number` on GitHub: the verdict
-    /// event, the optional review body, and the inline comments — all
-    /// published as one review against the pull request's head commit.
-    /// Replies with the number of comments published; the screen marks
-    /// exactly those.
+    /// event, the optional review body, the inline comments, and the
+    /// pending deletions — all published as one against the pull
+    /// request's head commit: the sync happens upon the publish.
+    /// Replies with what landed; the screen marks exactly the comments
+    /// and empties the deletion queue the job carried.
     SubmitPullRequestReview {
         repo: PathBuf,
         number: u64,
         event: github::ReviewEvent,
         body: Option<String>,
-        comments: Vec<github::ReviewComment>,
-        reply: oneshot::Sender<Outcome>,
-    },
-    /// Publish the review's comments on GitHub without a review: every
-    /// comment posted on its own at the pull request's head commit, and
-    /// every pending deletion carried — the comments GitHub holds that
-    /// the reviewer deleted locally. Replies with what landed; the
-    /// screen marks exactly those.
-    SyncPullRequestComments {
-        repo: PathBuf,
-        number: u64,
         comments: Vec<github::ReviewComment>,
         deletions: Vec<crate::comments::PendingDeletion>,
         reply: oneshot::Sender<Outcome>,
@@ -380,7 +370,6 @@ impl Job {
             | Self::StageAll { .. }
             | Self::FetchPrBase { .. }
             | Self::SubmitPullRequestReview { .. }
-            | Self::SyncPullRequestComments { .. }
             | Self::PostPullRequestComment { .. } => 2,
             // A peek is user-initiated but cheap: it queues with the
             // watchers rather than jumping a split — the language
@@ -415,7 +404,6 @@ impl Job {
             Self::StageAll { .. } => "stage-all",
             Self::FetchPrBase { .. } => "fetch-pr-base",
             Self::SubmitPullRequestReview { .. } => "submit-pr-review",
-            Self::SyncPullRequestComments { .. } => "sync-pr-comments",
             Self::PostPullRequestComment { .. } => "post-pr-comment",
             Self::FetchUserAvatar { .. } => "fetch-user-avatar",
             Self::RepoFingerprint { .. } => "repo-fingerprint",
@@ -848,8 +836,7 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
         Job::StageAll { .. }
         | Job::RepoFingerprint { .. }
         | Job::FetchPrBase { .. }
-        | Job::SubmitPullRequestReview { .. }
-        | Job::SyncPullRequestComments { .. } => {
+        | Job::SubmitPullRequestReview { .. } => {
             // The repository's own business — no session needed.
             dispatch_repo_job(runtime, job);
         }
@@ -926,30 +913,20 @@ fn dispatch_repo_job(runtime: &tokio::runtime::Runtime, job: Job) {
             event,
             body,
             comments,
+            deletions,
             reply,
         } => {
             // The publish is GitHub's own business — the origin URL
-            // and the stored sign-in carry it, the repo path alone. A
-            // review carries no deletions: the sync is the action that
-            // empties the queue.
+            // and the stored sign-in carry it, the repo path alone.
+            // The deletions ride the review: the sync happens upon the
+            // publish.
             let _ = reply.send(publish_outcome(
                 runtime,
                 &repo,
                 number,
                 Some((event, body)),
                 &comments,
-                &[],
-            ));
-        }
-        Job::SyncPullRequestComments {
-            repo,
-            number,
-            comments,
-            deletions,
-            reply,
-        } => {
-            let _ = reply.send(publish_outcome(
-                runtime, &repo, number, None, &comments, &deletions,
+                &deletions,
             ));
         }
         _ => unreachable!("only the session-free jobs arrive"),

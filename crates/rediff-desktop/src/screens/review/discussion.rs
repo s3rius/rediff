@@ -173,11 +173,13 @@ impl ReviewScreen {
     /// GitHub as a conversation comment on the request — posted on the
     /// request itself, the shape the pane's timeline carries. One post
     /// stands at a time: a second click while the first runs stands
-    /// down. The answer: success empties the box and refreshes the
+    /// down. The status bar carries the post from its start to its
+    /// end. The answer: success empties the box and refreshes the
     /// discussion, so the comment stands in the timeline a moment
     /// later; the failure toasts the API's complaint and leaves the
-    /// text standing for another try.
-    pub(super) fn post_discussion_comment(&mut self, cx: &mut Context<Self>) {
+    /// text standing for another try. Crate-visible: the root's
+    /// status-bar test posts through it.
+    pub(crate) fn post_discussion_comment(&mut self, cx: &mut Context<Self>) {
         let Some(number) = self.pr_number() else {
             return;
         };
@@ -189,6 +191,12 @@ impl ReviewScreen {
             return;
         }
         self.posting_comment = true;
+        crate::app::busy(
+            self.weak.as_ref(),
+            crate::app::BUSY_POST_COMMENT,
+            Some("Posting comment…"),
+            cx,
+        );
         cx.notify();
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -199,6 +207,7 @@ impl ReviewScreen {
             reply: tx,
         }) {
             self.posting_comment = false;
+            crate::app::busy(self.weak.as_ref(), crate::app::BUSY_POST_COMMENT, None, cx);
             crate::app::toast(
                 self.weak.as_ref(),
                 Toast::Error,
@@ -207,12 +216,26 @@ impl ReviewScreen {
             );
             return;
         }
+        // The root's handle rides the post: should the page go before
+        // the answer lands, the status bar's entry still clears.
+        let root = self.weak.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
             let Some(screen) = this.upgrade() else {
+                // The page is gone: the post's business ends anyway —
+                // the status bar's entry clears through the root.
+                crate::app::busy(root.as_ref(), crate::app::BUSY_POST_COMMENT, None, cx);
                 return;
             };
             screen.update(cx, |screen, cx| {
+                // The post's business ends with the answer, whatever
+                // the answer was.
+                crate::app::busy(
+                    screen.weak.as_ref(),
+                    crate::app::BUSY_POST_COMMENT,
+                    None,
+                    cx,
+                );
                 screen.posting_comment = false;
                 match outcome {
                     Some(worker::Outcome::CommentPosted(Ok(()))) => {
