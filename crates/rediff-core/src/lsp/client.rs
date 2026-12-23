@@ -74,9 +74,9 @@ pub struct LSPClient {
     doc_states: HashMap<(ServerId, Uri), Vec<u8>>,
     /// The responder tasks of the started servers — server-specific
     /// round-trips the generic plumbing cannot answer itself (the
-    /// tsserver one for now). Each holds its server alive, so
-    /// [`LSPClient::shutdown`] aborts them alongside the servers they
-    /// answer for.
+    /// tsserver one for now). Each holds its server alive, so both
+    /// [`LSPClient::shutdown`] and the drop abort them alongside the
+    /// servers they answer for.
     responders: Vec<tokio::task::JoinHandle<()>>,
     next_server_id: usize,
 }
@@ -399,17 +399,22 @@ impl LSPClient {
             }
         }
         self.servers.clear();
-        // The responder tasks hold their servers alive, so dropping the
-        // map alone would leave each parked on a channel that never
-        // closes. Aborting reclaims them; a task that already ended
-        // ignores this.
-        for responder in std::mem::take(&mut self.responders) {
-            responder.abort();
-        }
+        self.abort_responders();
         // Fresh servers start empty: make sure every document is re-sent,
         // and the capabilities of the dead processes go with them.
         self.doc_states.clear();
         self.capabilities.clear();
+    }
+
+    /// Abort the responder tasks: they hold their servers alive, so they
+    /// must not outlive the client — parked on a notification channel that
+    /// only closes with their server, each would keep its `LspProcess`, and
+    /// the server behind it, alive forever. Aborting reclaims them; a task
+    /// that already ended ignores this.
+    fn abort_responders(&mut self) {
+        for responder in std::mem::take(&mut self.responders) {
+            responder.abort();
+        }
     }
 
     /// Configured server names handling `file`, sorted for determinism.
@@ -933,6 +938,18 @@ impl LSPClient {
                 result => return result,
             }
         }
+    }
+}
+
+impl Drop for LSPClient {
+    fn drop(&mut self) {
+        // A client dropped without `shutdown` — a torn-down review, an
+        // error path — would otherwise leak every server its responders
+        // hold: the processes map lets go, but the clones the responder
+        // tasks carry keep each `LspProcess` alive. Aborting is
+        // fire-and-forget and needs no runtime context, so it is safe from
+        // a drop running anywhere — the same call `shutdown` makes.
+        self.abort_responders();
     }
 }
 
@@ -1601,6 +1618,27 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "a server that failed to start must answer empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_client_aborts_its_responder_tasks() {
+        // A responder parks on its server's notification channel and holds
+        // the server alive; only an abort ends it. A client dropped without
+        // `shutdown` must still abort them, or every server its responders
+        // hold leaks.
+        let mut client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("/proj"));
+        let task = tokio::spawn(std::future::pending::<()>());
+        let probe = task.abort_handle();
+        client.responders.push(task);
+
+        drop(client);
+
+        // The abort is queued for the runtime; give it the wheel to run.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            probe.is_finished(),
+            "dropping the client must abort its responder tasks"
         );
     }
 }
