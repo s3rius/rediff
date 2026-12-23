@@ -392,6 +392,31 @@ impl ProjectScreen {
         true
     }
 
+    /// The repository root the screen was opened at — the root's PR
+    /// watcher reads it to fetch the project's pull requests on its own
+    /// cadence.
+    pub fn repo_root(&self) -> &std::path::Path {
+        &self.repo_root
+    }
+
+    /// Stand the picker's rows up on a fresh pull-request list — the
+    /// root's PR watcher's forward. The rows swap only when what they
+    /// show moved: a list differing only in the head SHA or the
+    /// activity stamp carries the same rows, and leaves the picker —
+    /// and its selection — undisturbed. `true` when the rows swapped,
+    /// so the caller stands the cache up on the fresh list.
+    pub fn apply_pulled_requests(&self, pulls: &[PullRequest], cx: &mut Context<Self>) -> bool {
+        let differs = {
+            let list = self.list.read(cx);
+            list.delegate().pull_requests_differ(pulls)
+        };
+        if !differs {
+            return false;
+        }
+        self.apply_pull_requests(pulls, cx);
+        true
+    }
+
     /// Apply a fresh pull-request answer to the standing list: the
     /// delegate's rows swap in place and re-filter with the standing
     /// query. The selection goes with the rows — the row it pointed at
@@ -714,6 +739,34 @@ fn remote_rows(info: &ProjectInfo) -> Vec<BranchRow> {
         .collect()
 }
 
+/// What a picker row shows of a pull request: the number and title in
+/// the label, the author, the fork flag and the repository or branch
+/// the head rides in, and the base. The head SHA and the activity stamp
+/// are the watcher's business, not the row's — a list differing only in
+/// them shows the same rows.
+#[derive(PartialEq, Eq)]
+struct RowIdentity {
+    number: u64,
+    title: String,
+    author: String,
+    head_repo: Option<String>,
+    head_ref: String,
+    base_ref: String,
+    fork: bool,
+}
+
+fn row_identity(pr: &PullRequest) -> RowIdentity {
+    RowIdentity {
+        number: pr.number,
+        title: pr.title.clone(),
+        author: pr.author.clone(),
+        head_repo: pr.head_repo.clone(),
+        head_ref: pr.head_ref.clone(),
+        base_ref: pr.base_ref.clone(),
+        fork: pr.fork,
+    }
+}
+
 /// The pull-request rows of a worker answer: the label, the author, and
 /// the head branch ride the row; the search text is their lowercased
 /// join — the blank parts dropped, so a query never straddles a gap
@@ -777,6 +830,19 @@ impl PickerDelegate {
         self.pull_requests = pr_rows(pulls);
         let query = self.query.clone();
         self.apply_query(&query);
+    }
+
+    /// Whether a fresh pull-request list would show different rows than
+    /// the standing ones: what every row shows — the [`RowIdentity`]s
+    /// — compared in order. A list differing only in the head SHA or
+    /// the activity stamp carries the same rows.
+    fn pull_requests_differ(&self, pulls: &[PullRequest]) -> bool {
+        let displayed = self
+            .pull_requests
+            .iter()
+            .map(|row| row_identity(&row.pr))
+            .collect::<Vec<_>>();
+        displayed != pulls.iter().map(row_identity).collect::<Vec<_>>()
     }
 
     /// Refilter every section against the lowercased query — the search's
@@ -1409,6 +1475,8 @@ mod tests {
             head_ref: "feature".to_owned(),
             base_ref: "main".to_owned(),
             fork: true,
+            head_sha: None,
+            updated_at: String::new(),
         }
     }
 
@@ -1479,6 +1547,30 @@ mod tests {
         assert_eq!(picker.filtered[3], vec![0]);
         // The selection went with the rows.
         assert_eq!(picker.selected, None);
+    }
+
+    #[test]
+    fn a_list_differing_only_in_the_watchers_fields_shows_the_same_rows() {
+        let standing = pr(12, "Add a thing");
+        let picker = delegate_with_prs(std::slice::from_ref(&standing));
+        // The same rows with the head and the activity stamp moved —
+        // the watcher's business, not the row's: no difference, the
+        // standing list (and its selection) undisturbed.
+        let mut moved = standing.clone();
+        moved.head_sha = Some("abc123".to_owned());
+        moved.updated_at = "2026-12-22T23:27:43Z".to_owned();
+        assert!(!picker.pull_requests_differ(std::slice::from_ref(&moved)));
+        // A retitled request shows a different row.
+        let mut retitled = standing.clone();
+        retitled.title = "Add a different thing".to_owned();
+        assert!(picker.pull_requests_differ(std::slice::from_ref(&retitled)));
+        // A request joining the list changes the rows too.
+        assert!(
+            picker.pull_requests_differ(&[standing.clone(), pr(7, "Fix")]),
+            "a fresh request swaps the rows"
+        );
+        // The very same list differs from nothing.
+        assert!(!picker.pull_requests_differ(std::slice::from_ref(&standing)));
     }
 
     #[test]

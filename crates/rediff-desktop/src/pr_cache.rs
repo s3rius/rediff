@@ -263,6 +263,8 @@ mod tests {
             head_ref: format!("pr-{number}"),
             base_ref: "main".to_owned(),
             fork: false,
+            head_sha: None,
+            updated_at: String::new(),
         }
     }
 
