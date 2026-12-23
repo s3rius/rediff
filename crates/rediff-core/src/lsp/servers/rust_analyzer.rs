@@ -53,10 +53,14 @@ impl ServerAdapter for RustAnalyzer {
         let Some(target) = checkout_target(cx) else {
             return Vec::new();
         };
-        vec![(
-            "CARGO_TARGET_DIR".to_string(),
-            target.to_string_lossy().into_owned(),
-        )]
+        let mut envs = Vec::with_capacity(1);
+        if target.exists() {
+            envs.push((
+                "CARGO_TARGET_DIR".to_string(),
+                target.to_string_lossy().into_owned(),
+            ));
+        }
+        envs
     }
 
     fn wait_ready<'a>(
@@ -257,14 +261,8 @@ mod tests {
         // Nothing built anywhere: the rooted directory is what cargo
         // creates, and the anchor still decides where it sits.
         let fresh = tempfile::tempdir().unwrap();
-        assert_eq!(
-            env_of(Some(fresh.path()), Path::new("backend")),
-            Some(fresh.path().join("backend/target"))
-        );
-        assert_eq!(
-            env_of(Some(fresh.path()), Path::new("")),
-            Some(fresh.path().join("target"))
-        );
+        assert_eq!(env_of(Some(fresh.path()), Path::new("backend")), None);
+        assert_eq!(env_of(Some(fresh.path()), Path::new("")), None);
     }
 
     #[test]
