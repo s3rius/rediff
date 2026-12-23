@@ -1,4 +1,8 @@
-use std::{future::Future, path::Path, pin::Pin};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+};
 
 use async_lsp::AnyNotification;
 
@@ -57,4 +61,76 @@ pub struct ServerContext<'a> {
     /// The server's root inside the review tree, relative to it — an
     /// empty path is the review tree's root itself.
     pub anchor: &'a Path,
+}
+
+impl ServerContext<'_> {
+    /// The server's root mirrored onto the checkout: `<checkout>/<anchor>`,
+    /// or the checkout itself when the anchor is empty — `None` when the
+    /// caller does not know the checkout. The two trees share their
+    /// layout, so the anchor's path inside the review tree lands on its
+    /// counterpart inside the checkout. This is where an adapter starts
+    /// resolving everything the checkout holds that the review tree
+    /// does not — `ty`'s virtualenv walk and rust-analyzer's cargo
+    /// `target` walk both begin here — and what they must resolve from,
+    /// rather than the checkout root itself: a monorepo keeps its
+    /// per-app environments and build artifacts below the app's own
+    /// directory, not at the root.
+    #[must_use]
+    pub fn root_in_checkout(&self) -> Option<PathBuf> {
+        let checkout = self.checkout?;
+        Some(if self.anchor.as_os_str().is_empty() {
+            checkout.to_path_buf()
+        } else {
+            checkout.join(self.anchor)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mirrored root lands on the anchor's counterpart inside the
+    /// checkout: the checkout itself for an empty anchor,
+    /// `<checkout>/<anchor>` otherwise — and nothing at all when the
+    /// caller does not know the checkout.
+    #[test]
+    fn root_in_checkout_mirrors_the_anchor_onto_the_checkout() {
+        // No checkout: nothing to mirror onto.
+        assert_eq!(
+            ServerContext {
+                checkout: None,
+                anchor: Path::new("backend")
+            }
+            .root_in_checkout(),
+            None
+        );
+        assert_eq!(
+            ServerContext {
+                checkout: None,
+                anchor: Path::new("")
+            }
+            .root_in_checkout(),
+            None
+        );
+
+        // An empty anchor is the checkout root itself.
+        assert_eq!(
+            ServerContext {
+                checkout: Some(Path::new("/checkout")),
+                anchor: Path::new("")
+            }
+            .root_in_checkout(),
+            Some(PathBuf::from("/checkout"))
+        );
+        // Otherwise the anchor joins onto the checkout.
+        assert_eq!(
+            ServerContext {
+                checkout: Some(Path::new("/checkout")),
+                anchor: Path::new("backend/apps/api")
+            }
+            .root_in_checkout(),
+            Some(PathBuf::from("/checkout/backend/apps/api"))
+        );
+    }
 }

@@ -13,27 +13,22 @@ pub struct Ty;
 
 impl ServerAdapter for Ty {
     fn environment(&self, cx: &ServerContext<'_>) -> Vec<(String, String)> {
-        checkout_venv(cx.checkout, cx.anchor)
-            .map_or_else(Vec::new, |venv| vec![("VIRTUAL_ENV".to_string(), venv)])
+        checkout_venv(cx).map_or_else(Vec::new, |venv| vec![("VIRTUAL_ENV".to_string(), venv)])
     }
 }
 
-/// The checkout's virtualenv closest to `anchor` as a `VIRTUAL_ENV`
-/// value: `<checkout>/<anchor>/.venv`, then each of its ancestors up to
-/// the checkout root. A `.venv` counts only with a `pyvenv.cfg` inside —
-/// the marker that makes a directory a virtualenv (PEP 405); a bare
-/// directory is walked past. The walk starts at `anchor` because a
-/// monorepo keeps one virtualenv per app (`backend/apps/<app>/.venv`,
-/// `uv sync`ed there), while a plain project keeps its one at the root.
-fn checkout_venv(checkout: Option<&Path>, anchor: &Path) -> Option<String> {
-    let checkout = checkout?;
-    // The anchor mirrors the server's root onto the checkout; an empty
-    // anchor is the checkout root itself.
-    let mut directory = if anchor.as_os_str().is_empty() {
-        checkout.to_path_buf()
-    } else {
-        checkout.join(anchor)
-    };
+/// The checkout's virtualenv closest to the server's root as a
+/// `VIRTUAL_ENV` value: `<root>/.venv`, then each of its ancestors up
+/// to the checkout root, `<root>` being the root mirrored onto the
+/// checkout ([`ServerContext::root_in_checkout`]). A `.venv` counts
+/// only with a `pyvenv.cfg` inside — the marker that makes a directory
+/// a virtualenv (PEP 405); a bare directory is walked past. The walk
+/// starts at the mirrored root because a monorepo keeps one
+/// virtualenv per app (`backend/apps/<app>/.venv`, `uv sync`ed
+/// there), while a plain project keeps its one at the root.
+fn checkout_venv(cx: &ServerContext<'_>) -> Option<String> {
+    let checkout = cx.checkout?;
+    let mut directory = cx.root_in_checkout()?;
     loop {
         let venv = directory.join(".venv");
         if venv.join("pyvenv.cfg").exists() {

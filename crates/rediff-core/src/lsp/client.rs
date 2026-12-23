@@ -48,10 +48,12 @@ const QUERY_ATTEMPTS: usize = 3;
 pub struct LSPClient {
     project: PathBuf,
     /// The user's checkout the review tree was materialized from, when
-    /// the caller knows it: the virtualenv closest to each server's
-    /// root — mirrored onto the checkout — is what started servers are
-    /// pointed at through `VIRTUAL_ENV`, so they resolve the project's
-    /// dependencies from the checkout instead of the review tree.
+    /// the caller knows it: what each server's root maps onto the
+    /// checkout is resolved from there — the virtualenv closest to a
+    /// Python server's root rides as `VIRTUAL_ENV`, rust-analyzer's
+    /// cargo `target` as `CARGO_TARGET_DIR` — so servers resolve the
+    /// project's dependencies and build artifacts from the checkout
+    /// instead of the review tree.
     checkout: Option<PathBuf>,
     config: HashMap<String, LSPConfig>,
     /// Timeouts every started server gets; see [`LspTimeouts`].
@@ -106,12 +108,14 @@ impl LSPClient {
 
     /// Point the servers started from here at `checkout`: every server
     /// with an adapter is spawned with the environment that adapter
-    /// names for it — `ty`, for one, gets `VIRTUAL_ENV` pointing at the
-    /// virtualenv closest to where it roots — so dependency resolution,
-    /// and the library docs it feeds, come from the checkout's
-    /// environment instead of whatever the review tree's own discovery
-    /// finds. `None` leaves the servers to their own environment
-    /// discovery.
+    /// names for it, resolved from where the server roots mirrored
+    /// onto the checkout — `ty`, for one, gets `VIRTUAL_ENV` pointing
+    /// at the virtualenv closest to its root, rust-analyzer
+    /// `CARGO_TARGET_DIR` at the cargo `target` serving its — so
+    /// dependency resolution, build-artifact reuse, and the library
+    /// docs they feed come from the checkout's environment instead of
+    /// whatever the review tree's own discovery finds. `None` leaves
+    /// the servers to their own environment discovery.
     pub fn set_checkout(&mut self, checkout: Option<PathBuf>) {
         self.checkout = checkout;
     }

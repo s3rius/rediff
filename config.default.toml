@@ -73,13 +73,16 @@ symbolless_rounds = 3
 # only for files the client opened, so they need an explicit mapping.
 #
 # Every server rediff starts is pointed at the checkout the review
-# tree was materialized from: the virtualenv closest to the directory
-# it roots at rides as `VIRTUAL_ENV` — a monorepo's per-app `.venv`
-# (found by walking up from the server's root), a plain project's root
-# one — so servers that resolve a project's dependencies through an
-# activated virtualenv, the Python ones for one, read them from the
-# checkout. The review tree itself is a temporary worktree that never
-# carries any.
+# tree was materialized from, resolved from the directory the server
+# roots at mirrored onto the checkout — the nearest directory up the
+# tree holding what the server looks for, so a monorepo's per-app
+# environment serves it and a plain project's root one does. The
+# virtualenv closest to that directory rides as `VIRTUAL_ENV`, and
+# rust-analyzer's cargo `target` as `CARGO_TARGET_DIR`, so servers
+# that resolve a project's dependencies through an activated
+# virtualenv, the Python ones for one, or reuse the user's warmed
+# build artifacts, read them from the checkout. The review tree
+# itself is a temporary worktree that carries neither.
 
 # Extension-less names (Makefile, a bare Dockerfile) can't match either —
 # routing goes by extension.
