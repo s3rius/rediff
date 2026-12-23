@@ -242,7 +242,17 @@ impl LspProcess {
             router
         });
 
+        // The task holds a clone of the socket for its whole run. Dropping
+        // the last socket closes async-lsp's event channel, and the loop
+        // panics ("Sender is alive") when it finds the channel closed while
+        // it is still running — and rediff's own handle, dropped whenever
+        // the `LspProcess` is, is otherwise the channel's only sender. Held
+        // here, the loop ends on the transport's EOF instead, which killing
+        // the child in `Drop` guarantees.
+        let socket_keepalive = socket.clone();
+
         let handle = tokio::spawn(async move {
+            let _socket_keepalive = socket_keepalive;
             // tokio IO bridged to the futures-io traits `run_buffered` speaks;
             // the write side is `compat_write`, not `compat`.
             if let Err(err) = mainloop
@@ -929,5 +939,58 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+
+    /// The mainloop task must survive its socket being dropped. Closing
+    /// async-lsp's event channel underneath the running loop panics it
+    /// ("Sender is alive"), and dropping the `LspProcess` drops exactly
+    /// that socket — while the server it talks to may still be alive.
+    #[tokio::test]
+    async fn dropping_the_socket_does_not_panic_the_mainloop() {
+        let (input, output) = tokio::io::duplex(1024);
+        let (socket, handle) = LspProcess::start_client("test".to_string(), None, input, output);
+
+        drop(socket);
+        // A channel closing underneath the loop panics it within moments of
+        // being woken; a loop whose channel stays open stays parked.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !handle.is_finished(),
+            "the mainloop task must not end when its socket is dropped"
+        );
+    }
+
+    /// Dropping a running process must leave its mainloop task to end on
+    /// its own — the kill EOFs the transport, the loop exits on that EOF —
+    /// instead of panicking on the socket dropping underneath it. The
+    /// handle is swapped out so the drop that owns it cannot take it away.
+    #[cfg(unix)]
+    #[expect(clippy::used_underscore_binding)]
+    #[tokio::test]
+    async fn dropping_a_running_process_ends_its_mainloop_cleanly() {
+        let config = LspProcessConfig {
+            server_id: "doomed".to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 30".to_string()],
+            working_directory: None,
+            environment: Vec::new(),
+            timeouts: LspTimeouts::default(),
+        };
+        let mut process = LspProcess::spawn(config, None).expect("spawn");
+
+        let placeholder = tokio::spawn(async {});
+        let mainloop = std::mem::replace(&mut process._mainloop, placeholder);
+
+        drop(process);
+
+        // The killed child EOFs the transport; the loop must exit on that,
+        // not panic on the channel closing with it.
+        let outcome = timeout(Duration::from_secs(10), mainloop)
+            .await
+            .expect("the mainloop task ends once the child is dead");
+        assert!(
+            outcome.is_ok(),
+            "the mainloop task must end cleanly, not with a panic: {outcome:?}"
+        );
     }
 }
