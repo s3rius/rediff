@@ -27,6 +27,7 @@ use gpui_kit::{
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
         input::{Enter, Input, InputState, Textarea, TextareaState},
+        menu::{DropdownMenu as _, PopupMenuItem},
         scroll::{ScrollableElement as _, Scrollbar},
         spinner::Spinner,
         tab::{Tab, TabBar},
@@ -38,7 +39,7 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
-use rediff_core::{github::ReviewEvent, observer::SplitEvent};
+use rediff_core::{config::ContextMode, github::ReviewEvent, observer::SplitEvent};
 
 use crate::{
     app::RediffApp,
@@ -2240,7 +2241,9 @@ fn regenerate_footer(
 /// footer composes them — Cancel closes through the dialog's own id,
 /// Regenerate submits through the screen's weak handle and then closes.
 /// The `on_ok` prop keeps the keyboard path: Enter dispatches Confirm,
-/// which runs the same submit.
+/// which runs the same submit. The context-mode selector stands at the
+/// configured mode when the dialog opens — one switch for this split,
+/// held on the screen; the config file never carries it.
 fn open_regen_dialog(
     weak: Option<&WeakEntity<ReviewScreen>>,
     target: &ReviewTarget,
@@ -2258,6 +2261,19 @@ fn open_regen_dialog(
             "The split runs again over this pull request's changes."
         }
     };
+    // The selector prefills with the configured mode, read through the
+    // screen's root handle the way the view settings ride. While the
+    // root is gone the default stands in.
+    let configured = entity::read_weak(weak, cx, |screen| {
+        entity::read_weak(screen.weak.as_ref(), cx, |root| {
+            root.config.llm.context_mode
+        })
+    })
+    .flatten()
+    .unwrap_or_default();
+    entity::with_weak(weak, cx, |screen, _| {
+        screen.regen_context_mode = Some(configured);
+    });
     let weak = weak.cloned();
     // The dialog's id arrives with `open_dialog`'s return; the buttons
     // close through it once the user can click them.
@@ -2305,6 +2321,18 @@ fn open_regen_dialog(
                     )),
             )
             .child(Input::new(&input).w_full())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Context mode"),
+                    )
+                    .child(regen_context_selector(weak.as_ref(), cx)),
+            )
             .button_props(DialogButtonProps::default().on_ok(move |_, _, cx| {
                 entity::with_weak(weak_ok.as_ref(), cx, |screen, cx| {
                     screen.submit_reprompt(&input_ok, cx);
@@ -2314,6 +2342,68 @@ fn open_regen_dialog(
             .footer(DialogFooter::new().child(cancel).child(submit))
     });
     dialog_id.set(Some(id));
+}
+
+/// The regenerate dialog's context-mode selector: the standing pick as
+/// its label over the dropdown; the menu checks it and offers the
+/// other. The pick rides the screen — one split's switch, never the
+/// config's — and a click switches it, repainting the label.
+fn regen_context_selector(
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> impl gpui_kit::IntoElement {
+    let current = entity::read_weak(weak, cx, |screen| screen.regen_context_mode)
+        .flatten()
+        .unwrap_or_default();
+    let weak_menu = weak.cloned();
+    Button::new("regen-context-mode")
+        .debug_selector(|| "regen-context-mode".to_owned())
+        .ghost()
+        .small()
+        .label(context_mode_label(current))
+        .child(Icon::new(IconName::ChevronDown).size_3())
+        .tooltip("How much diff context this split carries — for this split alone")
+        .accessibility_label("Context mode")
+        .dropdown_menu(move |menu, _window, _cx| {
+            menu.item(regen_context_item(
+                "Minimal",
+                ContextMode::Minimal,
+                current == ContextMode::Minimal,
+                weak_menu.clone(),
+            ))
+            .item(regen_context_item(
+                "Full",
+                ContextMode::Full,
+                current == ContextMode::Full,
+                weak_menu.clone(),
+            ))
+        })
+}
+
+/// One context-mode row: checked when it is the standing pick; clicking
+/// switches this split's context mode on the screen.
+fn regen_context_item(
+    label: &'static str,
+    mode: ContextMode,
+    checked: bool,
+    weak: Option<WeakEntity<ReviewScreen>>,
+) -> PopupMenuItem {
+    PopupMenuItem::new(label)
+        .checked(checked)
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                screen.regen_context_mode = Some(mode);
+                cx.notify();
+            });
+        })
+}
+
+/// The context mode as the selector's label spells it.
+const fn context_mode_label(mode: ContextMode) -> &'static str {
+    match mode {
+        ContextMode::Minimal => "Minimal",
+        ContextMode::Full => "Full",
+    }
 }
 
 // ----------------------------------------------------------------------

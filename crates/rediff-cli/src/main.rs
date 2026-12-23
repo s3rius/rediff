@@ -96,6 +96,7 @@ fn run_in(cwd: &Path, args: &args::Args) -> Result<(), CliError> {
                 &args.to,
                 MAX_SPLIT_ATTEMPTS,
                 args.comment.as_deref(),
+                None,
                 Some(&observer),
             )
             .await;

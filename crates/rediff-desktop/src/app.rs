@@ -187,7 +187,7 @@ fn settings_group() -> (CommandGroup, Vec<PaletteCommand>) {
             PaletteEntry {
                 label: "LLM configuration",
                 icon: IconName::Bot,
-                keywords: &["llm", "model", "provider", "api key"],
+                keywords: &["llm", "model", "provider", "api key", "context"],
                 command: PaletteCommand::SettingsPage(0),
                 disabled: false,
             },
@@ -239,8 +239,10 @@ pub struct RediffApp {
     /// Empty ⇒ the LLM is configured; otherwise the startup gate holds.
     pub(crate) gate_missing: Vec<String>,
     /// The gate is active: Settings shows the LLM tab and progress is
-    /// blocked until it validates.
-    gate_blocking: bool,
+    /// blocked until it validates. Crate-visible: the review dialog
+    /// tests host a page under the root and must stand the gate down —
+    /// the machine's own config must not decide whether the stack draws.
+    pub(crate) gate_blocking: bool,
 
     // The global UI settings — theme, diff style, highlighting, the
     // Tests filter, wrapping. Every screen reads them; the Settings page
@@ -249,8 +251,10 @@ pub struct RediffApp {
     pub ui: UiSettings,
 
     // Navigation: a last-in-first-out stack of pages; the pages render
-    // themselves, the root decides the transitions.
-    stack: Entity<NavStackState>,
+    // themselves, the root decides the transitions. Crate-visible: the
+    // review dialog tests push a page onto it — the root draws only
+    // what its own stack carries.
+    pub(crate) stack: Entity<NavStackState>,
     /// A project open is in flight: the loading state takes the whole
     /// content area while this is set.
     opening: Option<PathBuf>,

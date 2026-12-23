@@ -97,9 +97,11 @@ impl ReviewScreen {
 
     /// Submit the re-generate dialog: the trimmed comment — when there is
     /// one — steers the regrouping through the splitter's retained
-    /// history; empty means a plain re-run. The job carries the running
-    /// generation: a branch switch supersedes it, and its outcome
-    /// installs like any review's.
+    /// history; empty means a plain re-run. The dialog's context mode
+    /// rides along as a one-time override of the configured mode — this
+    /// split alone; the config file is never touched. The job carries the
+    /// running generation: a branch switch supersedes it, and its
+    /// outcome installs like any review's.
     pub(super) fn submit_reprompt(
         &mut self,
         input: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
@@ -117,6 +119,7 @@ impl ReviewScreen {
         } else {
             Some(comment)
         };
+        let context_mode = self.regen_context_mode.unwrap_or_default();
         let generation = self.generation;
         let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
         let (notices_tx, notices_rx) = futures::channel::mpsc::unbounded();
@@ -125,6 +128,7 @@ impl ReviewScreen {
         if !self.worker.send(worker::Job::Regenerate {
             target: self.target.clone(),
             comment,
+            context_mode,
             reply: tx,
             progress: progress_tx,
             notices: notices_tx,

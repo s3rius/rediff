@@ -72,7 +72,7 @@ use gpui_kit::{
         input::{InputEvent, InputState},
     },
 };
-use rediff_core::{SplitChunk, observer::SplitEvent};
+use rediff_core::{SplitChunk, config::ContextMode, observer::SplitEvent};
 
 use crate::{
     app::RediffApp,
@@ -266,6 +266,11 @@ pub struct ReviewScreen {
     /// The open inline composer: at most one position being commented;
     /// the view draws its box beneath that line.
     draft: Option<DraftComment>,
+    /// The context mode the regenerate dialog stands at: set when the
+    /// dialog opens — prefilled with the configured mode — and switched
+    /// for one split alone; `None` while no dialog stands. The config
+    /// file never carries the switch.
+    regen_context_mode: Option<ContextMode>,
     /// The files sidebar's highlighted row: the file the reviewer last
     /// clicked. A new chunk's files have no row to stay on, so installing
     /// a chunk clears it.
@@ -540,6 +545,7 @@ impl ReviewScreen {
             comment_flash: None,
             comment_path: None,
             draft: None,
+            regen_context_mode: None,
             selected_file: None,
             sidebar_collapsed: false,
             sidebar_width: None,
@@ -2175,6 +2181,95 @@ mod tests {
         );
     }
 
+    /// The regenerate dialog carries the context-mode selector,
+    /// prefilled with the configured mode: the switch stands for this
+    /// split alone — opening the dialog reads the config, it never
+    /// writes it.
+    #[gpui_kit::test]
+    fn the_regen_dialog_opens_on_the_configured_context_mode(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let chunks = [SplitChunk {
+            title: "chunk 0".to_owned(),
+            diff: file_chunk("a.txt", "NEW_A"),
+            diff_without_tests: String::new(),
+            diff_only_tests: String::new(),
+            hunk_ids: vec![0],
+            test_hunks: Vec::new(),
+        }];
+        let (app, screen, cx) = review_under_root(cx, &chunks);
+        // The machine's own config must not decide what the dialog
+        // stands at.
+        app.update(cx, |app, _| {
+            app.config.llm.context_mode = ContextMode::Full;
+        });
+
+        let button = cx
+            .debug_bounds("regenerate-split")
+            .expect("the re-generate control draws");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+
+        assert!(
+            cx.debug_bounds("regen-context-mode").is_some(),
+            "the dialog carries the context-mode selector"
+        );
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).regen_context_mode),
+            Some(ContextMode::Full),
+            "the selector prefills with the configured mode"
+        );
+    }
+
+    /// The dialog's selector switches the split's context mode for
+    /// real: the dropdown opens on the standing pick, the keyboard
+    /// walks it to the other, and the pick lands on the screen — the
+    /// config file untouched, the next split stands at the config's
+    /// mode again.
+    #[gpui_kit::test]
+    fn the_regen_dialog_switches_the_context_mode_for_one_split(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let chunks = [SplitChunk {
+            title: "chunk 0".to_owned(),
+            diff: file_chunk("a.txt", "NEW_A"),
+            diff_without_tests: String::new(),
+            diff_only_tests: String::new(),
+            hunk_ids: vec![0],
+            test_hunks: Vec::new(),
+        }];
+        let (app, screen, cx) = review_under_root(cx, &chunks);
+        app.update(cx, |app, _| {
+            app.config.llm.context_mode = ContextMode::Minimal;
+        });
+
+        let button = cx
+            .debug_bounds("regenerate-split")
+            .expect("the re-generate control draws");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+
+        // The selector opens its menu on the standing pick.
+        let selector = cx
+            .debug_bounds("regen-context-mode")
+            .expect("the context-mode selector draws");
+        cx.simulate_click(selector.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        // The keyboard walks Minimal → Full; the confirm lands the
+        // menu's pick.
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).regen_context_mode),
+            Some(ContextMode::Full),
+            "the menu's pick lands the switch"
+        );
+        // The config stands where it was — the switch was this
+        // split's alone.
+        app.update(cx, |app, _| {
+            assert_eq!(app.config.llm.context_mode, ContextMode::Minimal);
+        });
+    }
+
     /// A review hosted by the real root app — the way the project screen
     /// hosts it: the screen's weak reaches the root, so it reads the
     /// Tests filter through the same path the dropdowns write. The
@@ -2188,12 +2283,29 @@ mod tests {
         Entity<ReviewScreen>,
         &'a mut gpui_kit::VisualTestContext,
     ) {
-        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        // The window's view wears the component `Root` the way the app's
+        // own tests build it — the dialog layer and the component's
+        // window state ride it. The inner view comes back through the
+        // slot; the wrapper is the window's, not the test's business.
+        let app_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = app_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| RediffApp::new(None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let app = app_slot.borrow().clone().expect("the root view");
         app.update(cx, |app, _| {
             app.ui.tests_filter = TestsFilter::With;
+            // The machine's config could stand the startup gate up —
+            // it would hold the app in Settings and the stack would
+            // never draw.
+            app.gate_blocking = false;
         });
         let worker = worker::spawn();
-        let stack = cx.new(|_| NavStackState::new());
+        // The root's own stack: the page rides the same one the real
+        // host hands the review, so the root draws it.
+        let stack = app.update(cx, |app, _| app.stack.clone());
         let app_weak = app.downgrade();
         let screen = cx.update(|window, cx| {
             let review = cx.new(|cx| {
@@ -2217,6 +2329,12 @@ mod tests {
             screen.loading = false;
             screen.chunks = Some(chunks.to_vec());
             screen.install_chunk(cx);
+        });
+        // The page stands on the stack the way the project screen puts
+        // it there — the root draws what the stack carries, and a
+        // dialog test needs the page's controls on screen.
+        stack.update(cx, |stack, cx| {
+            stack.push(screen.clone(), NavMotion::Immediate, cx);
         });
         settle(cx);
         (app, screen, cx)

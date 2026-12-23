@@ -28,7 +28,7 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
-use rediff_core::config::{LLMApiType, LSPConfig, RediffConfig};
+use rediff_core::config::{ContextMode, LLMApiType, LSPConfig, RediffConfig};
 use rig::completion::Effort as Reasoning;
 use secrecy::ExposeSecret as _;
 
@@ -48,6 +48,7 @@ pub struct LlmForm {
     pub reasoning: Reasoning,
     pub base_url: String,
     pub model: String,
+    pub context_mode: ContextMode,
 }
 
 impl LlmForm {
@@ -57,6 +58,7 @@ impl LlmForm {
             reasoning: config.llm.reasoning,
             base_url: config.llm.base_url.clone(),
             model: config.llm.model.clone(),
+            context_mode: config.llm.context_mode,
         }
     }
 }
@@ -77,6 +79,10 @@ const REASONING_OPTIONS: [(Reasoning, &str); 6] = [
     (Reasoning::High, "High"),
     (Reasoning::XHigh, "XHigh"),
     (Reasoning::Max, "Max"),
+];
+const CONTEXT_MODE_OPTIONS: [(ContextMode, &str); 2] = [
+    (ContextMode::Minimal, "Minimal"),
+    (ContextMode::Full, "Full"),
 ];
 
 /// The provider as its config spelling — the serde rename the TOML uses.
@@ -109,6 +115,22 @@ fn reasoning_from(spelling: &str) -> Reasoning {
         "xhigh" => Reasoning::XHigh,
         "max" => Reasoning::Max,
         _ => Reasoning::Low,
+    }
+}
+
+/// The context mode as its config spelling — the serde rename the TOML
+/// uses. [`context_mode_spelling_matches_serde`] pins it to the derive.
+const fn context_mode_str(context_mode: ContextMode) -> &'static str {
+    match context_mode {
+        ContextMode::Minimal => "minimal",
+        ContextMode::Full => "full",
+    }
+}
+
+fn context_mode_from(spelling: &str) -> ContextMode {
+    match spelling {
+        "full" => ContextMode::Full,
+        _ => ContextMode::Minimal,
     }
 }
 
@@ -425,6 +447,7 @@ impl SettingsScreen {
                 self.llm_form.reasoning,
                 &api_key,
                 &model,
+                self.llm_form.context_mode,
             ) {
                 root.notify(Toast::Error, format!("cannot save the config: {err}"), cx);
                 return;
@@ -815,10 +838,10 @@ impl Render for SettingsScreen {
     }
 }
 
-/// The LLM configuration page: the provider and reasoning level, the
-/// connection fields with the config file and gate status below them,
-/// and the Save row. The form's values stay pending until Save writes
-/// them to the config file.
+/// The LLM configuration page: the provider, reasoning level, and
+/// context mode, the connection fields with the config file and gate
+/// status below them, and the Save row. The form's values stay pending
+/// until Save writes them to the config file.
 fn llm_page(
     weak_self: Option<&WeakEntity<SettingsScreen>>,
     api_key: &Entity<InputState>,
@@ -852,6 +875,19 @@ fn llm_page(
                     ),
                 )
                 .description("How much the model reasons before answering."),
+                SettingItem::new(
+                    "Context mode",
+                    form_dropdown(
+                        weak_self,
+                        option_pairs(&CONTEXT_MODE_OPTIONS, context_mode_str),
+                        |form| context_mode_str(form.context_mode).into(),
+                        |form, val| form.context_mode = context_mode_from(&val),
+                    ),
+                )
+                .description(
+                    "What each hunk contributes to the grouping prompt: its touched \
+                     symbols (minimal), or the diff lines as well (full).",
+                ),
             ]),
             SettingGroup::new()
                 .title("Connection")
@@ -2024,6 +2060,18 @@ mod tests {
                 format!("\"{spelled}\""),
             );
             assert_eq!(reasoning_from(spelled), reasoning);
+        }
+    }
+
+    #[test]
+    fn context_mode_spelling_matches_serde() {
+        for (context_mode, _) in CONTEXT_MODE_OPTIONS {
+            let spelled = context_mode_str(context_mode);
+            assert_eq!(
+                serde_json::to_string(&context_mode).expect("serializes"),
+                format!("\"{spelled}\""),
+            );
+            assert_eq!(context_mode_from(spelled), context_mode);
         }
     }
 

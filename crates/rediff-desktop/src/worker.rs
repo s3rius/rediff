@@ -38,7 +38,7 @@ use futures::channel::mpsc as fmpsc;
 use futures::channel::oneshot;
 use rediff_core::{
     Definition, HoverDocs, LSPClient, SplitChunk, Splitter,
-    config::RediffConfig,
+    config::{ContextMode, RediffConfig},
     git,
     github::{self, GithubUser, PullRequest, PullRequestDiscussion, PullRequestReview},
     observer::{SplitEvent, SplitObserver},
@@ -319,10 +319,13 @@ pub enum Job {
     /// Re-run the review flow for `target`, steered by an optional
     /// reviewer comment: the comment rides with a fresh split of the
     /// target's diff (no history carries over between splits).
-    /// Replies exactly like a Review.
+    /// `context_mode` is the dialog's one-time switch — it overrides
+    /// the configured mode for this split alone; the config file is
+    /// never touched. Replies exactly like a Review.
     Regenerate {
         target: ReviewTarget,
         comment: Option<String>,
+        context_mode: ContextMode,
         reply: oneshot::Sender<Outcome>,
         progress: fmpsc::UnboundedSender<SplitEvent>,
         notices: fmpsc::UnboundedSender<Notice>,
@@ -732,10 +735,11 @@ fn worker_runtime() -> Option<tokio::runtime::Runtime> {
 
 /// The review dispatch's body — what the Review and Regenerate jobs
 /// share: the session's review flow, steered by an optional comment and
-/// allowed (or not) to stand on the split cache, run on the worker's
-/// runtime and raced against the dispatch's cancel, answered as the
-/// outcome. No session standing: the "no project is open" error.
-// Eight positional handles is the shape the worker's dispatches grow
+/// a one-time context-mode override, allowed (or not) to stand on the
+/// split cache, run on the worker's runtime and raced against the
+/// dispatch's cancel, answered as the outcome. No session standing: the
+/// "no project is open" error.
+// Nine positional handles is the shape the worker's dispatches grow
 // to; a params struct would only rename them.
 #[allow(clippy::too_many_arguments)]
 fn review_job(
@@ -743,6 +747,7 @@ fn review_job(
     session: &mut Option<ProjectSession>,
     target: &ReviewTarget,
     comment: Option<&str>,
+    context_mode: Option<ContextMode>,
     from_cache: bool,
     progress: fmpsc::UnboundedSender<SplitEvent>,
     notices: &fmpsc::UnboundedSender<Notice>,
@@ -753,7 +758,15 @@ fn review_job(
         |session| {
             review_outcome(runtime.block_on(review_cancellable(
                 cancel,
-                review(session, target, comment, from_cache, progress, notices),
+                review(
+                    session,
+                    target,
+                    comment,
+                    context_mode,
+                    from_cache,
+                    progress,
+                    notices,
+                ),
             )))
         },
     )
@@ -835,12 +848,13 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
             cancel,
         } => {
             let _ = reply.send(review_job(
-                runtime, session, &target, None, true, progress, &notices, &cancel,
+                runtime, session, &target, None, None, true, progress, &notices, &cancel,
             ));
         }
         Job::Regenerate {
             target,
             comment,
+            context_mode,
             reply,
             progress,
             notices,
@@ -853,6 +867,7 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
                 session,
                 &target,
                 comment.as_deref(),
+                Some(context_mode),
                 false,
                 progress,
                 &notices,
@@ -1752,9 +1767,11 @@ async fn review_cancellable(
 }
 
 /// The review flow for a target, optionally steered by a reviewer
-/// comment. The target picks the splitter and the refs: staged
-/// reviews run on the main splitter (`None` → `HEAD`, the index),
-/// branch reviews on the worktree splitter (`merge_base` → branch).
+/// comment and a one-time context-mode override (`None` stands with
+/// the configured mode). The target picks the splitter and the refs:
+/// staged reviews run on the main splitter (`None` → `HEAD`, the
+/// index), branch reviews on the worktree splitter (`merge_base` →
+/// branch).
 ///
 /// Before splitting, the other splitter's servers are stopped and
 /// the language servers this diff needs are ensured — a config
@@ -1769,6 +1786,7 @@ async fn review(
     session: &mut ProjectSession,
     target: &ReviewTarget,
     comment: Option<&str>,
+    context_mode: Option<ContextMode>,
     from_cache: bool,
     progress: fmpsc::UnboundedSender<SplitEvent>,
     notices: &fmpsc::UnboundedSender<Notice>,
@@ -1865,6 +1883,7 @@ async fn review(
             &to_ref,
             MAX_SPLIT_ATTEMPTS,
             comment,
+            context_mode,
             Some(&observer),
         )
         .await
@@ -2117,7 +2136,7 @@ mod tests {
 
     use super::*;
     use crate::testutil::{head, raw_checkout, repo_with_branches, run_git};
-    use rediff_core::config::{LLMApiType, LLMConfig, LspTimeouts, LspWarmup};
+    use rediff_core::config::{ContextMode, LLMApiType, LLMConfig, LspTimeouts, LspWarmup};
 
     /// A current-thread runtime for the session tests — the worker's
     /// own shape, minus the thread.
@@ -2133,12 +2152,13 @@ mod tests {
     fn dummy_config() -> RediffConfig {
         RediffConfig {
             llm: LLMConfig {
-                api_type: LLMApiType::OpenAI,
+                api_type: LLMApiType::default(),
                 base_url: "http://127.0.0.1:9/v1".to_owned(),
                 reasoning: rig::completion::Effort::Low,
                 api_key: SecretString::from("test-key"),
                 model: "test-model".to_owned(),
                 temperature: None,
+                context_mode: ContextMode::default(),
             },
             lsp: HashMap::new(),
             lsp_timeouts: LspTimeouts::default(),
@@ -2235,6 +2255,7 @@ mod tests {
                 &mut session,
                 &ReviewTarget::WorkingTree,
                 None,
+                None,
                 true,
                 progress_tx,
                 &notices_tx,
@@ -2276,6 +2297,7 @@ mod tests {
                     branch: "feature".to_owned(),
                 },
                 None,
+                None,
                 true,
                 progress_tx,
                 &notices_tx,
@@ -2310,6 +2332,7 @@ mod tests {
                 &mut session,
                 &target,
                 None,
+                None,
                 true,
                 progress_tx.clone(),
                 &notices_tx,
@@ -2327,6 +2350,7 @@ mod tests {
             .block_on(review(
                 &mut session,
                 &target,
+                None,
                 None,
                 true,
                 progress_tx.clone(),
@@ -2353,6 +2377,7 @@ mod tests {
             .block_on(review(
                 &mut session,
                 &target,
+                None,
                 None,
                 true,
                 progress_tx,
@@ -2389,6 +2414,7 @@ mod tests {
                 &mut session,
                 &target,
                 None,
+                None,
                 true,
                 progress_tx.clone(),
                 &notices_tx,
@@ -2406,6 +2432,7 @@ mod tests {
                 &mut session,
                 &target,
                 None,
+                None,
                 false,
                 progress_tx.clone(),
                 &notices_tx,
@@ -2422,6 +2449,7 @@ mod tests {
             .block_on(review(
                 &mut session,
                 &target,
+                None,
                 None,
                 true,
                 progress_tx,
@@ -2458,6 +2486,7 @@ mod tests {
                 &mut session,
                 &target,
                 None,
+                None,
                 true,
                 progress_tx.clone(),
                 &notices_tx,
@@ -2473,6 +2502,7 @@ mod tests {
             .block_on(review(
                 &mut session,
                 &target,
+                None,
                 None,
                 true,
                 progress_tx,
@@ -2670,6 +2700,7 @@ mod tests {
                 &mut session,
                 &target,
                 None,
+                None,
                 true,
                 progress_tx,
                 &notices_tx,
@@ -2804,6 +2835,7 @@ mod tests {
                 &mut session,
                 &target,
                 None,
+                None,
                 true,
                 progress_tx.clone(),
                 &notices_tx,
@@ -2826,6 +2858,7 @@ mod tests {
             .block_on(review(
                 &mut session,
                 &target,
+                None,
                 None,
                 true,
                 progress_tx,
