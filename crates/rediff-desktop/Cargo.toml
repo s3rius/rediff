@@ -66,6 +66,10 @@ bytes = "1"
 secrecy.workspace = true
 # The repo watcher's fingerprints: digests over git state reads (§ watcher).
 sha2.workspace = true
+# GitHub's emoji shortcodes in the conversation's Markdown — `:rocket:`
+# and its kin stand up as the emoji themselves before the render reads
+# them; the lookup library behind the replacement.
+emojis = "0.9.1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

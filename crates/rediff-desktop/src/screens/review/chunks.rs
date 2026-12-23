@@ -350,21 +350,10 @@ impl ReviewScreen {
             SidebarSection::Patches => &mut self.patches_open,
             SidebarSection::Files => &mut self.files_open,
             SidebarSection::Comments => &mut self.comments_open,
-            SidebarSection::Discussion => &mut self.discussion_open,
             SidebarSection::View => &mut self.view_open,
             SidebarSection::PullRequest => &mut self.pr_open,
         };
         *open = !*open;
-        // The Discussion section's first open stands it up: the fetch
-        // carries its rows, and one in flight needs no second. A
-        // section that has fetched before stands on its own refresh.
-        if section == SidebarSection::Discussion
-            && self.discussion_open
-            && !self.discussion_fetched
-            && !self.discussion_fetching
-        {
-            self.fetch_discussion(cx);
-        }
         cx.notify();
     }
 
@@ -380,8 +369,9 @@ impl ReviewScreen {
 }
 
 /// One arrow step over `len` rows, clamped at both ends: an empty set
-/// has no row, a row-less start lands on the first.
-fn step_row(selected: Option<usize>, down: bool, len: usize) -> Option<usize> {
+/// has no row, a row-less start lands on the first. The conversation's
+/// keyboard walk steps its comments through the same step.
+pub(super) fn step_row(selected: Option<usize>, down: bool, len: usize) -> Option<usize> {
     if len == 0 {
         return None;
     }

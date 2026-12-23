@@ -19,6 +19,15 @@ pub enum SplitEvent {
         /// Root the server was started for.
         root: PathBuf,
     },
+    /// A language server's readiness wait under way: the handshake
+    /// answered, but its project may still be loading — the warmup
+    /// probes it until it answers analysis queries. Emitted once per
+    /// server whose adapter claims a readiness probe, right before
+    /// the probe rides.
+    LSPWaiting {
+        /// Name of the server configuration (e.g. "rust-analyzer").
+        server: String,
+    },
     /// Enriching hunks with LSP symbols and dependency edges, one
     /// file at a time. `processed` counts files finished so far,
     /// `total` is the number of files that will be queried.

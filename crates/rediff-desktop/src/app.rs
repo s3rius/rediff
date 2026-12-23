@@ -15,9 +15,12 @@ use std::{collections::VecDeque, path::PathBuf};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, Focusable as _, Render,
     Subscription, WeakEntity, Window,
+    assets::IconName,
     base::{NavMotion, NavStack, NavStackEvent, NavStackState},
     component::{
-        ActiveTheme as _, Sizable as _, Size, WindowExt as _, h_flex,
+        ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, Size, WindowExt as _,
+        command::{Command, CommandGroup, CommandItem, CommandState},
+        h_flex,
         input::{Enter, Escape, MoveDown, MoveUp},
         notification::Notification,
         scroll::ScrollableElement as _,
@@ -28,6 +31,7 @@ use gpui_kit::{
     },
     deferred, div,
     prelude::*,
+    rems,
 };
 use rediff_core::{
     HoverDocs,
@@ -36,9 +40,9 @@ use rediff_core::{
 };
 
 use crate::{
-    config, entity, pr_cache,
+    config, entity, pr_cache, root_guard,
     screens::{
-        project::ProjectScreen,
+        project::{ProjectScreen, ProjectTab},
         recent::RecentScreen,
         review::{self, ReviewScreen},
         settings::SettingsScreen,
@@ -48,23 +52,45 @@ use crate::{
     worker::{self, Outcome, WorkerHandle},
 };
 
-// App-level actions: quit and the topbar-search focus key. The macro
-// derives PartialEq on the unit-struct actions — Eq would be the honest
-// companion, but the derive set is the macro's decision; the inner
-// attribute silences the nursery lint against its expansion (an outer
-// attribute on a macro invocation never reaches the generated items).
+// App-level actions: quit, the topbar-search focus key, and the command
+// palette's Ctrl/Cmd+P. The macro derives PartialEq on the unit-struct
+// actions — Eq would be the honest companion, but the derive set is the
+// macro's decision; the inner attribute silences the nursery lint
+// against its expansion (an outer attribute on a macro invocation never
+// reaches the generated items).
 mod actions {
     #![allow(clippy::derive_partial_eq_without_eq)]
-    gpui_kit::actions!(rediff, [Quit, FocusSearch]);
+    gpui_kit::actions!(rediff, [Quit, FocusSearch, OpenCommandPalette]);
 }
 // Re-exported so `main.rs` can bind the keys.
-pub use actions::{FocusSearch, Quit};
+pub use actions::{FocusSearch, OpenCommandPalette, Quit};
 
 /// The status bar's entry keys: each ongoing activity owns one, and
-/// the bar shows every entry that stands. The pull-request fetch and
-/// the language-server downloads are the app's two busy-makers today.
+/// the bar shows every entry that stands — the entries are what makes
+/// the standing bar say something.
 pub const BUSY_PULL_REQUESTS: &str = "pull-requests";
 pub const BUSY_LSP_DOWNLOADS: &str = "lsp-downloads";
+/// A pull request's discussion fetch in flight: the review page's
+/// conversation rides it, from the open's fetch through the watcher's
+/// refreshes.
+pub const BUSY_DISCUSSION: &str = "discussion";
+/// A pull request's reviews fetch in flight: the review page's Reviews
+/// tab and its header's verdict badge ride it, from the open's fetch
+/// through the watcher's refreshes.
+pub const BUSY_REVIEWS: &str = "reviews";
+/// A conversation comment on its way to GitHub: the discussion pane's
+/// post rides the worker from its click to its answer.
+pub const BUSY_POST_COMMENT: &str = "comment-post";
+/// A pull request's base branch on its way into the checkout: the
+/// blocked pane's fetch rides the worker from its click to its answer.
+pub const BUSY_BASE_FETCH: &str = "base-fetch";
+/// A publish on its way to GitHub: the review verdict, its comments,
+/// and the deletion queue ride the worker from the click to the answer.
+pub const BUSY_PUBLISH: &str = "publish";
+/// A review's split in flight: the dispatch's progress events stand on
+/// the bar — the stages the page's loading line reads, app-wide — from
+/// the dispatch through the outcome.
+pub const BUSY_SPLIT: &str = "split";
 
 /// How a notification reads: errors stick with a Copy action — a long git
 /// stderr must not evaporate mid-read; hints and confirmations fade on
@@ -83,6 +109,118 @@ pub enum Toast {
 pub struct HoverCard {
     pub docs: HoverDocs,
     pub anchor: gpui_kit::Point<gpui_kit::Pixels>,
+}
+
+/// What a command palette entry stands for: the navigation the
+/// confirmed item runs. `Copy` — the confirm callback carries the
+/// layout of commands it maps index paths through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteCommand {
+    /// The projects list (the Recent screen).
+    GotoProjects,
+    /// The directory picker — a new project.
+    OpenNewProject,
+    /// The open project's picker, stood up at `tab`.
+    ShowTab(ProjectTab),
+    /// The open project's leftovers staged **and** the staged review
+    /// opened — `git add -A`, then the review of the index; with
+    /// nothing left to stage, the review opens as it is.
+    StageAll,
+    /// Settings.
+    GotoSettings,
+    /// Settings, at the sub-menu page `page_ix` — the order of the
+    /// pages as `screens/settings.rs` lays them out.
+    SettingsPage(usize),
+}
+
+/// One palette entry as built: the row's presentation and the command
+/// its confirm runs. Every field `Copy` — the entries are built once
+/// and the groups replay from them.
+#[derive(Clone, Copy, Debug)]
+struct PaletteEntry {
+    label: &'static str,
+    icon: IconName,
+    keywords: &'static [&'static str],
+    command: PaletteCommand,
+    disabled: bool,
+}
+
+/// One labelled group of entries: the rendered group and, in step with
+/// its rows, the commands they stand for. Built together — the
+/// confirmed index path (`section` = the group, `row` = the item)
+/// maps through the same order, so it can never land on the wrong
+/// command.
+fn palette_group(
+    label: &'static str,
+    entries: impl IntoIterator<Item = PaletteEntry>,
+) -> (CommandGroup, Vec<PaletteCommand>) {
+    let mut group = CommandGroup::new().label(label);
+    let mut commands = Vec::new();
+    for entry in entries {
+        group = group.item(
+            CommandItem::new()
+                .label(entry.label)
+                .icon(entry.icon)
+                // `copied`: the slice iterates as `&&str` otherwise.
+                .keywords(entry.keywords.iter().copied())
+                .disabled(entry.disabled),
+        );
+        commands.push(entry.command);
+    }
+    (group, commands)
+}
+
+/// The Settings group: the settings page itself, then one entry per
+/// sub-menu — mirroring the pages' order — and their icons — in
+/// `screens/settings.rs`.
+fn settings_group() -> (CommandGroup, Vec<PaletteCommand>) {
+    palette_group(
+        "Settings",
+        [
+            PaletteEntry {
+                label: "Settings",
+                icon: IconName::Settings,
+                keywords: &["preferences", "configure"],
+                command: PaletteCommand::GotoSettings,
+                disabled: false,
+            },
+            PaletteEntry {
+                label: "LLM configuration",
+                icon: IconName::Bot,
+                keywords: &["llm", "model", "provider", "api key"],
+                command: PaletteCommand::SettingsPage(0),
+                disabled: false,
+            },
+            PaletteEntry {
+                label: "GitHub",
+                icon: IconName::Github,
+                keywords: &["sign in", "account", "auth"],
+                command: PaletteCommand::SettingsPage(1),
+                disabled: false,
+            },
+            PaletteEntry {
+                label: "Language servers",
+                icon: IconName::Cpu,
+                keywords: &["lsp", "servers", "completion"],
+                command: PaletteCommand::SettingsPage(2),
+                disabled: false,
+            },
+            PaletteEntry {
+                label: "UI settings",
+                icon: IconName::Palette,
+                keywords: &["theme", "appearance", "diff", "wrapping"],
+                command: PaletteCommand::SettingsPage(3),
+                disabled: false,
+            },
+            PaletteEntry {
+                label: "About",
+                icon: IconName::Info,
+                keywords: &["version", "updates", "license"],
+                command: PaletteCommand::SettingsPage(4),
+                disabled: false,
+            },
+        ],
+    )
 }
 
 /// The root view.
@@ -177,7 +315,16 @@ pub struct RediffApp {
     /// ([`hover_card_holds`]). Set as the card renders, lowered with it.
     /// Crate-visible: the review's hover tests shape it directly.
     pub(crate) hover_card_region: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+    /// Vim's `g` prefix: the instant of the first `g`. A second `g`
+    /// inside [`VIM_G_WINDOW`] is vim's `gg` — the conversation's top;
+    /// a stale prefix re-arms instead of jumping, so the pair stands
+    /// down on its own without any clearing.
+    vim_g_pending: Option<std::time::Instant>,
 }
+
+/// How long vim's `gg` keeps its first `g`: a second one inside the
+/// window jumps the conversation to its top, a stale prefix re-arms.
+const VIM_G_WINDOW: std::time::Duration = std::time::Duration::from_millis(750);
 
 impl RediffApp {
     pub fn new(folder_arg: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -232,6 +379,7 @@ impl RediffApp {
             hover_card: None,
             hover_card_size: None,
             hover_card_region: None,
+            vim_g_pending: None,
         };
 
         // The stack emits on every change; the host re-renders on it.
@@ -260,6 +408,13 @@ impl RediffApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The re-entrancy guard stands up for the whole bootstrap — the
+        // root is leased for it, and the pages' handles must not reach
+        // back into it (see `crate::root_guard`). The root's id
+        // registers with it: the tripwire in the weak helpers keys off
+        // it from here on.
+        let _guard = root_guard::RootUpdateGuard::new();
+        root_guard::register_root(weak.entity_id().as_u64());
         self.set_weak(weak, cx);
         self.watch_system_appearance(window, cx);
         self.restore_focus_on_loss(window, cx);
@@ -471,6 +626,168 @@ impl RediffApp {
         cx.notify();
     }
 
+    // ------------------------------------------------------------------
+    // Command palette
+    // ------------------------------------------------------------------
+
+    /// Ctrl/Cmd+P: the command palette — a dialog hosting the
+    /// component's [`Command`], the mouse-free way around. The entries'
+    /// navigation runs off the confirm's index path: an item's own
+    /// action would dispatch inside the dialog layer, out of the root
+    /// div's reach, while the confirm carries the window the tab
+    /// switch needs. The confirm closes the dialog; Escape is the
+    /// Dialog's own (the palette propagates Cancel once the query is
+    /// clear).
+    fn open_command_palette(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // One palette at a time: a dialog already standing keeps its place.
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(weak) = self.weak.clone() else {
+            return;
+        };
+        let (groups, layout) = self.palette_layout(cx);
+
+        // A fresh state per opening — query and highlight start clean.
+        // Created before the dialog: the builder may run again when the
+        // dialog layer rebuilds, and the state must not follow it there.
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        let initial_focus = std::cell::Cell::new(true);
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            // The dialog shell takes focus on open; the query takes it
+            // back on the first build, so typing works from the first
+            // keystroke.
+            if initial_focus.replace(false) {
+                state.update(cx, |state, cx| state.focus(window, cx));
+            }
+            let state = state.clone();
+            let weak = weak.clone();
+            let layout = layout.clone();
+            let groups = groups.clone();
+            dialog
+                .close_button(false)
+                .p_0()
+                .content(move |content, _, _| {
+                    let weak = weak.clone();
+                    let layout = layout.clone();
+                    let mut command = Command::new(&state)
+                        .large()
+                        .bordered(false)
+                        .placeholder("Type a command or search…")
+                        .footer(|_, _, cx| {
+                            h_flex()
+                                .gap_3()
+                                .px_3()
+                                .py_2()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("↑↓ Navigate")
+                                .child("Enter Select")
+                                .child("Esc Close")
+                        })
+                        .on_confirm(move |index, window, cx| {
+                            run_palette_command(&weak, &layout, &index, window, cx);
+                            // The entry ran: the dialog's job is done. The
+                            // cancel path stays the Dialog's own.
+                            window.close_dialog(cx);
+                        });
+                    // The groups replay per render — the builder is
+                    // re-runnable, so each pass stands them up from clones.
+                    for (ix, group) in groups.iter().enumerate() {
+                        if ix > 0 {
+                            command = command.separator();
+                        }
+                        command = command.group(group.clone());
+                    }
+                    content.child(command)
+                })
+        });
+    }
+
+    /// The palette's entries: the rendered groups and, in step, the
+    /// commands they stand for — the layout the confirm's index path
+    /// maps through. Built from the root's standing state: the startup
+    /// gate stands the navigating entries down (the sidebar hides then,
+    /// and the palette keeps the same rule), the project tabs and the
+    /// stage-all entry need an open project — and the stage-all stands
+    /// only while there is work to do: leftovers to stage, or changes
+    /// already staged. Neither standing, the entry stands down.
+    fn palette_layout(&self, cx: &App) -> (Vec<CommandGroup>, Vec<Vec<PaletteCommand>>) {
+        let gated = self.gate_blocking;
+        let has_project = self.current_project.is_some();
+        let has_work = self.current_project.as_ref().is_some_and(|project| {
+            let screen = project.read(cx);
+            screen.unstaged_count().is_some_and(|count| count > 0) || screen.has_staged_changes()
+        });
+        let (navigate, navigate_cmds) = palette_group(
+            "Navigate",
+            [
+                PaletteEntry {
+                    label: "Projects list",
+                    icon: IconName::List,
+                    keywords: &["projects", "recent", "home"],
+                    command: PaletteCommand::GotoProjects,
+                    disabled: gated,
+                },
+                PaletteEntry {
+                    label: "Open new project",
+                    icon: IconName::FolderPlus,
+                    keywords: &["open", "folder", "new", "repository"],
+                    command: PaletteCommand::OpenNewProject,
+                    disabled: gated,
+                },
+            ],
+        );
+        let (project, project_cmds) = palette_group(
+            "Project",
+            [
+                PaletteEntry {
+                    label: "Pull requests",
+                    icon: IconName::GitPullRequest,
+                    keywords: &["prs", "github", "open"],
+                    command: PaletteCommand::ShowTab(ProjectTab::PullRequests),
+                    disabled: gated || !has_project,
+                },
+                PaletteEntry {
+                    label: "Local branches",
+                    icon: IconName::GitBranch,
+                    keywords: &["branch", "git"],
+                    command: PaletteCommand::ShowTab(ProjectTab::Local),
+                    disabled: gated || !has_project,
+                },
+                PaletteEntry {
+                    label: "Remote branches",
+                    icon: IconName::GitFork,
+                    keywords: &["branch", "remote", "origin", "tracking"],
+                    command: PaletteCommand::ShowTab(ProjectTab::Remote),
+                    disabled: gated || !has_project,
+                },
+                PaletteEntry {
+                    label: "Stage all and open review",
+                    icon: IconName::PackagePlus,
+                    keywords: &[
+                        "stage",
+                        "open",
+                        "review",
+                        "add",
+                        "git",
+                        "uncommitted",
+                        "index",
+                    ],
+                    command: PaletteCommand::StageAll,
+                    disabled: gated || !has_project || !has_work,
+                },
+            ],
+        );
+        let (settings, settings_cmds) = settings_group();
+        let groups = vec![navigate, project, settings];
+        let layout = vec![navigate_cmds, project_cmds, settings_cmds];
+        (groups, layout)
+    }
+
     /// The current page as a given screen type, if that is what is on top.
     fn current_page<T: 'static>(&self, cx: &App) -> Option<Entity<T>> {
         self.stack.read(cx).current().cloned()?.downcast::<T>().ok()
@@ -545,6 +862,9 @@ impl RediffApp {
                 && let Some(folder) = paths.into_iter().next()
                 && let Some(app) = weak.upgrade()
             {
+                // The open updates the root — the guard stands the
+                // re-entrancy wire up for it (`crate::root_guard`).
+                let _guard = root_guard::RootUpdateGuard::new();
                 app.update(cx, |app, cx| app.dispatch_open_project(folder, cx));
             }
         })
@@ -578,6 +898,9 @@ impl RediffApp {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
             if let Some(app) = this.upgrade() {
+                // The open's outcome updates the root — the guard
+                // stands the re-entrancy wire up for it (`crate::root_guard`).
+                let _guard = root_guard::RootUpdateGuard::new();
                 app.update(cx, |app, cx| {
                     app.on_open_outcome(generation, folder, outcome, cx);
                 });
@@ -756,7 +1079,13 @@ impl RediffApp {
                 let Some(app) = this.upgrade() else {
                     return;
                 };
-                app.update(cx, Self::pr_watch_tick);
+                // The tick stands the re-entrancy wire up for its
+                // duration (`crate::root_guard`): the guard lives
+                // inside the update, where the root's lease does.
+                app.update(cx, |app, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    app.pr_watch_tick(cx);
+                });
             }
         })
         .detach();
@@ -768,7 +1097,7 @@ impl RediffApp {
     /// answer. The fetch rides the same job the picker's open-time
     /// fetch does; the watcher simply asks on its own cadence, and its
     /// answer is its own — the status bar's entry stays the screen's.
-    fn pr_watch_tick(&mut self, cx: &mut Context<Self>) {
+    fn pr_watch_tick(&mut self, cx: &Context<Self>) {
         // No project open, or one standing up: nothing to watch yet.
         if self.opening.is_some() {
             return;
@@ -796,7 +1125,17 @@ impl RediffApp {
             let Some(app) = this.upgrade() else {
                 return;
             };
-            app.update(cx, |app, cx| app.on_pr_watch_outcome(&repo, outcome, cx));
+            app.update(cx, |app, cx| {
+                // The answer stands the re-entrancy wire up for its
+                // duration (`crate::root_guard`): a synchronous reach
+                // back to the root through a screen's handle trips
+                // here with the sanctioned patterns named, instead of
+                // panicking the entity map opaquely. The page's
+                // reactions ride `cx.defer` — they run at the flush,
+                // past the guard and the lease alike.
+                let _guard = root_guard::RootUpdateGuard::new();
+                app.on_pr_watch_outcome(&repo, outcome, cx);
+            });
         })
         .detach();
     }
@@ -901,12 +1240,25 @@ impl RediffApp {
             if !theirs {
                 continue;
             }
+            // The reactions ride the end of the effect cycle, not
+            // this update: the watcher's answer lands inside a root
+            // update, and the page's reaction — the discussion
+            // refresh's status entry reaches the root — would panic
+            // the entity map reaching the root through a screen's
+            // handle while the root stands leased. The deferral runs
+            // them once the root's lease is over: `cx.defer` is the
+            // documented escape hatch (`crate::root_guard`).
+            let review = review.clone();
             match update {
                 PullRequestUpdate::HeadMoved { .. } => {
-                    review.update(cx, ReviewScreen::note_pr_head_moved);
+                    cx.defer(move |cx| {
+                        review.update(cx, ReviewScreen::note_pr_head_moved);
+                    });
                 }
                 PullRequestUpdate::Updated { .. } => {
-                    review.update(cx, ReviewScreen::note_pr_discussion_updated);
+                    cx.defer(move |cx| {
+                        review.update(cx, ReviewScreen::note_pr_request_updated);
+                    });
                 }
                 PullRequestUpdate::Opened { .. } | PullRequestUpdate::NoLongerOpen { .. } => {}
             }
@@ -1057,7 +1409,9 @@ impl RediffApp {
                     cx.stop_propagation();
                 }
                 NavTarget::Review(screen) => {
-                    screen.update(cx, |screen, cx| screen.navigate_chunks(true, cx));
+                    // The conversation while the Discussion tab stands,
+                    // the chunks otherwise — the page's own step.
+                    screen.update(cx, |screen, cx| screen.navigate(true, cx));
                     cx.stop_propagation();
                 }
                 NavTarget::None => {}
@@ -1085,7 +1439,7 @@ impl RediffApp {
                     cx.stop_propagation();
                 }
                 NavTarget::Review(screen) => {
-                    screen.update(cx, |screen, cx| screen.navigate_chunks(false, cx));
+                    screen.update(cx, |screen, cx| screen.navigate(false, cx));
                     cx.stop_propagation();
                 }
                 NavTarget::None => {}
@@ -1108,7 +1462,12 @@ impl RediffApp {
                     window,
                     cx,
                 ) {
-                    NavTarget::Recent(screen) => screen.update(cx, RecentScreen::confirm_search),
+                    NavTarget::Recent(screen) => {
+                        // The window rides along: confirming may clear
+                        // the filter, and the box takes the window key
+                        // dispatch already holds.
+                        screen.update(cx, |screen, cx| screen.confirm_search(window, cx))
+                    }
                     NavTarget::Project(screen) => screen.update(cx, ProjectScreen::confirm_search),
                     NavTarget::Review(_) | NavTarget::None => false,
                 };
@@ -1120,115 +1479,388 @@ impl RediffApp {
     }
 
     /// The window's actions on the root element: quit, the topbar
-    /// search's `/` and ESC, the diff viewer's find bar and change
-    /// jumps, and the running split's cancel — the root only knows
-    /// which page is on top. The bare-character bindings (`/`, `n`,
-    /// `p`) let a character through while a text input holds the caret
-    /// — see [`text_input_focused`]. The listeners receive the root as
-    /// their dispatch-time parameter, so nothing here captures it.
-    fn window_actions(root: gpui_kit::Div, cx: &Context<Self>) -> gpui_kit::Div {
-        root.on_action(cx.listener(|_, _: &Quit, _window, cx| {
-            cx.quit();
-        }))
-        .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-            // `/` inside a text input is text: the character
-            // propagates into the input and the focus stays where it
-            // is.
-            if text_input_focused(window) {
-                cx.propagate();
-                return;
+    /// search's `/`, the command palette's Ctrl/Cmd+P and ESC, the
+    /// conversation's vim walk and the tab cycle, the diff viewer's
+    /// find bar and change jumps, and the running split's cancel — the
+    /// root only knows which page is on top. The bare-character
+    /// bindings (`/`, `n`, `p`, `j`, `k`, `g`, `G`) let a character
+    /// through while a text input holds the caret — see
+    /// [`text_input_focused`].
+    ///
+    /// Plain closures, not `cx.listener`: a listener dispatches against
+    /// the root entity and leases it for the whole body — and a screen
+    /// reached from one that bounces back into the root (a cancel's
+    /// trip home clears the hover card through its handle, above all)
+    /// would panic the entity map. The closures hold the root's weak
+    /// handle instead: each root update stands short and guarded — the
+    /// re-entrancy wire (`crate::root_guard`) stands over it — and the
+    /// calls that bounce run at depth zero, after the update ends. The
+    /// shape `capture_search_keys` already uses.
+    fn window_actions(root: gpui_kit::Div, weak: Option<&WeakEntity<Self>>) -> gpui_kit::Div {
+        let root = root
+            .on_action(|_: &Quit, _window, cx| {
+                cx.quit();
+            })
+            .on_action({
+                let weak = weak.cloned();
+                move |_: &OpenCommandPalette, window, cx| {
+                    // Ctrl/Cmd+P raises the command palette. A chord, not a
+                    // character: no text input claims it first, so the palette
+                    // stands up from wherever the caret is.
+                    entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                        // The root stands leased for this update — the
+                        // wire stands up inside it, where a bounce
+                        // would trip.
+                        let _guard = root_guard::RootUpdateGuard::new();
+                        this.open_command_palette(window, cx);
+                    });
+                }
+            })
+            .on_action({
+                let weak = weak.cloned();
+                move |_: &FocusSearch, window, cx| {
+                    // `/` inside a text input is text: the character
+                    // propagates into the input and the focus stays where it
+                    // is.
+                    if text_input_focused(window) {
+                        cx.propagate();
+                        return;
+                    }
+                    // The topbar search belongs to the page on top; the
+                    // root only knows which one that is. The window goes
+                    // along: the screens focus through it directly, since
+                    // a `window_handle.update` from inside key dispatch
+                    // would re-enter `update_window` and fail.
+                    entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                        let _guard = root_guard::RootUpdateGuard::new();
+                        if let Some(recent) = this.current_page::<RecentScreen>(cx) {
+                            recent.update(cx, |screen, cx| screen.focus_search(window, cx));
+                        } else if let Some(project) = this.current_page::<ProjectScreen>(cx) {
+                            project.update(cx, |screen, cx| screen.focus_search(window, cx));
+                        } else if let Some(review) = this.current_page::<ReviewScreen>(cx) {
+                            review.update(cx, |screen, cx| screen.focus_search(window, cx));
+                        }
+                    });
+                }
+            })
+            .on_action({
+                let weak = weak.cloned();
+                move |_: &Escape, window, cx| {
+                    // ESC gives the topbar search back to the window: the root
+                    // takes focus from the input, so the page's keys (`/` again,
+                    // the arrows) work from the first keystroke. The input's own
+                    // Escape handling propagates the action here; only when the
+                    // search actually holds focus does it fire — every other
+                    // input keeps its Escape.
+                    entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                        let _guard = root_guard::RootUpdateGuard::new();
+                        if let Some(search) = this.topbar_search(cx)
+                            && search_focused(&search, window, cx)
+                        {
+                            window.focus(&this.focus_handle, cx);
+                            return;
+                        }
+                        // …and closes the diff viewer's find bar when its input
+                        // holds focus — the two never compete for the keystroke.
+                        if let Some(review) = this.current_page::<ReviewScreen>(cx) {
+                            review.update(cx, |review, cx| {
+                                review.escape_find(window, cx);
+                            });
+                        }
+                    });
+                }
+            });
+        let root = Self::discussion_window_actions(root, weak);
+        Self::diff_window_actions(root, weak)
+    }
+
+    /// The conversation's keyboard walk at the window level: vim's
+    /// motions over the review page — `j`/`k` step its list, `G` and
+    /// `gg` jump the conversation's ends, `g` arms the pair — and
+    /// Ctrl+Tab's cycle over the review page's tabs. The bare
+    /// characters keep the discipline `/`, `n`, and `p` keep: inside a
+    /// text input they are text, and the stroke propagates into the
+    /// caret; the chord claims no input.
+    ///
+    /// The step may read the root's own settings — the chunks' Tests
+    /// filter rides the review's weak handle back to it — so the
+    /// review's update runs unleased: the entity lifts out of a short
+    /// guarded stand first, and the step runs after it ends, the shape
+    /// [`capture_search_keys`] keeps from the other side.
+    fn discussion_window_actions(
+        root: gpui_kit::Div,
+        weak: Option<&WeakEntity<Self>>,
+    ) -> gpui_kit::Div {
+        root.on_action({
+            let weak = weak.cloned();
+            move |_: &review::VimDown, window, cx| {
+                // `j` inside a text input is text, not a step.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                let review = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    this.current_page::<ReviewScreen>(cx)
+                })
+                .flatten();
+                if let Some(review) = review {
+                    review.update(cx, |review, cx| review.navigate(true, cx));
+                }
             }
-            // The topbar search belongs to the page on top; the
-            // root only knows which one that is. The window goes
-            // along: the screens focus through it directly, since
-            // a `window_handle.update` from inside key dispatch
-            // would re-enter `update_window` and fail.
-            if let Some(recent) = this.current_page::<RecentScreen>(cx) {
-                recent.update(cx, |screen, cx| screen.focus_search(window, cx));
-            } else if let Some(project) = this.current_page::<ProjectScreen>(cx) {
-                project.update(cx, |screen, cx| screen.focus_search(window, cx));
-            } else if let Some(review) = this.current_page::<ReviewScreen>(cx) {
-                review.update(cx, |screen, cx| screen.focus_search(window, cx));
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::VimUp, window, cx| {
+                // `k` inside a text input is text, not a step.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                let review = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    this.current_page::<ReviewScreen>(cx)
+                })
+                .flatten();
+                if let Some(review) = review {
+                    review.update(cx, |review, cx| review.navigate(false, cx));
+                }
             }
-        }))
-        .on_action(cx.listener(|this, _: &Escape, window, cx| {
-            // ESC gives the topbar search back to the window: the root
-            // takes focus from the input, so the page's keys (`/` again,
-            // the arrows) work from the first keystroke. The input's own
-            // Escape handling propagates the action here; only when the
-            // search actually holds focus does it fire — every other
-            // input keeps its Escape.
-            if let Some(search) = this.topbar_search(cx)
-                && search_focused(&search, window, cx)
-            {
-                window.focus(&this.focus_handle, cx);
-                return;
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::GoToLastComment, window, cx| {
+                // `G` inside a text input is text, not a jump.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                let review = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    this.current_page::<ReviewScreen>(cx)
+                })
+                .flatten();
+                if let Some(review) = review {
+                    review.update(cx, ReviewScreen::go_to_last_comment);
+                }
             }
-            // …and closes the diff viewer's find bar when its input
-            // holds focus — the two never compete for the keystroke.
-            if let Some(review) = this.current_page::<ReviewScreen>(cx) {
-                review.update(cx, |review, cx| {
-                    review.escape_find(window, cx);
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::VimG, window, cx| {
+                // `g` inside a text input is text, not vim's prefix.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                // vim's `gg`: a second `g` inside the window jumps the
+                // conversation to its top; a stale prefix re-arms
+                // instead. The pair's stand lifts the page's handle
+                // with it — the jump runs after the lease ends.
+                let stand = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    let pair = this
+                        .vim_g_pending
+                        .is_some_and(|at| at.elapsed() < VIM_G_WINDOW);
+                    if pair {
+                        this.vim_g_pending = None;
+                    } else {
+                        this.vim_g_pending = Some(std::time::Instant::now());
+                    }
+                    (pair, this.current_page::<ReviewScreen>(cx))
+                });
+                if let Some((true, Some(review))) = stand {
+                    review.update(cx, ReviewScreen::go_to_first_comment);
+                }
+            }
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::NextTab, window, cx| {
+                // A chord, not a character: no text input claims
+                // Ctrl+Tab, so the cycle stands up from wherever the
+                // caret is — and only the review page carries tabs.
+                let review = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    this.current_page::<ReviewScreen>(cx)
+                })
+                .flatten();
+                if let Some(review) = review {
+                    review.update(cx, |review, cx| review.cycle_review_tab(window, cx));
+                }
+            }
+        })
+    }
+
+    /// The diff viewer's window actions: the running split's cancel,
+    /// the find bar, and the change jumps — the same plain-closure
+    /// shape [`window_actions`] keeps, grouped apart so both stay
+    /// under the line limit.
+    fn diff_window_actions(root: gpui_kit::Div, weak: Option<&WeakEntity<Self>>) -> gpui_kit::Div {
+        root.on_action({
+            let weak = weak.cloned();
+            move |_: &review::CancelSplit, window, cx| {
+                // ESC inside a text input is the input's furniture first:
+                // its own Escape handling (blur, clear, dismiss) owns the
+                // stroke — the same discipline the `/` and `n`/`p`
+                // bindings keep.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                // A running split answers the cancel: the worker aborts
+                // the dispatch's future and the page goes home to the
+                // project. The loading check and the screen's handle
+                // come out of the root's update together — the cancel's
+                // trip home writes the hover card down and refreshes the
+                // branches through the root's handle, so the root must
+                // not stand leased for the cancel itself.
+                let loading = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    this.current_page::<ReviewScreen>(cx)
+                        .filter(|review| review.read(cx).loading)
+                });
+                match loading.flatten() {
+                    // At depth zero: the trip home takes the normal
+                    // course through the screens' handles.
+                    Some(review) => review.update(cx, ReviewScreen::cancel_split),
+                    // Nothing took it — no loading review under the
+                    // dispatch, or the root itself gone: the escape
+                    // bindings with lower precedence (a dialog's own
+                    // close-on-escape) still get their turn.
+                    None => cx.propagate(),
+                }
+            }
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::FindInDiff, window, cx| {
+                // Ctrl/Cmd+F opens the diff viewer's find bar — the binding
+                // is global like `/`, the root only knows which page is on
+                // top.
+                entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    if let Some(review) = this.current_page::<ReviewScreen>(cx) {
+                        review.update(cx, |review, cx| review.start_find(window, cx));
+                    }
                 });
             }
-        }))
-        .on_action(cx.listener(|this, _: &review::CancelSplit, window, cx| {
-            // ESC inside a text input is the input's furniture first:
-            // its own Escape handling (blur, clear, dismiss) owns the
-            // stroke — the same discipline the `/` and `n`/`p`
-            // bindings keep.
-            if text_input_focused(window) {
-                cx.propagate();
-                return;
-            }
-            // A running split answers the cancel: the worker aborts the
-            // dispatch's future and the page goes home to the project.
-            let cancelled = this.current_page::<ReviewScreen>(cx).is_some_and(|review| {
-                review.update(cx, |review, cx| {
-                    if review.loading {
-                        review.cancel_split(cx);
-                        true
-                    } else {
-                        false
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::NextChange, window, cx| {
+                // `n` inside a text input is text, not a jump.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    if let Some(review) = this.current_page::<ReviewScreen>(cx) {
+                        review.update(cx, ReviewScreen::jump_to_next_change);
                     }
-                })
+                });
+            }
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::PreviousChange, window, cx| {
+                // `p` inside a text input is text, not a jump.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    if let Some(review) = this.current_page::<ReviewScreen>(cx) {
+                        review.update(cx, ReviewScreen::jump_to_previous_change);
+                    }
+                });
+            }
+        })
+    }
+}
+
+/// Run the palette entry the confirmed index path stands on: the
+/// root's navigation, off the layout the palette built — `section`
+/// picks the group, `row` the entry within it. The window rides the
+/// confirm: the tab switch drops the list's selection through it, the
+/// same window the tab bar's click carries.
+fn run_palette_command(
+    weak: &WeakEntity<RediffApp>,
+    layout: &[Vec<PaletteCommand>],
+    index: &IndexPath,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(commands) = layout.get(index.section) else {
+        return;
+    };
+    let Some(command) = commands.get(index.row) else {
+        return;
+    };
+    let Some(app) = weak.upgrade() else {
+        return;
+    };
+    // Each arm's root update stands the re-entrancy wire up for its
+    // own duration (`crate::root_guard`) — scoped to the update: the
+    // StageAll arm runs its screen call after the root's update ends,
+    // at depth zero, where the review's read of the root's diff mode
+    // takes the normal course.
+    match *command {
+        PaletteCommand::GotoProjects => {
+            let _guard = root_guard::RootUpdateGuard::new();
+            app.update(cx, RediffApp::goto_projects);
+        }
+        PaletteCommand::GotoSettings => {
+            let _guard = root_guard::RootUpdateGuard::new();
+            app.update(cx, RediffApp::goto_settings);
+        }
+        PaletteCommand::OpenNewProject => RediffApp::open_folder_dialog(weak, cx),
+        PaletteCommand::SettingsPage(page_ix) => {
+            let _guard = root_guard::RootUpdateGuard::new();
+            app.update(cx, move |app, cx| {
+                let settings = app.settings.clone();
+                settings.update(cx, |screen, cx| screen.select_page(page_ix, cx));
+                app.goto_settings(cx);
             });
-            if cancelled {
-                return;
+        }
+        PaletteCommand::ShowTab(tab) => {
+            let _guard = root_guard::RootUpdateGuard::new();
+            app.update(cx, move |app, cx| {
+                // Stand the project up when it is not on top already…
+                if app.current_page::<ProjectScreen>(cx).is_none() {
+                    app.goto_project(cx);
+                }
+                // …and switch its picker to the tab.
+                if let Some(project) = app.current_project.clone() {
+                    project.update(cx, |screen, cx| {
+                        screen.set_active_tab(tab, window, cx);
+                    });
+                }
+            });
+        }
+        PaletteCommand::StageAll => {
+            // Stand the project up when it is not on top already — the
+            // staged review rising is the visible answer — and take
+            // its handle out of the root's update.
+            let project = {
+                let _guard = root_guard::RootUpdateGuard::new();
+                app.update(cx, |app, cx| {
+                    if app.current_page::<ProjectScreen>(cx).is_none() {
+                        app.goto_project(cx);
+                    }
+                    app.current_project.clone()
+                })
+            };
+            // …and run the entry at depth zero: with nothing left to
+            // stage the review rises right here, and it reads the
+            // root's diff mode through the root's handle — a read the
+            // root, standing updated, cannot take.
+            if let Some(project) = project {
+                project.update(cx, ProjectScreen::stage_all_and_open_review);
             }
-            // Nothing took it: the escape bindings with lower
-            // precedence — a dialog's own close-on-escape — still get
-            // their turn.
-            cx.propagate();
-        }))
-        .on_action(cx.listener(|this, _: &review::FindInDiff, window, cx| {
-            // Ctrl/Cmd+F opens the diff viewer's find bar — the binding
-            // is global like `/`, the root only knows which page is on
-            // top.
-            if let Some(review) = this.current_page::<ReviewScreen>(cx) {
-                review.update(cx, |review, cx| review.start_find(window, cx));
-            }
-        }))
-        .on_action(cx.listener(|this, _: &review::NextChange, window, cx| {
-            // `n` inside a text input is text, not a jump.
-            if text_input_focused(window) {
-                cx.propagate();
-                return;
-            }
-            if let Some(review) = this.current_page::<ReviewScreen>(cx) {
-                review.update(cx, ReviewScreen::jump_to_next_change);
-            }
-        }))
-        .on_action(cx.listener(|this, _: &review::PreviousChange, window, cx| {
-            // `p` inside a text input is text, not a jump.
-            if text_input_focused(window) {
-                cx.propagate();
-                return;
-            }
-            if let Some(review) = this.current_page::<ReviewScreen>(cx) {
-                review.update(cx, ReviewScreen::jump_to_previous_change);
-            }
-        }))
+        }
     }
 }
 
@@ -1390,6 +2022,14 @@ fn text_input_focused(window: &Window) -> bool {
 
 impl Render for RediffApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The root stands leased for its own render: the re-entrancy
+        // guard stands up for the body — a screen handle reached from
+        // here would trip the wire (`crate::root_guard`). The child
+        // pages render in the traversal after this body returns,
+        // outside the lease — their own reads of the root take the
+        // normal course.
+        let _guard = root_guard::RootUpdateGuard::new();
+
         // Drain queued notifications (worker replies land without a
         // Window).
         while let Some(note) = self.notifications.pop_front() {
@@ -1437,7 +2077,7 @@ impl Render for RediffApp {
             nav_review.as_ref(),
             &self.focus_handle,
         );
-        let root = Self::window_actions(root, cx);
+        let root = Self::window_actions(root, self.weak.as_ref());
         let root = root.child(topbar).child(
             h_flex()
                 .flex_1()
@@ -1461,33 +2101,40 @@ impl Render for RediffApp {
                     }
                 }),
         );
-        // The status bar: what the app is busy with — a pull-request
-        // fetch, a language-server download — standing at the window's
-        // bottom. It exists only while an entry does: an idle bar is a
-        // bar taking space to say nothing.
-        let root = if self.busy.is_empty() {
-            root
-        } else {
-            let line = self
-                .busy
+        // The status bar: the app's footer at the window's bottom,
+        // standing on every screen whether work runs or not. While
+        // something is busy the bar carries it — a GitHub request, a
+        // language server's start, a download, a publish — one entry
+        // per activity, spinner and all; idle, it stands quiet. The
+        // bar's left region stands always — the bar's own stand — and
+        // the entries ride it while work does.
+        let busy_line = (!self.busy.is_empty()).then(|| {
+            self.busy
                 .iter()
                 .map(|(_, text)| text.as_str())
                 .collect::<Vec<_>>()
-                .join("  ·  ");
-            root.child(
-                StatusBar::new().left(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Spinner::new().with_size(Size::Small))
-                        .child(
+                .join("  ·  ")
+        });
+        let root = root.child(
+            StatusBar::new().left(
+                h_flex()
+                    .debug_selector(|| "status-bar".to_owned())
+                    // The region's stand is fixed: the entries
+                    // arrive and leave without the bar jumping under
+                    // them — idle, it holds the height the busy
+                    // content would take.
+                    .h(rems(1.25))
+                    .gap_2()
+                    .items_center()
+                    .when_some(busy_line, |this, line| {
+                        this.child(Spinner::new().with_size(Size::Small)).child(
                             div()
                                 .debug_selector(|| "status-busy".to_owned())
                                 .child(line),
-                        ),
-                ),
-            )
-        };
+                        )
+                    }),
+            ),
+        );
         // The hover docs card rides the root — last, over every page —
         // anchored at the mouse's window coordinates. Deferred so it
         // paints above the component's sheet layer: a card raised
@@ -1834,6 +2481,25 @@ mod tests {
                 _ = window.draw(cx);
             });
         }
+    }
+
+    /// Run the executor until `cond` holds, reporting whether it did: a
+    /// worker's answer arrives from its own thread, and no single park
+    /// is guaranteed to catch the wake-up it triggers.
+    fn wait_for(
+        cx: &mut gpui_kit::VisualTestContext,
+        mut cond: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool,
+    ) -> bool {
+        for _ in 0..200 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+            if cond(cx) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The `/` binding focuses the topbar search of the page on top:
@@ -2223,10 +2889,576 @@ mod tests {
         );
     }
 
+    /// Vim's motion keys keep the same discipline: `j`, `k`, and `g`
+    /// typed into the topbar search land in it — the conversations'
+    /// motions stay silent while a caret is in an input, exactly as
+    /// `n` and `p` do.
+    #[gpui_kit::test]
+    fn vim_keys_stay_out_of_text_inputs(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("/", FocusSearch, None),
+                KeyBinding::new("j", review::VimDown, None),
+                KeyBinding::new("k", review::VimUp, None),
+                KeyBinding::new("g", review::VimG, None),
+            ]);
+        });
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak, window, cx));
+        });
+        // Lift the gate and land on Recent, as the slash test does.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+            if app.read(cx).current_page::<RecentScreen>(cx).is_none() {
+                let recent = app.read(cx).recent.clone();
+                let stack = app.read(cx).stack.clone();
+                stack.update(cx, |stack, cx| {
+                    stack.push(recent, NavMotion::Immediate, cx);
+                });
+            }
+        });
+        settle(cx);
+        // From the root handle `/` focuses the search — no text input
+        // holds the caret there yet.
+        cx.simulate_keystrokes("/");
+        settle(cx);
+        // Inside the input the same characters are text: they type
+        // instead of stepping, walking, or arming vim's pair.
+        cx.simulate_input("jkg");
+        settle(cx);
+        let value = cx.update(|_window, cx| {
+            app.read(cx)
+                .recent
+                .read(cx)
+                .search
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        assert_eq!(value, "jkg", "the characters reach the input");
+        let search_focus = cx.update(|_window, cx| {
+            app.read(cx)
+                .recent
+                .read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+        });
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(search_focus),
+            "the focus stays in the search"
+        );
+    }
+
+    /// Three conversation comments for the root's keyboard test.
+    fn root_test_conversation() -> Vec<rediff_core::github::PullRequestComment> {
+        vec![
+            rediff_core::github::PullRequestComment {
+                id: 7,
+                author: "Copilot".to_owned(),
+                avatar_url: None,
+                body: "Summary.".to_owned(),
+                created_at: "2026-12-22T23:15:37Z".to_owned(),
+            },
+            rediff_core::github::PullRequestComment {
+                id: 8,
+                author: "octo".to_owned(),
+                avatar_url: None,
+                body: "Looks good.".to_owned(),
+                created_at: "2026-12-22T23:20:00Z".to_owned(),
+            },
+            rediff_core::github::PullRequestComment {
+                id: 9,
+                author: "octo".to_owned(),
+                avatar_url: None,
+                body: "Ship it.".to_owned(),
+                created_at: "2026-12-22T23:25:00Z".to_owned(),
+            },
+        ]
+    }
+
+    /// A pull-request review over the root's stack with its
+    /// conversation landed — the root keyboard test's stage. The
+    /// split stands as run, so the tab cycle never dispatches.
+    fn push_conversation_review(
+        app: &Entity<RediffApp>,
+        weak: &WeakEntity<RediffApp>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Entity<ReviewScreen> {
+        let review = cx.update(|window, cx| {
+            let worker = crate::worker::spawn();
+            let stack = app.read(cx).stack.clone();
+            let review = cx.new(|cx| {
+                ReviewScreen::new(
+                    Some(weak.clone()),
+                    stack,
+                    window.window_handle(),
+                    worker,
+                    PathBuf::from("."),
+                    crate::worker::ReviewTarget::PullRequest {
+                        number: 12,
+                        title: "Add a thing".to_owned(),
+                        base: "main".to_owned(),
+                    },
+                    gpui_kit::component::diff::DiffMode::Unified,
+                    crate::comments::Reviewer::default(),
+                    cx,
+                )
+            });
+            let weak_review = review.downgrade();
+            review.update(cx, |review, _| review.set_weak_self(weak_review));
+            review.update(cx, |review, _| {
+                review.loading = false;
+                review.split_started = true;
+            });
+            review.update(cx, |review, cx| {
+                review.note_discussion_landed(
+                    rediff_core::github::PullRequestDiscussion {
+                        body: "Fixes the thing.".to_owned(),
+                        author: "octo".to_owned(),
+                        author_avatar: None,
+                        created_at: "2026-12-01T10:00:00Z".to_owned(),
+                        comments: root_test_conversation(),
+                    },
+                    cx,
+                );
+            });
+            review
+        });
+        cx.update(|_window, cx| {
+            let stack = app.read(cx).stack.clone();
+            stack.update(cx, |stack, cx| {
+                stack.push(review.clone(), NavMotion::Immediate, cx);
+            });
+        });
+        settle(cx);
+        review
+    }
+
+    /// The root routes the conversation's keys: `j`/`k` step, `G` and
+    /// `gg` jump the conversation's ends, and Ctrl+Tab cycles the
+    /// review page's tabs — the bindings dispatched from the root
+    /// focus, no input holding the caret. The cycle proves itself
+    /// through the step: on the Reviews tab `j` steps nothing, on the
+    /// Diff tab it walks the chunks instead — either way leaving the
+    /// conversation's selection where it stands.
+    #[gpui_kit::test]
+    fn the_root_routes_the_conversations_keys(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("j", review::VimDown, None),
+                KeyBinding::new("k", review::VimUp, None),
+                KeyBinding::new("g", review::VimG, None),
+                KeyBinding::new("G", review::GoToLastComment, None),
+                KeyBinding::new("ctrl-tab", review::NextTab, None),
+            ]);
+        });
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
+        });
+        // Lift the gate, as the root's keyboard tests do.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+        });
+        settle(cx);
+        let review = push_conversation_review(&app, &weak, cx);
+        let selected = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_window, cx| review.read(cx).selected_comment)
+        };
+
+        // `j` steps down, `k` walks back.
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(selected(cx), Some(7), "`j` lands on the first comment");
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(selected(cx), Some(8), "`j` steps down");
+        cx.simulate_keystrokes("k");
+        settle(cx);
+        assert_eq!(selected(cx), Some(7), "`k` walks back");
+        // `G` reaches the bottom…
+        cx.simulate_keystrokes("G");
+        settle(cx);
+        assert_eq!(selected(cx), Some(9), "`G` reaches the last comment");
+        // …and `gg` the top.
+        cx.simulate_keystrokes("g g");
+        settle(cx);
+        assert_eq!(selected(cx), Some(7), "`gg` reaches the first comment");
+        // Ctrl+Tab stands the Reviews tab up: `j` there steps nothing —
+        // the conversation's selection stands where it was.
+        cx.simulate_keystrokes("ctrl-tab");
+        settle(cx);
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(
+            selected(cx),
+            Some(7),
+            "on the Reviews tab `j` leaves the conversation's selection alone"
+        );
+        // …and the next stands the Diff tab up: `j` walks the chunks
+        // there — the conversation's selection stands where it was.
+        cx.simulate_keystrokes("ctrl-tab");
+        settle(cx);
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(
+            selected(cx),
+            Some(7),
+            "on the Diff tab `j` leaves the conversation's selection alone"
+        );
+        // …and the cycle comes back round: `j` steps the conversation
+        // again.
+        cx.simulate_keystrokes("ctrl-tab");
+        settle(cx);
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(
+            selected(cx),
+            Some(8),
+            "back on the conversation `j` steps it again"
+        );
+    }
+
+    /// A pull-request review target for the status-bar tests: the
+    /// shape the picker hands the review page for a request's row.
+    fn pr_target_12() -> crate::worker::ReviewTarget {
+        crate::worker::ReviewTarget::PullRequest {
+            number: 12,
+            title: "Add a thing".to_owned(),
+            base: "main".to_owned(),
+        }
+    }
+
+    /// The stage the status-bar busy tests share: a component-rooted
+    /// window over the root — the failures' toasts drain through the
+    /// root's render, the same wrapper `gpui_kit::open_window`
+    /// installs — and a review screen carrying the root's handle over
+    /// a repository with no origin: every GitHub job fails at the git
+    /// read, before any network, and the failure is the landing the
+    /// tests wait for. The tempdir keeps the repo alive; the returned
+    /// visual context stands where the window's own does.
+    fn status_bar_review_stage(
+        cx: &mut gpui_kit::TestAppContext,
+        target: crate::worker::ReviewTarget,
+    ) -> (
+        Entity<RediffApp>,
+        Entity<ReviewScreen>,
+        tempfile::TempDir,
+        &mut gpui_kit::VisualTestContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let app_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = app_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| RediffApp::new(None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let app = app_slot.borrow().clone().expect("the root view");
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
+        });
+        settle(cx);
+        let repo = crate::testutil::repo_with_branches();
+        let review = cx.update(|window, cx| {
+            let worker = crate::worker::spawn();
+            let stack = app.read(cx).stack.clone();
+            let review = cx.new(|cx| {
+                ReviewScreen::new(
+                    Some(weak.clone()),
+                    stack,
+                    window.window_handle(),
+                    worker,
+                    repo.path().to_path_buf(),
+                    target,
+                    gpui_kit::component::diff::DiffMode::Unified,
+                    crate::comments::Reviewer::default(),
+                    cx,
+                )
+            });
+            let weak_review = review.downgrade();
+            review.update(cx, |review, _| review.set_weak_self(weak_review));
+            review
+        });
+        (app, review, repo, cx)
+    }
+
+    /// Whether the status bar carries an entry under `key`.
+    fn busy_entry(
+        app: &Entity<RediffApp>,
+        key: &str,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> bool {
+        cx.update(|_window, cx| app.read(cx).busy.iter().any(|(entry, _)| entry == key))
+    }
+
+    /// The fetches ride the status bar: the pull-request review's open
+    /// sets the discussion's and the reviews' entries synchronously —
+    /// while the jobs dispatch — the bar stands on them, and the
+    /// fetches' landings carry them all down.
+    #[gpui_kit::test]
+    fn the_discussion_fetch_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        // The open rides the fetches: the entries stand from their
+        // starts, set synchronously while the jobs dispatch — and the
+        // bar stands on them.
+        cx.update(|_window, cx| {
+            review.update(cx, |review, cx| {
+                assert!(
+                    review.start(cx),
+                    "the open stands — the fetch took the session"
+                );
+            });
+        });
+        assert!(
+            busy_entry(&app, BUSY_DISCUSSION, cx),
+            "the discussion fetch's start stands the status bar's entry"
+        );
+        assert!(
+            busy_entry(&app, BUSY_REVIEWS, cx),
+            "the reviews fetch rides the open too"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands on the fetches' entries"
+        );
+        // The landings carry the entries — and the bar with them —
+        // down: the worker's answers arrive from their own thread,
+        // parking stands allowed for the wakes the replies trigger.
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
+            "the discussion fetch's landing carries its entry down"
+        );
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_REVIEWS, cx)),
+            "the reviews fetch's landing carries its entry down"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The split rides the status bar: the review's dispatch sets the
+    /// entry synchronously — the dispatch's first word — and the
+    /// outcome carries it down, however the split ended. The Diff
+    /// tab's stand calls the deferred split; the pull request's GitHub
+    /// read fails on the repository with no origin, and the failure
+    /// is the landing this test waits for.
+    #[gpui_kit::test]
+    fn the_split_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        // The Diff tab's stand dispatches the review: the entry stands
+        // from the dispatch's first word. The cycle stands the tabs up
+        // — Discussion over Reviews over Diff — and the Diff tab's
+        // stand is the second step.
+        cx.update(|window, cx| {
+            review.update(cx, |review, cx| {
+                review.cycle_review_tab(window, cx);
+                review.cycle_review_tab(window, cx);
+            });
+        });
+        assert!(
+            busy_entry(&app, BUSY_SPLIT, cx),
+            "the dispatch stands the status bar's entry"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands on the split's entry"
+        );
+        // The outcome carries the entry down: the worker's answer
+        // arrives from its own thread, parking stands allowed for the
+        // wake the reply triggers.
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_SPLIT, cx)),
+            "the outcome carries the status bar's entry down"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The publish rides the status bar: the review's submit sets the
+    /// entry synchronously — while the job dispatches — and the
+    /// answer's landing carries it down. The repository with no
+    /// origin fails the publish at the git read, before any network.
+    #[gpui_kit::test]
+    fn the_publish_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        cx.update(|_window, cx| {
+            review.update(cx, |review, cx| {
+                review.submit_review(rediff_core::github::ReviewEvent::Approve, cx);
+            });
+        });
+        assert!(
+            busy_entry(&app, BUSY_PUBLISH, cx),
+            "the submit stands the status bar's entry"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands on the publish's entry"
+        );
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_PUBLISH, cx)),
+            "the publish's landing carries the status bar's entry down"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The comment post rides the status bar: the pane's post sets the
+    /// entry synchronously — while the job dispatches — and the
+    /// answer's landing carries it down. The repository with no
+    /// origin fails the post at the git read, before any network.
+    #[gpui_kit::test]
+    fn the_post_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        // The pane's comment box, over a real window, with text in it.
+        cx.update(|window, cx| {
+            review.update(cx, |review, cx| {
+                let input = cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx));
+                input.update(cx, |input, cx| input.set_value("ship it", window, cx));
+                review.discussion_input = Some(input);
+            });
+        });
+        cx.update(|_window, cx| {
+            review.update(cx, |review, cx| {
+                review.post_discussion_comment(cx);
+            });
+        });
+        assert!(
+            busy_entry(&app, BUSY_POST_COMMENT, cx),
+            "the post stands the status bar's entry"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands on the post's entry"
+        );
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_POST_COMMENT, cx)),
+            "the post's landing carries the status bar's entry down"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The base-branch fetch rides the status bar: the blocked pane's
+    /// fetch sets the entry synchronously — while the job dispatches —
+    /// and the answer's landing carries it down. The repository with
+    /// no origin fails `git fetch origin` at the remote read, before
+    /// any network.
+    #[gpui_kit::test]
+    fn the_base_fetch_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        // The review stands blocked on a base the checkout lacks.
+        cx.update(|_window, cx| {
+            review.update(cx, |review, _| {
+                review.blocked = Some(("blocked".to_owned(), "main".to_owned()));
+            });
+        });
+        cx.update(|_window, cx| {
+            review.update(cx, |review, cx| {
+                review.fetch_base(cx);
+            });
+        });
+        assert!(
+            busy_entry(&app, BUSY_BASE_FETCH, cx),
+            "the fetch stands the status bar's entry"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands on the fetch's entry"
+        );
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_BASE_FETCH, cx)),
+            "the fetch's landing carries the status bar's entry down"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The watcher's page reactions ride the end of the effect cycle:
+    /// the watcher's answer lands inside a root update, and the
+    /// review page's reaction — the discussion refresh, whose status
+    /// entry reaches the root — ran synchronously before and panicked
+    /// the entity map ("cannot update `RediffApp` while it is already
+    /// being updated"). The deferral runs the reaction once the
+    /// root's lease is over: the refresh dispatches, its entry stands,
+    /// and its landing carries it down.
+    #[gpui_kit::test]
+    fn the_watcher_reactions_ride_the_end_of_the_cycle(cx: &mut gpui_kit::TestAppContext) {
+        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        // The review page on top with a discussion fetched — the
+        // watcher's update of the request it reviews refreshes it.
+        cx.update(|_window, cx| {
+            review.update(cx, |review, cx| {
+                review.note_discussion_landed(
+                    rediff_core::github::PullRequestDiscussion {
+                        body: "Fixes the thing.".to_owned(),
+                        author: "octo".to_owned(),
+                        author_avatar: None,
+                        created_at: "2026-12-01T10:00:00Z".to_owned(),
+                        comments: Vec::new(),
+                    },
+                    cx,
+                );
+            });
+            let stack = app.read(cx).stack.clone();
+            stack.update(cx, |stack, cx| {
+                stack.push(review.clone(), NavMotion::Immediate, cx);
+            });
+        });
+        settle(cx);
+        // The watcher's answer lands inside a root update — the very
+        // lease the synchronous reaction used to re-enter.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                let _guard = root_guard::RootUpdateGuard::new();
+                app.notify_pull_request_updates(&[PullRequestUpdate::Updated { number: 12 }], cx);
+            });
+        });
+        // The reaction rode the update's flush — past the root's
+        // lease — and the refresh dispatched: its status entry stands.
+        assert!(
+            busy_entry(&app, BUSY_DISCUSSION, cx),
+            "the deferred refresh dispatched its fetch"
+        );
+        // The refresh's landing carries the entry down: the repository
+        // with no origin fails it at the git read, before any network.
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
+            "the refresh's landing carries the status bar's entry down"
+        );
+    }
+
     /// ESC over a running split cancels it and takes the page home:
     /// the root's global binding reaches the loading review — no input
     /// holds the caret — the dispatch's trip-back pop runs, and the
-    /// picker stands where the review was.
+    /// picker stands where the review was. The review carries the
+    /// root's handle, as the real push gives it: the trip home writes
+    /// the hover-card state back through it — the very bounce that
+    /// panics when the listener leases the root for its body.
     #[gpui_kit::test]
     fn escape_cancels_a_running_split(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -2236,7 +3468,7 @@ mod tests {
         let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
         let weak = app.downgrade();
         cx.update(|window, cx| {
-            app.update(cx, |app, cx| app.initialize(weak, window, cx));
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
         });
         // Lift the gate and land on Recent, as the slash test does.
         cx.update(|_window, cx| {
@@ -2259,7 +3491,7 @@ mod tests {
             let window_handle = window.window_handle();
             let review = cx.new(|cx| {
                 ReviewScreen::new(
-                    None,
+                    Some(weak.clone()),
                     stack,
                     window_handle,
                     worker,
@@ -2573,19 +3805,27 @@ mod tests {
         );
     }
 
-    /// The status bar stands at the window's bottom while something is
-    /// busy and vanishes with it: the entry's text renders while it
-    /// stands, and the bar takes no space once its last entry does.
+    /// The status bar stands at the window's bottom on every screen —
+    /// idle included: it is the app's footer, and it never takes itself
+    /// down. What rides it is the work: the entries' text stands while
+    /// an entry does, and the bar stands quiet once its last one goes.
     #[gpui_kit::test]
-    fn the_status_bar_shows_busy_work_and_vanishes_with_it(cx: &mut gpui_kit::TestAppContext) {
+    fn the_status_bar_stands_on_every_screen_and_carries_busy_work(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
         cx.update(gpui_kit::init);
         let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
         settle(cx);
-        // Idle: the bar takes no space to say nothing.
+        // Idle: the bar stands, saying nothing.
+        assert!(
+            cx.debug_bounds("status-bar").is_some(),
+            "the idle app stands its status bar"
+        );
         assert!(
             cx.debug_bounds("status-busy").is_none(),
-            "an idle app stands no status bar"
+            "an idle bar carries no busy text"
         );
+        let idle_bounds = cx.debug_bounds("status-bar");
         // Busy: the entry's text stands on the bar.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
@@ -2594,8 +3834,23 @@ mod tests {
         });
         settle(cx);
         assert!(
+            cx.debug_bounds("status-bar").is_some(),
+            "the bar stands under the busy entry"
+        );
+        assert!(
             cx.debug_bounds("status-busy").is_some(),
             "the busy entry renders on the bar"
+        );
+        // The bar's height is the same whether idle or busy: the
+        // entries arrive and leave without the layout jumping under
+        // them. (The widths differ — the idle region carries no
+        // text — the jump is vertical, so the height is what stands
+        // equal.)
+        let busy_bounds = cx.debug_bounds("status-bar");
+        assert_eq!(
+            busy_bounds.map(|bounds| bounds.size.height),
+            idle_bounds.map(|bounds| bounds.size.height),
+            "the bar's height holds steady: {idle_bounds:?} -> {busy_bounds:?}"
         );
         // A second activity stands beside the first.
         cx.update(|_window, cx| {
@@ -2608,7 +3863,7 @@ mod tests {
             cx.debug_bounds("status-busy").is_some(),
             "the second entry joins the bar"
         );
-        // Cleared one by one: the bar stands until the last entry goes.
+        // Cleared one by one: the text stands while an entry does.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
                 app.set_busy(BUSY_PULL_REQUESTS, None, cx);
@@ -2617,7 +3872,7 @@ mod tests {
         settle(cx);
         assert!(
             cx.debug_bounds("status-busy").is_some(),
-            "the bar stands while an entry does"
+            "the bar carries the text while an entry does"
         );
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
@@ -2627,7 +3882,504 @@ mod tests {
         settle(cx);
         assert!(
             cx.debug_bounds("status-busy").is_none(),
-            "the bar vanishes with its last entry"
+            "the text vanishes with its last entry"
         );
+        assert!(
+            cx.debug_bounds("status-bar").is_some(),
+            "the idle bar stands all the same"
+        );
+    }
+
+    /// Ctrl+P raises the command palette: the dialog stands over
+    /// whatever page is on top. The window stands under the component
+    /// root — the dialog layer rides its window state, the same wrapper
+    /// `gpui_kit::open_window` installs.
+    #[gpui_kit::test]
+    fn the_command_palette_opens_on_ctrl_p(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("ctrl-p", OpenCommandPalette, None)]);
+            cx.set_reduce_motion(true);
+        });
+        let app_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = app_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| RediffApp::new(None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let app = app_slot.borrow().clone().expect("the root view");
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
+        });
+        settle(cx);
+
+        cx.simulate_keystrokes("ctrl-p");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("dialog-0").is_some(),
+            "Ctrl+P raises the command palette"
+        );
+    }
+
+    /// The palette's entries run the root's navigation: the layout's
+    /// index paths map onto the commands, and the commands drive the
+    /// stack — the projects list, and Settings at a sub-menu page.
+    #[gpui_kit::test]
+    fn the_palette_entries_drive_the_navigation(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
+        });
+        // Lift the gate and stand Settings up, so navigating away is
+        // observable.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.gate_blocking = false;
+                app.goto_settings(cx);
+            });
+        });
+        settle(cx);
+
+        // The layout the palette builds — the very one the dialog maps
+        // index paths through.
+        let (_groups, layout) = cx.update(|_window, cx| app.read(cx).palette_layout(cx));
+
+        // The Project group: the three tabs, then the stage-all entry —
+        // the rows the confirm's index paths map onto, in order. (No
+        // project stands open here: the entries' disabled states ride
+        // the items, not the command list.)
+        assert_eq!(
+            layout[1],
+            vec![
+                PaletteCommand::ShowTab(ProjectTab::PullRequests),
+                PaletteCommand::ShowTab(ProjectTab::Local),
+                PaletteCommand::ShowTab(ProjectTab::Remote),
+                PaletteCommand::StageAll,
+            ],
+            "the Project group lays the tabs out, stage-all last"
+        );
+
+        // The Navigate group's first entry: the projects list.
+        cx.update(|window, cx| {
+            run_palette_command(&weak, &layout, &IndexPath::new(0).section(0), window, cx);
+        });
+        settle(cx);
+        let on_recent =
+            cx.update(|_window, cx| app.read(cx).current_page::<RecentScreen>(cx).is_some());
+        assert!(on_recent, "the projects-list entry lands on Recent");
+
+        // The Settings group's GitHub entry (row 2): Settings at the
+        // GitHub page (page 1).
+        cx.update(|window, cx| {
+            run_palette_command(&weak, &layout, &IndexPath::new(2).section(2), window, cx);
+        });
+        settle(cx);
+        let (on_settings, page_ix) = cx.update(|_window, cx| {
+            let app = app.read(cx);
+            (
+                app.current_page::<SettingsScreen>(cx).is_some(),
+                app.settings.read(cx).selected_page_ix(cx),
+            )
+        });
+        assert!(on_settings, "the GitHub entry stands Settings up");
+        assert_eq!(page_ix, 1, "the GitHub entry selects the GitHub page");
+    }
+
+    /// The palette's project entries switch the open project's picker:
+    /// the entry stands the project up and lands its tab.
+    #[gpui_kit::test]
+    fn the_palette_project_entries_switch_the_tabs(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+        });
+
+        // A project screen over the fixture repo, standing as the open
+        // project — the root keeps it beyond the stack, as an open rides.
+        // A remote ref stands so the Remote tab is visible.
+        let info = crate::worker::ProjectInfo {
+            repo_root: PathBuf::from("."),
+            branches: vec!["feature".to_owned(), "main".to_owned()],
+            remote_branches: vec!["origin/hotfix".to_owned()],
+            current: Some("main".to_owned()),
+            default_branch: Some("main".to_owned()),
+            working_tree: None,
+            unstaged: None,
+            identity: rediff_core::git::GitIdentity::default(),
+        };
+        let (stack, worker, window_handle) = cx.update(|_window, cx| {
+            let app = app.read(cx);
+            (app.stack.clone(), app.worker.clone(), app.window_handle)
+        });
+        let project = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ProjectScreen::new(
+                    None,
+                    stack,
+                    repo.path().to_path_buf(),
+                    &info,
+                    window_handle,
+                    worker,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| {
+                app.current_project = Some(project.clone());
+            });
+        });
+
+        // The Project group's Local-branches entry (section 1, row 1).
+        let (_groups, layout) = cx.update(|_window, cx| app.read(cx).palette_layout(cx));
+        cx.update(|window, cx| {
+            run_palette_command(&weak, &layout, &IndexPath::new(1).section(1), window, cx);
+        });
+        settle(cx);
+
+        let on_project =
+            cx.update(|_window, cx| app.read(cx).current_page::<ProjectScreen>(cx).is_some());
+        assert!(on_project, "the entry stands the open project up");
+        let tab = cx.update(|_window, cx| project.read(cx).active_tab(cx));
+        assert_eq!(tab, ProjectTab::Local, "the entry lands the Local tab");
+
+        // The Remote-branches entry (section 1, row 2) switches
+        // likewise.
+        cx.update(|window, cx| {
+            run_palette_command(&weak, &layout, &IndexPath::new(2).section(1), window, cx);
+        });
+        settle(cx);
+        let remote = cx.update(|_window, cx| project.read(cx).active_tab(cx));
+        assert_eq!(remote, ProjectTab::Remote, "the entry lands the Remote tab");
+    }
+
+    /// The palette's stage-all entry carries the whole workflow: the
+    /// worker's `git add -A` lands — the leftover file stands in the
+    /// index — and the staged review rises over it.
+    #[gpui_kit::test]
+    fn the_palette_stage_all_entry_stages_and_opens_the_review(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        // The leftover: an untracked file `git add -A` picks up.
+        std::fs::write(repo.path().join("leftover.txt"), "content\n").expect("writes the leftover");
+
+        // The window stands under the component root: the stage's toast
+        // drains through the notification layer, which rides its window
+        // state — the same wrapper `gpui_kit::open_window` installs.
+        let app_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = app_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| RediffApp::new(None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let app = app_slot.borrow().clone().expect("the root view");
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+        });
+
+        // The project screen over the fixture repo — its root the real
+        // one, for the stage rides it; the count the strip would read.
+        // The root's weak handle rides too: the review that rises reads
+        // the diff mode through it.
+        let info = crate::worker::ProjectInfo {
+            repo_root: repo.path().to_path_buf(),
+            branches: vec!["main".to_owned()],
+            remote_branches: vec![],
+            current: Some("main".to_owned()),
+            default_branch: Some("main".to_owned()),
+            working_tree: None,
+            unstaged: Some(1),
+            identity: rediff_core::git::GitIdentity::default(),
+        };
+        let (stack, worker, window_handle) = cx.update(|_window, cx| {
+            let app = app.read(cx);
+            (app.stack.clone(), app.worker.clone(), app.window_handle)
+        });
+        let project = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ProjectScreen::new(
+                    Some(weak.clone()),
+                    stack,
+                    repo.path().to_path_buf(),
+                    &info,
+                    window_handle,
+                    worker,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| {
+                app.current_project = Some(project.clone());
+            });
+        });
+
+        // The worker answers from its own thread: the test scheduler
+        // takes such a wake as non-determinism unless parking stands
+        // allowed (the same stance the fetch tests take).
+        cx.cx.dispatcher.allow_parking();
+
+        // The Project group's stage-all entry (section 1, row 3).
+        let (_groups, layout) = cx.update(|_window, cx| app.read(cx).palette_layout(cx));
+        cx.update(|window, cx| {
+            run_palette_command(&weak, &layout, &IndexPath::new(3).section(1), window, cx);
+        });
+
+        // Park until the stage lands: the leftover stands in the index.
+        // The diff reads the index against HEAD — an unstaged leftover
+        // never appears in it.
+        let staged = wait_for(cx, |_| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-C",
+                    repo.path().to_str().expect("utf8 path"),
+                    "diff",
+                    "--cached",
+                    "--no-ext-diff",
+                    "--name-only",
+                ])
+                .output()
+                .expect("git runs");
+            String::from_utf8_lossy(&out.stdout).contains("leftover.txt")
+        });
+        assert!(
+            staged,
+            "the stage-all entry stages the leftover file into the index"
+        );
+
+        // …and the staged review rises over the picker once it lands.
+        let review_up = wait_for(cx, |cx| {
+            cx.update(|_window, cx| app.read(cx).current_page::<ReviewScreen>(cx).is_some())
+        });
+        assert!(
+            review_up,
+            "the staged review stands up after the stage lands"
+        );
+    }
+
+    /// The stage-all entry with nothing left to stage still opens the
+    /// review: changes already standing in the index are worth opening
+    /// on their own — the review rises with the entry, no stage
+    /// round-trip holding it back.
+    #[gpui_kit::test]
+    fn the_palette_stage_all_entry_opens_the_review_with_nothing_left_to_stage(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        // The staged change: a file in the index, no leftovers beyond
+        // it — the state the entry must still answer to.
+        std::fs::write(repo.path().join("staged.txt"), "content\n").expect("writes the file");
+        let added = std::process::Command::new("git")
+            .args([
+                "-C",
+                repo.path().to_str().expect("utf8 path"),
+                "add",
+                "staged.txt",
+            ])
+            .status()
+            .expect("git add runs");
+        assert!(added.success(), "the file stands staged");
+
+        // The window stands under the component root — the same wrapper
+        // the stage-all test installs.
+        let app_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = app_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| RediffApp::new(None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let app = app_slot.borrow().clone().expect("the root view");
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+        });
+
+        // The project screen over the fixture repo: the index carries
+        // the staged file, the working tree no leftovers. The root's
+        // weak handle rides: the review reads the diff mode through it.
+        let info = crate::worker::ProjectInfo {
+            repo_root: repo.path().to_path_buf(),
+            branches: vec!["main".to_owned()],
+            remote_branches: vec![],
+            current: Some("main".to_owned()),
+            default_branch: Some("main".to_owned()),
+            working_tree: Some(rediff_core::git::WorkingTreeStats {
+                files: 1,
+                added: 1,
+                deleted: 0,
+            }),
+            unstaged: None,
+            identity: rediff_core::git::GitIdentity::default(),
+        };
+        let (stack, worker, window_handle) = cx.update(|_window, cx| {
+            let app = app.read(cx);
+            (app.stack.clone(), app.worker.clone(), app.window_handle)
+        });
+        let project = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ProjectScreen::new(
+                    Some(weak.clone()),
+                    stack,
+                    repo.path().to_path_buf(),
+                    &info,
+                    window_handle,
+                    worker,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| {
+                app.current_project = Some(project.clone());
+            });
+        });
+
+        // The worker answers from its own thread: the test scheduler
+        // takes such a wake as non-determinism unless parking stands
+        // allowed.
+        cx.cx.dispatcher.allow_parking();
+
+        // The Project group's stage-all entry (section 1, row 3).
+        let (_groups, layout) = cx.update(|_window, cx| app.read(cx).palette_layout(cx));
+        cx.update(|window, cx| {
+            run_palette_command(&weak, &layout, &IndexPath::new(3).section(1), window, cx);
+        });
+
+        // The review rises with the entry — no stage round-trip holds
+        // it back: with nothing left to stage, there is nothing to wait
+        // for. (Had the entry staged first, the review would stand
+        // only after the worker's answer — not yet.)
+        let up = cx.update(|_window, cx| app.read(cx).current_page::<ReviewScreen>(cx).is_some());
+        assert!(
+            up,
+            "the review stands up with the entry, nothing left to stage"
+        );
+
+        // And it stays: the session's own start lands without taking
+        // the page back down.
+        settle(cx);
+        let still_up =
+            cx.update(|_window, cx| app.read(cx).current_page::<ReviewScreen>(cx).is_some());
+        assert!(still_up, "the review stays up through the session's start");
+    }
+
+    /// Enter on the selected row carries the whole selection: the
+    /// project opens through the root — the folder is no repo here, so
+    /// the open's failure toasts through the notification layer, which
+    /// is why the window stands under the component root — and the
+    /// list's search stands cleared: the filter does not survive the
+    /// visit.
+    #[gpui_kit::test]
+    fn enter_on_a_selected_project_clears_the_list_search(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        // One real directory seeds the list — it exists so the load
+        // keeps it, and it is no repo: the open below takes the flow's
+        // failure branch, which the clear must not care about.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let alpha = dir.path().join("alpha");
+        std::fs::create_dir(&alpha).expect("alpha");
+        let store_path = dir.path().join("recent.json");
+        std::fs::write(
+            &store_path,
+            serde_json::to_string(&crate::recent::RecentFile {
+                entries: vec![alpha],
+            })
+            .expect("serializes"),
+        )
+        .expect("writes");
+        let store = crate::recent::RecentStore::load_at(&store_path);
+
+        let app_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = app_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| RediffApp::new(None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let app = app_slot.borrow().clone().expect("the root view");
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
+        });
+
+        // The seeded list stands on the stack — the Enter listener and
+        // the topbar both read the current page — carrying the root's
+        // handle, so the selection drives the real open flow.
+        let recent = cx.update(|window, cx| {
+            let screen = cx.new(|cx| RecentScreen::new_with_store(store, window, cx));
+            screen.update(cx, |screen, _| screen.set_weak(weak.clone()));
+            screen
+        });
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.gate_blocking = false;
+                let stack = app.stack.clone();
+                stack.update(cx, |stack, cx| {
+                    stack.clear(cx);
+                    stack.push(recent.clone(), NavMotion::Immediate, cx);
+                });
+                cx.notify();
+            });
+        });
+        settle(cx);
+
+        // Typing stands the filter up: the keystrokes reach the box,
+        // the subscription sets the query and the first-match
+        // selection.
+        cx.update(|window, cx| {
+            recent.update(cx, |screen, cx| screen.focus_search(window, cx));
+        });
+        cx.simulate_input("alph");
+        let typed = cx.update(|_window, cx| {
+            (
+                recent.read(cx).query().to_owned(),
+                recent.read(cx).selected_index(),
+            )
+        });
+        assert_eq!(typed.0, "alph", "the typing filters the list");
+        assert_eq!(typed.1, Some(0), "the first match stands selected");
+
+        // The worker answers from its own thread: parking stands
+        // allowed for the wake the open's reply triggers.
+        cx.cx.dispatcher.allow_parking();
+
+        // Enter on the selection: the open rides, the filter clears.
+        cx.simulate_keystrokes("enter");
+
+        // Park until the open's answer lands — the failure's toast
+        // drains with it — then read the search state.
+        let answered = wait_for(cx, |cx| {
+            cx.update(|_window, cx| app.read(cx).opening.is_none())
+        });
+        assert!(answered, "the open's answer lands");
+
+        let cleared = cx.update(|_window, cx| {
+            let screen = recent.read(cx);
+            (
+                screen.search.read(cx).value().to_string(),
+                screen.query().to_owned(),
+                screen.selected_index(),
+            )
+        });
+        assert_eq!(cleared.0, "", "Enter cleared the box");
+        assert_eq!(cleared.1, "", "Enter cleared the standing query");
+        assert_eq!(cleared.2, None, "Enter cleared the selection");
     }
 }

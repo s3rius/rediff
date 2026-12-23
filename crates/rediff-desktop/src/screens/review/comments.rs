@@ -177,9 +177,9 @@ impl ReviewScreen {
             Some(ix) if text.is_empty() => {
                 // The comment goes; GitHub may still carry it. A
                 // published one queues its deletion — its ID deletes
-                // directly, the rest the sync matches by file, anchor,
-                // and text. An unpublished one was never GitHub's to
-                // delete: the store simply loses it.
+                // directly, the rest the publish matches by file,
+                // anchor, and text. An unpublished one was never
+                // GitHub's to delete: the store simply loses it.
                 let removed = self.comments.remove(ix);
                 if removed.published {
                     self.pending_deletions.push(comments::PendingDeletion {
@@ -237,7 +237,7 @@ impl ReviewScreen {
     }
 
     /// Restore the pending deletion `ix`: the deleted comment goes back
-    /// into the store — GitHub still carries it until the sync lands,
+    /// into the store — GitHub still carries it until a publish lands,
     /// so it returns published, its ID and its face and its baseline
     /// whole — and leaves the queue. A comment standing over the same
     /// range already: the queue entry drops without a second copy — the
@@ -261,8 +261,8 @@ impl ReviewScreen {
                 line_content: deletion.line_content,
                 author: deletion.author,
                 avatar_url: deletion.avatar_url,
-                // GitHub carries the comment until the sync lands: the
-                // restoration returns it to the published ranks.
+                // GitHub carries the comment until a publish lands:
+                // the restoration returns it to the published ranks.
                 published: true,
                 github_id: deletion.github_id,
             });

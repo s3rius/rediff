@@ -1,22 +1,27 @@
-//! The Recent screen: recent project directories + an Open folder
-//! button. The screen owns the recents store; the open flow itself lives
-//! on the root — opening a project replaces the whole navigation stack,
-//! which is the root's to drive. Stale entries are dropped silently at
-//! load ([`RecentStore::load`]).
+//! The Recent screen: recent project directories, headed by an "Open
+//! new project" row shaped like the ones below it — the first item of
+//! the list rather than a button parked at the bottom. The screen owns
+//! the recents store; the open flow itself lives on the root — opening a
+//! project replaces the whole navigation stack, which is the root's to
+//! drive. Stale entries are dropped silently at load
+//! ([`RecentStore::load`]).
 //!
 //! The topbar renders this screen's search input: typing filters the
-//! list by project name or path, instantly.
+//! list by project name or path, instantly. A selection — a row's
+//! click or Enter — clears the filter with the open: the list stands
+//! unfiltered for the next visit.
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     Context, Focusable as _, FontWeight, IntoElement, Render, Subscription, WeakEntity, Window,
     component::{
-        ActiveTheme as _, IconName, Sizable as _,
+        ActiveTheme as _, Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
         input::{InputEvent, InputState},
+        scroll::ScrollableElement as _,
         v_flex,
     },
     div,
@@ -97,6 +102,13 @@ impl RecentScreen {
         self.selected
     }
 
+    /// Test-only: the standing query, for tests asserting the filter's
+    /// lifecycle — set by typing, cleared by a selection.
+    #[cfg(test)]
+    pub(crate) fn query(&self) -> &str {
+        &self.query
+    }
+
     /// The `/` keybinding: put the cursor in the topbar search. Takes
     /// the window the action listener already holds — going through
     /// `window_handle.update` instead would re-enter `update_window`
@@ -128,20 +140,42 @@ impl RecentScreen {
         cx.notify();
     }
 
-    /// Enter in the search: open the selected project, if any.
+    /// Enter in the search: open the selected project, if any — the
+    /// selection clears the filter on its way out ([`open_project`]).
     /// Returns whether a project was opened.
-    #[allow(clippy::needless_pass_by_ref_mut)]
-    pub fn confirm_search(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn confirm_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(path) = self
             .selected
             .and_then(|ix| self.visible_entries().get(ix).cloned())
         else {
             return false;
         };
+        self.open_project(path, window, cx);
+        true
+    }
+
+    /// A project chosen from the list — a row's click or Enter: clear
+    /// the filter first, then drive the root's open flow through the
+    /// root's handle. The selection carries the screen behind the new
+    /// project, so the list stands as [`build`](Self::build) leaves it
+    /// — unfiltered, nothing selected — for the next visit.
+    fn open_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_search(window, cx);
         entity::with_weak(self.weak.as_ref(), cx, |app, cx| {
             app.dispatch_open_project(path, cx);
         });
-        true
+    }
+
+    /// The search state back to what [`build`](Self::build) starts it:
+    /// the box emptied, the standing query dropped, the selection gone.
+    /// `set_value` fires no Change event — the subscription only
+    /// listens for typing — so the standing state is reset by hand.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.query = String::new();
+        self.selected = None;
+        cx.notify();
     }
 
     /// The root's handle, propagated when the root sets its own.
@@ -248,68 +282,116 @@ impl Render for RecentScreen {
         let entries = self.visible_entries();
         let has_recents = !self.entries().is_empty();
 
-        v_flex()
-            .size_full()
-            .p_4()
-            .gap_4()
-            .when(!has_recents, |this| {
-                this.child(
-                    div().flex_1().items_center().justify_center().child(
-                        Empty::new().header(
-                            EmptyHeader::new()
-                                .title(EmptyTitle::new().child("No recent projects"))
-                                .description(
-                                    EmptyDescription::new()
-                                        .child("Open a folder to start reviewing its branches."),
-                                ),
+        // The "Open new project" row heads the screen whether project
+        // rows follow it or an empty state stands in their place: it is
+        // the list's first item, shaped like the ones below.
+        let body = if entries.is_empty() {
+            // Nothing to list — either no recents at all, or the topbar
+            // query keeps none of them. The open row still stands on
+            // top, over the empty state that explains the gap.
+            let empty = if has_recents {
+                Empty::new().header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child("No matching projects"))
+                        .description(
+                            EmptyDescription::new()
+                                .child(format!("No recent project matches “{}”.", self.query)),
                         ),
-                    ),
                 )
-            })
-            .when(has_recents && entries.is_empty(), |this| {
-                // Recents exist but the topbar query keeps none of them —
-                // a different emptiness from "never opened anything".
-                this.child(
-                    div().flex_1().items_center().justify_center().child(
-                        Empty::new().header(
-                            EmptyHeader::new()
-                                .title(EmptyTitle::new().child("No matching projects"))
-                                .description(
-                                    EmptyDescription::new().child(format!(
-                                        "No recent project matches “{}”.",
-                                        self.query
-                                    )),
-                                ),
+            } else {
+                Empty::new().header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child("No recent projects"))
+                        .description(
+                            EmptyDescription::new()
+                                .child("Open a folder to start reviewing its branches."),
                         ),
-                    ),
                 )
-            })
-            .when(!entries.is_empty(), |this| {
-                // A loop, not `map`: the closure is `FnOnce`, so it may move
-                // the row handles into each row.
-                let mut list = v_flex().gap_1();
-                for (ix, path) in entries.into_iter().enumerate() {
-                    list = list.child(recent_row(
-                        weak.clone(),
-                        weak_self.clone(),
-                        ix,
-                        self.selected == Some(ix),
-                        path,
-                        cx,
-                    ));
-                }
-                this.child(div().flex_none().child(list))
-            })
-            .child(
-                Button::new("open-folder")
-                    .label("Open folder…")
-                    .on_click(move |_, _, cx| {
-                        if let Some(weak) = weak.as_ref() {
-                            RediffApp::open_folder_dialog(weak, cx);
-                        }
-                    }),
-            )
+            };
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(open_new_row(weak, cx))
+                .child(div().flex_1().items_center().justify_center().child(empty))
+                .into_any_element()
+        } else {
+            // A loop, not `map`: the closure is `FnOnce`, so it may move
+            // the row handles into each row. The open-new row stands
+            // first; the projects follow under it.
+            let mut list = v_flex().gap_1();
+            list = list.child(open_new_row(weak, cx));
+            for (ix, path) in entries.into_iter().enumerate() {
+                list = list.child(recent_row(
+                    weak_self.clone(),
+                    ix,
+                    self.selected == Some(ix),
+                    path,
+                    cx,
+                ));
+            }
+            // The list is uncapped, so it can outgrow the window: it
+            // takes the room that remains and scrolls rather than being
+            // clipped at the edge.
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(list)
+                .into_any_element()
+        };
+
+        v_flex().size_full().p_4().child(body)
     }
+}
+
+/// The "Open new project" row: the list's first item, shaped like the
+/// project rows below it — a big rounded square carrying a plus, the
+/// label right beside it. Clicking it drives the root's folder dialog,
+/// the same flow the old bottom button ran.
+fn open_new_row(
+    weak: Option<WeakEntity<RediffApp>>,
+    cx: &Context<RecentScreen>,
+) -> impl IntoElement {
+    let hover = cx.theme().list_hover;
+    let tile = cx.theme().muted;
+    let icon = cx.theme().muted_foreground;
+    let radius = cx.theme().radius;
+    div()
+        .id("open-new-project")
+        .debug_selector(|| "open-new-project".to_owned())
+        .cursor_pointer()
+        .rounded(radius)
+        .px_3()
+        .py_2()
+        .hover(move |this| this.bg(hover))
+        .on_click(move |_, _, cx| {
+            if let Some(weak) = weak.as_ref() {
+                RediffApp::open_folder_dialog(weak, cx);
+            }
+        })
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    // The big square: a rounded tile with the plus at
+                    // its centre. Its height — with the row's padding —
+                    // stands the row up to the two-line project rows.
+                    div()
+                        .size_12()
+                        .rounded(radius)
+                        .bg(tile)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::Plus).size_6().text_color(icon)),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Open new project"),
+                ),
+        )
 }
 
 /// One recent project: folder name over its path; clicking opens it. A
@@ -317,7 +399,6 @@ impl Render for RecentScreen {
 /// it. The handles are owned (not borrowed) — the click handlers must
 /// be `'static`.
 fn recent_row(
-    weak: Option<WeakEntity<RediffApp>>,
     weak_self: Option<WeakEntity<RecentScreen>>,
     ix: usize,
     selected: bool,
@@ -330,21 +411,24 @@ fn recent_row(
     let active = cx.theme().list_active;
     let muted = cx.theme().muted_foreground;
     let radius = cx.theme().radius;
-    // The remove button carries its own copy of the path; the row's open
-    // handler below captures the original.
-    let remove = remove_button(weak_self, ix, path.clone());
+    // The remove button carries its own copies — of the handle and the
+    // path; the row's open handler below captures the original.
+    let remove = remove_button(weak_self.clone(), ix, path.clone());
 
     div()
         .id(display.clone())
+        .debug_selector(move || format!("recent-row-{ix}"))
         .cursor_pointer()
         .rounded(radius)
         .px_3()
         .py_2()
         .when(selected, |this| this.bg(active))
         .hover(move |this| this.bg(hover))
-        .on_click(move |_, _, cx| {
-            entity::with_weak(weak.as_ref(), cx, |app, cx| {
-                app.dispatch_open_project(path.clone(), cx);
+        // The click drives the screen's open flow: the selection
+        // clears the filter, then the root's handle carries the open.
+        .on_click(move |_, window, cx| {
+            entity::with_weak(weak_self.as_ref(), cx, |screen, cx| {
+                screen.open_project(path.clone(), window, cx);
             });
         })
         .child(
@@ -400,6 +484,134 @@ fn remove_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The "Open new project" row heads the list: it stands above the
+    /// project rows and matches their height, so it reads as the list's
+    /// first item rather than a button parked at the bottom.
+    #[gpui_kit::test]
+    fn the_open_new_row_heads_the_list_at_project_row_height(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Two real directories seed the list — `load_at` drops anything
+        // that is not a directory. The rows render from the paths alone;
+        // the directories only need to exist to survive the load.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let alpha = dir.path().join("alpha");
+        let beta = dir.path().join("beta");
+        std::fs::create_dir(&alpha).expect("alpha");
+        std::fs::create_dir(&beta).expect("beta");
+        let store_path = dir.path().join("recent.json");
+        std::fs::write(
+            &store_path,
+            serde_json::to_string(&crate::recent::RecentFile {
+                entries: vec![alpha, beta],
+            })
+            .expect("serializes"),
+        )
+        .expect("writes");
+        let store = RecentStore::load_at(&store_path);
+
+        let (_screen, cx) =
+            cx.add_window_view(|window, cx| RecentScreen::new_with_store(store, window, cx));
+        // Let layout settle and the selectors record over a few frames.
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        }
+
+        let open = cx
+            .debug_bounds("open-new-project")
+            .expect("the open-new row draws");
+        let first = cx
+            .debug_bounds("recent-row-0")
+            .expect("the first project row draws");
+
+        // The open row stands first…
+        assert!(
+            open.origin.y < first.origin.y,
+            "the open-new row (y={}) must stand above the first project (y={})",
+            open.origin.y,
+            first.origin.y
+        );
+        // …and at the same height, so it reads as a sibling item. The
+        // project row's height rides fractional font line-heights, so
+        // the match holds within a pixel rather than to the exact pixel.
+        let open_h: f32 = open.size.height.into();
+        let first_h: f32 = first.size.height.into();
+        assert!(
+            (open_h - first_h).abs() <= 1.0,
+            "the open-new row's height {:?} must match a project row's {:?} (within 1px)",
+            open.size.height,
+            first.size.height
+        );
+    }
+
+    /// Selecting from the list clears the search: a project opened
+    /// from the list leaves the screen as `build` starts it — the box
+    /// empty, no standing query, no selection — for the next visit.
+    /// (No root handle rides here: the open itself is the root's; this
+    /// test watches the clear.)
+    #[gpui_kit::test]
+    fn selecting_from_the_list_clears_the_search(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        // One real directory seeds the list — the row renders from the
+        // path alone; the directory only needs to exist to survive the
+        // load.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let alpha = dir.path().join("alpha");
+        std::fs::create_dir(&alpha).expect("alpha");
+        let store_path = dir.path().join("recent.json");
+        std::fs::write(
+            &store_path,
+            serde_json::to_string(&crate::recent::RecentFile {
+                entries: vec![alpha.clone()],
+            })
+            .expect("serializes"),
+        )
+        .expect("writes");
+        let store = RecentStore::load_at(&store_path);
+
+        let (screen, cx) =
+            cx.add_window_view(|window, cx| RecentScreen::new_with_store(store, window, cx));
+
+        // The filter stands the way typing stands it up: the box takes
+        // the text, the Change subscription sets the query and the
+        // first-match selection. (`set_value` fires no event of its
+        // own — the subscription call stands in for the typist here.)
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                let search = screen.search.clone();
+                search.update(cx, |input, cx| input.set_value("alph", window, cx));
+                screen.on_search_changed(&search, cx);
+            });
+        });
+        let (query, selected) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            (screen.query().to_owned(), screen.selected_index())
+        });
+        assert_eq!(query, "alph", "the typed filter stands as the query");
+        assert_eq!(selected, Some(0), "the first match is the selection");
+
+        // …and the selection: opening the project from the list clears
+        // the whole search state.
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.open_project(alpha.clone(), window, cx);
+            });
+        });
+        let (value, query, selected) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            (
+                screen.search.read(cx).value().to_string(),
+                screen.query().to_owned(),
+                screen.selected_index(),
+            )
+        });
+        assert_eq!(value, "", "the box stands empty again");
+        assert_eq!(query, "", "the standing query is gone");
+        assert_eq!(selected, None, "the selection is gone");
+    }
 
     #[test]
     fn the_query_filters_by_name_and_path() {

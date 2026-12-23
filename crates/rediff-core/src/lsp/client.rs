@@ -196,6 +196,15 @@ impl LSPClient {
             let Some(process) = self.processes.get(&server_id).map(Arc::clone) else {
                 continue;
             };
+            // The wait begins: the handshake answered, but the
+            // server's project may still be loading — the observer
+            // carries the wait while the probe runs.
+            observer::report(
+                observer,
+                &SplitEvent::LSPWaiting {
+                    server: name.clone(),
+                },
+            );
             let warmup = self.warmup;
             waiting.spawn(async move {
                 adapter.wait_ready(&process, &probe, &warmup).await;

@@ -3,12 +3,13 @@
 //! that keeps the list current while the view shows, and starting a
 //! review — a row click or Enter pushes the review page over this one.
 //!
-//! The picker is a `ListState` driven by [`PickerDelegate`]: section 0
-//! carries the staged row (hidden when the tree is clean), section
-//! 1 the local branches, section 2 the remote-tracking refs without a
-//! local twin, section 3 the open pull requests of the project's
-//! GitHub origin (hidden when the integration does not apply).
-//! Filtering is instant as the search updates.
+//! The picker is a `ListState` driven by [`PickerDelegate`], split into
+//! three tabs — the open pull requests of the project's GitHub origin,
+//! the local branches, and the remote-tracking refs without a local
+//! twin. A tab whose source cannot apply hides (no GitHub integration,
+//! no remote refs); the staged row stands pinned above the bar while
+//! the tree carries uncommitted changes. One search query filters the
+//! active tab's rows and follows the reviewer across tabs.
 
 use std::path::PathBuf;
 
@@ -23,6 +24,7 @@ use gpui_kit::{
         h_flex,
         input::{InputEvent, InputState},
         list::{List, ListDelegate, ListEvent, ListItem, ListState},
+        tab::{Tab, TabBar},
         tag::Tag,
         theme::ColorName,
         v_flex,
@@ -31,7 +33,10 @@ use gpui_kit::{
     prelude::*,
 };
 
-use rediff_core::{git::WorkingTreeStats, github::PullRequest};
+use rediff_core::{
+    git::WorkingTreeStats,
+    github::{PullRequest, ReviewDecision},
+};
 
 use crate::{
     app::{self, RediffApp, Toast},
@@ -45,6 +50,43 @@ use crate::{
 /// The uncommitted row's label — and the text the search matches it
 /// against.
 const STAGED_LABEL: &str = "staged changes";
+
+/// The picker's tabs: the review sources the list splits into. The bar
+/// lays them out in this order; a tab whose source cannot apply hides.
+/// Reachable crate-wide (the `screens` module is private): the root's
+/// command palette switches the standing tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ProjectTab {
+    /// The open pull requests of the project's GitHub origin.
+    #[default]
+    PullRequests,
+    /// The repository's local branches.
+    Local,
+    /// The remote-tracking refs without a local twin.
+    Remote,
+}
+
+impl ProjectTab {
+    /// The tabs in bar order.
+    const ALL: [Self; 3] = [Self::PullRequests, Self::Local, Self::Remote];
+
+    /// The tab's label on the bar.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::PullRequests => "Pull Requests",
+            Self::Local => "Local Branches",
+            Self::Remote => "Remote Branches",
+        }
+    }
+}
+
+/// What the keyboard selection stands on: the pinned staged row — which
+/// stands outside the list — or a filtered row of the active tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerSelection {
+    Staged,
+    Row(usize),
+}
 
 pub struct ProjectScreen {
     /// Set at construction (by the time a project opens, the root's weak
@@ -102,7 +144,7 @@ impl ProjectScreen {
         // the list itself.
         if let Some(cached) = pr_cache::lookup(pr_cache::default_dir().as_deref(), &info.repo_root)
         {
-            delegate.update_pull_requests(&cached);
+            delegate.update_pull_requests(&cached, true);
         }
         // The search input and the list need the window at hand; they are
         // built once and never replaced — every refresh updates the
@@ -230,7 +272,7 @@ impl ProjectScreen {
         });
         let list_sub = cx.subscribe(list, |screen, _list, ev: &ListEvent, cx| {
             if let ListEvent::Confirm(ix) = ev
-                && let Some(target) = screen.target_at(ix.section, ix.row, cx)
+                && let Some(target) = screen.target_at(ix.row, cx)
             {
                 screen.open_review(target, cx);
             }
@@ -292,7 +334,29 @@ impl ProjectScreen {
     /// review reads them. The success toast names the count the picker
     /// read before the stage; the list refreshes at once, so the strip
     /// falls with the leftovers.
-    fn stage_all(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
+        self.stage_leftovers(false, cx);
+    }
+
+    /// The command palette's entry: stage the leftovers **and** stand
+    /// the staged review up once the stage lands — reviewing is the
+    /// point of staging, so the entry carries the whole workflow.
+    /// Nothing left to stage? The review opens as it is: changes
+    /// already standing in the index are worth opening on their own.
+    /// A failed stage opens nothing: the toast names the trouble.
+    pub(crate) fn stage_all_and_open_review(&mut self, cx: &mut Context<Self>) {
+        if self.unstaged_count().is_some_and(|count| count > 0) {
+            self.stage_leftovers(true, cx);
+        } else {
+            self.open_review(ReviewTarget::WorkingTree, cx);
+        }
+    }
+
+    /// Send the leftovers to the worker as `git add -A`. When
+    /// `then_open_review` stands, the staged review rises with the
+    /// stage's success — the strip's button stages alone, the palette's
+    /// entry carries the review along.
+    fn stage_leftovers(&self, then_open_review: bool, cx: &mut Context<Self>) {
         let repo = self.repo_root.clone();
         let count = self.info.unstaged.unwrap_or_default();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -320,6 +384,9 @@ impl ProjectScreen {
                             cx,
                         );
                         screen.refresh_branches(cx);
+                        if then_open_review {
+                            screen.open_review(ReviewTarget::WorkingTree, cx);
+                        }
                     }
                     Some(Outcome::Staged(Err(err))) => {
                         crate::app::toast(
@@ -361,14 +428,14 @@ impl ProjectScreen {
 
     /// Ask the worker for the open pull requests of this project's
     /// GitHub origin — dispatched once, when the project opens. The
-    /// answer lands in the picker's Pull Requests section; `Ok(None)` —
-    /// no GitHub origin or no stored sign-in — clears the rows (a
-    /// failed fetch, by contrast, leaves them as they stand), while an
-    /// error toasts the reason. Returns whether the job went out: the
-    /// caller stands the status bar's entry up when it did — this
-    /// method runs while the project opens, inside the root's own
-    /// update, and updating the root from here would nest into the
-    /// very update that is standing.
+    /// answer lands in the picker's Pull Requests tab; `Ok(None)` —
+    /// no GitHub origin or no stored sign-in — clears the rows and
+    /// takes the tab down (a failed fetch, by contrast, leaves them as
+    /// they stand), while an error toasts the reason. Returns whether
+    /// the job went out: the caller stands the status bar's entry up
+    /// when it did — this method runs while the project opens, inside
+    /// the root's own update, and updating the root from here would
+    /// nest into the very update that is standing.
     // GPUI's convention hands every method a `&mut Context`; this one
     // only spawns off it (`spawn` takes `&self`) — the same convention
     // clash the picker's other allow-bears carry.
@@ -413,18 +480,21 @@ impl ProjectScreen {
         if !differs {
             return false;
         }
-        self.apply_pull_requests(pulls, cx);
+        // The watcher's forward only ever stands on a fresh
+        // `Ok(Some)` fetch: the integration applies.
+        self.apply_pull_requests(pulls, true, cx);
         true
     }
 
     /// Apply a fresh pull-request answer to the standing list: the
-    /// delegate's rows swap in place and re-filter with the standing
-    /// query. The selection goes with the rows — the row it pointed at
-    /// may be gone or moved.
-    fn apply_pull_requests(&self, pulls: &[PullRequest], cx: &mut Context<Self>) {
+    /// delegate's rows swap in place, the Pull Requests tab's
+    /// visibility stands on `applicable`, and the rows re-filter with
+    /// the standing query. The selection goes with the rows — the row
+    /// it pointed at may be gone or moved.
+    fn apply_pull_requests(&self, pulls: &[PullRequest], applicable: bool, cx: &mut Context<Self>) {
         let list = self.list.clone();
         list.update(cx, |list, cx| {
-            list.delegate_mut().update_pull_requests(pulls);
+            list.delegate_mut().update_pull_requests(pulls, applicable);
             cx.notify();
         });
         let _ = self.window_handle.update(cx, |_view, window, cx| {
@@ -477,19 +547,80 @@ impl ProjectScreen {
         let _ = self.window_handle.update(cx, |_view, window, cx| {
             list.update(cx, |list, cx| list.set_query(text.trim(), window, cx));
         });
+        // The pinned staged row's visibility rides the query (a miss
+        // hides it) — and the strip stands in the screen's render, not
+        // the list's: the screen re-renders with the new query.
+        cx.notify();
     }
 
-    /// The review target at filtered row `row` of section `section`, if
+    /// The review target at filtered row `row` of the active tab, if
     /// any.
-    fn target_at(&self, section: usize, row: usize, cx: &gpui_kit::App) -> Option<ReviewTarget> {
-        self.list.read(cx).delegate().target_at(section, row)
+    fn target_at(&self, row: usize, cx: &gpui_kit::App) -> Option<ReviewTarget> {
+        self.list.read(cx).delegate().target_at(row)
     }
 
-    /// An arrow key in the branch search: step the list's selection one
-    /// filtered row down (`down`) or up, clamped at both ends. The
-    /// search selects the first match on the last keystroke — and a
-    /// step from no selection lands on the first row — so this usually
-    /// only moves it; the list itself never takes focus.
+    /// The tab bar's click — and the command palette's entry: stand the
+    /// picked tab up, the list swaps to its rows, re-filtered with the
+    /// query the search still holds, and the selection goes with the
+    /// rows. A no-op when the bar already shows the tab. The window
+    /// rides the caller: the list's own selection index — the one its
+    /// row highlight reads — drops with the rows, and dropping it needs
+    /// the window at hand (a `window_handle.update` from inside event
+    /// dispatch would re-enter the window's own update).
+    pub(crate) fn set_active_tab(
+        &self,
+        tab: ProjectTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = self.list.clone();
+        let swapped = list.update(cx, |list, cx| {
+            if list.delegate().active == tab {
+                return false;
+            }
+            list.delegate_mut().active = tab;
+            list.delegate_mut().selection = None;
+            list.set_selected_index(None, window, cx);
+            cx.notify();
+            true
+        });
+        if swapped {
+            cx.notify();
+        }
+    }
+
+    /// The leftovers count the strip reads: what `git add -A` would
+    /// stage. Crate-visible: the command palette's stage-all entry
+    /// reads it too — leftovers standing, it stages and opens; none,
+    /// it opens the review as it is.
+    pub(crate) const fn unstaged_count(&self) -> Option<usize> {
+        self.info.unstaged
+    }
+
+    /// Whether the index carries staged changes: the picker's pinned
+    /// row reads the same state (`working_tree` stands `None` on a
+    /// clean index only). Crate-visible: the command palette's
+    /// stage-all entry stands by it as well — nothing staged and no
+    /// leftovers leaves the entry nothing to do, and it stands down.
+    pub(crate) const fn has_staged_changes(&self) -> bool {
+        self.info.working_tree.is_some()
+    }
+
+    /// Test-only: the tab the picker stands on, for tests asserting a
+    /// tab switch.
+    #[cfg(test)]
+    pub(crate) fn active_tab(&self, cx: &gpui_kit::App) -> ProjectTab {
+        self.list.read(cx).delegate().active
+    }
+
+    /// An arrow key in the branch search: step the selection one stop
+    /// down (`down`) or up — the pinned staged row first (when it
+    /// stands), then the active tab's filtered rows — clamped at both
+    /// ends. The walk stays inside the tab: switching tabs is the bar's
+    /// job, not the arrows'. The search selects the first match on the
+    /// last keystroke — and a step from no selection lands on the first
+    /// stop — so this usually only moves it; the list itself never
+    /// takes focus.
     // The `&mut Window` / `&mut Context` are forwarded to the list
     // entity's own methods, which take them mutably — the same
     // false positive `focus_search` carries.
@@ -497,26 +628,42 @@ impl ProjectScreen {
     pub fn navigate_search(&self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         let list = self.list.clone();
         list.update(cx, |list, cx| {
-            let next = list
-                .delegate()
-                .stepped_selection(list.selected_index(), down);
-            if next != list.selected_index() {
-                list.set_selected_index(next, window, cx);
-                list.scroll_to_selected_item(window, cx);
+            let current = list.delegate().selection;
+            let next = list.delegate().stepped_selection(current, down);
+            if next == current {
+                return;
+            }
+            match next {
+                // The staged row stands outside the list: the delegate
+                // carries the selection, the list's own index drops.
+                Some(PickerSelection::Staged) => {
+                    list.set_selected_index(None, window, cx);
+                    list.delegate_mut().selection = Some(PickerSelection::Staged);
+                }
+                Some(PickerSelection::Row(row)) => {
+                    list.set_selected_index(Some(IndexPath::new(row).section(0)), window, cx);
+                }
+                None => {
+                    list.set_selected_index(None, window, cx);
+                }
             }
         });
         cx.notify();
     }
 
-    /// Enter in the branch search: open the review at the selected row,
-    /// if any — the same confirm the list's Enter would emit. Returns
-    /// whether a review was opened.
+    /// Enter in the branch search: open the review at the selection —
+    /// the staged row or the active tab's selected row, if any — the
+    /// same confirm the list's Enter would emit. Returns whether a
+    /// review was opened.
     #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn confirm_search(&mut self, cx: &mut Context<Self>) -> bool {
-        let ix = self.list.read(cx).selected_index();
-        if let Some(ix) = ix
-            && let Some(target) = self.target_at(ix.section, ix.row, cx)
-        {
+        let selection = self.list.read(cx).delegate().selection;
+        let target = match selection {
+            Some(PickerSelection::Staged) => Some(ReviewTarget::WorkingTree),
+            Some(PickerSelection::Row(row)) => self.target_at(row, cx),
+            None => None,
+        };
+        if let Some(target) = target {
             self.open_review(target, cx);
             return true;
         }
@@ -542,7 +689,7 @@ fn apply_pull_outcome(
     app::busy(screen.weak.as_ref(), app::BUSY_PULL_REQUESTS, None, cx);
     match outcome {
         Some(Outcome::PullRequests(Ok(Some(pulls)))) => {
-            screen.apply_pull_requests(&pulls, cx);
+            screen.apply_pull_requests(&pulls, true, cx);
             // The fresh list replaces the stored one: the next entry
             // stands up on it at once.
             pr_cache::store(
@@ -552,10 +699,11 @@ fn apply_pull_outcome(
             );
         }
         Some(Outcome::PullRequests(Ok(None))) => {
-            // The integration does not apply — the rows go. A repo
-            // that is no GitHub one never stood any, so the clear is
-            // a no-op there; a signed-out repo's stored list falls.
-            screen.apply_pull_requests(&[], cx);
+            // The integration does not apply — the rows go and the tab
+            // falls with them. A repo that is no GitHub one never stood
+            // any, so the clear is a no-op there; a signed-out repo's
+            // stored list falls.
+            screen.apply_pull_requests(&[], false, cx);
         }
         Some(Outcome::PullRequests(Err(err))) => {
             crate::app::toast(screen.weak.as_ref(), Toast::Error, err, cx);
@@ -610,6 +758,85 @@ impl ProjectScreen {
             )
             .into_any_element()
     }
+
+    /// The pinned staged row: the picker's own row language — the label
+    /// and its detail — standing above the tab bar. A click opens the
+    /// staged review like any row; the selection highlight rides the
+    /// keyboard walk ([`PickerSelection::Staged`]).
+    fn staged_strip(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let list = self.list.read(cx);
+        let detail = list.delegate().working_tree_detail();
+        let selected = list.delegate().selection == Some(PickerSelection::Staged);
+        // The handler outlives the render — own the handle.
+        let weak = self.weak_self.clone();
+        ListItem::new("staged-strip")
+            .h_8()
+            .selected(selected)
+            .debug_selector(|| "staged-strip".to_owned())
+            .accessibility_label(STAGED_LABEL)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(div().text_ellipsis().child(STAGED_LABEL))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_ellipsis()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(detail),
+                    ),
+            )
+            .on_click(move |_, _, cx| {
+                entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                    screen.open_review(ReviewTarget::WorkingTree, cx);
+                });
+            })
+            .into_any_element()
+    }
+
+    /// The picker's tab bar: one tab per review source, in the order
+    /// [`ProjectTab::ALL`] lays them out, the standing one marked. A
+    /// click stands the picked tab up — the list swaps to its rows and
+    /// the search query filters them.
+    fn tab_bar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let list = self.list.read(cx);
+        let tabs = list.delegate().visible_tabs();
+        let selected = tabs
+            .iter()
+            .position(|&tab| tab == list.delegate().active)
+            .unwrap_or(0);
+        // The click handler outlives the render — own the handle, and
+        // the tab the clicked index stood on at render time.
+        let weak = self.weak_self.clone();
+        let tabs_for_click = tabs.clone();
+        div()
+            .flex_none()
+            .debug_selector(|| "project-tabs".to_owned())
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                TabBar::new("project-tab-bar")
+                    .underline()
+                    .selected_index(selected)
+                    .on_click(move |ix, window, cx| {
+                        let Some(tab) = tabs_for_click.get(*ix).copied() else {
+                            return;
+                        };
+                        // The screen's entity, upgraded by hand: the
+                        // tab stands up with the window the click
+                        // carries — see [`ProjectScreen::set_active_tab`].
+                        if let Some(screen) = weak.as_ref().and_then(WeakEntity::upgrade) {
+                            screen.update(cx, |screen, cx| {
+                                screen.set_active_tab(tab, window, cx);
+                            });
+                        }
+                    })
+                    .children(tabs.iter().map(|tab| Tab::new().label(tab.label()))),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for ProjectScreen {
@@ -641,6 +868,14 @@ impl Render for ProjectScreen {
             .when(self.info.unstaged.is_some_and(|count| count > 0), |this| {
                 this.child(self.unstaged_banner(cx))
             })
+            // The staged row, pinned above the tab bar: it is no
+            // branch of the repo, it stands outside the picker's tabs.
+            .when(self.list.read(cx).delegate().staged_visible(), |this| {
+                this.child(self.staged_strip(cx))
+            })
+            // The picker's tabs — one per review source; a tab whose
+            // source cannot apply hides with it.
+            .child(self.tab_bar(cx))
             // The search input lives in the root's topbar now, over the
             // same `search` state this screen filters by.
             .child(
@@ -676,16 +911,14 @@ struct PrRow {
     search: String,
 }
 
-/// The picker list's delegate: section 0 carries the staged row
-/// (the section hides itself when the tree is clean), section 1 the local
-/// branches, section 2 the remote-tracking refs (hidden without remotes),
-/// section 3 the open pull requests of the project's GitHub origin
-/// (hidden when the integration does not apply or the fetch has not
-/// landed). Filtering lives here (`perform_search`); rows carry their own
+/// The picker list's delegate: one section carrying the active tab's
+/// filtered rows — the tabs stand above the list, not in it. The staged
+/// row stands pinned above the bar (`staged_visible`), outside the
+/// list. Filtering lives here (`perform_search`); rows carry their own
 /// click handler back into the screen.
 struct PickerDelegate {
     weak: Option<WeakEntity<ProjectScreen>>,
-    /// `None` when the tree is clean — the row never draws.
+    /// `None` when the tree is clean — the pinned row never draws.
     working_tree: Option<WorkingTreeStats>,
     /// The checked-out branch, for the row's `on main` label.
     current: Option<String>,
@@ -695,17 +928,27 @@ struct PickerDelegate {
     /// always meaningful.
     remote_branches: Vec<BranchRow>,
     /// The open pull requests of the GitHub origin, newest first —
-    /// empty when the integration does not apply (no GitHub origin, no
-    /// stored sign-in) or the fetch has not landed.
+    /// empty until the fetch lands.
     pull_requests: Vec<PrRow>,
+    /// Whether the GitHub integration applies — the Pull Requests tab
+    /// stands or falls with it. It stands up at once (the fetch that
+    /// would say otherwise may still be in flight) and falls on the
+    /// answer that says no GitHub origin, no stored sign-in.
+    pr_applicable: bool,
+    /// The tab the bar shows selected — it rides the screen's entity,
+    /// so returning to the project lands where the reviewer left off.
+    active: ProjectTab,
     /// The query the search still holds: a row update re-filters with it,
     /// so the picker shows what the reviewer asked to see across every
-    /// refresh.
+    /// refresh — and every source's rows are filtered as they stand, so
+    /// the query follows the reviewer across tabs.
     query: String,
-    /// Indices into each section surviving the current query. Section
-    /// 0 holds its single row's index while it shows.
-    filtered: [Vec<usize>; 4],
-    selected: Option<(usize, usize)>,
+    /// Indices into each source's rows surviving the current query.
+    filtered_local: Vec<usize>,
+    filtered_remote: Vec<usize>,
+    filtered_prs: Vec<usize>,
+    /// The keyboard selection.
+    selection: Option<PickerSelection>,
 }
 
 /// The local branch rows of a worker answer: the worker sorts the
@@ -739,11 +982,22 @@ fn remote_rows(info: &ProjectInfo) -> Vec<BranchRow> {
         .collect()
 }
 
+/// The indices of the branch-ish rows the lowercased query keeps —
+/// every row when there is no query, the name's matches otherwise.
+fn filter_branch_rows(rows: &[BranchRow], query: &str) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| query.is_empty() || row.name.to_lowercase().contains(query))
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
 /// What a picker row shows of a pull request: the number and title in
 /// the label, the author, the fork flag and the repository or branch
-/// the head rides in, and the base. The head SHA and the activity stamp
-/// are the watcher's business, not the row's — a list differing only in
-/// them shows the same rows.
+/// the head rides in, the base, and the verdict's badge. The head SHA
+/// and the activity stamp are the watcher's business, not the row's —
+/// a list differing only in them shows the same rows; a moved verdict
+/// is the row's own news — the badge stands or falls with it.
 #[derive(PartialEq, Eq)]
 struct RowIdentity {
     number: u64,
@@ -753,6 +1007,7 @@ struct RowIdentity {
     head_ref: String,
     base_ref: String,
     fork: bool,
+    review_decision: Option<ReviewDecision>,
 }
 
 fn row_identity(pr: &PullRequest) -> RowIdentity {
@@ -764,6 +1019,7 @@ fn row_identity(pr: &PullRequest) -> RowIdentity {
         head_ref: pr.head_ref.clone(),
         base_ref: pr.base_ref.clone(),
         fork: pr.fork,
+        review_decision: pr.review_decision,
     }
 }
 
@@ -799,35 +1055,94 @@ impl PickerDelegate {
             branches: branch_rows(info),
             remote_branches: remote_rows(info),
             pull_requests: Vec::new(),
+            // The tab stands up at once: the fetch that would take it
+            // down may still be in flight.
+            pr_applicable: true,
+            active: ProjectTab::default(),
             query: String::new(),
-            filtered: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-            selected: None,
+            filtered_local: Vec::new(),
+            filtered_remote: Vec::new(),
+            filtered_prs: Vec::new(),
+            selection: None,
         };
-        // The initial filter: nothing queried, every section whole.
+        // The initial filter: nothing queried, every source whole.
         delegate.apply_query("");
         delegate
     }
 
+    /// The filtered rows of a source, as the list shows them.
+    fn filtered(&self, tab: ProjectTab) -> &[usize] {
+        match tab {
+            ProjectTab::Local => &self.filtered_local,
+            ProjectTab::Remote => &self.filtered_remote,
+            ProjectTab::PullRequests => &self.filtered_prs,
+        }
+    }
+
+    /// Whether a tab's source stands right now: the Pull Requests tab
+    /// falls with the GitHub integration, the Remote tab without remote
+    /// refs, the Local tab always.
+    const fn tab_visible(&self, tab: ProjectTab) -> bool {
+        match tab {
+            ProjectTab::PullRequests => self.pr_applicable,
+            ProjectTab::Local => true,
+            ProjectTab::Remote => !self.remote_branches.is_empty(),
+        }
+    }
+
+    /// The tabs that stand, in bar order.
+    fn visible_tabs(&self) -> Vec<ProjectTab> {
+        ProjectTab::ALL
+            .iter()
+            .copied()
+            .filter(|&tab| self.tab_visible(tab))
+            .collect()
+    }
+
+    /// The active tab falls back to the first standing one when its
+    /// source empties or falls away under it — the Local tab always
+    /// stands, so the fallback always lands.
+    fn ensure_active_visible(&mut self) {
+        if !self.tab_visible(self.active) {
+            self.active = ProjectTab::ALL
+                .iter()
+                .copied()
+                .find(|&tab| self.tab_visible(tab))
+                .unwrap_or(ProjectTab::Local);
+        }
+    }
+
+    /// Whether the pinned staged row stands: the tree carries
+    /// uncommitted changes, and the query (when there is one) matches
+    /// the row's label.
+    fn staged_visible(&self) -> bool {
+        self.working_tree.is_some() && (self.query.is_empty() || STAGED_LABEL.contains(&self.query))
+    }
+
     /// Swap the rows under a standing list: the branches, remote refs,
     /// markers and stats a fresh worker answer carries, then a re-filter
-    /// with the query the search still holds. The selection goes — the
-    /// rows it pointed at may be gone or moved.
+    /// with the query the search still holds. The active tab falls back
+    /// when its source empties, and the selection goes with the rows —
+    /// the row it pointed at may be gone or moved.
     fn update_info(&mut self, info: &ProjectInfo) {
         self.branches = branch_rows(info);
         self.remote_branches = remote_rows(info);
         self.current.clone_from(&info.current);
         self.working_tree.clone_from(&info.working_tree);
+        self.ensure_active_visible();
         let query = self.query.clone();
         self.apply_query(&query);
     }
 
-    /// Swap the pull-request rows under a standing list: a fresh
-    /// worker answer's requests, then a re-filter with the query the
-    /// search still holds — the git rows stand as they were. The
-    /// selection goes with the rows: the row it pointed at may be gone
-    /// or moved.
-    fn update_pull_requests(&mut self, pulls: &[PullRequest]) {
+    /// Swap the pull-request rows under a standing list and stand the
+    /// Pull Requests tab's visibility on `applicable`: a fresh worker
+    /// answer's requests, then a re-filter with the query the search
+    /// still holds — the git rows stand as they were. The selection goes
+    /// with the rows: the row it pointed at may be gone or moved.
+    fn update_pull_requests(&mut self, pulls: &[PullRequest], applicable: bool) {
         self.pull_requests = pr_rows(pulls);
+        self.pr_applicable = applicable;
+        self.ensure_active_visible();
         let query = self.query.clone();
         self.apply_query(&query);
     }
@@ -845,32 +1160,25 @@ impl PickerDelegate {
         displayed != pulls.iter().map(row_identity).collect::<Vec<_>>()
     }
 
-    /// Refilter every section against the lowercased query — the search's
-    /// whole job. The selection resets: the old row may be gone.
+    /// Refilter every source against the lowercased query — the search's
+    /// whole job. Every tab's rows are filtered as they stand, so the
+    /// query follows the reviewer across tabs. The selection resets: the
+    /// old row may be gone.
     fn apply_query(&mut self, query: &str) {
         // The standing query: a row update re-filters with it.
         query.clone_into(&mut self.query);
-        let uncommitted_shows =
-            self.working_tree.is_some() && (query.is_empty() || STAGED_LABEL.contains(query));
-        self.filtered[0] = if uncommitted_shows { vec![0] } else { vec![] };
-        for (section, rows) in [(1, &self.branches), (2, &self.remote_branches)] {
-            self.filtered[section] = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| query.is_empty() || row.name.to_lowercase().contains(query))
-                .map(|(ix, _)| ix)
-                .collect();
-        }
+        self.filtered_local = filter_branch_rows(&self.branches, query);
+        self.filtered_remote = filter_branch_rows(&self.remote_branches, query);
         // The pull-request rows match their label, author, and head
         // branch — the search text `pr_rows` builds.
-        self.filtered[3] = self
+        self.filtered_prs = self
             .pull_requests
             .iter()
             .enumerate()
             .filter(|(_, row)| query.is_empty() || row.search.contains(query))
             .map(|(ix, _)| ix)
             .collect();
-        self.selected = None;
+        self.selection = None;
     }
 
     /// The uncommitted row's detail text: `on main · 2 files · +4 −1` —
@@ -895,22 +1203,24 @@ impl PickerDelegate {
         parts.join(" · ")
     }
 
-    /// The review target at filtered row `row` of section `section`, if
+    /// The review target at filtered row `row` of the active tab, if
     /// any — the disabled default-branch row has none. Remote refs are
     /// always reviewable; so are pull requests.
-    fn target_at(&self, section: usize, row: usize) -> Option<ReviewTarget> {
-        match section {
-            0 => self.filtered[0].get(row).map(|_| ReviewTarget::WorkingTree),
-            1 => self.filtered[1].get(row).and_then(|&ix| {
+    fn target_at(&self, row: usize) -> Option<ReviewTarget> {
+        match self.active {
+            ProjectTab::Local => self.filtered_local.get(row).and_then(|&ix| {
                 let branch = &self.branches[ix];
                 (!branch.disabled).then(|| ReviewTarget::Branch {
                     branch: branch.name.clone(),
                 })
             }),
-            2 => self.filtered[2].get(row).map(|&ix| ReviewTarget::Branch {
-                branch: self.remote_branches[ix].name.clone(),
-            }),
-            3 => self.filtered[3].get(row).map(|&ix| {
+            ProjectTab::Remote => self
+                .filtered_remote
+                .get(row)
+                .map(|&ix| ReviewTarget::Branch {
+                    branch: self.remote_branches[ix].name.clone(),
+                }),
+            ProjectTab::PullRequests => self.filtered_prs.get(row).map(|&ix| {
                 let pr = &self.pull_requests[ix].pr;
                 ReviewTarget::PullRequest {
                     number: pr.number,
@@ -918,7 +1228,6 @@ impl PickerDelegate {
                     base: pr.base_ref.clone(),
                 }
             }),
-            _ => None,
         }
     }
 
@@ -928,66 +1237,38 @@ impl PickerDelegate {
         self.weak = Some(weak);
     }
 
-    /// One arrow-key step over the filtered rows, in section order:
-    /// `current` moves one row down (`down`) or up, clamped at both
-    /// ends — an empty filter has no selection, and a selectionless
-    /// list lands on the first row. Disabled rows count: the list's own
-    /// arrow navigation steps over them too.
-    fn stepped_selection(&self, current: Option<IndexPath>, down: bool) -> Option<IndexPath> {
-        let rows: Vec<IndexPath> = (0..4)
-            .flat_map(|section| {
-                (0..self.filtered[section].len())
-                    .map(move |row| IndexPath::new(row).section(section))
-            })
-            .collect();
-        if rows.is_empty() {
+    /// One arrow-key step over the standing selection: the pinned staged
+    /// row first (when it stands), then the active tab's filtered rows —
+    /// `down` moves one stop down, `up` one stop up, clamped at both
+    /// ends. The walk stays inside the tab; an empty walk has no
+    /// selection, and a selectionless walk lands on the first stop.
+    /// Disabled rows count: the default branch is a stop like any
+    /// other — confirming it simply opens nothing.
+    fn stepped_selection(
+        &self,
+        current: Option<PickerSelection>,
+        down: bool,
+    ) -> Option<PickerSelection> {
+        let mut stops: Vec<PickerSelection> = Vec::new();
+        if self.staged_visible() {
+            stops.push(PickerSelection::Staged);
+        }
+        stops.extend((0..self.filtered(self.active).len()).map(PickerSelection::Row));
+        if stops.is_empty() {
             return None;
         }
         let Some(current) = current else {
-            return Some(rows[0]);
+            return Some(stops[0]);
         };
-        let Some(pos) = rows.iter().position(|&ix| ix == current) else {
-            return Some(rows[0]);
+        let Some(pos) = stops.iter().position(|&stop| stop == current) else {
+            return Some(stops[0]);
         };
         let pos = if down {
-            (pos + 1).min(rows.len() - 1)
+            (pos + 1).min(stops.len() - 1)
         } else {
             pos.saturating_sub(1)
         };
-        Some(rows[pos])
-    }
-
-    /// The uncommitted row: the label plus its detail text. A clean tree
-    /// hides the section entirely — the `?` is that guard.
-    fn render_uncommitted_row(&self, row: usize, muted: gpui_kit::Hsla) -> Option<ListItem> {
-        self.working_tree.as_ref()?;
-        let detail = self.working_tree_detail();
-        let weak = self.weak.clone();
-        Some(
-            ListItem::new(("staged", row))
-                .h_8()
-                .selected(self.selected == Some((0, row)))
-                .accessibility_label(STAGED_LABEL)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .overflow_hidden()
-                        .child(div().text_ellipsis().child(STAGED_LABEL))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_ellipsis()
-                                .text_color(muted)
-                                .child(detail),
-                        ),
-                )
-                .on_click(move |_, _, cx| {
-                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
-                        screen.open_review(ReviewTarget::WorkingTree, cx);
-                    });
-                }),
-        )
+        Some(stops[pos])
     }
 
     /// A branch-ish row: the name, the green `current` tag when checked
@@ -996,7 +1277,6 @@ impl PickerDelegate {
     /// there is nothing to review.
     fn render_ref_row(
         &self,
-        section: usize,
         kind: &'static str,
         display_row: usize,
         row: &BranchRow,
@@ -1011,7 +1291,7 @@ impl PickerDelegate {
 
         let mut item = ListItem::new((kind, display_row))
             .h_8()
-            .selected(self.selected == Some((section, display_row)))
+            .selected(self.selection == Some(PickerSelection::Row(display_row)))
             .disabled(row.disabled)
             .accessibility_label(name.clone())
             .child(
@@ -1024,7 +1304,12 @@ impl PickerDelegate {
                     // setup.
                     .child(div().text_ellipsis().child(name))
                     .when(row.current, |this| {
-                        this.child(Tag::color(ColorName::Green).small().child("current"))
+                        this.child(
+                            Tag::color(ColorName::Green)
+                                .outline()
+                                .small()
+                                .child("current"),
+                        )
                     })
                     .when_some(row.base.as_ref(), |this, base| {
                         this.child(
@@ -1083,7 +1368,7 @@ impl PickerDelegate {
 
         let mut item = ListItem::new(("pull-request", display_row))
             .h_8()
-            .selected(self.selected == Some((3, display_row)))
+            .selected(self.selection == Some(PickerSelection::Row(display_row)))
             .accessibility_label(label.clone())
             .child(
                 h_flex()
@@ -1091,8 +1376,37 @@ impl PickerDelegate {
                     .items_center()
                     .overflow_hidden()
                     .child(div().text_ellipsis().child(label))
+                    // The verdict's badge right after the label: the
+                    // answer the request carries is what the row is
+                    // read for — approved, or changes requested. A
+                    // request carrying no verdict stands no badge.
+                    // The app's labels stand outlined, every one — the
+                    // verdict rides the same rule the review page's
+                    // header badge does, the list and the page reading
+                    // alike.
+                    .when_some(pr.review_decision, |this, decision| {
+                        let (tag, verdict) = match decision {
+                            ReviewDecision::Approved => {
+                                (Tag::success().outline().small(), "approved")
+                            }
+                            ReviewDecision::ChangesRequested => {
+                                (Tag::danger().outline().small(), "changes requested")
+                            }
+                        };
+                        this.child(
+                            div()
+                                .debug_selector(|| "pr-row-verdict".to_owned())
+                                .flex_none()
+                                .child(tag.child(verdict)),
+                        )
+                    })
                     .when(pr.fork, |this| {
-                        this.child(Tag::color(ColorName::Purple).small().child("fork"))
+                        this.child(
+                            Tag::color(ColorName::Purple)
+                                .outline()
+                                .small()
+                                .child("fork"),
+                        )
                     })
                     .when(!detail.is_empty(), |this| {
                         this.child(
@@ -1119,7 +1433,8 @@ impl ListDelegate for PickerDelegate {
     type Item = ListItem;
 
     /// Instant filtering: case-insensitive substring over the row labels
-    /// and branch names.
+    /// and branch names — every source's rows, so the query stands
+    /// across tabs.
     fn perform_search(
         &mut self,
         query: &str,
@@ -1131,34 +1446,17 @@ impl ListDelegate for PickerDelegate {
     }
 
     fn sections_count(&self, _cx: &gpui_kit::App) -> usize {
-        4
+        // One section: the tabs stand above the list, the active tab's
+        // rows are its single section.
+        1
     }
 
     fn items_count(&self, section: usize, _cx: &gpui_kit::App) -> usize {
-        self.filtered.get(section).map_or(0, Vec::len)
-    }
-
-    fn render_section_header(
-        &mut self,
-        section: usize,
-        _window: &mut Window,
-        cx: &mut Context<ListState<Self>>,
-    ) -> Option<impl IntoElement> {
-        let label = match section {
-            0 => "Staged",
-            1 => "Branches",
-            2 => "Remote",
-            _ => "Pull Requests",
-        };
-        Some(
-            div()
-                .px_1()
-                .py_1()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
+        if section == 0 {
+            self.filtered(self.active).len()
+        } else {
+            0
+        }
     }
 
     fn render_item(
@@ -1167,23 +1465,52 @@ impl ListDelegate for PickerDelegate {
         _window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<ListItem> {
+        if ix.section != 0 {
+            return None;
+        }
         let muted = cx.theme().muted_foreground;
-        match ix.section {
-            0 => self.render_uncommitted_row(ix.row, muted),
-            1 => {
-                let &row_ix = self.filtered[1].get(ix.row)?;
-                Some(self.render_ref_row(1, "branch", ix.row, &self.branches[row_ix], muted))
+        match self.active {
+            ProjectTab::Local => {
+                let &row_ix = self.filtered_local.get(ix.row)?;
+                Some(self.render_ref_row("branch", ix.row, &self.branches[row_ix], muted))
             }
-            2 => {
-                let &row_ix = self.filtered[2].get(ix.row)?;
-                Some(self.render_ref_row(2, "remote", ix.row, &self.remote_branches[row_ix], muted))
+            ProjectTab::Remote => {
+                let &row_ix = self.filtered_remote.get(ix.row)?;
+                Some(self.render_ref_row("remote", ix.row, &self.remote_branches[row_ix], muted))
             }
-            3 => {
-                let &row_ix = self.filtered[3].get(ix.row)?;
+            ProjectTab::PullRequests => {
+                let &row_ix = self.filtered_prs.get(ix.row)?;
                 Some(self.render_pr_row(ix.row, &self.pull_requests[row_ix], muted))
             }
-            _ => None,
         }
+    }
+
+    /// The active tab's empty state: what stands in place of the rows —
+    /// the query's miss when there is one, the source's own emptiness
+    /// otherwise.
+    fn render_empty(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let message = match (self.active, self.query.is_empty()) {
+            (ProjectTab::PullRequests, true) => "No open pull requests",
+            (ProjectTab::PullRequests, false) => "No pull requests match the search",
+            (ProjectTab::Local, true) => "No branches in this repository",
+            (ProjectTab::Local, false) => "No branches match the search",
+            (ProjectTab::Remote, true) => "No remote branches",
+            (ProjectTab::Remote, false) => "No remote branches match the search",
+        };
+        v_flex()
+            .debug_selector(|| "picker-empty".to_owned())
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_color(muted.opacity(0.6))
+            .child(Icon::new(IconName::Inbox).size_12())
+            .child(div().text_sm().child(message))
     }
 
     fn set_selected_index(
@@ -1192,7 +1519,7 @@ impl ListDelegate for PickerDelegate {
         _window: &mut Window,
         _cx: &mut Context<ListState<Self>>,
     ) {
-        self.selected = ix.map(|ix| (ix.section, ix.row));
+        self.selection = ix.map(|ix| PickerSelection::Row(ix.row));
     }
 }
 
@@ -1240,12 +1567,11 @@ mod tests {
     }
 
     #[test]
-    fn the_uncommitted_section_hides_with_a_clean_tree() {
+    fn the_staged_row_hides_with_a_clean_tree() {
         let clean = delegate(&["main"], Some("main"), Some("main"), None, &[]);
-        assert_eq!(clean.filtered[0], Vec::<usize>::new());
-        assert_eq!(clean.target_at(0, 0), None);
+        assert!(!clean.staged_visible());
 
-        let dirty = delegate(
+        let mut dirty = delegate(
             &["main"],
             Some("main"),
             Some("main"),
@@ -1256,49 +1582,94 @@ mod tests {
             }),
             &[],
         );
-        assert_eq!(dirty.filtered[0], vec![0]);
-        assert_eq!(dirty.target_at(0, 0), Some(ReviewTarget::WorkingTree));
+        assert!(dirty.staged_visible());
+
+        // The query matches the row's label — a miss hides it.
+        dirty.apply_query("stag");
+        assert!(dirty.staged_visible());
+        dirty.apply_query("zzz");
+        assert!(!dirty.staged_visible());
+    }
+
+    #[test]
+    fn the_tabs_follow_their_sources() {
+        // Every source stands: all three tabs, in bar order.
+        let mut full = delegate(
+            &["main"],
+            Some("main"),
+            Some("main"),
+            None,
+            &["origin/hotfix"],
+        );
+        full.update_pull_requests(&[pr(1, "Open")], true);
+        assert_eq!(
+            full.visible_tabs(),
+            vec![
+                ProjectTab::PullRequests,
+                ProjectTab::Local,
+                ProjectTab::Remote
+            ]
+        );
+
+        // No remote refs: the Remote tab falls.
+        let no_remotes = delegate(&["main"], Some("main"), Some("main"), None, &[]);
+        assert_eq!(
+            no_remotes.visible_tabs(),
+            vec![ProjectTab::PullRequests, ProjectTab::Local]
+        );
+
+        // The integration falls away: the Pull Requests tab falls with
+        // it — and the active tab falls back to the first standing one.
+        full.update_pull_requests(&[], false);
+        assert_eq!(
+            full.visible_tabs(),
+            vec![ProjectTab::Local, ProjectTab::Remote]
+        );
+        assert_eq!(full.active, ProjectTab::Local);
     }
 
     #[test]
     fn the_default_branch_row_is_disabled_and_targetless() {
-        let picker = delegate(&["feature", "main"], Some("main"), Some("main"), None, &[]);
+        let mut picker = delegate(&["feature", "main"], Some("main"), Some("main"), None, &[]);
+        picker.active = ProjectTab::Local;
         // Rows keep the worker's order: `feature` first, `main` second.
         assert_eq!(
-            picker.target_at(1, 0),
+            picker.target_at(0),
             Some(ReviewTarget::Branch {
                 branch: "feature".to_owned()
             })
         );
-        assert_eq!(picker.target_at(1, 1), None, "the base row has no target");
+        assert_eq!(picker.target_at(1), None, "the base row has no target");
 
         // Without a resolved base nothing is disabled.
-        let baseless = delegate(&["feature", "main"], Some("main"), None, None, &[]);
-        assert!(baseless.target_at(1, 1).is_some());
+        let mut baseless = delegate(&["feature", "main"], Some("main"), None, None, &[]);
+        baseless.active = ProjectTab::Local;
+        assert!(baseless.target_at(1).is_some());
     }
 
     #[test]
-    fn the_remote_section_reviews_like_any_branch() {
+    fn the_remote_tab_reviews_like_any_branch() {
         // The listing already hides refs with a local twin; what
         // reaches the picker reviews like any branch — no tag, never
         // disabled.
-        let picker = delegate(
+        let mut picker = delegate(
             &["main", "feature"],
             Some("main"),
             Some("main"),
             None,
             &["origin/hotfix", "origin/experimental"],
         );
+        picker.active = ProjectTab::Remote;
         // The worker's order stands: rows render as given.
-        assert_eq!(picker.filtered[2], vec![0, 1]);
+        assert_eq!(picker.filtered(ProjectTab::Remote), vec![0, 1]);
         assert_eq!(
-            picker.target_at(2, 0),
+            picker.target_at(0),
             Some(ReviewTarget::Branch {
                 branch: "origin/hotfix".to_owned()
             })
         );
         assert_eq!(
-            picker.target_at(2, 1),
+            picker.target_at(1),
             Some(ReviewTarget::Branch {
                 branch: "origin/experimental".to_owned()
             })
@@ -1306,14 +1677,7 @@ mod tests {
     }
 
     #[test]
-    fn the_remote_section_hides_without_remotes() {
-        let picker = delegate(&["main"], Some("main"), Some("main"), None, &[]);
-        assert_eq!(picker.filtered[2], Vec::<usize>::new());
-        assert_eq!(picker.target_at(2, 0), None);
-    }
-
-    #[test]
-    fn the_query_filters_the_uncommitted_and_branch_rows() {
+    fn the_query_filters_the_active_tab_and_follows_across_tabs() {
         let mut picker = delegate(
             &["feature", "fix/parser"],
             Some("feature"),
@@ -1323,49 +1687,38 @@ mod tests {
                 added: 0,
                 deleted: 0,
             }),
-            &[],
+            &["origin/fix"],
         );
-        // The default view shows both sections whole.
-        assert_eq!(picker.filtered[0], vec![0]);
-        assert_eq!(picker.filtered[1], vec![0, 1]);
+        picker.active = ProjectTab::Local;
+        // The default view shows the tab whole.
+        assert_eq!(picker.filtered(ProjectTab::Local), vec![0, 1]);
 
-        // A branch query drops the staged row and the other branch.
+        // A branch query drops the other branch…
         picker.apply_query("fix");
-        assert_eq!(picker.filtered[0], Vec::<usize>::new());
-        assert_eq!(picker.filtered[1], vec![1]);
+        assert_eq!(picker.filtered(ProjectTab::Local), vec![1]);
+        // …and hides the pinned row, whose label does not match.
+        assert!(!picker.staged_visible());
 
         // The staged row matches its own label.
         picker.apply_query("staged");
-        assert_eq!(picker.filtered[0], vec![0]);
-        assert_eq!(picker.filtered[1], Vec::<usize>::new());
-    }
+        assert!(picker.staged_visible());
+        assert_eq!(picker.filtered(ProjectTab::Local), Vec::<usize>::new());
 
-    #[test]
-    fn the_query_filters_the_remote_section_too() {
-        let mut picker = delegate(
-            &["main"],
-            Some("main"),
-            Some("main"),
-            None,
-            &["origin/topic", "origin/fix"],
-        );
-        // A branch query keeps the matching remote ref only.
+        // The query follows the reviewer across tabs: every source's
+        // rows stand filtered, so the tab picked up re-filters with the
+        // same query.
         picker.apply_query("fix");
-        assert_eq!(picker.filtered[1], Vec::<usize>::new());
-        assert_eq!(picker.filtered[2], vec![1]);
-
-        // A remote-only name leaves the local section empty.
-        picker.apply_query("origin/topic");
-        assert_eq!(picker.filtered[1], Vec::<usize>::new());
-        assert_eq!(picker.filtered[2], vec![0]);
+        picker.active = ProjectTab::Remote;
+        assert_eq!(picker.filtered(ProjectTab::Remote), vec![0]);
     }
 
     #[test]
     fn update_info_swaps_the_rows_and_keeps_the_query() {
         let mut picker = delegate(&["feature", "main"], Some("main"), Some("main"), None, &[]);
+        picker.active = ProjectTab::Local;
         picker.apply_query("feat");
-        picker.selected = Some((1, 0));
-        assert_eq!(picker.filtered[1], vec![0]);
+        picker.selection = Some(PickerSelection::Row(0));
+        assert_eq!(picker.filtered(ProjectTab::Local), vec![0]);
 
         // A fresh answer: `feature` is gone — `feature-x` took its place
         // — and the tree picked up a file.
@@ -1385,20 +1738,62 @@ mod tests {
         // The rows swapped…
         assert_eq!(picker.branches[0].name, "feature-x");
         // …the standing query still holds: it picks the new branch out.
-        assert_eq!(picker.filtered[1], vec![0]);
+        assert_eq!(picker.filtered(ProjectTab::Local), vec![0]);
         // The markers and stats came with the answer.
         assert_eq!(picker.working_tree_detail(), "on main · 1 file · +2 −0");
         // The selection went with the rows.
-        assert_eq!(picker.selected, None);
+        assert_eq!(picker.selection, None);
 
         // An unchanged answer leaves the picker exactly as it was.
-        let before = (picker.filtered.clone(), picker.branches.len());
+        let before = (picker.filtered_local.clone(), picker.branches.len());
         picker.update_info(&info);
-        assert_eq!((picker.filtered.clone(), picker.branches.len()), before);
+        assert_eq!(
+            (picker.filtered_local.clone(), picker.branches.len()),
+            before
+        );
     }
 
     #[test]
-    fn arrow_keys_step_through_the_filtered_sections_and_clamp() {
+    fn the_active_tab_falls_back_when_its_source_goes() {
+        let mut picker = delegate(
+            &["main"],
+            Some("main"),
+            Some("main"),
+            None,
+            &["origin/hotfix"],
+        );
+        // The Pull Requests tab stands up at once and is the active
+        // one…
+        assert_eq!(picker.active, ProjectTab::PullRequests);
+        // …the integration falls away: the tab falls with it, and the
+        // walk lands on the first standing one.
+        picker.update_pull_requests(&[], false);
+        assert!(!picker.tab_visible(ProjectTab::PullRequests));
+        assert_eq!(picker.active, ProjectTab::Local);
+
+        // The Remote tab stands only while remote refs do: an answer
+        // without them takes it down — and the active tab with it. The
+        // fallback lands on the first standing one: the Pull Requests
+        // tab stands until a fetch says otherwise.
+        let mut remote_picker = delegate(
+            &["main"],
+            Some("main"),
+            Some("main"),
+            None,
+            &["origin/hotfix"],
+        );
+        remote_picker.active = ProjectTab::Remote;
+        let info = info(&["main"], Some("main"), Some("main"), None, &[]);
+        remote_picker.update_info(&info);
+        assert_eq!(
+            remote_picker.visible_tabs(),
+            vec![ProjectTab::PullRequests, ProjectTab::Local]
+        );
+        assert_eq!(remote_picker.active, ProjectTab::PullRequests);
+    }
+
+    #[test]
+    fn arrow_keys_step_over_the_pinned_row_and_the_active_tab() {
         let mut picker = delegate(
             &["feature", "main"],
             Some("main"),
@@ -1410,27 +1805,59 @@ mod tests {
             }),
             &["origin/hotfix"],
         );
-        // Staged, then both branches, then the remote ref.
-        let staged = IndexPath::new(0).section(0);
-        let feature = IndexPath::new(0).section(1);
-        let main = IndexPath::new(1).section(1);
-        let remote = IndexPath::new(0).section(2);
+        picker.active = ProjectTab::Local;
+        // The pinned staged row first, then both branches — the walk
+        // stays inside the tab: the remote ref is no stop.
+        let staged = PickerSelection::Staged;
+        let feature = PickerSelection::Row(0);
+        let main = PickerSelection::Row(1);
         assert_eq!(picker.stepped_selection(None, true), Some(staged));
         assert_eq!(picker.stepped_selection(Some(staged), true), Some(feature));
         assert_eq!(picker.stepped_selection(Some(feature), true), Some(main));
-        assert_eq!(picker.stepped_selection(Some(main), true), Some(remote));
-        // The last row clamps; Up walks the same path back.
-        assert_eq!(picker.stepped_selection(Some(remote), true), Some(remote));
-        assert_eq!(picker.stepped_selection(Some(remote), false), Some(main));
+        // The last stop clamps; Up walks the same path back.
+        assert_eq!(picker.stepped_selection(Some(main), true), Some(main));
+        assert_eq!(picker.stepped_selection(Some(main), false), Some(feature));
         assert_eq!(picker.stepped_selection(Some(staged), false), Some(staged));
 
-        // A query that keeps one row leaves nowhere to step to.
-        picker.apply_query("hotfix");
-        assert_eq!(picker.stepped_selection(Some(remote), true), Some(remote));
-        assert_eq!(picker.stepped_selection(Some(remote), false), Some(remote));
-        // A query with no match has no selection at all.
+        // A query that keeps one row leaves the tab clamped…
+        picker.apply_query("main");
+        assert_eq!(
+            picker.stepped_selection(Some(PickerSelection::Row(0)), true),
+            Some(PickerSelection::Row(0))
+        );
+        // …and a walk with no stops at all has no selection.
         picker.apply_query("zzz");
-        assert_eq!(picker.stepped_selection(Some(remote), true), None);
+        assert_eq!(
+            picker.stepped_selection(Some(PickerSelection::Row(0)), true),
+            None
+        );
+    }
+
+    #[test]
+    fn the_walk_starts_on_the_first_row_with_a_clean_tree() {
+        let mut picker = PickerDelegate::new(
+            None,
+            &info(&["feature", "main"], Some("main"), Some("main"), None, &[]),
+        );
+        picker.update_pull_requests(&[pr(12, "Add a thing")], true);
+        // The clean tree hides the pinned row: the active tab's rows
+        // are the first stops.
+        picker.active = ProjectTab::Local;
+        assert!(!picker.staged_visible());
+        let feature = PickerSelection::Row(0);
+        let main = PickerSelection::Row(1);
+        assert_eq!(picker.stepped_selection(None, true), Some(feature));
+        assert_eq!(picker.stepped_selection(Some(feature), true), Some(main));
+        assert_eq!(picker.stepped_selection(Some(main), true), Some(main));
+        assert_eq!(picker.stepped_selection(Some(main), false), Some(feature));
+
+        // The walk follows the active tab: on the Pull Requests tab
+        // the request is the only stop.
+        picker.active = ProjectTab::PullRequests;
+        let pull = PickerSelection::Row(0);
+        assert_eq!(picker.stepped_selection(None, true), Some(pull));
+        assert_eq!(picker.stepped_selection(Some(pull), true), Some(pull));
+        assert_eq!(picker.stepped_selection(Some(pull), false), Some(pull));
     }
 
     #[test]
@@ -1477,30 +1904,25 @@ mod tests {
             fork: true,
             head_sha: None,
             updated_at: String::new(),
+            review_decision: None,
         }
     }
 
     /// A picker with the pull-request rows swapped in.
     fn delegate_with_prs(pulls: &[PullRequest]) -> PickerDelegate {
         let mut picker = delegate(&["main"], Some("main"), Some("main"), None, &[]);
-        picker.update_pull_requests(pulls);
+        picker.update_pull_requests(pulls, true);
         picker
     }
 
     #[test]
-    fn the_pull_request_section_hides_without_requests() {
-        let picker = delegate(&["main"], Some("main"), Some("main"), None, &[]);
-        assert_eq!(picker.filtered[3], Vec::<usize>::new());
-        assert_eq!(picker.target_at(3, 0), None);
-    }
-
-    #[test]
     fn the_pull_request_rows_review_like_any_branch() {
-        let picker = delegate_with_prs(&[pr(12, "Add a thing"), pr(7, "Fix")]);
+        let mut picker = delegate_with_prs(&[pr(12, "Add a thing"), pr(7, "Fix")]);
+        picker.active = ProjectTab::PullRequests;
         // The worker's order stands: rows render as given.
-        assert_eq!(picker.filtered[3], vec![0, 1]);
+        assert_eq!(picker.filtered(ProjectTab::PullRequests), vec![0, 1]);
         assert_eq!(
-            picker.target_at(3, 0),
+            picker.target_at(0),
             Some(ReviewTarget::PullRequest {
                 number: 12,
                 title: "Add a thing".to_owned(),
@@ -1508,7 +1930,7 @@ mod tests {
             })
         );
         assert_eq!(
-            picker.target_at(3, 1),
+            picker.target_at(1),
             Some(ReviewTarget::PullRequest {
                 number: 7,
                 title: "Fix".to_owned(),
@@ -1522,31 +1944,35 @@ mod tests {
         let mut picker = delegate_with_prs(&[pr(12, "Add a thing"), pr(7, "Fix the parser")]);
         // The number and the title both match…
         picker.apply_query("12");
-        assert_eq!(picker.filtered[3], vec![0]);
+        assert_eq!(picker.filtered(ProjectTab::PullRequests), vec![0]);
         picker.apply_query("parser");
-        assert_eq!(picker.filtered[3], vec![1]);
+        assert_eq!(picker.filtered(ProjectTab::PullRequests), vec![1]);
         // …as does the author.
         picker.apply_query("contributor");
-        assert_eq!(picker.filtered[3], vec![0, 1]);
-        // A miss leaves the section empty — and the other sections
-        // stand as they were.
+        assert_eq!(picker.filtered(ProjectTab::PullRequests), vec![0, 1]);
+        // A miss leaves the tab empty — every source's rows stand
+        // filtered, so the query misses them all.
         picker.apply_query("zzz");
-        assert_eq!(picker.filtered[3], Vec::<usize>::new());
+        assert_eq!(
+            picker.filtered(ProjectTab::PullRequests),
+            Vec::<usize>::new()
+        );
+        assert_eq!(picker.filtered(ProjectTab::Local), Vec::<usize>::new());
     }
 
     #[test]
     fn update_pull_requests_swaps_the_rows_and_keeps_the_query() {
         let mut picker = delegate_with_prs(&[pr(12, "Add a thing")]);
         picker.apply_query("thing");
-        assert_eq!(picker.filtered[3], vec![0]);
-        picker.selected = Some((3, 0));
+        assert_eq!(picker.filtered(ProjectTab::PullRequests), vec![0]);
+        picker.selection = Some(PickerSelection::Row(0));
 
         // A fresh answer: #12 is retitled, #7 joins.
-        picker.update_pull_requests(&[pr(12, "Add a different thing"), pr(7, "Fix")]);
+        picker.update_pull_requests(&[pr(12, "Add a different thing"), pr(7, "Fix")], true);
         // The standing query still holds: it picks the retitled row out.
-        assert_eq!(picker.filtered[3], vec![0]);
+        assert_eq!(picker.filtered(ProjectTab::PullRequests), vec![0]);
         // The selection went with the rows.
-        assert_eq!(picker.selected, None);
+        assert_eq!(picker.selection, None);
     }
 
     #[test]
@@ -1573,24 +1999,34 @@ mod tests {
         assert!(!picker.pull_requests_differ(std::slice::from_ref(&standing)));
     }
 
+    /// A moved verdict is the row's own news: the badge stands or
+    /// falls with it, so a list differing in nothing but the verdict
+    /// swaps the rows — while the same verdict standing, or no verdict
+    /// on either side, leaves them undisturbed.
     #[test]
-    fn arrow_keys_step_into_the_pull_request_section() {
-        let mut picker = PickerDelegate::new(
-            None,
-            &info(&["feature", "main"], Some("main"), Some("main"), None, &[]),
+    fn a_moved_verdict_swaps_the_rows() {
+        let standing = pr(12, "Add a thing");
+        let picker = delegate_with_prs(std::slice::from_ref(&standing));
+        // The approval arriving: the badge stands — a different row.
+        let mut approved = standing.clone();
+        approved.review_decision = Some(ReviewDecision::Approved);
+        assert!(
+            picker.pull_requests_differ(std::slice::from_ref(&approved)),
+            "the approval arriving swaps the rows"
         );
-        picker.update_pull_requests(&[pr(12, "Add a thing")]);
-        // A clean tree hides the staged row: branches first, then the
-        // pull request.
-        let feature = IndexPath::new(0).section(1);
-        let main = IndexPath::new(1).section(1);
-        let pull = IndexPath::new(0).section(3);
-        assert_eq!(picker.stepped_selection(None, true), Some(feature));
-        assert_eq!(picker.stepped_selection(Some(feature), true), Some(main));
-        assert_eq!(picker.stepped_selection(Some(main), true), Some(pull));
-        // The last row clamps; Up walks the same path back.
-        assert_eq!(picker.stepped_selection(Some(pull), true), Some(pull));
-        assert_eq!(picker.stepped_selection(Some(pull), false), Some(main));
+        // The same verdict standing: no difference.
+        let picker = delegate_with_prs(std::slice::from_ref(&approved));
+        assert!(!picker.pull_requests_differ(std::slice::from_ref(&approved)));
+        // The verdict moving to a request for changes: a different
+        // row — the badge's own news.
+        let mut changes = approved;
+        changes.review_decision = Some(ReviewDecision::ChangesRequested);
+        assert!(picker.pull_requests_differ(std::slice::from_ref(&changes)));
+        // The verdict falling away: the badge falls — a different row.
+        assert!(
+            picker.pull_requests_differ(std::slice::from_ref(&standing)),
+            "the verdict falling away swaps the rows"
+        );
     }
 
     /// Dispatching a pull-request fetch from inside the root's own
@@ -1668,6 +2104,207 @@ mod tests {
                 _ = window.draw(cx);
             });
         }
+    }
+
+    /// The tab bar stands over the picker, and picking a tab stands it
+    /// up: the delegate follows, and picking the standing tab again is
+    /// a no-op.
+    #[gpui_kit::test]
+    fn the_tab_click_swaps_the_picked_tab_up(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        let stack = cx.new(|_| NavStackState::new());
+        let worker = worker::spawn();
+        let info = ProjectInfo {
+            remote_branches: vec!["origin/hotfix".to_owned()],
+            ..info(&["feature", "main"], Some("main"), Some("main"), None, &[])
+        };
+        let repo_path = repo.path().to_path_buf();
+        let (screen, cx) = cx.add_window_view(move |window, cx| {
+            ProjectScreen::new(
+                None,
+                stack.clone(),
+                repo_path.clone(),
+                &info,
+                window.window_handle(),
+                worker.clone(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("project-tabs").is_some(),
+            "the tab bar renders over the picker"
+        );
+
+        // The picked tab stands up…
+        let active = cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.set_active_tab(ProjectTab::Remote, window, cx);
+                screen.list.read(cx).delegate().active
+            })
+        });
+        assert_eq!(active, ProjectTab::Remote);
+        // …and picking the standing tab again changes nothing.
+        let active = cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.set_active_tab(ProjectTab::Remote, window, cx);
+                screen.list.read(cx).delegate().active
+            })
+        });
+        assert_eq!(active, ProjectTab::Remote);
+    }
+
+    /// The verdict's badge stands on the pull-request row: the approval
+    /// or the request for changes the row carries — GitHub's own
+    /// decision, the list's answer to "was it approved?" — and a row
+    /// carrying no verdict stands no badge.
+    #[gpui_kit::test]
+    fn the_pr_row_carries_its_verdict_badge(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        let stack = cx.new(|_| NavStackState::new());
+        let worker = worker::spawn();
+        let info = info(&["feature", "main"], Some("main"), Some("main"), None, &[]);
+        let repo_path = repo.path().to_path_buf();
+        let (screen, cx) = cx.add_window_view(move |window, cx| {
+            ProjectScreen::new(
+                None,
+                stack.clone(),
+                repo_path.clone(),
+                &info,
+                window.window_handle(),
+                worker.clone(),
+                window,
+                cx,
+            )
+        });
+        // The rows stand: #12 approved, #7 carrying no verdict — the
+        // Pull Requests tab picked over them.
+        let mut approved = pr(12, "Add a thing");
+        approved.review_decision = Some(ReviewDecision::Approved);
+        let requests = {
+            let mut changes = pr(7, "Fix");
+            changes.review_decision = Some(ReviewDecision::ChangesRequested);
+            changes
+        };
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.apply_pulled_requests(&[approved, requests], cx);
+                screen.set_active_tab(ProjectTab::PullRequests, window, cx);
+            });
+        });
+        settle(cx);
+        // The badge stands on the rows…
+        assert!(
+            cx.debug_bounds("pr-row-verdict").is_some(),
+            "the verdict's badge stands on the row"
+        );
+        // …and a list carrying no verdict stands none: #12 and #7
+        // both without their decisions.
+        let bare = [pr(12, "Add a thing"), pr(7, "Fix")];
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.apply_pulled_requests(&bare, cx);
+                screen.set_active_tab(ProjectTab::PullRequests, window, cx);
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("pr-row-verdict").is_none(),
+            "a row carrying no verdict stands no badge"
+        );
+    }
+
+    /// The pinned staged row stands while the tree carries uncommitted
+    /// changes, and falls with them — the same discipline the stage-all
+    /// strip keeps.
+    #[gpui_kit::test]
+    fn the_staged_strip_stands_only_with_uncommitted_changes(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        let stack = cx.new(|_| NavStackState::new());
+        let worker = worker::spawn();
+        let info = ProjectInfo {
+            working_tree: Some(WorkingTreeStats {
+                files: 1,
+                added: 0,
+                deleted: 0,
+            }),
+            ..info(&[], None, None, None, &[])
+        };
+        let repo_path = repo.path().to_path_buf();
+        let (screen, cx) = cx.add_window_view(move |window, cx| {
+            ProjectScreen::new(
+                None,
+                stack.clone(),
+                repo_path.clone(),
+                &info,
+                window.window_handle(),
+                worker.clone(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("staged-strip").is_some(),
+            "the strip stands while the tree is dirty"
+        );
+        // The strip stands above the tab bar: the pinned row sits
+        // between the header and the tabs, not among the list's rows.
+        let strip = cx.debug_bounds("staged-strip").expect("the strip draws");
+        let tabs = cx.debug_bounds("project-tabs").expect("the tab bar draws");
+        assert!(
+            strip.bottom() <= tabs.top(),
+            "the strip stands above the tab bar: {strip:?} vs {tabs:?}"
+        );
+
+        // A clean tree takes the strip down.
+        screen.update(cx, |screen, cx| {
+            screen.list.update(cx, |list, cx| {
+                list.delegate_mut().working_tree = None;
+                cx.notify();
+            });
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("staged-strip").is_none(),
+            "a clean tree hides the strip"
+        );
+    }
+
+    /// An empty tab says so in place of the rows: the source's own
+    /// emptiness, named.
+    #[gpui_kit::test]
+    fn the_empty_tab_says_so(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        let stack = cx.new(|_| NavStackState::new());
+        let worker = worker::spawn();
+        // No branches, no remote refs, no pull requests: every source
+        // stands empty — the active tab's emptiness shows in place of
+        // the rows.
+        let info = info(&[], None, None, None, &[]);
+        let repo_path = repo.path().to_path_buf();
+        let (_screen, cx) = cx.add_window_view(move |window, cx| {
+            ProjectScreen::new(
+                None,
+                stack.clone(),
+                repo_path.clone(),
+                &info,
+                window.window_handle(),
+                worker.clone(),
+                window,
+                cx,
+            )
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("picker-empty").is_some(),
+            "the empty tab says so in place of the rows"
+        );
     }
 
     /// The stage-all strip stands only while uncommitted leftovers
