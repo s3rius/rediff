@@ -18,6 +18,7 @@ mod highlight;
 mod http_client;
 mod pr_cache;
 mod recent;
+mod root_guard;
 mod screens;
 mod settings;
 mod split_cache;
@@ -38,10 +39,12 @@ use gpui_kit::{
 };
 
 // The default component bundle carries every icon the components reach
-// for; the sidebar's projects-list item wants the catalog's List icon,
-// which the bundle does not include. `with_assets` takes a single source,
-// so the two compose here: the bundle answers first, the extra second.
-gpui_kit::assets::icon_assets!(CatalogIcons, [List]);
+// for; the app reaches beyond it twice: the sidebar's projects-list
+// item wants the catalog's List icon, and the command palette's
+// stage-all entry the PackagePlus one — neither is in the bundle.
+// `with_assets` takes a single source, so the two compose here: the
+// bundle answers first, the extra second.
+gpui_kit::assets::icon_assets!(CatalogIcons, [List, PackagePlus]);
 
 /// The app's asset source: the default icon bundle plus the catalog icons
 /// the app reaches for beyond it.
@@ -97,8 +100,9 @@ fn main() {
             highlight::register();
 
             // The basic keyboard set. `/` focuses the topbar search of
-            // whichever screen is on top (Settings has none), and
-            // Ctrl/Cmd+Q quits. Arrows/Enter are bound globally so they
+            // whichever screen is on top (Settings has none), Ctrl/Cmd+P
+            // raises the command palette, and Ctrl/Cmd+Q quits.
+            // Arrows/Enter are bound globally so they
             // reach the root's list navigation with no input focused —
             // inside an input or a list, the component's own context
             // binding (caret, row selection) takes over instead. The
@@ -114,6 +118,8 @@ fn main() {
                 gpui_kit::KeyBinding::new("ctrl-q", app::Quit, None),
                 gpui_kit::KeyBinding::new("cmd-q", app::Quit, None),
                 gpui_kit::KeyBinding::new("/", app::FocusSearch, None),
+                gpui_kit::KeyBinding::new("ctrl-p", app::OpenCommandPalette, None),
+                gpui_kit::KeyBinding::new("cmd-p", app::OpenCommandPalette, None),
                 gpui_kit::KeyBinding::new("down", MoveDown, None),
                 gpui_kit::KeyBinding::new("up", MoveUp, None),
                 gpui_kit::KeyBinding::new(

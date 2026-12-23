@@ -50,8 +50,10 @@ const STAGED_LABEL: &str = "staged changes";
 
 /// The picker's tabs: the review sources the list splits into. The bar
 /// lays them out in this order; a tab whose source cannot apply hides.
+/// Reachable crate-wide (the `screens` module is private): the root's
+/// command palette switches the standing tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum ProjectTab {
+pub enum ProjectTab {
     /// The open pull requests of the project's GitHub origin.
     #[default]
     PullRequests,
@@ -329,7 +331,29 @@ impl ProjectScreen {
     /// review reads them. The success toast names the count the picker
     /// read before the stage; the list refreshes at once, so the strip
     /// falls with the leftovers.
-    fn stage_all(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
+        self.stage_leftovers(false, cx);
+    }
+
+    /// The command palette's entry: stage the leftovers **and** stand
+    /// the staged review up once the stage lands — reviewing is the
+    /// point of staging, so the entry carries the whole workflow.
+    /// Nothing left to stage? The review opens as it is: changes
+    /// already standing in the index are worth opening on their own.
+    /// A failed stage opens nothing: the toast names the trouble.
+    pub(crate) fn stage_all_and_open_review(&mut self, cx: &mut Context<Self>) {
+        if self.unstaged_count().is_some_and(|count| count > 0) {
+            self.stage_leftovers(true, cx);
+        } else {
+            self.open_review(ReviewTarget::WorkingTree, cx);
+        }
+    }
+
+    /// Send the leftovers to the worker as `git add -A`. When
+    /// `then_open_review` stands, the staged review rises with the
+    /// stage's success — the strip's button stages alone, the palette's
+    /// entry carries the review along.
+    fn stage_leftovers(&self, then_open_review: bool, cx: &mut Context<Self>) {
         let repo = self.repo_root.clone();
         let count = self.info.unstaged.unwrap_or_default();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -357,6 +381,9 @@ impl ProjectScreen {
                             cx,
                         );
                         screen.refresh_branches(cx);
+                        if then_open_review {
+                            screen.open_review(ReviewTarget::WorkingTree, cx);
+                        }
                     }
                     Some(Outcome::Staged(Err(err))) => {
                         crate::app::toast(
@@ -534,15 +561,20 @@ impl ProjectScreen {
         self.list.read(cx).delegate().target_at(row)
     }
 
-    /// The tab bar's click: stand the picked tab up — the list swaps to
-    /// its rows, re-filtered with the query the search still holds, and
-    /// the selection goes with the rows. A no-op when the bar already
-    /// shows the tab. The window rides the click: the list's own
-    /// selection index — the one its row highlight reads — drops with
-    /// the rows, and dropping it needs the window at hand (a
-    /// `window_handle.update` from inside event dispatch would re-enter
-    /// the window's own update).
-    fn set_active_tab(&self, tab: ProjectTab, window: &mut Window, cx: &mut Context<Self>) {
+    /// The tab bar's click — and the command palette's entry: stand the
+    /// picked tab up, the list swaps to its rows, re-filtered with the
+    /// query the search still holds, and the selection goes with the
+    /// rows. A no-op when the bar already shows the tab. The window
+    /// rides the caller: the list's own selection index — the one its
+    /// row highlight reads — drops with the rows, and dropping it needs
+    /// the window at hand (a `window_handle.update` from inside event
+    /// dispatch would re-enter the window's own update).
+    pub(crate) fn set_active_tab(
+        &self,
+        tab: ProjectTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let list = self.list.clone();
         let swapped = list.update(cx, |list, cx| {
             if list.delegate().active == tab {
@@ -557,6 +589,30 @@ impl ProjectScreen {
         if swapped {
             cx.notify();
         }
+    }
+
+    /// The leftovers count the strip reads: what `git add -A` would
+    /// stage. Crate-visible: the command palette's stage-all entry
+    /// reads it too — leftovers standing, it stages and opens; none,
+    /// it opens the review as it is.
+    pub(crate) const fn unstaged_count(&self) -> Option<usize> {
+        self.info.unstaged
+    }
+
+    /// Whether the index carries staged changes: the picker's pinned
+    /// row reads the same state (`working_tree` stands `None` on a
+    /// clean index only). Crate-visible: the command palette's
+    /// stage-all entry stands by it as well — nothing staged and no
+    /// leftovers leaves the entry nothing to do, and it stands down.
+    pub(crate) const fn has_staged_changes(&self) -> bool {
+        self.info.working_tree.is_some()
+    }
+
+    /// Test-only: the tab the picker stands on, for tests asserting a
+    /// tab switch.
+    #[cfg(test)]
+    pub(crate) fn active_tab(&self, cx: &gpui_kit::App) -> ProjectTab {
+        self.list.read(cx).delegate().active
     }
 
     /// An arrow key in the branch search: step the selection one stop

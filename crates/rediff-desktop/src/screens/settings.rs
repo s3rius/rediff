@@ -18,7 +18,8 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputState},
         setting::{
-            NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+            NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
+            Settings, SettingsState,
         },
         theme::ThemeRegistry,
         v_flex,
@@ -306,6 +307,10 @@ pub struct SettingsScreen {
     /// The update check's state the About page shows: idle until the
     /// page's button (or a failed install) drives it.
     update: UpdateView,
+    /// The settings component's interaction state, owned here so the
+    /// root can stand the component up at a page from outside — the
+    /// command palette's sub-menu entries select one through it.
+    settings_state: Entity<SettingsState>,
 }
 
 impl SettingsScreen {
@@ -338,6 +343,9 @@ impl SettingsScreen {
             .map(|(name, server)| ServerDraft::from_config(name, server))
             .collect();
         servers.sort_by(|a, b| a.name.cmp(&b.name));
+        // The component's interaction state: owned here so the root can
+        // select a page from outside — the command palette's entries.
+        let settings_state = cx.new(|cx| SettingsState::new(window, cx));
         Self {
             weak,
             weak_self: None,
@@ -348,7 +356,26 @@ impl SettingsScreen {
             api_key,
             github_auth,
             update: UpdateView::Idle,
+            settings_state,
         }
+    }
+
+    /// Stand the settings up at the page `page_ix` — the command
+    /// palette's sub-menu entries reach it through the root. The
+    /// component reads the state whenever it renders next, so this
+    /// works whether or not the page stands on top already.
+    pub fn select_page(&self, page_ix: usize, cx: &mut Context<Self>) {
+        let state = self.settings_state.clone();
+        state.update(cx, |state, cx| {
+            state.set_selected_index(SelectIndex { page_ix, group_ix: None }, cx);
+        });
+    }
+
+    /// Test-only: the page the component stands on, for tests asserting
+    /// a page selection.
+    #[cfg(test)]
+    pub(crate) fn selected_page_ix(&self, cx: &gpui_kit::App) -> usize {
+        self.settings_state.read(cx).selected_index().page_ix
     }
 
     /// The root's handle, propagated when the root sets its own.
@@ -763,6 +790,7 @@ impl Render for SettingsScreen {
                 div().flex_1().min_h_0().child(
                     Settings::new("rediff-settings")
                         .searchable(false)
+                        .state(&self.settings_state)
                         .pages(vec![
                             llm_page(
                                 self.weak_self.as_ref(),
