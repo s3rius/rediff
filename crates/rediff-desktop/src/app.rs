@@ -69,6 +69,10 @@ pub use actions::{FocusSearch, OpenCommandPalette, Quit};
 /// the language-server downloads are the app's two busy-makers today.
 pub const BUSY_PULL_REQUESTS: &str = "pull-requests";
 pub const BUSY_LSP_DOWNLOADS: &str = "lsp-downloads";
+/// A pull request's discussion fetch in flight: the review page's
+/// conversation rides it, from the open's fetch through the watcher's
+/// refreshes.
+pub const BUSY_DISCUSSION: &str = "discussion";
 
 /// How a notification reads: errors stick with a Copy action — a long git
 /// stderr must not evaporate mid-read; hints and confirmations fade on
@@ -293,7 +297,16 @@ pub struct RediffApp {
     /// ([`hover_card_holds`]). Set as the card renders, lowered with it.
     /// Crate-visible: the review's hover tests shape it directly.
     pub(crate) hover_card_region: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+    /// Vim's `g` prefix: the instant of the first `g`. A second `g`
+    /// inside [`VIM_G_WINDOW`] is vim's `gg` — the conversation's top;
+    /// a stale prefix re-arms instead of jumping, so the pair stands
+    /// down on its own without any clearing.
+    vim_g_pending: Option<std::time::Instant>,
 }
+
+/// How long vim's `gg` keeps its first `g`: a second one inside the
+/// window jumps the conversation to its top, a stale prefix re-arms.
+const VIM_G_WINDOW: std::time::Duration = std::time::Duration::from_millis(750);
 
 impl RediffApp {
     pub fn new(folder_arg: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -348,6 +361,7 @@ impl RediffApp {
             hover_card: None,
             hover_card_size: None,
             hover_card_region: None,
+            vim_g_pending: None,
         };
 
         // The stack emits on every change; the host re-renders on it.
@@ -1348,7 +1362,9 @@ impl RediffApp {
                     cx.stop_propagation();
                 }
                 NavTarget::Review(screen) => {
-                    screen.update(cx, |screen, cx| screen.navigate_chunks(true, cx));
+                    // The conversation while the Discussion tab stands,
+                    // the chunks otherwise — the page's own step.
+                    screen.update(cx, |screen, cx| screen.navigate(true, cx));
                     cx.stop_propagation();
                 }
                 NavTarget::None => {}
@@ -1376,7 +1392,7 @@ impl RediffApp {
                     cx.stop_propagation();
                 }
                 NavTarget::Review(screen) => {
-                    screen.update(cx, |screen, cx| screen.navigate_chunks(false, cx));
+                    screen.update(cx, |screen, cx| screen.navigate(false, cx));
                     cx.stop_propagation();
                 }
                 NavTarget::None => {}
@@ -1416,11 +1432,13 @@ impl RediffApp {
     }
 
     /// The window's actions on the root element: quit, the topbar
-    /// search's `/`, the command palette's Ctrl/Cmd+P and ESC, the diff
-    /// viewer's find bar and change jumps, and the running split's
-    /// cancel — the root only knows which page is on top. The
-    /// bare-character bindings (`/`, `n`, `p`) let a character through
-    /// while a text input holds the caret — see [`text_input_focused`].
+    /// search's `/`, the command palette's Ctrl/Cmd+P and ESC, the
+    /// conversation's vim walk and the tab cycle, the diff viewer's
+    /// find bar and change jumps, and the running split's cancel — the
+    /// root only knows which page is on top. The bare-character
+    /// bindings (`/`, `n`, `p`, `j`, `k`, `g`, `G`) let a character
+    /// through while a text input holds the caret — see
+    /// [`text_input_focused`].
     ///
     /// Plain closures, not `cx.listener`: a listener dispatches against
     /// the root entity and leases it for the whole body — and a screen
@@ -1505,7 +1523,126 @@ impl RediffApp {
                     });
                 }
             });
+        let root = Self::discussion_window_actions(root, weak);
         Self::diff_window_actions(root, weak)
+    }
+
+    /// The conversation's keyboard walk at the window level: vim's
+    /// motions over the review page — `j`/`k` step its list, `G` and
+    /// `gg` jump the conversation's ends, `g` arms the pair — and
+    /// Ctrl+Tab's cycle over the review page's tabs. The bare
+    /// characters keep the discipline `/`, `n`, and `p` keep: inside a
+    /// text input they are text, and the stroke propagates into the
+    /// caret; the chord claims no input.
+    ///
+    /// The step may read the root's own settings — the chunks' Tests
+    /// filter rides the review's weak handle back to it — so the
+    /// review's update runs unleased: the entity lifts out of a short
+    /// guarded stand first, and the step runs after it ends, the shape
+    /// [`capture_search_keys`] keeps from the other side.
+    fn discussion_window_actions(
+        root: gpui_kit::Div,
+        weak: Option<&WeakEntity<Self>>,
+    ) -> gpui_kit::Div {
+        root.on_action({
+            let weak = weak.cloned();
+            move |_: &review::VimDown, window, cx| {
+                // `j` inside a text input is text, not a step.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                let review = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    this.current_page::<ReviewScreen>(cx)
+                })
+                .flatten();
+                if let Some(review) = review {
+                    review.update(cx, |review, cx| review.navigate(true, cx));
+                }
+            }
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::VimUp, window, cx| {
+                // `k` inside a text input is text, not a step.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                let review = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    this.current_page::<ReviewScreen>(cx)
+                })
+                .flatten();
+                if let Some(review) = review {
+                    review.update(cx, |review, cx| review.navigate(false, cx));
+                }
+            }
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::GoToLastComment, window, cx| {
+                // `G` inside a text input is text, not a jump.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                let review = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    this.current_page::<ReviewScreen>(cx)
+                })
+                .flatten();
+                if let Some(review) = review {
+                    review.update(cx, ReviewScreen::go_to_last_comment);
+                }
+            }
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::VimG, window, cx| {
+                // `g` inside a text input is text, not vim's prefix.
+                if text_input_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                // vim's `gg`: a second `g` inside the window jumps the
+                // conversation to its top; a stale prefix re-arms
+                // instead. The pair's stand lifts the page's handle
+                // with it — the jump runs after the lease ends.
+                let stand = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    let pair = this
+                        .vim_g_pending
+                        .is_some_and(|at| at.elapsed() < VIM_G_WINDOW);
+                    if pair {
+                        this.vim_g_pending = None;
+                    } else {
+                        this.vim_g_pending = Some(std::time::Instant::now());
+                    }
+                    (pair, this.current_page::<ReviewScreen>(cx))
+                });
+                if let Some((true, Some(review))) = stand {
+                    review.update(cx, ReviewScreen::go_to_first_comment);
+                }
+            }
+        })
+        .on_action({
+            let weak = weak.cloned();
+            move |_: &review::NextTab, window, cx| {
+                // A chord, not a character: no text input claims
+                // Ctrl+Tab, so the cycle stands up from wherever the
+                // caret is — and only the review page carries tabs.
+                let review = entity::with_weak(weak.as_ref(), cx, |this, cx| {
+                    let _guard = root_guard::RootUpdateGuard::new();
+                    this.current_page::<ReviewScreen>(cx)
+                })
+                .flatten();
+                if let Some(review) = review {
+                    review.update(cx, |review, cx| review.cycle_review_tab(window, cx));
+                }
+            }
+        })
     }
 
     /// The diff viewer's window actions: the running split's cancel,
@@ -2695,6 +2832,318 @@ mod tests {
             cx.update(|window, cx| window.focused(cx)),
             Some(search_focus),
             "the focus stays in the search"
+        );
+    }
+
+    /// Vim's motion keys keep the same discipline: `j`, `k`, and `g`
+    /// typed into the topbar search land in it — the conversations'
+    /// motions stay silent while a caret is in an input, exactly as
+    /// `n` and `p` do.
+    #[gpui_kit::test]
+    fn vim_keys_stay_out_of_text_inputs(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("/", FocusSearch, None),
+                KeyBinding::new("j", review::VimDown, None),
+                KeyBinding::new("k", review::VimUp, None),
+                KeyBinding::new("g", review::VimG, None),
+            ]);
+        });
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak, window, cx));
+        });
+        // Lift the gate and land on Recent, as the slash test does.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+            if app.read(cx).current_page::<RecentScreen>(cx).is_none() {
+                let recent = app.read(cx).recent.clone();
+                let stack = app.read(cx).stack.clone();
+                stack.update(cx, |stack, cx| {
+                    stack.push(recent, NavMotion::Immediate, cx);
+                });
+            }
+        });
+        settle(cx);
+        // From the root handle `/` focuses the search — no text input
+        // holds the caret there yet.
+        cx.simulate_keystrokes("/");
+        settle(cx);
+        // Inside the input the same characters are text: they type
+        // instead of stepping, walking, or arming vim's pair.
+        cx.simulate_input("jkg");
+        settle(cx);
+        let value = cx.update(|_window, cx| {
+            app.read(cx)
+                .recent
+                .read(cx)
+                .search
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        assert_eq!(value, "jkg", "the characters reach the input");
+        let search_focus = cx.update(|_window, cx| {
+            app.read(cx)
+                .recent
+                .read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+        });
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(search_focus),
+            "the focus stays in the search"
+        );
+    }
+
+    /// Three conversation comments for the root's keyboard test.
+    fn root_test_conversation() -> Vec<rediff_core::github::PullRequestComment> {
+        vec![
+            rediff_core::github::PullRequestComment {
+                id: 7,
+                author: "Copilot".to_owned(),
+                avatar_url: None,
+                body: "Summary.".to_owned(),
+                created_at: "2026-12-22T23:15:37Z".to_owned(),
+            },
+            rediff_core::github::PullRequestComment {
+                id: 8,
+                author: "octo".to_owned(),
+                avatar_url: None,
+                body: "Looks good.".to_owned(),
+                created_at: "2026-12-22T23:20:00Z".to_owned(),
+            },
+            rediff_core::github::PullRequestComment {
+                id: 9,
+                author: "octo".to_owned(),
+                avatar_url: None,
+                body: "Ship it.".to_owned(),
+                created_at: "2026-12-22T23:25:00Z".to_owned(),
+            },
+        ]
+    }
+
+    /// A pull-request review over the root's stack with its
+    /// conversation landed — the root keyboard test's stage. The
+    /// split stands as run, so the tab cycle never dispatches.
+    fn push_conversation_review(
+        app: &Entity<RediffApp>,
+        weak: &WeakEntity<RediffApp>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Entity<ReviewScreen> {
+        let review = cx.update(|window, cx| {
+            let worker = crate::worker::spawn();
+            let stack = app.read(cx).stack.clone();
+            let review = cx.new(|cx| {
+                ReviewScreen::new(
+                    Some(weak.clone()),
+                    stack,
+                    window.window_handle(),
+                    worker,
+                    PathBuf::from("."),
+                    crate::worker::ReviewTarget::PullRequest {
+                        number: 12,
+                        title: "Add a thing".to_owned(),
+                        base: "main".to_owned(),
+                    },
+                    gpui_kit::component::diff::DiffMode::Unified,
+                    crate::comments::Reviewer::default(),
+                    cx,
+                )
+            });
+            let weak_review = review.downgrade();
+            review.update(cx, |review, _| review.set_weak_self(weak_review));
+            review.update(cx, |review, _| {
+                review.loading = false;
+                review.split_started = true;
+            });
+            review.update(cx, |review, cx| {
+                review.note_discussion_landed(
+                    rediff_core::github::PullRequestDiscussion {
+                        body: "Fixes the thing.".to_owned(),
+                        author: "octo".to_owned(),
+                        author_avatar: None,
+                        created_at: "2026-12-01T10:00:00Z".to_owned(),
+                        comments: root_test_conversation(),
+                    },
+                    cx,
+                );
+            });
+            review
+        });
+        cx.update(|_window, cx| {
+            let stack = app.read(cx).stack.clone();
+            stack.update(cx, |stack, cx| {
+                stack.push(review.clone(), NavMotion::Immediate, cx);
+            });
+        });
+        settle(cx);
+        review
+    }
+
+    /// The root routes the conversation's keys: `j`/`k` step, `G` and
+    /// `gg` jump the conversation's ends, and Ctrl+Tab cycles the
+    /// review page's tabs — the bindings dispatched from the root
+    /// focus, no input holding the caret. The cycle proves itself
+    /// through the step: on the Diff tab `j` walks the chunks instead,
+    /// leaving the conversation's selection where it stands.
+    #[gpui_kit::test]
+    fn the_root_routes_the_conversations_keys(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("j", review::VimDown, None),
+                KeyBinding::new("k", review::VimUp, None),
+                KeyBinding::new("g", review::VimG, None),
+                KeyBinding::new("G", review::GoToLastComment, None),
+                KeyBinding::new("ctrl-tab", review::NextTab, None),
+            ]);
+        });
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
+        });
+        // Lift the gate, as the root's keyboard tests do.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _cx| app.gate_blocking = false);
+        });
+        settle(cx);
+        let review = push_conversation_review(&app, &weak, cx);
+        let selected = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_window, cx| review.read(cx).selected_comment)
+        };
+
+        // `j` steps down, `k` walks back.
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(selected(cx), Some(7), "`j` lands on the first comment");
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(selected(cx), Some(8), "`j` steps down");
+        cx.simulate_keystrokes("k");
+        settle(cx);
+        assert_eq!(selected(cx), Some(7), "`k` walks back");
+        // `G` reaches the bottom…
+        cx.simulate_keystrokes("G");
+        settle(cx);
+        assert_eq!(selected(cx), Some(9), "`G` reaches the last comment");
+        // …and `gg` the top.
+        cx.simulate_keystrokes("g g");
+        settle(cx);
+        assert_eq!(selected(cx), Some(7), "`gg` reaches the first comment");
+        // Ctrl+Tab stands the Diff tab up: `j` walks the chunks there —
+        // the conversation's selection stands where it was.
+        cx.simulate_keystrokes("ctrl-tab");
+        settle(cx);
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(
+            selected(cx),
+            Some(7),
+            "on the Diff tab `j` leaves the conversation's selection alone"
+        );
+        // …and cycles back: `j` steps the conversation again.
+        cx.simulate_keystrokes("ctrl-tab");
+        settle(cx);
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        assert_eq!(
+            selected(cx),
+            Some(8),
+            "back on the conversation `j` steps it again"
+        );
+    }
+
+    /// The discussion fetch rides the status bar: the pull-request
+    /// review's open sets the entry synchronously — while the fetch
+    /// dispatches — the bar stands on it, and the fetch's landing
+    /// carries both down. A repository with no origin fails the fetch
+    /// at the git read, before any network: the failure is the landing
+    /// this test waits for. The window stands under the component
+    /// root — the failure's toast drains through the root's render,
+    /// the same wrapper `gpui_kit::open_window` installs.
+    #[gpui_kit::test]
+    fn the_discussion_fetch_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let app_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = app_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| RediffApp::new(None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let app = app_slot.borrow().clone().expect("the root view");
+        let weak = app.downgrade();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
+        });
+        settle(cx);
+        // A pull-request review over a repository with no origin.
+        let repo = crate::testutil::repo_with_branches();
+        let review = cx.update(|window, cx| {
+            let worker = crate::worker::spawn();
+            let stack = app.read(cx).stack.clone();
+            let review = cx.new(|cx| {
+                ReviewScreen::new(
+                    Some(weak.clone()),
+                    stack,
+                    window.window_handle(),
+                    worker,
+                    repo.path().to_path_buf(),
+                    crate::worker::ReviewTarget::PullRequest {
+                        number: 12,
+                        title: "Add a thing".to_owned(),
+                        base: "main".to_owned(),
+                    },
+                    gpui_kit::component::diff::DiffMode::Unified,
+                    crate::comments::Reviewer::default(),
+                    cx,
+                )
+            });
+            let weak_review = review.downgrade();
+            review.update(cx, |review, _| review.set_weak_self(weak_review));
+            review
+        });
+        // The open rides the fetch: the entry stands from its start,
+        // set synchronously while the job dispatches — and the bar
+        // stands on it.
+        cx.update(|_window, cx| {
+            review.update(cx, |review, cx| {
+                assert!(
+                    review.start(cx),
+                    "the open stands — the fetch took the session"
+                );
+            });
+        });
+        let entry = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|_window, cx| {
+                app.read(cx)
+                    .busy
+                    .iter()
+                    .any(|(key, _)| key == BUSY_DISCUSSION)
+            })
+        };
+        assert!(entry(cx), "the fetch's start stands the status bar's entry");
+        assert!(
+            cx.debug_bounds("status-busy").is_some(),
+            "the bar stands on the fetch's entry"
+        );
+        // The landing carries the entry — and the bar with it — down:
+        // the worker's answer arrives from its own thread, parking
+        // stands allowed for the wake the reply triggers.
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !entry(cx)),
+            "the fetch's landing carries the status bar's entry down"
+        );
+        assert!(
+            cx.debug_bounds("status-busy").is_none(),
+            "the bar vanishes with its last entry"
         );
     }
 

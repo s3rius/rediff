@@ -27,7 +27,7 @@ use gpui_kit::{
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
         input::{Enter, Input, InputState, Textarea, TextareaState},
-        scroll::ScrollableElement as _,
+        scroll::{ScrollableElement as _, Scrollbar},
         spinner::Spinner,
         tab::{Tab, TabBar},
         tag::Tag,
@@ -38,10 +38,7 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
-use rediff_core::{
-    github::{PullRequestComment, ReviewEvent},
-    observer::SplitEvent,
-};
+use rediff_core::{github::ReviewEvent, observer::SplitEvent};
 
 use crate::{
     app::RediffApp,
@@ -52,15 +49,19 @@ use crate::{
     worker::ReviewTarget,
 };
 
-use super::{ReviewScreen, ReviewTab, SaveComment, SidebarSection, discussion, hover, peek};
+use super::{
+    ReviewScreen, ReviewTab, SaveComment, SidebarSection, discussion, has_discussion_content,
+    hover, peek,
+};
 
 /// The entry: the whole review page.
 pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::AnyElement {
-    // A pull-request review stands on the conversation until the
-    // reviewer opens the Diff tab: the discussion loads and stands
-    // first, the split waits. The tabs stand once the discussion lands
-    // with content in it; the Discussion tab, once stood up, takes the
-    // window's whole width over the diff.
+    // A pull-request review stands on the conversation from its open —
+    // the tabs stand regardless of what the discussion carries, a
+    // cached answer or an empty pane or the fetch's complaint — and
+    // the split waits. The reviewer's Diff tab calls for it; the
+    // Discussion tab, once stood up, takes the window's whole width
+    // over the diff.
     let discussion_up = screen.discussion_visible();
     let tabs_stand = screen.tabs_stand();
     v_flex()
@@ -964,11 +965,12 @@ fn published_tag() -> gpui_kit::Div {
 // ----------------------------------------------------------------------
 
 impl ReviewScreen {
-    /// The review's tab bar: Discussion over Diff — standing on a
-    /// pull-request review whose discussion landed with content in it.
-    /// The click stands the picked tab up: the discussion pane takes
-    /// the window's whole width, the diff's sidebar and panes ride
-    /// beneath the Diff tab.
+    /// The review's tab bar: Discussion over Diff — standing on every
+    /// pull-request review from its open, whatever the discussion
+    /// carries: a cached answer, an empty pane, or the fetch's
+    /// complaint. The click stands the picked tab up: the discussion
+    /// pane takes the window's whole width, the diff's sidebar and
+    /// panes ride beneath the Diff tab.
     pub(super) fn review_tab_bar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let selected = match self.review_tab {
             ReviewTab::Discussion => 0,
@@ -1011,45 +1013,100 @@ impl ReviewScreen {
     /// GitHub's shape — the description as the first item, an
     /// `Activity` heading over the comments, and the comment box at
     /// the bottom. It takes the window's whole width: the diff's
-    /// sidebar and panes ride beneath the Diff tab. The search's query
-    /// filters the comments while the pane stands.
+    /// sidebar and panes ride beneath the Diff tab. While the answer
+    /// rides the pane stands on its loading line; a fetch that fell
+    /// over stands the complaint and its retry over a cache with
+    /// nothing beneath it; a conversation carrying nothing stands the
+    /// quiet line over the comment box. The search's query filters
+    /// the comments while the pane stands.
     pub(super) fn discussion_pane(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let muted = cx.theme().muted_foreground;
-        // The fetch stands on its own: the pane loads while the answer
-        // rides, and the tabs stand once it lands.
-        let body: gpui_kit::AnyElement = self.pr_timeline.as_ref().map_or_else(
-            || {
+        // The pane stands on whatever the conversation holds: the
+        // answer (cached or fresh) renders; without one, the fetch's
+        // complaint stands over nothing — a failed refresh beneath a
+        // standing answer keeps the answer rendering, its complaint
+        // only toasting.
+        let body: gpui_kit::AnyElement = match self.pr_timeline.as_ref() {
+            None if self.discussion_failed => {
+                let weak_retry = self.weak_self.clone();
                 div()
                     .flex_1()
                     .min_h_0()
                     .px_3()
                     .py_2()
+                    .gap_2()
                     .child(
                         div()
-                            .debug_selector(|| "discussion-loading".to_owned())
+                            .debug_selector(|| "discussion-failed".to_owned())
                             .text_sm()
                             .text_color(muted)
-                            .child("Loading the discussion…"),
+                            .child("The discussion could not be loaded."),
+                    )
+                    .child(
+                        Button::new("retry-discussion")
+                            .debug_selector(|| "retry-discussion".to_owned())
+                            .label("Retry")
+                            .on_click(move |_, _, cx| {
+                                entity::with_weak(weak_retry.as_ref(), cx, |screen, cx| {
+                                    screen.fetch_discussion(cx);
+                                });
+                            }),
                     )
                     .into_any_element()
-            },
-            |timeline| {
-                // The query filters the conversation's comments — the
-                // author or the text carrying it, lowercased both ways.
-                let query = self.chunk_query.trim();
-                let comments: Vec<&PullRequestComment> = timeline
-                    .comments
-                    .iter()
-                    .filter(|comment| {
-                        query.is_empty()
-                            || comment.author.to_lowercase().contains(query)
-                            || comment.body.to_lowercase().contains(query)
-                    })
-                    .collect();
+            }
+            // The wait: the answer rides, and the pane's loading line
+            // takes it.
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .debug_selector(|| "discussion-loading".to_owned())
+                        .text_sm()
+                        .text_color(muted)
+                        .child("Loading the discussion…"),
+                )
+                .into_any_element(),
+            Some(timeline) => self.discussion_timeline(timeline, cx),
+        };
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .when_some(self.comment_box(cx), gpui_kit::ParentElement::child)
+            .into_any_element()
+    }
+
+    /// The conversation's rows: the description as the first item, the
+    /// `Activity` heading over the comments, and between them the
+    /// empty-match's or the quiet line's stand. The pane's own scroll
+    /// container, tracked by the screen's handle: the keyboard walk
+    /// brings the selected comment into view through it, and the
+    /// scrollbar overlay rides the same handle — the pair the
+    /// component's Scrollable composes inside itself, stood up here so
+    /// the comments are the container's direct children (the handle
+    /// counts them by index).
+    fn discussion_timeline(
+        &self,
+        timeline: &rediff_core::github::PullRequestDiscussion,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement {
+        let muted = cx.theme().muted_foreground;
+        // The query filters the conversation's comments — the same
+        // list the pane draws and the keyboard walk steps.
+        let comments = self.visible_comments();
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .child(
                 v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
+                    .id("discussion-scroll")
+                    .size_full()
+                    .track_scroll(&self.discussion_scroll)
+                    .overflow_y_scroll()
                     .gap_2()
                     .px_4()
                     .py_3()
@@ -1065,7 +1122,9 @@ impl ReviewScreen {
                             cx,
                         ))
                     })
-                    // Activity: the heading over the comments.
+                    // Activity: the heading over the comments. The
+                    // reserved border keeps its text in line with the
+                    // items' content beneath.
                     .when(!timeline.comments.is_empty(), |this| {
                         this.child(
                             div()
@@ -1073,11 +1132,15 @@ impl ReviewScreen {
                                 .text_lg()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .pt_2()
+                                .flex_none()
+                                .border_1()
+                                .border_color(gpui_kit::transparent_black())
                                 .child("Activity"),
                         )
                     })
-                    // The comments, in the order they were posted —
-                    // the query's filter standing between.
+                    // The comments, in the order they were posted — the
+                    // query's filter standing between, the keyboard
+                    // selection outlined.
                     .children(comments.iter().map(|comment| {
                         self.discussion_item(
                             comment.id,
@@ -1096,18 +1159,33 @@ impl ReviewScreen {
                                 div()
                                     .text_sm()
                                     .text_color(muted)
+                                    .flex_none()
                                     .child("No comments match."),
                             )
                         },
                     )
-                    .into_any_element()
-            },
-        );
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(body)
-            .when_some(self.comment_box(cx), gpui_kit::ParentElement::child)
+                    // A request carrying nothing to discuss — no
+                    // description beyond whitespace, no comment: the
+                    // pane's quiet line stands over the comment box,
+                    // the tab standing regardless.
+                    .when(!has_discussion_content(timeline), |this| {
+                        this.child(
+                            div()
+                                .debug_selector(|| "discussion-empty".to_owned())
+                                .text_sm()
+                                .text_color(muted)
+                                .flex_none()
+                                .child("No conversation yet."),
+                        )
+                    }),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&self.discussion_scroll)
+                        .id("discussion-scrollbar")
+                        .viewport_from_layout(),
+                ),
+            )
             .into_any_element()
     }
 
@@ -1159,7 +1237,9 @@ impl ReviewScreen {
     /// text beneath. The text stands indented from the author line's left
     /// edge — a few pixels' shift, the reading GitHub's conversation
     /// carries — and rides the Markdown's blocks: prose and collapsibles
-    /// alike.
+    /// alike. The shortcodes in the text stand up as the emoji themselves
+    /// before the render reads them, and the keyboard selection outlines
+    /// the comment it stands on.
     fn discussion_item(
         &self,
         item_id: u64,
@@ -1170,14 +1250,36 @@ impl ReviewScreen {
         cx: &gpui_kit::App,
     ) -> gpui_kit::AnyElement {
         let muted = cx.theme().muted_foreground;
+        // The keyboard selection outlines the comment it names — the
+        // description (item `0`, never a comment's GitHub id) never.
+        let selected = self.selected_comment == Some(item_id);
         // The posting time reads at a glance — `3 days ago` — and the
         // tooltip carries the absolute stamp's own words.
         let relative = discussion::relative_time(stamp_source);
         let absolute = discussion::format_timestamp(stamp_source);
+        // GitHub's shape: the emoji shortcodes stand up as the emoji
+        // themselves before the Markdown reads them.
+        let body = discussion::replace_emoji_shortcodes(body);
+        // The keyboard selection's outline: the border stands reserved
+        // on every item — transparent until the selection names this
+        // one — so stepping never shifts the conversation's layout.
+        // The blue is the theme's own list-active border: the same
+        // blue family the projects list highlights its active row with.
+        let outline = if selected {
+            cx.theme().list_active_border
+        } else {
+            gpui_kit::transparent_black()
+        };
         v_flex()
             .debug_selector(move || format!("discussion-item-{item_id}"))
             .min_w_0()
+            // The scroll container's children keep their natural
+            // height — the pane scrolls them rather than squeezing
+            // them into the viewport.
+            .flex_none()
             .gap_1()
+            .border_1()
+            .border_color(outline)
             // The author line: the face, the name — a link to the
             // profile — and the posting time right after it.
             .child(
@@ -1206,7 +1308,7 @@ impl ReviewScreen {
             // and starting right beneath the author line.
             .child(
                 div().pl_6().min_w_0().children(
-                    discussion::split_discussion_blocks(body)
+                    discussion::split_discussion_blocks(&body)
                         .into_iter()
                         .enumerate()
                         .map(|(ix, block)| self.discussion_block(item_id, ix, &block, cx)),

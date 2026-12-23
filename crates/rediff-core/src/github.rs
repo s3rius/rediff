@@ -172,8 +172,10 @@ pub struct ReviewComment {
 /// A bot's summary, a reviewer's question, anything the Conversation
 /// tab carries: the comments the API's issue endpoint lists for the
 /// request. They stand apart from the diff's inline [`ReviewComment`]s,
-/// which ride lines.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// which ride lines. The serde derives ride the discussion's own: the
+/// cache stands conversations between sessions (see the desktop's
+/// `discussion_cache`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PullRequestComment {
     /// The comment's ID — GitHub's own, stable across edits.
     pub id: u64,
@@ -193,8 +195,11 @@ pub struct PullRequestComment {
 ///
 /// The description carries its author, the time it was posted, and
 /// the Markdown body. The review screen's Discussion tab reads the
-/// whole thing; the title rides the review target, GitHub's own.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// whole thing; the title rides the review target, GitHub's own. The
+/// serde derives carry the discussion cache: the last fetched answer
+/// stands on disk between sessions (see the desktop's
+/// `discussion_cache`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PullRequestDiscussion {
     /// The pull request's description — Markdown, as GitHub carries it;
     /// empty when the author left it blank.

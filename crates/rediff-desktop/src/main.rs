@@ -12,6 +12,7 @@ mod autodownload;
 mod chunk_display;
 mod comments;
 mod config;
+mod discussion_cache;
 mod entity;
 mod github_auth;
 mod highlight;
@@ -107,13 +108,18 @@ fn main() {
             // inside an input or a list, the component's own context
             // binding (caret, row selection) takes over instead. The
             // diff viewer adds its own on top: Ctrl/Cmd+F opens its find
-            // bar, `n`/`p` jump between its changes — all three handled
+            // bar, `n`/`p` jump between its changes — all handled
             // at the root, which knows which page is on top. Bare
             // characters (`/`, `n`, `p`) stay text inside an input: the
             // root's handlers let them propagate while a caret is in one.
-            // ESC cancels a running split — bound globally like the rest,
-            // but the root hands the stroke to any focused input first.
-            // The comment composer's save key is bound by the review page.
+            // The conversation adds vim's motions on top — `j`/`k` step
+            // the review page's list, `G` and `gg` jump the conversation's
+            // ends (`g` arms the pair), and Ctrl+Tab cycles the review
+            // page's tabs; the bare characters keep the same
+            // stay-text discipline. ESC cancels a running split — bound
+            // globally like the rest, but the root hands the stroke to
+            // any focused input first. The comment composer's save key
+            // is bound by the review page.
             cx.bind_keys([
                 gpui_kit::KeyBinding::new("ctrl-q", app::Quit, None),
                 gpui_kit::KeyBinding::new("cmd-q", app::Quit, None),
@@ -122,6 +128,11 @@ fn main() {
                 gpui_kit::KeyBinding::new("cmd-p", app::OpenCommandPalette, None),
                 gpui_kit::KeyBinding::new("down", MoveDown, None),
                 gpui_kit::KeyBinding::new("up", MoveUp, None),
+                gpui_kit::KeyBinding::new("j", screens::review::VimDown, None),
+                gpui_kit::KeyBinding::new("k", screens::review::VimUp, None),
+                gpui_kit::KeyBinding::new("g", screens::review::VimG, None),
+                gpui_kit::KeyBinding::new("G", screens::review::GoToLastComment, None),
+                gpui_kit::KeyBinding::new("ctrl-tab", screens::review::NextTab, None),
                 gpui_kit::KeyBinding::new(
                     "enter",
                     Enter {

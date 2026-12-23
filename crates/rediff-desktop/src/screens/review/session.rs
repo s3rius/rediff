@@ -10,6 +10,7 @@ use rediff_core::observer::SplitEvent;
 use crate::{
     app::{self, RediffApp, Toast},
     autodownload::Notice,
+    discussion_cache,
     settings::DiffModePref,
     worker::{self, CancelToken, Outcome},
 };
@@ -23,11 +24,10 @@ impl ReviewScreen {
     /// the screen only names the target.
     ///
     /// A pull-request review's first open stands on the conversation
-    /// instead: the discussion fetch rides and nothing is split — the
-    /// review job waits for the Diff tab's click, or for a discussion
-    /// that carries nothing to fall through to the diff on its own.
-    /// Every later open — a re-split, a retry, the base's fetch — and
-    /// every other review's open split at once.
+    /// instead: the cached answer stands up at once, the fetch rides
+    /// behind it, and nothing is split — the review job waits for the
+    /// Diff tab's click. Every later open — a re-split, a retry, the
+    /// base's fetch — and every other review's open split at once.
     pub fn start(&mut self, cx: &mut Context<Self>) -> bool {
         self.generation += 1;
         // The stored comments of this review, read back once its identity
@@ -35,9 +35,11 @@ impl ReviewScreen {
         // the first render of the diff.
         self.load_stored_comments();
         if self.is_pr_review() && !self.split_started {
-            // The conversation stands first: the fetch rides, the split
-            // waits for the reviewer's Diff tab — or for a discussion
-            // that carries nothing, which falls through on its own.
+            // The conversation stands first: the cache stands the last
+            // fetched answer up at once, the fetch rides behind it and
+            // replaces it when it lands, and the split waits for the
+            // reviewer's Diff tab.
+            self.load_cached_discussion(discussion_cache::default_dir().as_deref());
             self.fetch_discussion(cx);
             cx.notify();
             return true;
@@ -70,12 +72,10 @@ impl ReviewScreen {
         true
     }
 
-    /// The deferred split: a pull-request review's Diff tab — or a
-    /// discussion that carries nothing, or one whose fetch fell over —
-    /// calls for the diff, and the review job rides then. The cache
-    /// answers when the split has run before. A split already running
-    /// or run stands; every other review splits at once through
-    /// [`start`](Self::start).
+    /// The deferred split: a pull-request review's Diff tab calls for
+    /// the diff, and the review job rides then. The cache answers when
+    /// the split has run before. A split already running or run stands;
+    /// every other review splits at once through [`start`](Self::start).
     pub(super) fn ensure_split(&mut self, cx: &mut Context<Self>) {
         if !self.is_pr_review() || self.split_started {
             return;

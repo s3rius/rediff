@@ -11,11 +11,10 @@
 //! sections (patches, files, comments, view) over the copy control and
 //! the re-generate footer, plus the review controls a pull-request
 //! review carries alone. A pull-request review stands on the
-//! conversation first: nothing is split until the reviewer opens the
-//! Diff tab — or a discussion that carries nothing falls through to
-//! the diff on its own — and one with content in it stands a tab bar,
+//! conversation first, its tab bar standing from the open —
 //! Discussion, the request's title, description, and conversation,
-//! over Diff. It rides beside the diff in the flex row: it never
+//! over Diff — and nothing is split until the reviewer opens the
+//! Diff tab. It rides beside the diff in the flex row: it never
 //! overlays the diff, and each section stays open until its own button
 //! closes it. Comments
 //! belong to this review alone — the target's file on disk — and carry
@@ -79,11 +78,11 @@ use crate::{
 };
 
 // The page's own actions: the composer's save key, the find bar's
-// opening, the diff's change jumps, and the running split's cancel.
+// opening, the diff's change jumps, the running split's cancel, and
+// the conversation's keyboard walk — the vim motions, the tab cycle.
 // The save binding is registered with the page and handled on the
-// composer itself — local to the comment; the other four are bound at
-// the app level and handled at the root, which knows which page is on
-// top.
+// composer itself — local to the comment; the others are bound at the
+// app level and handled at the root, which knows which page is on top.
 mod actions {
     #![allow(clippy::derive_partial_eq_without_eq)]
     gpui_kit::actions!(
@@ -93,11 +92,19 @@ mod actions {
             FindInDiff,
             NextChange,
             PreviousChange,
-            CancelSplit
+            CancelSplit,
+            VimDown,
+            VimUp,
+            VimG,
+            GoToLastComment,
+            NextTab
         ]
     );
 }
-pub use actions::{CancelSplit, FindInDiff, NextChange, PreviousChange, SaveComment};
+pub use actions::{
+    CancelSplit, FindInDiff, GoToLastComment, NextChange, NextTab, PreviousChange, SaveComment,
+    VimDown, VimG, VimUp,
+};
 
 use comments::DraftComment;
 use find::Find;
@@ -121,9 +128,10 @@ pub(super) enum SidebarSection {
 
 /// The review page's tabs: the pull request's discussion — title,
 /// description, conversation — or the diff itself. Only a
-/// pull-request review carries tabs, and only once its discussion
-/// fetch lands with something in it: a request carrying neither
-/// description nor comments stands at the diff alone.
+/// pull-request review carries tabs, and it carries them from the
+/// open: a conversation that is empty or that fails to load stands
+/// the pane's own message up, and the diff tab stands behind it
+/// always.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum ReviewTab {
     /// The diff itself — the session's standing view, and the only
@@ -136,9 +144,9 @@ pub(super) enum ReviewTab {
 }
 
 /// Whether the pull request carries something to discuss: a description
-/// beyond whitespace, or a comment at least. GitHub's own conversation
-/// view — the measure the review's tab bar stands on: a request
-/// carrying neither stands at the diff alone.
+/// beyond whitespace, or a comment at least. The conversation's own
+/// measure of emptiness: a request carrying neither stands the pane's
+/// quiet line up over its comment box.
 pub(super) fn has_discussion_content(
     timeline: &rediff_core::github::PullRequestDiscussion,
 ) -> bool {
@@ -281,10 +289,10 @@ pub struct ReviewScreen {
     /// draws the section; the flag stands for it alone.
     pub pr_open: bool,
     /// The pull request's discussion — the request's details over its
-    /// conversation comments. Fetched when the session starts (a
-    /// pull-request review's tabs stand on the answer) and refreshed
-    /// by the pane's control and the PR watcher; `None` until one
-    /// lands.
+    /// conversation comments. The cache stands the last fetched answer
+    /// up at the open, the session's fetch replaces it when it lands,
+    /// and the PR watcher's refresh stands a fresh one up too; `None`
+    /// until one stands.
     pr_timeline: Option<rediff_core::github::PullRequestDiscussion>,
     /// Whether a discussion fetch has landed since the session
     /// started — the watcher's refresh reads whether one ever did,
@@ -294,19 +302,25 @@ pub struct ReviewScreen {
     /// A discussion fetch is in flight: the pane shows its loading
     /// line, and a second fetch does not queue behind it.
     discussion_fetching: bool,
+    /// The session's discussion fetch failed and nothing stands in its
+    /// place: the pane's complaint — with its retry — takes the
+    /// timeline's place. An answer standing, cached or fresh, keeps
+    /// the pane on it; the failure only toasts.
+    discussion_failed: bool,
     /// The tab the review page stands on — the pull request review's
-    /// discussion or the diff. Starts at the diff: the tabs stand
-    /// once the discussion lands with content in it, and that landing
-    /// picks the Discussion tab up. A review without a discussion
-    /// never leaves it.
+    /// discussion or the diff. A pull-request review starts on the
+    /// Discussion: its tabs stand from the open, whatever the
+    /// conversation carries. A review without a conversation never
+    /// leaves the diff.
     review_tab: ReviewTab,
     /// Whether the review job has been dispatched even once — the
     /// pull-request review's first open stands on the conversation and
-    /// the split waits for the Diff tab (or for a discussion that
-    /// carries nothing): nothing is split until the reviewer asks for
-    /// the diff. Every other review dispatches at once through
-    /// [`start`](Self::start).
-    split_started: bool,
+    /// the split waits for the Diff tab's click: nothing is split
+    /// until the reviewer asks for the diff. Every other review
+    /// dispatches at once through [`start`](Self::start).
+    /// Crate-visible: the root's keyboard test stands the split up as
+    /// run so the tab cycle never dispatches.
+    pub(crate) split_started: bool,
     /// The discussion pane's comment box — a pull-request review's
     /// textarea under the timeline, window-bound like the search input
     /// and the review comment box. `None` until the deferred build
@@ -326,6 +340,17 @@ pub struct ReviewScreen {
     /// within it. An absent key stands at the block's own default:
     /// GitHub's `<details>` opens collapsed unless it carries `open`.
     details_open: HashMap<(u64, usize), bool>,
+    /// The conversation comment the keyboard selection stands on —
+    /// its GitHub ID, stable across the query's filtering: a comment
+    /// the query filters out simply carries no outline, and the next
+    /// step starts over from the first visible comment. `None` until
+    /// the first step. Crate-visible: the root's keyboard test in
+    /// `app` asserts on what the dispatched keys select.
+    pub(crate) selected_comment: Option<u64>,
+    /// The discussion pane's scroll container, tracked by handle: a
+    /// step or a jump brings the selected comment into view through
+    /// it.
+    discussion_scroll: gpui_kit::ScrollHandle,
     /// The reviewer behind the comments: the repository's git identity
     /// and the signed-in GitHub account's face, read once when the
     /// session starts. Every comment the screen writes is stamped with
@@ -444,6 +469,16 @@ impl ReviewScreen {
             window_handle,
             matches!(target, ReviewTarget::PullRequest { .. }),
         );
+        // The tabs stand on every pull-request review from the open —
+        // the conversation may carry nothing, or fail to load, and the
+        // pane's own states stand in — so the Discussion tab is the
+        // one picked from the first frame; every other review stands
+        // at the diff.
+        let review_tab = if matches!(target, ReviewTarget::PullRequest { .. }) {
+            ReviewTab::Discussion
+        } else {
+            ReviewTab::Diff
+        };
         Self {
             weak,
             stack,
@@ -486,7 +521,8 @@ impl ReviewScreen {
             pr_timeline: None,
             discussion_fetched: false,
             discussion_fetching: false,
-            review_tab: ReviewTab::default(),
+            discussion_failed: false,
+            review_tab,
             split_started: false,
             reviewer,
             pending_deletions: Vec::new(),
@@ -497,6 +533,8 @@ impl ReviewScreen {
             discussion_input_sub: None,
             posting_comment: false,
             details_open: HashMap::new(),
+            selected_comment: None,
+            discussion_scroll: gpui_kit::ScrollHandle::default(),
             publishing: false,
             expanded_files: HashSet::new(),
             search: None,
@@ -544,16 +582,31 @@ impl ReviewScreen {
         }
     }
 
-    /// Whether the tab bar stands: a pull-request review whose
-    /// discussion has landed with something in it — a description or
-    /// a comment. A request carrying neither stands at the diff
-    /// alone, the tab bar nowhere.
-    pub(super) fn tabs_stand(&self) -> bool {
+    /// Ctrl+Tab's step: the next tab — Discussion over Diff and back.
+    /// The tab bar must stand: only a pull-request review carries tabs,
+    /// whatever its conversation holds. The search's label follows the
+    /// tab, the same as the bar's click — and the Diff tab's first
+    /// stand calls the deferred split through [`set_review_tab`].
+    pub fn cycle_review_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs_stand() {
+            return;
+        }
+        let next = match self.review_tab {
+            ReviewTab::Discussion => ReviewTab::Diff,
+            ReviewTab::Diff => ReviewTab::Discussion,
+        };
+        self.set_review_tab(next, cx);
+        self.sync_search_placeholder(window, cx);
+    }
+
+    /// Whether the tab bar stands: every pull-request review carries
+    /// it from the open — the discussion tab may hold a cached
+    /// answer, an empty pane, or the failure's complaint, and the tab
+    /// stands regardless; the diff tab stands behind it always. A
+    /// review that is no pull request carries no conversation to
+    /// switch to, and no tabs.
+    pub(super) const fn tabs_stand(&self) -> bool {
         self.is_pr_review()
-            && self
-                .pr_timeline
-                .as_ref()
-                .is_some_and(has_discussion_content)
     }
 
     /// Whether the discussion pane stands over the diff: a
@@ -2636,10 +2689,13 @@ mod tests {
             "a working-tree review carries no pull-request section"
         );
         // The pull-request review: the section stands — the page over
-        // the diff, the split having run.
+        // the diff, the split having run and the Diff tab picked.
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
-        screen.update(cx, |screen, _| screen.split_started = true);
+        screen.update(cx, |screen, _| {
+            screen.split_started = true;
+            screen.review_tab = ReviewTab::Diff;
+        });
         settle(cx);
         assert!(
             cx.debug_bounds("sidebar-pr-toggle").is_some(),
@@ -2651,9 +2707,9 @@ mod tests {
     }
 
     /// The discussion fetch stands on the pull-request review's open:
-    /// the pane's tabs stand on the answer, so the session's start
-    /// fires it — a working-tree review has no request to fetch, and a
-    /// fetch in flight is not queued behind.
+    /// the cached answer stands up first and the session's start fires
+    /// the fetch behind it — a working-tree review has no request to
+    /// fetch, and a fetch in flight is not queued behind.
     #[gpui_kit::test]
     fn the_discussion_fetch_rides_the_reviews_open(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -2705,8 +2761,9 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         // The pull-request review: the open stands the conversation —
         // the fetch rides, the split waits. (The assertions ride
-        // synchronously: the fetch's failure would fall through to the
-        // split once it lands, and the deferral is what the open owes.)
+        // synchronously: the deferral is what the open owes — the
+        // fetch's failure lands on the pane's complaint, the split
+        // standing deferred all the same.)
         let (screen, cx) = review_over_target(
             cx,
             DiffMode::Unified,
@@ -2744,10 +2801,11 @@ mod tests {
     }
 
     /// The conversation stands first, and the split waits for the
-    /// reviewer's Diff tab: before the landing, the discussion pane
-    /// stands over the diff with no tabs and no sidebar; a landing
-    /// with content stands the tabs and picks Discussion, leaving the
-    /// split deferred; the Diff tab's click calls for it.
+    /// reviewer's Diff tab: the tabs stand from the open; before the
+    /// landing, the discussion pane stands over the diff with no
+    /// sidebar; the landing replaces the pane's rows, leaving the tab
+    /// and the deferred split as they were; the Diff tab's click
+    /// calls for it.
     #[gpui_kit::test]
     fn the_conversation_stands_first_and_the_diff_tab_calls_the_split(
         cx: &mut gpui_kit::TestAppContext,
@@ -2766,15 +2824,16 @@ mod tests {
             "the discussion pane stands over the diff"
         );
         assert!(
-            cx.debug_bounds("review-tabs").is_none(),
-            "the tabs wait on the landing"
+            cx.debug_bounds("review-tabs").is_some(),
+            "the tabs stand from the open, whatever the discussion carries"
         );
         assert!(
             cx.debug_bounds("sidebar-patches-toggle").is_none(),
             "the diff's sidebar waits for the Diff tab"
         );
-        // A landing with content stands the tabs, Discussion picked —
-        // the split still deferred…
+        // The landing replaces the pane's rows — the tab stands where
+        // it stood, Discussion picked from the open, and the split
+        // stays deferred…
         screen.update(cx, |screen, cx| {
             screen.note_discussion_landed(
                 PullRequestDiscussion {
@@ -2794,7 +2853,7 @@ mod tests {
         assert!(!started, "the landing leaves the split deferred");
         assert!(
             cx.debug_bounds("review-tabs").is_some(),
-            "the landing stands the tabs"
+            "the tabs stand through the landing"
         );
         // …until the Diff tab's click calls for it: the review job rides.
         screen.update(cx, |screen, cx| {
@@ -2876,15 +2935,15 @@ mod tests {
         });
     }
 
-    /// The tab bar's gate and the Discussion pane's rows: a
-    /// pull-request review whose discussion landed with content in it
-    /// stands the tabs — Discussion picked — and the pane renders the
-    /// whole timeline: the title, the description's author and body,
-    /// the comments under the refresh control. A request carrying
-    /// neither description nor comments stands at the diff alone, and
-    /// a working-tree review never stands tabs.
+    /// The tab bar's gate and the Discussion pane's rows: every
+    /// pull-request review stands the tabs from its open — whatever
+    /// the discussion carries — and a working-tree review never stands
+    /// tabs. A landing with nothing in it stands the pane's quiet line
+    /// over the comment box, the split staying deferred; the landing
+    /// with content renders the whole timeline: the description's
+    /// author and body, the comments under the refresh control.
     #[gpui_kit::test]
-    fn the_tabs_stand_only_on_a_discussion_with_content(cx: &mut gpui_kit::TestAppContext) {
+    fn the_tabs_stand_on_every_pull_request_review(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
@@ -2900,17 +2959,20 @@ mod tests {
             cx.debug_bounds("review-tabs").is_none(),
             "a working-tree review stands no tabs"
         );
-        // The pull-request review before the fetch lands: the diff
-        // rides alone while the answer is out.
+        // The pull-request review before the fetch lands: the tabs
+        // stand from the open while the pane's loading line takes the
+        // wait.
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         settle(cx);
         assert!(
-            cx.debug_bounds("review-tabs").is_none(),
-            "the tabs wait on the discussion's landing"
+            cx.debug_bounds("review-tabs").is_some(),
+            "the tabs stand from the open, whatever the discussion carries"
         );
         // A landing with nothing in it — no description, no comments:
-        // the diff stands alone still, and the deferred split rides.
+        // the pane's quiet line stands over the comment box, the tab
+        // standing regardless, and the split stays deferred — the
+        // empty conversation is the page's answer, not a fall-through.
         screen.update(cx, |screen, cx| {
             screen.note_discussion_landed(
                 PullRequestDiscussion {
@@ -2925,17 +2987,22 @@ mod tests {
         });
         settle(cx);
         assert!(
-            cx.debug_bounds("review-tabs").is_none(),
-            "a request carrying no conversation stands at the diff alone"
+            cx.debug_bounds("review-tabs").is_some(),
+            "an empty conversation stands the tabs all the same"
         );
-        // The fall-through rides the split: nothing to discuss, the
-        // diff is all there is — the review job goes out at once.
         let started = cx.update(|_window, cx| screen.read(cx).split_started);
         assert!(
-            started,
-            "a discussion carrying nothing falls through to the diff — the split rides"
+            !started,
+            "an empty conversation does not fall through to the diff"
         );
-        // The landing with content: the tabs stand, Discussion picked…
+        assert!(
+            cx.debug_bounds("discussion-empty").is_some(),
+            "the pane's quiet line stands over the comment box"
+        );
+        // The landing with content: the pane renders the whole
+        // timeline over the diff — the description as the first item,
+        // the Activity heading, the comment; the title rides the
+        // header alone.
         screen.update(cx, |screen, cx| {
             screen.note_discussion_landed(
                 PullRequestDiscussion {
@@ -2958,17 +3025,18 @@ mod tests {
         settle(cx);
         assert!(
             cx.debug_bounds("review-tabs").is_some(),
-            "the landing with content stands the tabs"
+            "the tabs stand through the landing"
         );
         let tab = cx.update(|_window, cx| screen.read(cx).review_tab);
         assert_eq!(
             tab,
             ReviewTab::Discussion,
-            "the standing-up landing picks the Discussion tab"
+            "the open picked the Discussion tab"
         );
-        // …and the pane renders the whole timeline over the diff: the
-        // description as the first item, the Activity heading, the
-        // comment — the title rides the header alone.
+        assert!(
+            cx.debug_bounds("discussion-empty").is_none(),
+            "the quiet line falls with the content"
+        );
         assert!(
             cx.debug_bounds("discussion-item-0").is_some(),
             "the description stands as the conversation's first item"
@@ -2980,6 +3048,150 @@ mod tests {
         assert!(
             cx.debug_bounds("discussion-item-7").is_some(),
             "the fetched comment renders as an item"
+        );
+    }
+
+    /// The pane's states without a fresh answer: the fetch's complaint
+    /// and its retry stand over a cache with nothing beneath it; a
+    /// retry's fetch in flight takes the loading line's place; and a
+    /// failed refresh beneath a standing answer keeps the answer
+    /// rendering — the complaint only toasts.
+    #[gpui_kit::test]
+    fn the_failed_fetch_stands_its_complaint_over_nothing(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // The fetch fell over with nothing standing beneath it: the
+        // pane's complaint and its retry take the timeline's place.
+        screen.update(cx, |screen, _| {
+            screen.discussion_failed = true;
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-failed").is_some(),
+            "the complaint stands over a cache with nothing beneath it"
+        );
+        assert!(
+            cx.debug_bounds("retry-discussion").is_some(),
+            "the retry stands with the complaint"
+        );
+        // A retry's fetch in flight: the loading line takes the wait,
+        // the complaint falls — the fetch clears it at its start.
+        screen.update(cx, |screen, _| {
+            screen.discussion_failed = false;
+            screen.discussion_fetching = true;
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-failed").is_none(),
+            "the retry's fetch takes the complaint down"
+        );
+        assert!(
+            cx.debug_bounds("discussion-loading").is_some(),
+            "the loading line takes the wait"
+        );
+        // A failed refresh beneath a standing answer keeps the answer
+        // rendering: the pane stands on the timeline, the complaint
+        // having nothing to take.
+        screen.update(cx, |screen, cx| {
+            screen.discussion_fetching = false;
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: "Fixes the thing.".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: Vec::new(),
+                },
+                cx,
+            );
+            screen.discussion_failed = true;
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-item-0").is_some(),
+            "the standing answer keeps rendering"
+        );
+        assert!(
+            cx.debug_bounds("discussion-failed").is_none(),
+            "the complaint stands only over nothing"
+        );
+    }
+
+    /// The open stands the cached conversation up: the request's last
+    /// fetched answer renders at once — the session's fetch replacing
+    /// it when it lands — and an answer already standing outranks the
+    /// cache: this session's fetch is fresher than the last one
+    /// stored.
+    #[gpui_kit::test]
+    fn the_cached_conversation_stands_up_at_the_open(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
+        // The stored answer: the request's last fetched conversation.
+        crate::discussion_cache::store(
+            Some(dir.path()),
+            repo.path(),
+            12,
+            &PullRequestDiscussion {
+                body: "Fixes the thing.".to_owned(),
+                author: "octo".to_owned(),
+                author_avatar: None,
+                created_at: "2026-12-01T10:00:00Z".to_owned(),
+                comments: Vec::new(),
+            },
+        );
+        // The open's cache read stands it up at once.
+        screen.update(cx, |screen, _| {
+            screen.load_cached_discussion(Some(dir.path()));
+        });
+        let body = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .pr_timeline
+                .as_ref()
+                .map(|timeline| timeline.body.clone())
+        });
+        assert_eq!(
+            body.as_deref(),
+            Some("Fixes the thing."),
+            "the cached answer stands at the open"
+        );
+        // The session's fetch lands with a fresher answer — and the
+        // cache no longer replaces it: a standing answer outranks it.
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: "Fixes the thing, for real.".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: Vec::new(),
+                },
+                cx,
+            );
+            screen.load_cached_discussion(Some(dir.path()));
+        });
+        let body = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .pr_timeline
+                .as_ref()
+                .map(|timeline| timeline.body.clone())
+        });
+        assert_eq!(
+            body.as_deref(),
+            Some("Fixes the thing, for real."),
+            "the session's answer outranks the cache"
         );
     }
 
@@ -3091,6 +3303,262 @@ mod tests {
         });
         let visible = cx.update(|_window, cx| screen.read(cx).discussion_visible());
         assert!(visible, "the Discussion tab gives the search back");
+    }
+
+    /// The comment the keyboard selection stands on, as the tests see
+    /// it: the conversation's GitHub id, `None` until the first step.
+    fn selected_comment(
+        screen: &Entity<ReviewScreen>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<u64> {
+        cx.update(|_window, cx| screen.read(cx).selected_comment)
+    }
+
+    /// The conversation's keyboard walk: the arrows and vim's `j`/`k`
+    /// step the selection through the comments the query shows,
+    /// clamped at both ends; a step from no selection — or one the
+    /// query filtered out — lands on the first visible comment. On the
+    /// Diff tab the same step walks the chunks instead.
+    #[gpui_kit::test]
+    fn the_conversations_keyboard_walk_steps_its_comments(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let second = chunk_display::fixtures::chunk_patch(20, "TWENTY");
+        let (screen, cx) = review_over_target(
+            cx,
+            DiffMode::Unified,
+            pr_target(),
+            &display,
+            &[first, second],
+        );
+        // The split stands as run: the Diff tab's stand never dispatches.
+        screen.update(cx, |screen, _| screen.split_started = true);
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: "Fixes the thing.".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: vec![
+                        PullRequestComment {
+                            id: 7,
+                            author: "Copilot".to_owned(),
+                            avatar_url: None,
+                            body: "Summary.".to_owned(),
+                            created_at: "2026-12-22T23:15:37Z".to_owned(),
+                        },
+                        PullRequestComment {
+                            id: 8,
+                            author: "octo".to_owned(),
+                            avatar_url: None,
+                            body: "Looks good.".to_owned(),
+                            created_at: "2026-12-22T23:20:00Z".to_owned(),
+                        },
+                        PullRequestComment {
+                            id: 9,
+                            author: "octo".to_owned(),
+                            avatar_url: None,
+                            body: "Ship it.".to_owned(),
+                            created_at: "2026-12-22T23:25:00Z".to_owned(),
+                        },
+                    ],
+                },
+                cx,
+            );
+        });
+        settle(cx);
+        // Down from no selection lands on the first comment…
+        screen.update(cx, |screen, cx| screen.navigate_comments(true, cx));
+        assert_eq!(
+            selected_comment(&screen, cx),
+            Some(7),
+            "the first step lands on the first"
+        );
+        // …and steps down through them, clamped at the last.
+        screen.update(cx, |screen, cx| screen.navigate_comments(true, cx));
+        assert_eq!(selected_comment(&screen, cx), Some(8));
+        screen.update(cx, |screen, cx| screen.navigate_comments(true, cx));
+        assert_eq!(selected_comment(&screen, cx), Some(9));
+        screen.update(cx, |screen, cx| screen.navigate_comments(true, cx));
+        assert_eq!(
+            selected_comment(&screen, cx),
+            Some(9),
+            "the last comment clamps"
+        );
+        // Up walks back, and clamps at the first.
+        screen.update(cx, |screen, cx| screen.navigate_comments(false, cx));
+        assert_eq!(selected_comment(&screen, cx), Some(8));
+        screen.update(cx, |screen, cx| screen.navigate_comments(false, cx));
+        assert_eq!(selected_comment(&screen, cx), Some(7));
+        screen.update(cx, |screen, cx| screen.navigate_comments(false, cx));
+        assert_eq!(
+            selected_comment(&screen, cx),
+            Some(7),
+            "the first comment clamps"
+        );
+        // The query's filter stands between: a selection it filters
+        // out steps from the first visible comment anew.
+        screen.update(cx, |screen, _| screen.chunk_query = "copilot".to_owned());
+        settle(cx);
+        screen.update(cx, |screen, cx| screen.navigate_comments(true, cx));
+        assert_eq!(
+            selected_comment(&screen, cx),
+            Some(7),
+            "the filtered-out selection restarts from the first visible"
+        );
+        screen.update(cx, |screen, cx| screen.navigate_comments(true, cx));
+        assert_eq!(
+            selected_comment(&screen, cx),
+            Some(7),
+            "the single visible comment clamps"
+        );
+        // On the Diff tab the same step walks the chunks instead.
+        screen.update(cx, |screen, cx| {
+            screen.chunk_query = String::new();
+            screen.set_review_tab(ReviewTab::Diff, cx);
+        });
+        let chunk_before = cx.update(|_window, cx| screen.read(cx).selected_chunk);
+        screen.update(cx, |screen, cx| screen.navigate(true, cx));
+        let chunk_after = cx.update(|_window, cx| screen.read(cx).selected_chunk);
+        assert_ne!(
+            chunk_before, chunk_after,
+            "the Diff tab's step walks the chunks"
+        );
+    }
+
+    /// vim's `G` and `gg`: the conversation's ends — the last comment,
+    /// the first — and the pane scrolls the jumped-to comment into
+    /// view: the last one drags the pane down, the first climbs back.
+    #[gpui_kit::test]
+    fn the_vim_jump_keys_reach_the_conversations_ends(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over_target(
+            cx,
+            DiffMode::Unified,
+            pr_target(),
+            &display,
+            std::slice::from_ref(&first),
+        );
+        // Fifteen comments with bodies that run: the conversation
+        // overflows the window, so a jump has somewhere to scroll.
+        let comments: Vec<PullRequestComment> = (0..15)
+            .map(|ix| PullRequestComment {
+                id: ix + 1,
+                author: "octo".to_owned(),
+                avatar_url: None,
+                body: format!(
+                    "Line one of comment {}.\n\nLine two rides on.\n\nLine three as well.",
+                    ix + 1
+                ),
+                created_at: "2026-12-22T23:15:37Z".to_owned(),
+            })
+            .collect();
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: "Fixes the thing.".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments,
+                },
+                cx,
+            );
+        });
+        settle(cx);
+        // `G`: the last comment — and the pane scrolls down to it.
+        screen.update(cx, ReviewScreen::go_to_last_comment);
+        assert_eq!(selected_comment(&screen, cx), Some(15));
+        settle(cx);
+        let down = cx.update(|_window, cx| screen.read(cx).discussion_scroll.offset().y);
+        assert!(
+            down < gpui_kit::px(-100.),
+            "the pane scrolled down to the last comment: {down:?}"
+        );
+        // `gg`: back up to the first comment — the pane climbs.
+        screen.update(cx, ReviewScreen::go_to_first_comment);
+        assert_eq!(selected_comment(&screen, cx), Some(1));
+        settle(cx);
+        let back = cx.update(|_window, cx| screen.read(cx).discussion_scroll.offset().y);
+        assert!(
+            back > down,
+            "the pane climbed back up: {back:?} over {down:?}"
+        );
+    }
+
+    /// Ctrl+Tab's cycle: the tabs stand on a pull-request review whose
+    /// conversation landed — Discussion over Diff and back. A review
+    /// carrying no tabs stands still.
+    #[gpui_kit::test]
+    fn ctrl_tab_cycles_the_review_tabs(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        // A working-tree review carries no tabs: the cycle stands still.
+        let (screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            std::slice::from_ref(&first),
+        );
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| screen.cycle_review_tab(window, cx));
+        });
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).review_tab),
+            ReviewTab::Diff,
+            "a review carrying no tabs stands still"
+        );
+        // The pull-request review with a landed conversation: the tabs
+        // stand, and the cycle flips them — the split standing as run,
+        // the Diff tab's stand never dispatches.
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, _| screen.split_started = true);
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: "Fixes the thing.".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: vec![PullRequestComment {
+                        id: 7,
+                        author: "Copilot".to_owned(),
+                        avatar_url: None,
+                        body: "Summary.".to_owned(),
+                        created_at: "2026-12-22T23:15:37Z".to_owned(),
+                    }],
+                },
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).review_tab),
+            ReviewTab::Discussion,
+            "the landed conversation stands the Discussion tab up"
+        );
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| screen.cycle_review_tab(window, cx));
+        });
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).review_tab),
+            ReviewTab::Diff,
+            "the cycle stands the Diff tab up"
+        );
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| screen.cycle_review_tab(window, cx));
+        });
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).review_tab),
+            ReviewTab::Discussion,
+            "the cycle stands the conversation back up"
+        );
     }
 
     /// The `<details>` block in a comment stands collapsible: the
@@ -3278,8 +3746,12 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
-        // The page stands over the diff — the split has run.
-        screen.update(cx, |screen, _| screen.split_started = true);
+        // The page stands over the diff — the split has run and the
+        // Diff tab picked.
+        screen.update(cx, |screen, _| {
+            screen.split_started = true;
+            screen.review_tab = ReviewTab::Diff;
+        });
         cx.update(|window, cx| {
             screen.update(cx, |screen, cx| {
                 screen.review_body = Some(cx.new(|cx| {
@@ -3399,8 +3871,10 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
-            // The page stands over the diff — the split has run.
+            // The page stands over the diff — the split has run and
+            // the Diff tab picked.
             screen.split_started = true;
+            screen.review_tab = ReviewTab::Diff;
             screen.comments_open = true;
             cx.notify();
         });
@@ -3803,8 +4277,10 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
-            // The page stands over the diff — the split has run.
+            // The page stands over the diff — the split has run and
+            // the Diff tab picked.
             screen.split_started = true;
+            screen.review_tab = ReviewTab::Diff;
             screen.save_comment(
                 "f.txt".to_owned(),
                 DiffSide::Modified,

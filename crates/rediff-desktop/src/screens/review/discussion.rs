@@ -6,28 +6,33 @@
 //! comments: the reviewer's own comments and their store live in
 //! [`crate::comments`] and [`super::comments`].
 //!
-//! The fetch stands up on the session's start — a pull-request
-//! review's tabs stand on the answer — and the root's PR watcher
-//! raises [`note_pr_discussion_updated`](Self::note_pr_discussion_updated)
+//! The fetch stands up on the session's start: the cached answer —
+//! the last fetched conversation, [`crate::discussion_cache`]'s —
+//! stands at the open and the fetch replaces it when it lands. The
+//! root's PR watcher raises
+//! [`note_pr_discussion_updated`](Self::note_pr_discussion_updated)
 //! when the request the page reviews moves: a fetch already landed
 //! refreshes, so the pane reads the fresh list.
 
+use std::borrow::Cow;
+
 use gpui_kit::{Context, WeakEntity};
 
-use crate::{app::Toast, worker};
+use crate::{app::Toast, discussion_cache, worker};
 
-use super::{ReviewScreen, ReviewTab};
+use super::ReviewScreen;
 
 impl ReviewScreen {
     /// Fetch the pull request's discussion: the pane's rows stand on
     /// the answer — the request's details over its conversation
     /// comments. Guarded — a fetch in flight is not queued behind, and
     /// a target that is no pull request has nothing to fetch. The
+    /// status bar carries the fetch from its start to its end. The
     /// failure toasts the API's complaint; whatever the pane held
-    /// before stands, and the page falls through to the diff — the
-    /// deferred split rides. A landing that stands the tabs up picks
-    /// the Discussion tab — the request's conversation is what a pull
-    /// request opens on.
+    /// before stands — the cached answer keeps rendering, and with
+    /// nothing beneath it the pane's complaint takes the place — the
+    /// page never falls through to the diff on its own anymore. The
+    /// answer lands in the cache: the next open stands it up at once.
     pub(super) fn fetch_discussion(&mut self, cx: &mut Context<Self>) {
         let Some(number) = self.pr_number() else {
             return;
@@ -36,6 +41,15 @@ impl ReviewScreen {
             return;
         }
         self.discussion_fetching = true;
+        // A retry rides over the last fetch's complaint: the pane's
+        // loading line takes the wait while the new fetch runs.
+        self.discussion_failed = false;
+        crate::app::busy(
+            self.weak.as_ref(),
+            crate::app::BUSY_DISCUSSION,
+            Some("Fetching the discussion…"),
+            cx,
+        );
         cx.notify();
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -45,6 +59,8 @@ impl ReviewScreen {
             reply: tx,
         }) {
             self.discussion_fetching = false;
+            self.discussion_failed = true;
+            crate::app::busy(self.weak.as_ref(), crate::app::BUSY_DISCUSSION, None, cx);
             crate::app::toast(
                 self.weak.as_ref(),
                 Toast::Error,
@@ -53,15 +69,33 @@ impl ReviewScreen {
             );
             return;
         }
+        // The root's handle rides the fetch: should the page go before
+        // the answer lands, the status bar's entry still clears.
+        let root = self.weak.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
             let Some(screen) = this.upgrade() else {
+                // The page is gone: the fetch's business ends anyway —
+                // the status bar's entry clears through the root.
+                crate::app::busy(root.as_ref(), crate::app::BUSY_DISCUSSION, None, cx);
                 return;
             };
             screen.update(cx, |screen, cx| {
                 screen.discussion_fetching = false;
+                // The fetch's business ends with the answer, whatever
+                // the answer was.
+                crate::app::busy(screen.weak.as_ref(), crate::app::BUSY_DISCUSSION, None, cx);
                 match outcome {
                     Some(worker::Outcome::PullRequestDiscussion(Ok(timeline))) => {
+                        // The answer stands in the cache: the next
+                        // open renders it at once, this session's fetch
+                        // replacing it as it lands.
+                        discussion_cache::store(
+                            discussion_cache::default_dir().as_deref(),
+                            &screen.repo_root,
+                            number,
+                            &timeline,
+                        );
                         screen.note_discussion_landed(timeline, cx);
                     }
                     Some(worker::Outcome::PullRequestDiscussion(Err(err))) => {
@@ -71,18 +105,16 @@ impl ReviewScreen {
                             format!("could not load the pull request's discussion: {err}"),
                             cx,
                         );
-                        // The conversation could not be read: the page
-                        // falls through to the diff — the split rides
-                        // and the search stands back on the chunks.
-                        screen.ensure_split(cx);
-                        screen.sync_search_placeholder_off_window(cx);
+                        // The conversation could not be read: the pane
+                        // stands the complaint over its own place — or
+                        // keeps rendering the answer standing beneath.
+                        screen.discussion_failed = true;
                     }
                     // The job was dropped or the worker went away
-                    // mid-fetch: a loading pane that never lands stands
-                    // on nothing — the page falls through the same way.
+                    // mid-fetch: the complaint stands the same way —
+                    // the pane never falls through to the diff.
                     _ => {
-                        screen.ensure_split(cx);
-                        screen.sync_search_placeholder_off_window(cx);
+                        screen.discussion_failed = true;
                     }
                 }
                 cx.notify();
@@ -91,33 +123,38 @@ impl ReviewScreen {
         .detach();
     }
 
+    /// Stand the cached conversation up at the open: the last fetched
+    /// answer renders at once and this session's fetch replaces it
+    /// when it lands. A miss stands nothing — the pane's loading line
+    /// takes the wait. An answer already standing outranks the cache:
+    /// this session's fetch is fresher than the last one stored.
+    pub(super) fn load_cached_discussion(&mut self, dir: Option<&std::path::Path>) {
+        let Some(number) = self.pr_number() else {
+            return;
+        };
+        if self.pr_timeline.is_some() {
+            return;
+        }
+        if let Some(timeline) = discussion_cache::lookup(dir, &self.repo_root, number) {
+            self.pr_timeline = Some(timeline);
+        }
+    }
+
     /// A discussion fetch landed with an answer: the timeline stands
-    /// as the pane's rows. A landing that stands the tab bar up — the
-    /// tabs stood nowhere before and this answer carries content in
-    /// it — picks the Discussion tab: the request's conversation is
-    /// what a pull request opens on, GitHub's own shape. A landing
-    /// under tabs already standing leaves the reviewer's tab alone;
-    /// the refresh reads into whatever tab they stand on. A landing
-    /// that stands no tabs — one carrying nothing, or a refresh whose
-    /// content collapsed them — falls through to the diff: the
-    /// deferred split rides.
-    pub(super) fn note_discussion_landed(
+    /// as the pane's rows, replacing whatever stood before — the
+    /// cached answer or a prior refresh. The reviewer's tab stands
+    /// wherever they left it: a landing never moves it. Crate-visible:
+    /// the root's keyboard test stands a conversation up without the
+    /// network's round trip.
+    pub(crate) fn note_discussion_landed(
         &mut self,
         timeline: rediff_core::github::PullRequestDiscussion,
         cx: &mut Context<Self>,
     ) {
-        let tabs_stood = self.tabs_stand();
         self.pr_timeline = Some(timeline);
         self.discussion_fetched = true;
-        if !tabs_stood && self.tabs_stand() {
-            self.review_tab = ReviewTab::Discussion;
-        }
-        if !self.tabs_stand() {
-            self.ensure_split(cx);
-        }
-        // The search's label follows the pane: a landing that stands
-        // no tabs falls through to the diff, and the query stands back
-        // on the chunks.
+        self.discussion_failed = false;
+        // The search's label follows the pane.
         self.sync_search_placeholder_off_window(cx);
     }
 
@@ -207,6 +244,144 @@ impl ReviewScreen {
         })
         .detach();
     }
+
+    /// The review page's keyboard step — the arrow keys and vim's
+    /// `j`/`k`: the conversation's comments while the discussion pane
+    /// stands, the diff's chunks otherwise. The same step either way.
+    pub fn navigate(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.discussion_visible() {
+            self.navigate_comments(down, cx);
+        } else {
+            self.navigate_chunks(down, cx);
+        }
+    }
+
+    /// The conversation's keyboard walk: step the selection through
+    /// the visible comments — the query's filter standing between —
+    /// clamped at both ends; a step from no selection, or one the
+    /// query filtered out, lands on the first. The stepped comment
+    /// scrolls into view and the pane outlines it.
+    pub fn navigate_comments(&mut self, down: bool, cx: &mut Context<Self>) {
+        if !self.discussion_visible() {
+            return;
+        }
+        let visible = self.visible_comments();
+        let current = self
+            .selected_comment
+            .and_then(|id| visible.iter().position(|comment| comment.id == id));
+        // step_row clamps into the set — an empty one steps nowhere.
+        let Some(next) = super::chunks::step_row(current, down, visible.len()) else {
+            return;
+        };
+        if current == Some(next) {
+            return;
+        }
+        let comment = visible[next];
+        self.selected_comment = Some(comment.id);
+        cx.notify();
+        self.scroll_comment_into_view(next);
+    }
+
+    /// vim's `gg`: the conversation's top — the first comment.
+    pub fn go_to_first_comment(&mut self, cx: &mut Context<Self>) {
+        self.jump_comments(false, cx);
+    }
+
+    /// vim's `G`: the conversation's bottom — the last comment.
+    pub fn go_to_last_comment(&mut self, cx: &mut Context<Self>) {
+        self.jump_comments(true, cx);
+    }
+
+    /// A jump to one of the conversation's ends: the selection stands
+    /// on the first or the last visible comment — the query's filter
+    /// standing between — and the pane outlines and scrolls to it. A
+    /// pane whose query shows no comment stands still.
+    fn jump_comments(&mut self, to_end: bool, cx: &mut Context<Self>) {
+        if !self.discussion_visible() {
+            return;
+        }
+        let visible = self.visible_comments();
+        let Some(ix) = (!visible.is_empty()).then(|| if to_end { visible.len() - 1 } else { 0 })
+        else {
+            return;
+        };
+        let comment = visible[ix];
+        if self.selected_comment == Some(comment.id) {
+            return;
+        }
+        self.selected_comment = Some(comment.id);
+        cx.notify();
+        self.scroll_comment_into_view(ix);
+    }
+
+    /// The conversation's comments as the pane draws them: the query's
+    /// filter standing between — the same list the pane renders and
+    /// the keyboard walk steps.
+    pub(super) fn visible_comments(&self) -> Vec<&rediff_core::github::PullRequestComment> {
+        let Some(timeline) = self.pr_timeline.as_ref() else {
+            return Vec::new();
+        };
+        let query = self.chunk_query.trim();
+        timeline
+            .comments
+            .iter()
+            .filter(|comment| {
+                query.is_empty()
+                    || comment.author.to_lowercase().contains(query)
+                    || comment.body.to_lowercase().contains(query)
+            })
+            .collect()
+    }
+
+    /// Bring the comment at `position` in the visible list into view:
+    /// the pane's scroll container counts its direct children, and
+    /// ahead of the comments stand the description and the Activity
+    /// heading whenever they render.
+    fn scroll_comment_into_view(&self, position: usize) {
+        let ahead = self.pr_timeline.as_ref().map_or(0, |timeline| {
+            usize::from(!timeline.body.trim().is_empty())
+                + usize::from(!timeline.comments.is_empty())
+        });
+        self.discussion_scroll.scroll_to_item(ahead + position);
+    }
+}
+
+/// The conversation's Markdown with GitHub's emoji shortcodes stood up
+/// as the emoji themselves: `:rocket:` rides out as 🚀 — the shortcode
+/// library's lookup standing behind every name, GitHub's own aliases
+/// and all (`:+1:` among them). A name the library does not know stays
+/// the literal text it is, GitHub's way — and a pair of colons that
+/// frames no shortcode's name (a time, a URL, a Rust path) stands
+/// untouched as well.
+pub(super) fn replace_emoji_shortcodes(text: &str) -> Cow<'_, str> {
+    let mut hit = false;
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    let mut ix = 0;
+    while let Some(relative) = text[ix..].find(':') {
+        let open = ix + relative;
+        // The closing colon — a name without one stands as text.
+        let Some(relative_close) = text[open + 1..].find(':') else {
+            break;
+        };
+        let close = open + 1 + relative_close;
+        match emojis::get_by_shortcode(&text[open + 1..close]) {
+            Some(emoji) => {
+                out.push_str(&text[start..open]);
+                out.push_str(emoji.as_str());
+                hit = true;
+                ix = close + 1;
+                start = ix;
+            }
+            // An unknown shortcode stands as the literal text it is.
+            None => ix = close + 1,
+        }
+    }
+    if !hit {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[start..]);
+    Cow::Owned(out)
 }
 
 /// A comment's posting time as the row reads it: the API's ISO 8601
@@ -449,8 +624,55 @@ fn join_trimmed(before: &str, after: &str) -> String {
 mod tests {
     use super::{
         DAY, DiscussionBlock, HOUR, MINUTE, format_timestamp, relative_age,
-        split_discussion_blocks, stamp_epoch_secs,
+        replace_emoji_shortcodes, split_discussion_blocks, stamp_epoch_secs,
     };
+
+    /// The shortcodes stand up as the emoji themselves — the name and
+    /// its aliases alike — and the text around them stands as it was.
+    #[test]
+    fn the_shortcodes_stand_up_as_the_emoji() {
+        assert_eq!(replace_emoji_shortcodes("launch :rocket:"), "launch 🚀");
+        // GitHub's aliases ride the same lookup: `:+1:` is the thumb.
+        assert_eq!(replace_emoji_shortcodes(":+1: nice"), "👍 nice");
+        // Two shortcodes side by side each stand up.
+        let both = replace_emoji_shortcodes(":eyes::heart:");
+        assert!(both.contains('👀'), "the eyes stand up: {both}");
+        assert!(both.contains("❤"), "the heart stands up: {both}");
+        assert!(!both.contains(':'), "no shortcode stands: {both}");
+    }
+
+    /// A name the library does not know stays the literal text it is,
+    /// GitHub's way — and so does any pair of colons framing no
+    /// shortcode's name: a time, a URL, a Rust path.
+    #[test]
+    fn unknown_shortcodes_and_stray_colons_stand_as_text() {
+        assert_eq!(
+            replace_emoji_shortcodes(":not_a_real_emoji_name_xyz:"),
+            ":not_a_real_emoji_name_xyz:"
+        );
+        assert_eq!(replace_emoji_shortcodes("at 12:30 sharp"), "at 12:30 sharp");
+        assert_eq!(
+            replace_emoji_shortcodes("see https://example.com/x"),
+            "see https://example.com/x"
+        );
+        assert_eq!(
+            replace_emoji_shortcodes("Vec::<i32>::new()"),
+            "Vec::<i32>::new()"
+        );
+        // A lone colon, and a name without its closing one, stand too.
+        assert_eq!(replace_emoji_shortcodes("a: b"), "a: b");
+        assert_eq!(replace_emoji_shortcodes(":rocket"), ":rocket");
+    }
+
+    /// Text carrying no shortcode at all stands borrowed — the common
+    /// comment allocates nothing for the pass.
+    #[test]
+    fn plain_text_stands_borrowed() {
+        assert!(matches!(
+            replace_emoji_shortcodes("Looks good to me."),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn the_stamp_reduces_to_its_minute_in_utc() {
