@@ -152,6 +152,9 @@ impl SplitObserver for ProgressObserver {
             SplitEvent::LSPServerStarted { server, .. } => {
                 tracing::info!("LSP server `{server}` started");
             }
+            SplitEvent::LSPWaiting { server } => {
+                tracing::info!("waiting for LSP server `{server}` to be ready...");
+            }
             SplitEvent::GettingLSPReferences {
                 current,
                 processed,

@@ -2,9 +2,10 @@
 //!
 //! Its cargo front end — build scripts, proc macros, `cargo metadata`
 //! — writes artifacts into the target directory the environment
-//! names, so a review points it at the checkout's own `target` and
-//! reuses whatever the user's builds already warmed there instead of
-//! starting cold in the review tree.
+//! names, so a review points it at the checkout's `target` serving
+//! the root the server was started on — a monorepo app's own, or a
+//! cargo workspace above it — and reuses whatever the user's builds
+//! already warmed there instead of starting cold in the review tree.
 //!
 //! It answers analysis queries with an empty result while its project
 //! index is still loading — the query itself succeeds, it just says
@@ -15,7 +16,11 @@
 //! only the loaded index can answer it — and wait until the answer
 //! stops being empty.
 
-use std::{future::Future, path::Path, pin::Pin};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+};
 
 use crate::{
     config::LspWarmup,
@@ -29,23 +34,28 @@ use crate::{
 pub struct RustAnalyzer;
 
 impl ServerAdapter for RustAnalyzer {
-    /// `CARGO_TARGET_DIR` names the checkout's `target`: the review
-    /// tree never carries built artifacts, and the cargo front end
-    /// writes build-script and proc-macro outputs, metadata and
-    /// incremental state wherever the environment points. Sharing the
-    /// checkout's directory lets a review reuse what the user's own
-    /// builds warmed — registry dependencies come from the same
-    /// `~/.cargo` either way, so their artifacts hit — while cargo's
-    /// fingerprints keep the sharing honest: packages whose inputs
-    /// differ still rebuild. Without a checkout, the server keeps
-    /// whatever the inherited environment carries.
+    /// `CARGO_TARGET_DIR` names the checkout's `target` serving the
+    /// server's root: the review tree never carries built artifacts,
+    /// and the cargo front end writes build-script and proc-macro
+    /// outputs, metadata and incremental state wherever the
+    /// environment points. Pointing it at the checkout's directory
+    /// lets a review reuse what the user's own builds warmed —
+    /// registry dependencies come from the same `~/.cargo` either
+    /// way, so their artifacts hit — while cargo's fingerprints keep
+    /// the sharing honest: packages whose inputs differ still
+    /// rebuild. The root the server was started on decides *which*
+    /// `target`: a monorepo keeps one per app, so the anchor maps
+    /// the root onto the checkout the same way the Python `ty`
+    /// adapter maps its virtualenv — see [`checkout_target`].
+    /// Without a checkout, the server keeps whatever the inherited
+    /// environment carries.
     fn environment(&self, cx: &ServerContext<'_>) -> Vec<(String, String)> {
-        let Some(checkout) = cx.checkout else {
+        let Some(target) = checkout_target(cx) else {
             return Vec::new();
         };
         vec![(
             "CARGO_TARGET_DIR".to_string(),
-            checkout.join("target").to_string_lossy().into_owned(),
+            target.to_string_lossy().into_owned(),
         )]
     }
 
@@ -128,6 +138,46 @@ impl ServerAdapter for RustAnalyzer {
     }
 }
 
+/// The checkout's `target` directory serving the server's root, as a
+/// `CARGO_TARGET_DIR` value — `None` when no checkout is known.
+///
+/// The walk starts at the server's root mirrored onto the checkout
+/// ([`ServerContext::root_in_checkout`]) and climbs toward the
+/// checkout root for the closest existing `target`. The climb is not
+/// belt-and-braces: the root the server was started on is the
+/// innermost directory holding a `Cargo.toml`, and every crate of a
+/// cargo workspace carries one — so that root is typically a
+/// *member* crate, while cargo writes the workspace's artifacts to
+/// the workspace root's `target`, above it. Pointing at the member's
+/// own `target` instead would miss the artifacts the user's builds
+/// warmed — every review rebuilding build scripts and proc macros
+/// from scratch — and leave a stray `target/` in the checkout; the
+/// climb finds the real one once the user has built. Nothing built
+/// anywhere along the walk means the rooted directory is what cargo
+/// would create — cargo creates what it misses, and the directory
+/// outlives the review tree, so later reviews warm from it. The walk
+/// stops at the checkout — nothing above is the review tree's
+/// business.
+fn checkout_target(cx: &ServerContext<'_>) -> Option<PathBuf> {
+    let checkout = cx.checkout?;
+    let rooted = cx.root_in_checkout()?;
+    let mut directory = rooted.clone();
+    loop {
+        let target = directory.join("target");
+        if target.is_dir() {
+            return Some(target);
+        }
+        let Some(parent) = directory
+            .parent()
+            .filter(|parent| parent.starts_with(checkout))
+        else {
+            break;
+        };
+        directory = parent.to_path_buf();
+    }
+    Some(rooted.join("target"))
+}
+
 /// The name of the first symbol a `documentSymbol` answer reports —
 /// the `workspace/symbol` query the readiness probe asks. Both shapes
 /// a server may answer with carry the name at the top level: the
@@ -152,31 +202,69 @@ fn answered(value: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
 
-    /// The cargo artifacts ride the checkout's target directory —
-    /// whether or not it exists yet, cargo creates what it misses —
-    /// and the anchor plays no part: one target sits at the root.
-    /// Without a checkout there is nothing to point at, and the
-    /// server keeps its inherited environment.
+    /// The cargo artifacts ride the checkout's `target` serving the
+    /// server's root: the one closest to the anchor walking up — a
+    /// monorepo app's own, or the cargo workspace above it — and the
+    /// rooted one when nothing has been built yet, which cargo
+    /// creates on demand. An empty anchor is the checkout root
+    /// itself. Without a checkout there is nothing to point at, and
+    /// the server keeps its inherited environment.
     #[test]
     fn environment_points_cargo_at_the_checkout_target_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let context = ServerContext {
-            checkout: Some(dir.path()),
-            anchor: Path::new("crates/rediff-core"),
+        let env_of = |checkout: Option<&Path>, anchor: &Path| {
+            RustAnalyzer
+                .environment(&ServerContext { checkout, anchor })
+                .first()
+                .map(|(_, value)| PathBuf::from(value))
         };
+
+        // No checkout: nothing to name wherever the anchor sits.
+        assert_eq!(env_of(None, Path::new("backend")), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path();
+        // The root workspace and the backend app have been built;
+        // the frontend app has not.
+        std::fs::create_dir_all(checkout.join("target")).unwrap();
+        std::fs::create_dir_all(checkout.join("backend/target")).unwrap();
+
+        // A plain project rooted at the checkout: its root target
+        // serves.
         assert_eq!(
-            RustAnalyzer.environment(&context),
-            vec![(
-                "CARGO_TARGET_DIR".to_string(),
-                dir.path().join("target").to_string_lossy().into_owned()
-            )]
+            env_of(Some(checkout), Path::new("")),
+            Some(checkout.join("target"))
         );
 
-        let context = ServerContext {
-            checkout: None,
-            anchor: Path::new(""),
-        };
-        assert_eq!(RustAnalyzer.environment(&context), Vec::new());
+        // The monorepo app's own target wins — and so does a member
+        // crate deeper inside it: the walk up reaches the workspace's
+        // target, the one the user's builds warm.
+        assert_eq!(
+            env_of(Some(checkout), Path::new("backend")),
+            Some(checkout.join("backend/target"))
+        );
+        assert_eq!(
+            env_of(Some(checkout), Path::new("backend/apps/api")),
+            Some(checkout.join("backend/target"))
+        );
+
+        // An unbuilt app falls back to the walk up: the root
+        // workspace's target serves it until its own exists.
+        assert_eq!(
+            env_of(Some(checkout), Path::new("frontend")),
+            Some(checkout.join("target"))
+        );
+
+        // Nothing built anywhere: the rooted directory is what cargo
+        // creates, and the anchor still decides where it sits.
+        let fresh = tempfile::tempdir().unwrap();
+        assert_eq!(
+            env_of(Some(fresh.path()), Path::new("backend")),
+            Some(fresh.path().join("backend/target"))
+        );
+        assert_eq!(
+            env_of(Some(fresh.path()), Path::new("")),
+            Some(fresh.path().join("target"))
+        );
     }
 
     #[test]
