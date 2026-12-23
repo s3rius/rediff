@@ -1,8 +1,10 @@
-//! The Recent screen: recent project directories + an Open folder
-//! button. The screen owns the recents store; the open flow itself lives
-//! on the root — opening a project replaces the whole navigation stack,
-//! which is the root's to drive. Stale entries are dropped silently at
-//! load ([`RecentStore::load`]).
+//! The Recent screen: recent project directories, headed by an "Open
+//! new project" row shaped like the ones below it — the first item of
+//! the list rather than a button parked at the bottom. The screen owns
+//! the recents store; the open flow itself lives on the root — opening a
+//! project replaces the whole navigation stack, which is the root's to
+//! drive. Stale entries are dropped silently at load
+//! ([`RecentStore::load`]).
 //!
 //! The topbar renders this screen's search input: typing filters the
 //! list by project name or path, instantly.
@@ -12,7 +14,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::{
     Context, Focusable as _, FontWeight, IntoElement, Render, Subscription, WeakEntity, Window,
     component::{
-        ActiveTheme as _, IconName, Sizable as _,
+        ActiveTheme as _, Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
@@ -249,71 +251,117 @@ impl Render for RecentScreen {
         let entries = self.visible_entries();
         let has_recents = !self.entries().is_empty();
 
-        v_flex()
-            .size_full()
-            .p_4()
-            .gap_4()
-            .when(!has_recents, |this| {
-                this.child(
-                    div().flex_1().items_center().justify_center().child(
-                        Empty::new().header(
-                            EmptyHeader::new()
-                                .title(EmptyTitle::new().child("No recent projects"))
-                                .description(
-                                    EmptyDescription::new()
-                                        .child("Open a folder to start reviewing its branches."),
-                                ),
-                        ),
-                    ),
+        // The "Open new project" row heads the screen whether project
+        // rows follow it or an empty state stands in their place: it is
+        // the list's first item, shaped like the ones below.
+        let body = if entries.is_empty() {
+            // Nothing to list — either no recents at all, or the topbar
+            // query keeps none of them. The open row still stands on
+            // top, over the empty state that explains the gap.
+            let empty = if has_recents {
+                Empty::new().header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child("No matching projects"))
+                        .description(EmptyDescription::new().child(format!(
+                            "No recent project matches “{}”.",
+                            self.query
+                        ))),
                 )
-            })
-            .when(has_recents && entries.is_empty(), |this| {
-                // Recents exist but the topbar query keeps none of them —
-                // a different emptiness from "never opened anything".
-                this.child(
-                    div().flex_1().items_center().justify_center().child(
-                        Empty::new().header(
-                            EmptyHeader::new()
-                                .title(EmptyTitle::new().child("No matching projects"))
-                                .description(
-                                    EmptyDescription::new().child(format!(
-                                        "No recent project matches “{}”.",
-                                        self.query
-                                    )),
-                                ),
+            } else {
+                Empty::new().header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child("No recent projects"))
+                        .description(
+                            EmptyDescription::new()
+                                .child("Open a folder to start reviewing its branches."),
                         ),
-                    ),
                 )
-            })
-            .when(!entries.is_empty(), |this| {
-                // A loop, not `map`: the closure is `FnOnce`, so it may move
-                // the row handles into each row.
-                let mut list = v_flex().gap_1();
-                for (ix, path) in entries.into_iter().enumerate() {
-                    list = list.child(recent_row(
-                        weak.clone(),
-                        weak_self.clone(),
-                        ix,
-                        self.selected == Some(ix),
-                        path,
-                        cx,
-                    ));
-                }
-                // The list is uncapped, so it can outgrow the window: it
-                // takes the room left above the Open button and scrolls
-                // rather than being clipped at the edge.
-                this.child(div().flex_1().min_h_0().overflow_y_scrollbar().child(list))
-            })
-            .child(
-                Button::new("open-folder")
-                    .label("Open folder…")
-                    .on_click(move |_, _, cx| {
-                        if let Some(weak) = weak.as_ref() {
-                            RediffApp::open_folder_dialog(weak, cx);
-                        }
-                    }),
-            )
+            };
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(open_new_row(weak, cx))
+                .child(div().flex_1().items_center().justify_center().child(empty))
+                .into_any_element()
+        } else {
+            // A loop, not `map`: the closure is `FnOnce`, so it may move
+            // the row handles into each row. The open-new row stands
+            // first; the projects follow under it.
+            let mut list = v_flex().gap_1();
+            list = list.child(open_new_row(weak.clone(), cx));
+            for (ix, path) in entries.into_iter().enumerate() {
+                list = list.child(recent_row(
+                    weak.clone(),
+                    weak_self.clone(),
+                    ix,
+                    self.selected == Some(ix),
+                    path,
+                    cx,
+                ));
+            }
+            // The list is uncapped, so it can outgrow the window: it
+            // takes the room that remains and scrolls rather than being
+            // clipped at the edge.
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(list)
+                .into_any_element()
+        };
+
+        v_flex().size_full().p_4().child(body)
     }
+}
+
+/// The "Open new project" row: the list's first item, shaped like the
+/// project rows below it — a big rounded square carrying a plus, the
+/// label right beside it. Clicking it drives the root's folder dialog,
+/// the same flow the old bottom button ran.
+fn open_new_row(
+    weak: Option<WeakEntity<RediffApp>>,
+    cx: &Context<RecentScreen>,
+) -> impl IntoElement {
+    let hover = cx.theme().list_hover;
+    let tile = cx.theme().muted;
+    let icon = cx.theme().muted_foreground;
+    let radius = cx.theme().radius;
+    div()
+        .id("open-new-project")
+        .debug_selector(|| "open-new-project".to_owned())
+        .cursor_pointer()
+        .rounded(radius)
+        .px_3()
+        .py_2()
+        .hover(move |this| this.bg(hover))
+        .on_click(move |_, _, cx| {
+            if let Some(weak) = weak.as_ref() {
+                RediffApp::open_folder_dialog(weak, cx);
+            }
+        })
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    // The big square: a rounded tile with the plus at
+                    // its centre. Its height — with the row's padding —
+                    // stands the row up to the two-line project rows.
+                    div()
+                        .size_12()
+                        .rounded(radius)
+                        .bg(tile)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::Plus).size_6().text_color(icon)),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Open new project"),
+                ),
+        )
 }
 
 /// One recent project: folder name over its path; clicking opens it. A
@@ -340,6 +388,7 @@ fn recent_row(
 
     div()
         .id(display.clone())
+        .debug_selector(move || format!("recent-row-{ix}"))
         .cursor_pointer()
         .rounded(radius)
         .px_3()
@@ -404,6 +453,70 @@ fn remove_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The "Open new project" row heads the list: it stands above the
+    /// project rows and matches their height, so it reads as the list's
+    /// first item rather than a button parked at the bottom.
+    #[gpui_kit::test]
+    fn the_open_new_row_heads_the_list_at_project_row_height(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        // Two real directories seed the list — `load_at` drops anything
+        // that is not a directory. The rows render from the paths alone;
+        // the directories only need to exist to survive the load.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let alpha = dir.path().join("alpha");
+        let beta = dir.path().join("beta");
+        std::fs::create_dir(&alpha).expect("alpha");
+        std::fs::create_dir(&beta).expect("beta");
+        let store_path = dir.path().join("recent.json");
+        std::fs::write(
+            &store_path,
+            serde_json::to_string(&crate::recent::RecentFile {
+                entries: vec![alpha, beta],
+            })
+            .expect("serializes"),
+        )
+        .expect("writes");
+        let store = RecentStore::load_at(&store_path);
+
+        let (_screen, cx) =
+            cx.add_window_view(|window, cx| RecentScreen::new_with_store(store, window, cx));
+        // Let layout settle and the selectors record over a few frames.
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        }
+
+        let open = cx
+            .debug_bounds("open-new-project")
+            .expect("the open-new row draws");
+        let first = cx
+            .debug_bounds("recent-row-0")
+            .expect("the first project row draws");
+
+        // The open row stands first…
+        assert!(
+            open.origin.y < first.origin.y,
+            "the open-new row (y={}) must stand above the first project (y={})",
+            open.origin.y,
+            first.origin.y
+        );
+        // …and at the same height, so it reads as a sibling item. The
+        // project row's height rides fractional font line-heights, so
+        // the match holds within a pixel rather than to the exact pixel.
+        let open_h: f32 = open.size.height.into();
+        let first_h: f32 = first.size.height.into();
+        assert!(
+            (open_h - first_h).abs() <= 1.0,
+            "the open-new row's height {:?} must match a project row's {:?} (within 1px)",
+            open.size.height,
+            first.size.height
+        );
+    }
 
     #[test]
     fn the_query_filters_by_name_and_path() {
