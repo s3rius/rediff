@@ -17,6 +17,7 @@ use gpui_kit::{
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
         input::{InputEvent, InputState},
+        scroll::ScrollableElement as _,
         v_flex,
     },
     div,
@@ -298,7 +299,10 @@ impl Render for RecentScreen {
                         cx,
                     ));
                 }
-                this.child(div().flex_none().child(list))
+                // The list is uncapped, so it can outgrow the window: it
+                // takes the room left above the Open button and scrolls
+                // rather than being clipped at the edge.
+                this.child(div().flex_1().min_h_0().overflow_y_scrollbar().child(list))
             })
             .child(
                 Button::new("open-folder")
