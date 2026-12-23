@@ -33,6 +33,9 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
+
+use futures::StreamExt as _;
+
 use rediff_core::{
     HoverDocs,
     config::RediffConfig,
@@ -74,8 +77,8 @@ pub const BUSY_LSP_DOWNLOADS: &str = "lsp-downloads";
 /// conversation rides it, from the open's fetch through the watcher's
 /// refreshes.
 pub const BUSY_DISCUSSION: &str = "discussion";
-/// A pull request's reviews fetch in flight: the review page's Reviews
-/// tab and its header's verdict badge ride it, from the open's fetch
+/// A pull request's reviews fetch in flight: the review page's reviews
+/// pane and its header's verdict badge ride it, from the open's fetch
 /// through the watcher's refreshes.
 pub const BUSY_REVIEWS: &str = "reviews";
 /// A conversation comment on its way to GitHub: the discussion pane's
@@ -88,9 +91,44 @@ pub const BUSY_BASE_FETCH: &str = "base-fetch";
 /// and the deletion queue ride the worker from the click to the answer.
 pub const BUSY_PUBLISH: &str = "publish";
 /// A review's split in flight: the dispatch's progress events stand on
-/// the bar — the stages the page's loading line reads, app-wide — from
-/// the dispatch through the outcome.
+/// the bar — the stages the worker reports, app-wide — from the
+/// dispatch through the outcome.
 pub const BUSY_SPLIT: &str = "split";
+/// A project open in flight: the open's phases stand on the bar — from
+/// the dispatch through the outcome — while the opening pane stands on
+/// its own mood.
+pub const BUSY_OPEN_PROJECT: &str = "open-project";
+/// A stage-all (`git add -A`) in flight: the picker's strip rides the
+/// worker from its click to its answer.
+pub const BUSY_STAGE_ALL: &str = "stage-all";
+/// A config save's rebuild in flight: the worker reconfigures the open
+/// session's splitters from the save through the rebuild — a review
+/// dispatched behind it waits on the worker's single thread, and the
+/// bar says so.
+pub const BUSY_RECONFIGURE: &str = "reconfigure";
+
+const FUN_LINES: [&str; 11] = [
+    "Rewriting your codebase in Rust ...",
+    "Chatting with another LLM about your codebase. It doesn't like it so far ...",
+    "Solving another Millennium problem before getting back to you ...",
+    "Calling your HR dept to notify you about your backdoors ...",
+    "Flipping some bits in your RAM so your code works ...",
+    "Asking Dario's horse for advice ...",
+    "Mining bitcoins before the review ...",
+    "Don't forget to stay hydrated.",
+    "Your code violated the LLMs' rules. Asking Chinese models instead ...",
+    "Waking up an unpaid open-source developer to look at your diff ...",
+    "Building another water-draining datacenter for the review ...",
+];
+
+/// A fun line's pick: time-seeded — a mood needs no randomness
+/// dependency, and every load draws a different line.
+pub fn fun_line() -> String {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as usize);
+    FUN_LINES[seed % FUN_LINES.len()].to_owned()
+}
 
 /// How a notification reads: errors stick with a Copy action — a long git
 /// stderr must not evaporate mid-read; hints and confirmations fade on
@@ -258,6 +296,9 @@ pub struct RediffApp {
     /// A project open is in flight: the loading state takes the whole
     /// content area while this is set.
     opening: Option<PathBuf>,
+    /// The opening pane's fun line: picked when an open starts, stood
+    /// by the pane while it runs — the status bar carries the phases.
+    opening_mood: String,
     /// The folder argument from argv, if any.
     folder_arg: Option<PathBuf>,
 
@@ -295,6 +336,11 @@ pub struct RediffApp {
     /// Stamps every open job; results for superseded generations are
     /// ignored.
     generation: u64,
+    /// Stamps every config-save's rebuild: the status bar's entry goes
+    /// down only on the newest one's reply — an older rebuild landing
+    /// behind a newer save must not carry the entry down while the
+    /// newer one still runs.
+    reconfigure_serial: u64,
     /// Notifications queued outside a render (worker replies land in async
     /// contexts with no `Window`) — drained at the top of every render.
     notifications: VecDeque<Notification>,
@@ -369,6 +415,7 @@ impl RediffApp {
             ui: UiSettings::load(),
             stack,
             opening: None,
+            opening_mood: fun_line(),
             folder_arg,
             recent,
             settings,
@@ -378,6 +425,7 @@ impl RediffApp {
             pr_watch_error_toasted: false,
             worker,
             generation: 0,
+            reconfigure_serial: 0,
             notifications: VecDeque::new(),
             busy: Vec::new(),
             hover_card: None,
@@ -877,20 +925,32 @@ impl RediffApp {
 
     /// Kick the worker at `folder`: repo-root check, branch list, current
     /// marker. On success the stack is replaced by the new project; on
-    /// failure the app stays where it is and notifies.
+    /// failure the app stays where it is and notifies. The status bar
+    /// carries the open's phases from the dispatch through the outcome;
+    /// the opening pane stands on its own mood.
     pub(crate) fn dispatch_open_project(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
         self.opening = Some(folder.clone());
-        cx.notify();
+        self.opening_mood = fun_line();
+        // The bar's first word while the open runs: the phases take
+        // over from the first progress event.
+        self.set_busy(
+            BUSY_OPEN_PROJECT,
+            Some(&format!("Opening {}…", entity::display_name(&folder))),
+            cx,
+        );
 
         let (tx, rx) = futures::channel::oneshot::channel();
+        let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
         if !self.worker.send(worker::Job::OpenProject {
             folder: folder.clone(),
             config: self.config.clone(),
             reply: tx,
+            progress: progress_tx,
         }) {
             self.opening = None;
+            self.set_busy(BUSY_OPEN_PROJECT, None, cx);
             self.notify(
                 Toast::Error,
                 "the review worker is gone — restart the app",
@@ -898,6 +958,7 @@ impl RediffApp {
             );
             return;
         }
+        Self::drain_open_progress(progress_rx, generation, cx);
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
@@ -908,6 +969,36 @@ impl RediffApp {
                 app.update(cx, |app, cx| {
                     app.on_open_outcome(generation, folder, outcome, cx);
                 });
+            }
+        })
+        .detach();
+    }
+
+    /// Drain an open's progress events onto the status bar: every phase
+    /// stands as the bar's open-project entry. The guards mirror the
+    /// dispatch's: a superseded open (its generation gone) or one that
+    /// already ended (the opening state down) leaves the entry to
+    /// whatever stands next — the drain simply stops.
+    fn drain_open_progress(
+        mut progress: futures::channel::mpsc::UnboundedReceiver<worker::OpenProgress>,
+        generation: u64,
+        cx: &Context<Self>,
+    ) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Some(phase) = progress.next().await {
+                let Some(app) = this.upgrade() else {
+                    break;
+                };
+                let live = app.update(cx, |app, cx| {
+                    if app.generation != generation || app.opening.is_none() {
+                        return false;
+                    }
+                    app.set_busy(BUSY_OPEN_PROJECT, Some(open_progress_line(&phase)), cx);
+                    true
+                });
+                if !live {
+                    break;
+                }
             }
         })
         .detach();
@@ -925,6 +1016,9 @@ impl RediffApp {
             return;
         }
         self.opening = None;
+        // The open is over: the bar's entry goes with it — the phases
+        // stand no longer, whatever the answer was.
+        self.set_busy(BUSY_OPEN_PROJECT, None, cx);
         match outcome {
             Some(Outcome::Project(Ok(info))) => self.project_opened(folder, info, cx),
             Some(Outcome::Project(Err(err))) => {
@@ -1028,13 +1122,36 @@ impl RediffApp {
         self.gate_missing = config::missing_fields(&self.config);
         // The open project's splitters were built from the old config:
         // rebuild them on their existing repos, and carry the new config
-        // into the session. Fire-and-forget — the next split picks the
-        // new config up either way. (The pull-request list does not ride
+        // into the session. The bar's entry stands while the rebuild runs
+        // — a review dispatched behind it waits on the worker's single
+        // thread, and the bar says so. (The pull-request list does not ride
         // along: it refreshes on the next project entry, cached until
         // then.)
-        if !self.worker.send(worker::Job::Reconfigure {
+        self.reconfigure_serial += 1;
+        let serial = self.reconfigure_serial;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if self.worker.send(worker::Job::Reconfigure {
             config: self.config.clone(),
+            reply: tx,
         }) {
+            self.set_busy(BUSY_RECONFIGURE, Some("Applying settings…"), cx);
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                // The rebuild's answer — or the worker's absence — both
+                // end the wait: a dropped reply means the worker went
+                // away, and the entry must not stand on it.
+                let _ = rx.await;
+                if let Some(app) = this.upgrade() {
+                    app.update(cx, |app, cx| {
+                        // A newer save stands: its entry stays up until
+                        // its own rebuild lands.
+                        if app.reconfigure_serial == serial {
+                            app.set_busy(BUSY_RECONFIGURE, None, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        } else {
             tracing::warn!("the review worker is gone — the new config applies on reopen");
         }
         if self.gate_blocking && self.gate_missing.is_empty() {
@@ -2046,7 +2163,6 @@ impl Render for RediffApp {
         // it anyway. The topbar stays on every screen, but `topbar_search`
         // withholds the search while opening: the covered page's search
         // would filter a list nobody can see, so the bar is brand alone.
-        let opening_name = self.opening.as_deref().map(entity::display_name);
         let stack = self.stack.clone();
         let topbar = ui::topbar::render(self.topbar_search(cx).as_ref(), cx);
         let sidebar = if self.opening.is_some() {
@@ -2094,7 +2210,7 @@ impl Render for RediffApp {
                     // switch on the spot: no transition configured.
                     let column = v_flex().flex_1().min_w_0().h_full();
                     if self.opening.is_some() {
-                        column.child(loading_pane(opening_name, cx))
+                        column.child(loading_pane(&self.opening_mood, cx))
                     } else {
                         column.child(
                             NavStack::new(&stack)
@@ -2456,21 +2572,29 @@ fn hover_docs_body(docs: &HoverDocs) -> gpui_kit::AnyElement {
         .into_any_element()
 }
 
-/// The centered loading pane: spinner + a line of text.
-fn loading_pane(name: Option<String>, cx: &Context<RediffApp>) -> impl IntoElement {
+/// An open phase as the status bar's line reads it.
+const fn open_progress_line(phase: &worker::OpenProgress) -> &'static str {
+    match phase {
+        worker::OpenProgress::ReadingProject => "Reading the project…",
+        worker::OpenProgress::MaterializingWorktree => "Creating the review worktree…",
+        worker::OpenProgress::CleaningUpPreviousSession => "Cleaning up the previous session…",
+    }
+}
+
+/// The centered loading pane: spinner + a fun line — the status bar
+/// carries what actually runs; the pane stands on the mood.
+fn loading_pane(mood: &str, cx: &Context<RediffApp>) -> impl IntoElement {
     v_flex()
         .size_full()
         .items_center()
         .justify_center()
         .gap_3()
         .child(Spinner::new())
-        .when_some(name, |this, name| {
-            this.child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("Opening {name}…")),
-            )
-        })
+        .child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(mood.to_owned()),
+        )
 }
 
 #[cfg(test)]
@@ -2986,8 +3110,10 @@ mod tests {
     }
 
     /// A pull-request review over the root's stack with its
-    /// conversation landed — the root keyboard test's stage. The
-    /// split stands as run, so the tab cycle never dispatches.
+    /// conversation landed — the root keyboard test's stage. The split
+    /// stands as run, so the tab cycle never dispatches, and the
+    /// conversation's tab stands picked by hand — the tabs stand down
+    /// for now, the pane riding the picked tab alone.
     fn push_conversation_review(
         app: &Entity<RediffApp>,
         weak: &WeakEntity<RediffApp>,
@@ -3019,6 +3145,12 @@ mod tests {
                 review.loading = false;
                 review.split_started = true;
             });
+            // The conversation pane stands only on the picked tab —
+            // the tabs stand down for now, so the test picks the tab
+            // by hand.
+            review.update(cx, |review, cx| {
+                review.set_review_tab(review::ReviewTab::Discussion, cx);
+            });
             review.update(cx, |review, cx| {
                 review.note_discussion_landed(
                     rediff_core::github::PullRequestDiscussion {
@@ -3044,12 +3176,10 @@ mod tests {
     }
 
     /// The root routes the conversation's keys: `j`/`k` step, `G` and
-    /// `gg` jump the conversation's ends, and Ctrl+Tab cycles the
-    /// review page's tabs — the bindings dispatched from the root
-    /// focus, no input holding the caret. The cycle proves itself
-    /// through the step: on the Reviews tab `j` steps nothing, on the
-    /// Diff tab it walks the chunks instead — either way leaving the
-    /// conversation's selection where it stands.
+    /// `gg` jump the conversation's ends, and Ctrl+Tab rides the
+    /// review page's tab cycle — the bindings dispatched from the root
+    /// focus, no input holding the caret. The cycle stands down with
+    /// the tabs: it steps nothing, and the conversation keeps the keys.
     #[gpui_kit::test]
     fn the_root_routes_the_conversations_keys(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -3095,30 +3225,9 @@ mod tests {
         cx.simulate_keystrokes("g g");
         settle(cx);
         assert_eq!(selected(cx), Some(7), "`gg` reaches the first comment");
-        // Ctrl+Tab stands the Reviews tab up: `j` there steps nothing —
-        // the conversation's selection stands where it was.
-        cx.simulate_keystrokes("ctrl-tab");
-        settle(cx);
-        cx.simulate_keystrokes("j");
-        settle(cx);
-        assert_eq!(
-            selected(cx),
-            Some(7),
-            "on the Reviews tab `j` leaves the conversation's selection alone"
-        );
-        // …and the next stands the Diff tab up: `j` walks the chunks
-        // there — the conversation's selection stands where it was.
-        cx.simulate_keystrokes("ctrl-tab");
-        settle(cx);
-        cx.simulate_keystrokes("j");
-        settle(cx);
-        assert_eq!(
-            selected(cx),
-            Some(7),
-            "on the Diff tab `j` leaves the conversation's selection alone"
-        );
-        // …and the cycle comes back round: `j` steps the conversation
-        // again.
+        // Ctrl+Tab's cycle stands down with the tabs: the page carries
+        // no tab bar for now, so the key steps nothing — and `j` keeps
+        // walking the conversation.
         cx.simulate_keystrokes("ctrl-tab");
         settle(cx);
         cx.simulate_keystrokes("j");
@@ -3126,7 +3235,7 @@ mod tests {
         assert_eq!(
             selected(cx),
             Some(8),
-            "back on the conversation `j` steps it again"
+            "the cycle stands down — `j` keeps walking the conversation"
         );
     }
 
@@ -3207,19 +3316,19 @@ mod tests {
     /// The fetches ride the status bar: the pull-request review's open
     /// sets the discussion's and the reviews' entries synchronously —
     /// while the jobs dispatch — the bar stands on them, and the
-    /// fetches' landings carry them all down.
+    /// fetches' landings carry them all down. The open dispatches the
+    /// split beside them — the tabs stand down, the page stands on the
+    /// diff — and the split's outcome carries its entry down the same
+    /// way.
     #[gpui_kit::test]
     fn the_discussion_fetch_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
         let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
-        // The open rides the fetches: the entries stand from their
-        // starts, set synchronously while the jobs dispatch — and the
-        // bar stands on them.
+        // The open rides the fetches and the split: the entries stand
+        // from their starts, set synchronously while the jobs dispatch
+        // — and the bar stands on them.
         cx.update(|_window, cx| {
             review.update(cx, |review, cx| {
-                assert!(
-                    review.start(cx),
-                    "the open stands — the fetch took the session"
-                );
+                assert!(review.start(cx), "the open stands");
             });
         });
         assert!(
@@ -3231,8 +3340,12 @@ mod tests {
             "the reviews fetch rides the open too"
         );
         assert!(
+            busy_entry(&app, BUSY_SPLIT, cx),
+            "the open's split rides the bar too — the tabs stand down"
+        );
+        assert!(
             cx.debug_bounds("status-busy").is_some(),
-            "the bar stands on the fetches' entries"
+            "the bar stands on the entries"
         );
         // The landings carry the entries — and the bar with them —
         // down: the worker's answers arrive from their own thread,
@@ -3247,6 +3360,10 @@ mod tests {
             "the reviews fetch's landing carries its entry down"
         );
         assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_SPLIT, cx)),
+            "the split's outcome carries its entry down"
+        );
+        assert!(
             cx.debug_bounds("status-busy").is_none(),
             "the busy text vanishes with its last entry"
         );
@@ -3254,21 +3371,19 @@ mod tests {
 
     /// The split rides the status bar: the review's dispatch sets the
     /// entry synchronously — the dispatch's first word — and the
-    /// outcome carries it down, however the split ended. The Diff
-    /// tab's stand calls the deferred split; the pull request's GitHub
-    /// read fails on the repository with no origin, and the failure
-    /// is the landing this test waits for.
+    /// outcome carries it down, however the split ended. The open
+    /// dispatches the split at once — the tabs stand down, the page
+    /// stands on the diff — and the pull request's GitHub read fails
+    /// on the repository with no origin, the failure the landing this
+    /// test waits for is.
     #[gpui_kit::test]
     fn the_split_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
         let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
-        // The Diff tab's stand dispatches the review: the entry stands
-        // from the dispatch's first word. The cycle stands the tabs up
-        // — Discussion over Reviews over Diff — and the Diff tab's
-        // stand is the second step.
-        cx.update(|window, cx| {
+        // The open dispatches the review: the entry stands from the
+        // dispatch's first word.
+        cx.update(|_window, cx| {
             review.update(cx, |review, cx| {
-                review.cycle_review_tab(window, cx);
-                review.cycle_review_tab(window, cx);
+                assert!(review.start(cx), "the open stands");
             });
         });
         assert!(
@@ -3281,15 +3396,72 @@ mod tests {
         );
         // The outcome carries the entry down: the worker's answer
         // arrives from its own thread, parking stands allowed for the
-        // wake the reply triggers.
+        // wake the reply triggers. The open's fetches ride the bar too
+        // — their landings carry them down with it.
         cx.cx.dispatcher.allow_parking();
         assert!(
             wait_for(cx, |cx| !busy_entry(&app, BUSY_SPLIT, cx)),
             "the outcome carries the status bar's entry down"
         );
         assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
+            "the discussion fetch's landing carries its entry down"
+        );
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_REVIEWS, cx)),
+            "the reviews fetch's landing carries its entry down"
+        );
+        assert!(
             cx.debug_bounds("status-busy").is_none(),
             "the busy text vanishes with its last entry"
+        );
+    }
+
+    /// The open rides the status bar: the dispatch stands the entry up
+    /// from its first word — the phases take over as they arrive — and
+    /// the outcome carries it down, however the open ended. The
+    /// repository opens for real: the tempdir keeps it alive.
+    #[gpui_kit::test]
+    fn the_open_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, _review, repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        let folder = repo.path().to_path_buf();
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| app.dispatch_open_project(folder, cx));
+        });
+        assert!(
+            busy_entry(&app, BUSY_OPEN_PROJECT, cx),
+            "the dispatch stands the status bar's entry"
+        );
+        // The outcome arrives from the worker's thread: parking stands
+        // allowed for the wake the reply triggers.
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_OPEN_PROJECT, cx)),
+            "the outcome carries the entry down"
+        );
+    }
+
+    /// A config save's rebuild rides the status bar: the save stands
+    /// the entry up while the worker reconfigures the open session, and
+    /// the rebuild's answer carries it down — a review dispatched
+    /// behind the rebuild waits on the worker's single thread, and the
+    /// bar says so.
+    #[gpui_kit::test]
+    fn the_reconfigure_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (app, _review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
+        cx.update(|_window, cx| {
+            app.update(cx, RediffApp::config_saved);
+        });
+        assert!(
+            busy_entry(&app, BUSY_RECONFIGURE, cx),
+            "the save stands the status bar's entry"
+        );
+        // The rebuild's answer arrives from the worker's thread: no
+        // session stands, so it lands at once.
+        cx.cx.dispatcher.allow_parking();
+        assert!(
+            wait_for(cx, |cx| !busy_entry(&app, BUSY_RECONFIGURE, cx)),
+            "the rebuild's answer carries the entry down"
         );
     }
 

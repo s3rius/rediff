@@ -189,17 +189,24 @@ impl CancelToken {
 pub enum Job {
     /// Resolve `folder` to its repository root, list its branches,
     /// and build the project's two splitters. The previous project,
-    /// if any, is torn down once the new session stands.
+    /// if any, is torn down once the new session stands. `progress`
+    /// carries the open's phases out to the UI; it rides out
+    /// unbounded, the root drains them onto the status bar.
     OpenProject {
         folder: PathBuf,
         config: RediffConfig,
         reply: oneshot::Sender<Outcome>,
+        progress: fmpsc::UnboundedSender<OpenProgress>,
     },
     /// The loaded config changed in Settings: rebuild both splitters
     /// on their existing repos with the new config, and carry the new
     /// config into the session — an auto-install reads it from there.
-    /// Fire-and-forget.
-    Reconfigure { config: RediffConfig },
+    /// `reply` lands when the rebuild is done — the status bar's entry
+    /// stands while it runs.
+    Reconfigure {
+        config: RediffConfig,
+        reply: oneshot::Sender<()>,
+    },
     /// Re-read the branch list and the current marker (the tree may have
     /// moved outside the app since the last read).
     RefreshBranches {
@@ -305,14 +312,15 @@ pub enum Job {
     /// the language servers it needs, shut down the other splitter's
     /// servers, and split — unless the split cache already holds this
     /// exact diff, in which case the stored chunks stand and only the
-    /// servers start. `progress` carries the split's events out
-    /// to the UI; `notices` carries the auto-download's install
-    /// notices — both ride out unbounded, the review screen drains
-    /// them. `cancel` aborts the flow when the reviewer cancels it.
+    /// servers start. `progress` carries the review's progress out to
+    /// the UI — the worker's phases and the split's events alike;
+    /// `notices` carries the auto-download's install notices — both
+    /// ride out unbounded, the review screen drains them. `cancel`
+    /// aborts the flow when the reviewer cancels it.
     Review {
         target: ReviewTarget,
         reply: oneshot::Sender<Outcome>,
-        progress: fmpsc::UnboundedSender<SplitEvent>,
+        progress: fmpsc::UnboundedSender<ReviewProgress>,
         notices: fmpsc::UnboundedSender<Notice>,
         cancel: CancelToken,
     },
@@ -327,7 +335,7 @@ pub enum Job {
         comment: Option<String>,
         context_mode: ContextMode,
         reply: oneshot::Sender<Outcome>,
-        progress: fmpsc::UnboundedSender<SplitEvent>,
+        progress: fmpsc::UnboundedSender<ReviewProgress>,
         notices: fmpsc::UnboundedSender<Notice>,
         cancel: CancelToken,
     },
@@ -749,7 +757,7 @@ fn review_job(
     comment: Option<&str>,
     context_mode: Option<ContextMode>,
     from_cache: bool,
-    progress: fmpsc::UnboundedSender<SplitEvent>,
+    progress: fmpsc::UnboundedSender<ReviewProgress>,
     notices: &fmpsc::UnboundedSender<Notice>,
     cancel: &CancelToken,
 ) -> Outcome {
@@ -817,10 +825,14 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
             folder,
             config,
             reply,
+            progress,
         } => {
-            let _ = reply.send(open_project(runtime, session, &folder, config));
+            let _ = reply.send(open_project(runtime, session, &folder, config, &progress));
         }
-        Job::Reconfigure { config } => reconfigure(runtime, session, config),
+        Job::Reconfigure { config, reply } => {
+            reconfigure(runtime, session, config);
+            let _ = reply.send(());
+        }
         Job::RefreshBranches { repo, reply } => {
             let _ = reply.send(Outcome::Project(project_info(&repo)));
         }
@@ -1062,9 +1074,14 @@ fn open_project(
     session: &mut Option<ProjectSession>,
     folder: &std::path::Path,
     config: RediffConfig,
+    progress: &fmpsc::UnboundedSender<OpenProgress>,
 ) -> Outcome {
+    let report = |phase: OpenProgress| {
+        let _ = progress.unbounded_send(phase);
+    };
     // repo_root doubles as the "is this a git repository?" check: its
     // failure is exactly the not-a-repo notification.
+    report(OpenProgress::ReadingProject);
     let repo = match git::repo_root(folder) {
         Ok(repo) => repo,
         Err(err) => {
@@ -1089,6 +1106,7 @@ fn open_project(
             repo.display()
         );
     }
+    report(OpenProgress::MaterializingWorktree);
     let worktree = match git::worktree_add_detached(&repo, "HEAD") {
         Ok(worktree) => worktree,
         Err(err) => return Outcome::Project(Err(err.to_string())),
@@ -1102,6 +1120,7 @@ fn open_project(
         cache_dir: split_cache::default_dir(),
     };
     if let Some(old) = session.take() {
+        report(OpenProgress::CleaningUpPreviousSession);
         teardown_session(runtime, old);
     }
     *session = Some(built);
@@ -1595,15 +1614,86 @@ fn repo_fingerprint(
     }
 }
 
+/// The review dispatch's progress as the UI reads it: the worker's own
+/// phases — the git and network work that stands ahead of (and around)
+/// the split — plus the splitter's events as they ride through. The
+/// status bar's split entry reads the enum — the bar is the source of
+/// truth of what runs, so no phase goes unreported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewProgress {
+    /// Resolving what the review stands on: the target's refs. Branch
+    /// and staged targets resolve locally; a pull request's two network
+    /// trips report their own detail below.
+    ResolvingRefs,
+    /// Stopping the other splitter's language servers — only this
+    /// review's splitter is watched, so the idle one's servers stand
+    /// down before the split starts any of its own.
+    StoppingServers,
+    /// Weighing a pull request's base branch against the remote — the
+    /// `ls-remote` that tells whether the checkout's base has caught
+    /// up with it.
+    CheckingBase {
+        /// The PR's base branch name.
+        branch: String,
+    },
+    /// Fetching a pull request's head commit from GitHub — the ref the
+    /// diff stands on, fetched whole whether the PR moved or not.
+    FetchingPullHead {
+        /// The pull request's number.
+        number: u64,
+    },
+    /// Scanning the diff's changed files and ensuring the language
+    /// servers they need — installs toast and stand on the bar as they
+    /// ride.
+    EnsuringLanguageServers,
+    /// Computing the raw diff — the text the split cache hashes.
+    ComputingDiff,
+    /// The split cache stands this exact diff's chunks: no split runs,
+    /// the worktree moves to the reviewed tip and the servers start.
+    CacheHit,
+    /// No stored split for this diff: the full review runs.
+    CacheMiss,
+    /// Moving the worktree to the reviewed tip — the servers and the
+    /// peek sheets read files from it.
+    UpdatingWorktree,
+    /// The splitter's own events, verbatim.
+    Split(SplitEvent),
+}
+
+/// The project open's progress as the UI reads it: the phases the open
+/// walks through — reading the repo, materializing the review
+/// worktree, cleaning up the previous session. The status bar carries
+/// them; the opening pane stands on its own mood.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenProgress {
+    /// Reading the repository: its root, the branch list, the current
+    /// marker, and the committer identity.
+    ReadingProject,
+    /// Materializing the review worktree — a detached checkout of
+    /// HEAD into the temp directory the branch reviews run in.
+    MaterializingWorktree,
+    /// Stopping the previous session's servers and removing its
+    /// worktree — the cleanup behind the new session.
+    CleaningUpPreviousSession,
+}
+
 /// The observer backed by the UI's progress channel: events ride out
 /// unbounded — the review screen drains them — and a gone receiver means
 /// the UI moved on. Progress is best-effort: a failed send never fails
 /// the review.
-struct MpscObserver(fmpsc::UnboundedSender<SplitEvent>);
+struct MpscObserver(fmpsc::UnboundedSender<ReviewProgress>);
+
+impl MpscObserver {
+    /// Report a review phase the worker itself owns — the git and
+    /// network work ahead of (and around) the split.
+    fn emit(&self, progress: ReviewProgress) {
+        let _ = self.0.unbounded_send(progress);
+    }
+}
 
 impl SplitObserver for MpscObserver {
     fn on_event(&self, event: &SplitEvent) {
-        let _ = self.0.unbounded_send(event.clone());
+        self.emit(ReviewProgress::Split(event.clone()));
     }
 }
 
@@ -1616,6 +1706,7 @@ impl SplitObserver for MpscObserver {
 fn review_refs(
     repo: &std::path::Path,
     target: &ReviewTarget,
+    observer: &MpscObserver,
 ) -> Result<(Option<String>, String, Option<String>), ReviewFailure> {
     match target {
         ReviewTarget::Branch { branch } => {
@@ -1656,10 +1747,16 @@ fn review_refs(
             // fully fetched refuses the review before anything else
             // runs.
             let base_ref = pr_base_ref(repo, base)?;
+            if !base.is_empty() {
+                observer.emit(ReviewProgress::CheckingBase {
+                    branch: base.clone(),
+                });
+            }
             ensure_base_fetched(repo, *number, base, &base_ref)?;
             // The head: GitHub's pull ref for the PR — the fork's
             // head commit included — fetched into rediff's own ref
             // and resolved to its commit.
+            observer.emit(ReviewProgress::FetchingPullHead { number: *number });
             let head = git::fetch_pull_ref(repo, git::GITHUB_REMOTE, *number)
                 .map_err(|err| format!("cannot fetch the head of pull request #{number}: {err}"))?;
             let merge_base = git::merge_base(repo, &head, &base_ref).map_err(|err| {
@@ -1788,14 +1885,18 @@ async fn review(
     comment: Option<&str>,
     context_mode: Option<ContextMode>,
     from_cache: bool,
-    progress: fmpsc::UnboundedSender<SplitEvent>,
+    progress: fmpsc::UnboundedSender<ReviewProgress>,
     notices: &fmpsc::UnboundedSender<Notice>,
 ) -> Result<ReviewResult, ReviewFailure> {
+    let observer = MpscObserver(progress);
+
     // The refs and the fingerprint baseline for the target.
-    let (from_ref, to_ref, fingerprint) = review_refs(&session.repo, target)?;
+    observer.emit(ReviewProgress::ResolvingRefs);
+    let (from_ref, to_ref, fingerprint) = review_refs(&session.repo, target, &observer)?;
 
     // Only the splitter this review runs on is watched: stop the
     // other's servers before the split starts any of its own.
+    observer.emit(ReviewProgress::StoppingServers);
     if target.uses_worktree() {
         session.main.lsp().shutdown().await;
     } else {
@@ -1806,6 +1907,7 @@ async fn review(
     // the config rewritten to point at the managed copies. A rewrite
     // rebuilds both splitters — one config shape for the project —
     // which is also what drops the just-stopped servers' state.
+    observer.emit(ReviewProgress::EnsuringLanguageServers);
     let mut config = session.config.clone();
     let file_names = git::diff_file_names(&session.repo, from_ref.as_deref(), &to_ref)
         .unwrap_or_else(|err| {
@@ -1823,8 +1925,6 @@ async fn review(
         session.config = config;
     }
 
-    let observer = MpscObserver(progress);
-
     // The diff the review stands on, fetched once up front: its hash
     // is the cache key. The split re-fetches it on a miss — the hash
     // is worth the extra git read — while on a hit the fetch is the
@@ -1834,6 +1934,7 @@ async fn review(
     } else {
         &session.repo
     };
+    observer.emit(ReviewProgress::ComputingDiff);
     let diff =
         git::get_diff(diff_root, from_ref.as_deref(), &to_ref).map_err(|err| err.to_string())?;
     let diff_hash = split_cache::diff_hash(&diff);
@@ -1851,8 +1952,9 @@ async fn review(
         )
     {
         tracing::debug!("the split cache served {target:?} @ {diff_hash}");
-        observer.on_event(&SplitEvent::GettingDiff);
+        observer.emit(ReviewProgress::CacheHit);
         if from_ref.is_some() {
+            observer.emit(ReviewProgress::UpdatingWorktree);
             git::detached_checkout(diff_root, &to_ref).map_err(|err| err.to_string())?;
         }
         let files: Vec<&std::path::Path> = file_names.iter().map(std::path::Path::new).collect();
@@ -1870,6 +1972,7 @@ async fn review(
     }
     if from_cache {
         tracing::debug!("the split cache holds nothing for {target:?} @ {diff_hash} — splitting");
+        observer.emit(ReviewProgress::CacheMiss);
     }
 
     let splitter = if target.uses_worktree() {
@@ -2168,7 +2271,8 @@ mod tests {
 
     fn open(dir: &std::path::Path) -> ProjectSession {
         let mut session: Option<ProjectSession> = None;
-        match open_project(&runtime(), &mut session, dir, dummy_config()) {
+        let (progress_tx, _progress_rx) = fmpsc::unbounded::<OpenProgress>();
+        match open_project(&runtime(), &mut session, dir, dummy_config(), &progress_tx) {
             Outcome::Project(Ok(_)) => {
                 let mut session = session.expect("a session was built");
                 // Tests never touch the real store: the cache directory
@@ -2201,7 +2305,7 @@ mod tests {
 
     /// Everything a dispatch's progress channel carries so far — the
     /// events a review emitted, in order.
-    fn drain_events(rx: &mut fmpsc::UnboundedReceiver<SplitEvent>) -> Vec<SplitEvent> {
+    fn drain_events(rx: &mut fmpsc::UnboundedReceiver<ReviewProgress>) -> Vec<ReviewProgress> {
         let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
             events.push(event);
@@ -2248,7 +2352,7 @@ mod tests {
         run_git(repo, &["add", "blob.bin"]);
 
         let (mut session, _cache_dir) = open_with_cache(repo);
-        let (progress_tx, _progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (progress_tx, _progress_rx) = fmpsc::unbounded::<ReviewProgress>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
         let result = runtime()
             .block_on(review(
@@ -2288,7 +2392,7 @@ mod tests {
         raw_checkout(repo, "main");
 
         let (mut session, _cache_dir) = open_with_cache(repo);
-        let (progress_tx, _progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (progress_tx, _progress_rx) = fmpsc::unbounded::<ReviewProgress>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
         let result = runtime()
             .block_on(review(
@@ -2323,7 +2427,7 @@ mod tests {
         let repo = dir.path();
         let (mut session, _cache_dir) = open_with_cache(repo);
         let target = feature_target();
-        let (progress_tx, mut progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (progress_tx, mut progress_rx) = fmpsc::unbounded::<ReviewProgress>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
 
         // The first review: the split runs — the parse event stands.
@@ -2340,12 +2444,12 @@ mod tests {
             .expect("the first review");
         let first_events = drain_events(&mut progress_rx);
         assert!(
-            first_events.contains(&SplitEvent::ParsingDiff),
+            first_events.contains(&ReviewProgress::Split(SplitEvent::ParsingDiff)),
             "the split ran: {first_events:?}"
         );
 
-        // The second: the cache serves it — the diff fetch and the
-        // completion, nothing between.
+        // The second: the cache serves it — the phases report whole,
+        // the split's own events standing out of it.
         let second = runtime()
             .block_on(review(
                 &mut session,
@@ -2361,8 +2465,16 @@ mod tests {
         let second_events = drain_events(&mut progress_rx);
         assert_eq!(
             second_events,
-            vec![SplitEvent::GettingDiff, SplitEvent::Completed],
-            "the cached review only fetches the diff and starts its servers: {second_events:?}"
+            vec![
+                ReviewProgress::ResolvingRefs,
+                ReviewProgress::StoppingServers,
+                ReviewProgress::EnsuringLanguageServers,
+                ReviewProgress::ComputingDiff,
+                ReviewProgress::CacheHit,
+                ReviewProgress::UpdatingWorktree,
+                ReviewProgress::Split(SplitEvent::Completed),
+            ],
+            "the cached review reports its phases whole: {second_events:?}"
         );
 
         // The content moves: the entry no longer matches — the split
@@ -2386,7 +2498,7 @@ mod tests {
             .expect("the re-split review");
         let third_events = drain_events(&mut progress_rx);
         assert!(
-            third_events.contains(&SplitEvent::ParsingDiff),
+            third_events.contains(&ReviewProgress::Split(SplitEvent::ParsingDiff)),
             "moved content re-splits: {third_events:?}"
         );
 
@@ -2405,7 +2517,7 @@ mod tests {
 
         let (mut session, _cache_dir) = open_with_cache(repo);
         let target = ReviewTarget::WorkingTree;
-        let (progress_tx, mut progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (progress_tx, mut progress_rx) = fmpsc::unbounded::<ReviewProgress>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
 
         // The review: the split runs and stands in the cache.
@@ -2422,7 +2534,7 @@ mod tests {
             .expect("the review");
         let review_events = drain_events(&mut progress_rx);
         assert!(
-            review_events.contains(&SplitEvent::ParsingDiff),
+            review_events.contains(&ReviewProgress::Split(SplitEvent::ParsingDiff)),
             "the review split: {review_events:?}"
         );
 
@@ -2440,7 +2552,7 @@ mod tests {
             .expect("the regeneration");
         let regen_events = drain_events(&mut progress_rx);
         assert!(
-            regen_events.contains(&SplitEvent::ParsingDiff),
+            regen_events.contains(&ReviewProgress::Split(SplitEvent::ParsingDiff)),
             "the regeneration re-split despite the cache: {regen_events:?}"
         );
 
@@ -2459,7 +2571,14 @@ mod tests {
         let cached_events = drain_events(&mut progress_rx);
         assert_eq!(
             cached_events,
-            vec![SplitEvent::GettingDiff, SplitEvent::Completed],
+            vec![
+                ReviewProgress::ResolvingRefs,
+                ReviewProgress::StoppingServers,
+                ReviewProgress::EnsuringLanguageServers,
+                ReviewProgress::ComputingDiff,
+                ReviewProgress::CacheHit,
+                ReviewProgress::Split(SplitEvent::Completed),
+            ],
             "the regeneration's result stands in the cache: {cached_events:?}"
         );
 
@@ -2478,7 +2597,7 @@ mod tests {
 
         let (mut session, _cache_dir) = open_with_cache(repo);
         let target = ReviewTarget::WorkingTree;
-        let (progress_tx, mut progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (progress_tx, mut progress_rx) = fmpsc::unbounded::<ReviewProgress>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
 
         runtime()
@@ -2494,7 +2613,7 @@ mod tests {
             .expect("the first review");
         let first_events = drain_events(&mut progress_rx);
         assert!(
-            first_events.contains(&SplitEvent::ParsingDiff),
+            first_events.contains(&ReviewProgress::Split(SplitEvent::ParsingDiff)),
             "the split ran: {first_events:?}"
         );
 
@@ -2512,7 +2631,14 @@ mod tests {
         let cached_events = drain_events(&mut progress_rx);
         assert_eq!(
             cached_events,
-            vec![SplitEvent::GettingDiff, SplitEvent::Completed],
+            vec![
+                ReviewProgress::ResolvingRefs,
+                ReviewProgress::StoppingServers,
+                ReviewProgress::EnsuringLanguageServers,
+                ReviewProgress::ComputingDiff,
+                ReviewProgress::CacheHit,
+                ReviewProgress::Split(SplitEvent::Completed),
+            ],
             "the staged review is served whole: {cached_events:?}"
         );
 
@@ -2692,7 +2818,7 @@ mod tests {
         let repo = work.path();
         let (mut session, _cache_dir) = open_with_cache(repo);
         let target = pr_target(1);
-        let (progress_tx, _progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (progress_tx, _progress_rx) = fmpsc::unbounded::<ReviewProgress>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
 
         let result = runtime()
@@ -2828,7 +2954,7 @@ mod tests {
 
         let (mut session, _cache_dir) = open_with_cache(repo);
         let target = pr_target(1);
-        let (progress_tx, _progress_rx) = fmpsc::unbounded::<SplitEvent>();
+        let (progress_tx, _progress_rx) = fmpsc::unbounded::<ReviewProgress>();
         let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
         let err = runtime()
             .block_on(review(
