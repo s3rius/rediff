@@ -186,8 +186,7 @@ mod tests {
         let path = dir.path().join("recent.json");
         std::fs::write(
             &path,
-            serde_json::to_string(&RecentFile { entries })
-                .expect("serializes"),
+            serde_json::to_string(&RecentFile { entries }).expect("serializes"),
         )
         .expect("writes");
         let store = RecentStore::load_at(&path);

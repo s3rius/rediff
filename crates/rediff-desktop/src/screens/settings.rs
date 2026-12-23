@@ -367,7 +367,13 @@ impl SettingsScreen {
     pub fn select_page(&self, page_ix: usize, cx: &mut Context<Self>) {
         let state = self.settings_state.clone();
         state.update(cx, |state, cx| {
-            state.set_selected_index(SelectIndex { page_ix, group_ix: None }, cx);
+            state.set_selected_index(
+                SelectIndex {
+                    page_ix,
+                    group_ix: None,
+                },
+                cx,
+            );
         });
     }
 

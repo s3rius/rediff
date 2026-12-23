@@ -40,7 +40,7 @@ use rediff_core::{
     Definition, HoverDocs, LSPClient, SplitChunk, Splitter,
     config::RediffConfig,
     git,
-    github::{self, GithubUser, PullRequest, PullRequestComment},
+    github::{self, GithubUser, PullRequest, PullRequestDiscussion},
     observer::{SplitEvent, SplitObserver},
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -141,17 +141,6 @@ impl ReviewTarget {
     }
 }
 
-/// What the review header names: `source` is what is reviewed —
-/// a branch, a pull request, or the staged changes — and `comparison`
-/// what it is weighed against when there is one: `main @ 4a2f1c9` for
-/// a branch or pull-request review, the branch the tree sits on for a
-/// staged review.
-#[derive(Debug, Clone)]
-pub struct ReviewDescription {
-    pub source: String,
-    pub comparison: Option<String>,
-}
-
 /// One dispatch's cancel handle: the screen holds it for the whole
 /// flight, the worker races the review flow against it. A watch
 /// channel — the standing value wins — so a cancel that lands before
@@ -228,14 +217,25 @@ pub enum Job {
         repo: PathBuf,
         reply: oneshot::Sender<Outcome>,
     },
-    /// The conversation comments of `repo`'s pull request `number`: the
-    /// ones posted on the request itself — a bot's summary, the review
-    /// discussion — not the diff's inline review comments. The review
-    /// screen's Discussion section reads them; best-effort like every
-    /// GitHub read, the screen staying quiet on the failure.
-    FetchPullRequestComments {
+    /// The pull request `number`'s discussion: the request's own
+    /// details — the description, its author — over its conversation
+    /// comments. The review screen's Discussion tab reads them;
+    /// best-effort like every GitHub read, the screen toasting the
+    /// failure and standing with whatever it held before.
+    FetchPullRequestDiscussion {
         repo: PathBuf,
         number: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Post one conversation comment on `repo`'s pull request
+    /// `number` — the discussion pane's comment box rides it: the
+    /// text goes to GitHub as a comment on the request itself, not on
+    /// a line of its diff. Replies with the outcome; the screen
+    /// refreshes the timeline on success and toasts the failure.
+    PostPullRequestComment {
+        repo: PathBuf,
+        number: u64,
+        body: String,
         reply: oneshot::Sender<Outcome>,
     },
     /// Stage every uncommitted change of `repo` — `git add -A` from
@@ -380,7 +380,8 @@ impl Job {
             | Self::StageAll { .. }
             | Self::FetchPrBase { .. }
             | Self::SubmitPullRequestReview { .. }
-            | Self::SyncPullRequestComments { .. } => 2,
+            | Self::SyncPullRequestComments { .. }
+            | Self::PostPullRequestComment { .. } => 2,
             // A peek is user-initiated but cheap: it queues with the
             // watchers rather than jumping a split — the language
             // servers it queries are the split's, and asking mid-split
@@ -393,7 +394,7 @@ impl Job {
             // but not urgent: a watcher poll never drops them, and
             // neither do they jump a review the reviewer is waiting on.
             | Self::FetchPullRequests { .. }
-            | Self::FetchPullRequestComments { .. }
+            | Self::FetchPullRequestDiscussion { .. }
             | Self::FetchUserAvatar { .. } => 1,
             // Hover rides with the watchers: the docs under the pointer
             // are the most transient job there is — the next hover event
@@ -410,11 +411,12 @@ impl Job {
             Self::Reconfigure { .. } => "reconfigure",
             Self::RefreshBranches { .. } => "refresh-branches",
             Self::FetchPullRequests { .. } => "fetch-pull-requests",
-            Self::FetchPullRequestComments { .. } => "fetch-pr-comments",
+            Self::FetchPullRequestDiscussion { .. } => "fetch-pr-discussion",
             Self::StageAll { .. } => "stage-all",
             Self::FetchPrBase { .. } => "fetch-pr-base",
             Self::SubmitPullRequestReview { .. } => "submit-pr-review",
             Self::SyncPullRequestComments { .. } => "sync-pr-comments",
+            Self::PostPullRequestComment { .. } => "post-pr-comment",
             Self::FetchUserAvatar { .. } => "fetch-user-avatar",
             Self::RepoFingerprint { .. } => "repo-fingerprint",
             Self::Review { .. } => "review",
@@ -467,12 +469,11 @@ impl From<String> for ReviewFailure {
     }
 }
 
-/// A finished review: the split chunks, the header breadcrumb, and
-/// the fingerprint of the repo state the diff was fetched from.
+/// A finished review: the split chunks and the fingerprint of the
+/// repo state the diff was fetched from.
 #[derive(Debug)]
 pub struct ReviewResult {
     pub chunks: Vec<SplitChunk>,
-    pub description: ReviewDescription,
     /// The branch's tip SHA or the staged state's digest. `None` when
     /// the fingerprint could not be determined — the watcher stays
     /// quiet for such reviews.
@@ -631,11 +632,16 @@ pub enum Outcome {
     /// picker hides the section then; `Err` when the fetch itself
     /// failed or the sign-in died.
     PullRequests(Result<Option<Vec<PullRequest>>, String>),
-    /// The conversation comments of a pull request: `Ok` with the
-    /// list — empty when the request carries none — `Err` when the
-    /// fetch itself failed. The review screen's Discussion section
-    /// reads it.
-    PullRequestComments(Result<Vec<PullRequestComment>, String>),
+    /// The pull request's discussion: `Ok` with the request's details
+    /// over its conversation comments — empty description and comment
+    /// list when the request carries none — `Err` when the fetch
+    /// itself failed. The review screen's Discussion tab reads it.
+    PullRequestDiscussion(Result<PullRequestDiscussion, String>),
+    /// The comment box's post: `Ok` when the conversation comment
+    /// landed on the request, `Err` with the API's complaint — the
+    /// screen refreshes the discussion on success and toasts the
+    /// failure either way.
+    CommentPosted(Result<(), String>),
     /// The stage-all job's answer: `Ok` when `git add -A` landed,
     /// `Err` with git's complaint — the screen toasts either.
     Staged(Result<(), String>),
@@ -806,17 +812,31 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
             ));
             let _ = reply.send(Outcome::PullRequests(outcome));
         }
-        Job::FetchPullRequestComments {
+        Job::FetchPullRequestDiscussion {
             repo,
             number,
             reply,
         } => {
-            let outcome = runtime.block_on(fetch_pull_request_comments(
+            let outcome = runtime.block_on(fetch_pull_request_discussion(
                 &repo,
                 number,
                 github_auth::default_path().as_deref(),
             ));
-            let _ = reply.send(Outcome::PullRequestComments(outcome));
+            let _ = reply.send(Outcome::PullRequestDiscussion(outcome));
+        }
+        Job::PostPullRequestComment {
+            repo,
+            number,
+            body,
+            reply,
+        } => {
+            let outcome = runtime.block_on(post_pull_request_comment(
+                &repo,
+                number,
+                &body,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::CommentPosted(outcome));
         }
         Job::FetchUserAvatar { reply } => {
             // The face is the sign-in's own business — the store's
@@ -1206,14 +1226,30 @@ async fn fetch_pull_requests(
 /// The conversation comments of `repo`'s pull request `number`: the
 /// origin URL and the stored sign-in carry the call — the same context
 /// every GitHub read rides — the repo path alone.
-async fn fetch_pull_request_comments(
+async fn fetch_pull_request_discussion(
     repo: &std::path::Path,
     number: u64,
     auth_file: Option<&std::path::Path>,
-) -> Result<Vec<PullRequestComment>, String> {
+) -> Result<PullRequestDiscussion, String> {
     let (client, github_repo) = github_context(repo, auth_file).await?;
     client
-        .list_pull_request_comments(&github_repo, number)
+        .fetch_pull_request_discussion(&github_repo, number)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The comment box's post: the text rides to GitHub as a conversation
+/// comment on the pull request — the same context every publish and
+/// fetch rides, the sign-in standing behind the bearer token.
+async fn post_pull_request_comment(
+    repo: &std::path::Path,
+    number: u64,
+    body: &str,
+    auth_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .post_pull_request_comment(&github_repo, number, body)
         .await
         .map_err(|err| err.to_string())
 }
@@ -1500,7 +1536,7 @@ impl SplitObserver for MpscObserver {
 fn review_refs(
     repo: &std::path::Path,
     target: &ReviewTarget,
-) -> Result<(Option<String>, String, Option<String>, ReviewDescription), ReviewFailure> {
+) -> Result<(Option<String>, String, Option<String>), ReviewFailure> {
     match target {
         ReviewTarget::Branch { branch } => {
             let default_ref = git::default_branch_ref(repo)
@@ -1517,12 +1553,7 @@ fn review_refs(
                     None
                 }
             };
-            Ok((
-                Some(merge_base.clone()),
-                branch.clone(),
-                fingerprint,
-                branch_description(branch, &default_ref, &merge_base),
-            ))
+            Ok((Some(merge_base), branch.clone(), fingerprint))
         }
         ReviewTarget::WorkingTree => {
             let fingerprint = match git::working_tree_fingerprint(repo) {
@@ -1532,19 +1563,11 @@ fn review_refs(
                     None
                 }
             };
-            Ok((
-                None,
-                "HEAD".to_owned(),
-                fingerprint,
-                ReviewDescription {
-                    source: "staged changes".to_owned(),
-                    comparison: git::current_branch(repo),
-                },
-            ))
+            Ok((None, "HEAD".to_owned(), fingerprint))
         }
         ReviewTarget::PullRequest {
             number,
-            title,
+            title: _,
             base,
         } => {
             // The base: the PR's base branch when the checkout
@@ -1565,19 +1588,7 @@ fn review_refs(
                      `{base}`: {err}"
                 )
             })?;
-            Ok((
-                Some(merge_base.clone()),
-                head.clone(),
-                Some(head),
-                ReviewDescription {
-                    source: pull_request_source(*number, title),
-                    comparison: Some(format!(
-                        "{} @ {}",
-                        git::short_ref(&base_ref),
-                        &merge_base[..merge_base.len().min(7)]
-                    )),
-                },
-            ))
+            Ok((Some(merge_base), head.clone(), Some(head)))
         }
     }
 }
@@ -1655,16 +1666,6 @@ fn review_outcome(result: Result<ReviewResult, ReviewFailure>) -> Outcome {
     }
 }
 
-/// The breadcrumb's source for a pull-request review: the number and
-/// the title, the number alone when the PR carries none.
-fn pull_request_source(number: u64, title: &str) -> String {
-    if title.trim().is_empty() {
-        format!("pull request #{number}")
-    } else {
-        format!("pull request #{number}: {title}")
-    }
-}
-
 /// The review flow raced against the dispatch's cancel token: whatever
 /// the split waits on — the diff fetch, a language server, the model —
 /// drops with the future the moment the reviewer cancels, and the job
@@ -1707,8 +1708,8 @@ async fn review(
     progress: fmpsc::UnboundedSender<SplitEvent>,
     notices: &fmpsc::UnboundedSender<Notice>,
 ) -> Result<ReviewResult, ReviewFailure> {
-    // The refs, fingerprint baseline, and breadcrumb for the target.
-    let (from_ref, to_ref, fingerprint, description) = review_refs(&session.repo, target)?;
+    // The refs and the fingerprint baseline for the target.
+    let (from_ref, to_ref, fingerprint) = review_refs(&session.repo, target)?;
 
     // Only the splitter this review runs on is watched: stop the
     // other's servers before the split starts any of its own.
@@ -1781,7 +1782,6 @@ async fn review(
         observer.on_event(&SplitEvent::Completed);
         return Ok(ReviewResult {
             chunks,
-            description,
             fingerprint,
         });
     }
@@ -1816,7 +1816,6 @@ async fn review(
 
     Ok(ReviewResult {
         chunks,
-        description,
         fingerprint,
     })
 }
@@ -2045,19 +2044,6 @@ fn cmds_changed(old: &RediffConfig, new: &RediffConfig) -> bool {
             .any(|(name, entry)| new.lsp.get(name).is_none_or(|other| other.cmd != entry.cmd))
 }
 
-/// The breadcrumb for a branch review: `branch → base @ merge-base`,
-/// the SHA abbreviated the way git abbreviates them by default.
-fn branch_description(branch: &str, default_ref: &str, merge_base: &str) -> ReviewDescription {
-    ReviewDescription {
-        source: branch.to_owned(),
-        comparison: Some(format!(
-            "{} @ {}",
-            git::short_ref(default_ref),
-            &merge_base[..merge_base.len().min(7)],
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2196,7 +2182,6 @@ mod tests {
             "{}",
             result.chunks[0].diff
         );
-        assert_eq!(result.description.source, "staged changes");
 
         // Leaving the viewer stops the servers but keeps the session
         // and its worktree; teardown is a separate step.
@@ -2237,9 +2222,6 @@ mod tests {
             "{}",
             result.chunks[0].diff
         );
-        assert_eq!(result.description.source, "feature");
-        let comparison = result.description.comparison.expect("a comparison");
-        assert!(comparison.starts_with("main @ "), "{comparison}");
 
         teardown_session(&runtime(), session);
     }
@@ -2636,10 +2618,6 @@ mod tests {
             "{}",
             result.chunks[0].diff
         );
-        // The breadcrumb names the pull request and its base.
-        assert_eq!(result.description.source, "pull request #1: Add a blob");
-        let comparison = result.description.comparison.expect("a comparison");
-        assert!(comparison.starts_with("main @ "), "{comparison}");
 
         // The fingerprint is the fetched head's commit — and stands
         // still until a re-fetch moves it.
@@ -2652,16 +2630,6 @@ mod tests {
             Some(fingerprint.as_str())
         );
         teardown_session(&runtime(), session);
-    }
-
-    #[test]
-    fn the_pull_request_breadcrumb_names_the_number_and_title() {
-        assert_eq!(
-            pull_request_source(7, "Add a thing"),
-            "pull request #7: Add a thing"
-        );
-        // A titleless pull request names by its number alone.
-        assert_eq!(pull_request_source(7, "   "), "pull request #7");
     }
 
     #[test]
@@ -3090,26 +3058,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn branch_description_names_the_base_and_the_branching_point() {
-        let description = branch_description(
-            "feature/x",
-            "refs/remotes/origin/main",
-            "4a2f1c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b",
-        );
-        assert_eq!(description.source, "feature/x");
-        assert_eq!(description.comparison.as_deref(), Some("main @ 4a2f1c9"));
-    }
-
     /// A review result stub for the race tests: the flow's own outcome
     /// never matters — only which side of the race wins.
     fn stub_result() -> ReviewResult {
         ReviewResult {
             chunks: Vec::new(),
-            description: ReviewDescription {
-                source: String::new(),
-                comparison: None,
-            },
             fingerprint: None,
         }
     }

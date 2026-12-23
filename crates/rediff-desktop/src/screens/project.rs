@@ -488,12 +488,7 @@ impl ProjectScreen {
     /// visibility stands on `applicable`, and the rows re-filter with
     /// the standing query. The selection goes with the rows — the row
     /// it pointed at may be gone or moved.
-    fn apply_pull_requests(
-        &self,
-        pulls: &[PullRequest],
-        applicable: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_pull_requests(&self, pulls: &[PullRequest], applicable: bool, cx: &mut Context<Self>) {
         let list = self.list.clone();
         list.update(cx, |list, cx| {
             list.delegate_mut().update_pull_requests(pulls, applicable);
@@ -872,10 +867,9 @@ impl Render for ProjectScreen {
             })
             // The staged row, pinned above the tab bar: it is no
             // branch of the repo, it stands outside the picker's tabs.
-            .when(
-                self.list.read(cx).delegate().staged_visible(),
-                |this| this.child(self.staged_strip(cx)),
-            )
+            .when(self.list.read(cx).delegate().staged_visible(), |this| {
+                this.child(self.staged_strip(cx))
+            })
             // The picker's tabs — one per review source; a tab whose
             // source cannot apply hides with it.
             .child(self.tab_bar(cx))
@@ -1116,8 +1110,7 @@ impl PickerDelegate {
     /// uncommitted changes, and the query (when there is one) matches
     /// the row's label.
     fn staged_visible(&self) -> bool {
-        self.working_tree.is_some()
-            && (self.query.is_empty() || STAGED_LABEL.contains(&self.query))
+        self.working_tree.is_some() && (self.query.is_empty() || STAGED_LABEL.contains(&self.query))
     }
 
     /// Swap the rows under a standing list: the branches, remote refs,
@@ -1215,11 +1208,12 @@ impl PickerDelegate {
                     branch: branch.name.clone(),
                 })
             }),
-            ProjectTab::Remote => self.filtered_remote.get(row).map(|&ix| {
-                ReviewTarget::Branch {
+            ProjectTab::Remote => self
+                .filtered_remote
+                .get(row)
+                .map(|&ix| ReviewTarget::Branch {
                     branch: self.remote_branches[ix].name.clone(),
-                }
-            }),
+                }),
             ProjectTab::PullRequests => self.filtered_prs.get(row).map(|&ix| {
                 let pr = &self.pull_requests[ix].pr;
                 ReviewTarget::PullRequest {
@@ -1713,7 +1707,10 @@ mod tests {
         // An unchanged answer leaves the picker exactly as it was.
         let before = (picker.filtered_local.clone(), picker.branches.len());
         picker.update_info(&info);
-        assert_eq!((picker.filtered_local.clone(), picker.branches.len()), before);
+        assert_eq!(
+            (picker.filtered_local.clone(), picker.branches.len()),
+            before
+        );
     }
 
     #[test]
@@ -1915,7 +1912,10 @@ mod tests {
         // A miss leaves the tab empty — every source's rows stand
         // filtered, so the query misses them all.
         picker.apply_query("zzz");
-        assert_eq!(picker.filtered(ProjectTab::PullRequests), Vec::<usize>::new());
+        assert_eq!(
+            picker.filtered(ProjectTab::PullRequests),
+            Vec::<usize>::new()
+        );
         assert_eq!(picker.filtered(ProjectTab::Local), Vec::<usize>::new());
     }
 

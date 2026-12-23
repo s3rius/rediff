@@ -21,13 +21,37 @@ impl ReviewScreen {
     /// when the worker is gone — the caller then unwinds the page's stack
     /// transition itself. The worker holds the project's splitters;
     /// the screen only names the target.
+    ///
+    /// A pull-request review's first open stands on the conversation
+    /// instead: the discussion fetch rides and nothing is split — the
+    /// review job waits for the Diff tab's click, or for a discussion
+    /// that carries nothing to fall through to the diff on its own.
+    /// Every later open — a re-split, a retry, the base's fetch — and
+    /// every other review's open split at once.
     pub fn start(&mut self, cx: &mut Context<Self>) -> bool {
         self.generation += 1;
-        let generation = self.generation;
         // The stored comments of this review, read back once its identity
         // is known. The page still shows the spinner — the comments ride
         // the first render of the diff.
         self.load_stored_comments();
+        if self.is_pr_review() && !self.split_started {
+            // The conversation stands first: the fetch rides, the split
+            // waits for the reviewer's Diff tab — or for a discussion
+            // that carries nothing, which falls through on its own.
+            self.fetch_discussion(cx);
+            cx.notify();
+            return true;
+        }
+        self.dispatch_review(cx)
+    }
+
+    /// Send the review job and stand the dispatch up: the spinner takes
+    /// the page, the progress drain feeds the loading line, the notice
+    /// drain reports the auto-download's installs, and the outcome lands
+    /// through the generation guard. `false` when the worker is gone —
+    /// the caller toasts and unwinds.
+    fn dispatch_review(&mut self, cx: &mut Context<Self>) -> bool {
+        let generation = self.generation;
         let (progress_tx, progress_rx) = futures::channel::mpsc::unbounded();
         let (notices_tx, notices_rx) = futures::channel::mpsc::unbounded();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -44,6 +68,27 @@ impl ReviewScreen {
         self.cancel = Some(cancel);
         self.begin_dispatch(generation, rx, progress_rx, notices_rx, cx);
         true
+    }
+
+    /// The deferred split: a pull-request review's Diff tab — or a
+    /// discussion that carries nothing, or one whose fetch fell over —
+    /// calls for the diff, and the review job rides then. The cache
+    /// answers when the split has run before. A split already running
+    /// or run stands; every other review splits at once through
+    /// [`start`](Self::start).
+    pub(super) fn ensure_split(&mut self, cx: &mut Context<Self>) {
+        if !self.is_pr_review() || self.split_started {
+            return;
+        }
+        self.split_started = true;
+        if !self.dispatch_review(cx) {
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the review worker is gone — restart the app",
+                cx,
+            );
+        }
     }
 
     /// Submit the re-generate dialog: the trimmed comment — when there is
@@ -361,10 +406,8 @@ impl ReviewScreen {
         self.cancel = None;
         match outcome {
             Some(Outcome::Review(Ok(result))) => {
-                // The chunks ride back whole-file already; the
-                // worker also named the breadcrumb the header shows.
+                // The chunks ride back whole-file already.
                 self.chunks = Some(result.chunks);
-                self.description = Some(result.description);
                 // The watcher baselines on the state this result was
                 // fetched from; a previous banner — raised for the split
                 // this one replaces — goes with it.

@@ -86,9 +86,7 @@ impl Drop for RootUpdateGuard {
 /// an access to it right now would panic the entity map. Another
 /// entity's id never matches, and neither does a depth-less stack.
 pub fn is_root_reentrance(target_id: u64) -> bool {
-    ROOT_ID.with(|root| {
-        root.get() == Some(target_id) && DEPTH.with(|depth| depth.get() > 0)
-    })
+    ROOT_ID.with(|root| root.get() == Some(target_id) && DEPTH.with(|depth| depth.get() > 0))
 }
 
 /// The tripwire at a weak-handle access site. `Some(())` — the access

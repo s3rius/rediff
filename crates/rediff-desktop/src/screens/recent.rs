@@ -293,10 +293,10 @@ impl Render for RecentScreen {
                 Empty::new().header(
                     EmptyHeader::new()
                         .title(EmptyTitle::new().child("No matching projects"))
-                        .description(EmptyDescription::new().child(format!(
-                            "No recent project matches “{}”.",
-                            self.query
-                        ))),
+                        .description(
+                            EmptyDescription::new()
+                                .child(format!("No recent project matches “{}”.", self.query)),
+                        ),
                 )
             } else {
                 Empty::new().header(
@@ -489,9 +489,7 @@ mod tests {
     /// project rows and matches their height, so it reads as the list's
     /// first item rather than a button parked at the bottom.
     #[gpui_kit::test]
-    fn the_open_new_row_heads_the_list_at_project_row_height(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
+    fn the_open_new_row_heads_the_list_at_project_row_height(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         // Two real directories seed the list — `load_at` drops anything
         // that is not a directory. The rows render from the paths alone;

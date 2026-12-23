@@ -9,13 +9,18 @@
 //!
 //! The left sidebar is the session's one panel — four collapsible
 //! sections (patches, files, comments, view) over the copy control and
-//! the re-generate footer, plus the two a pull-request review carries
-//! alone: the discussion (the request's conversation comments) and the
-//! review controls. It rides beside the diff in the flex row: it
-//! never overlays the diff, and each section stays open until its own
-//! button closes it. Comments belong to this review alone — the target's
-//! file on disk — and carry the lines' content they were written
-//! against, so a split that moves the content marks them outdated.
+//! the re-generate footer, plus the review controls a pull-request
+//! review carries alone. A pull-request review stands on the
+//! conversation first: nothing is split until the reviewer opens the
+//! Diff tab — or a discussion that carries nothing falls through to
+//! the diff on its own — and one with content in it stands a tab bar,
+//! Discussion, the request's title, description, and conversation,
+//! over Diff. It rides beside the diff in the flex row: it never
+//! overlays the diff, and each section stays open until its own button
+//! closes it. Comments
+//! belong to this review alone — the target's file on disk — and carry
+//! the lines' content they were written against, so a split that moves
+//! the content marks them outdated.
 //!
 //! The screen is big, so it is split by concern:
 //!
@@ -27,8 +32,8 @@
 //!   diff's lines, its matches and their highlights;
 //! - [`comments`] — the reviewer's comments: the store, its persistence,
 //!   the outdated judgement, and the inline composer;
-//! - [`discussion`] — the pull request's conversation comments: the
-//!   fetch from GitHub, the section's state, and the watcher's refresh;
+//! - [`discussion`] — the pull request's discussion: the fetch from
+//!   GitHub, the pane's state, and the watcher's refresh;
 //! - [`github`] — publishing the review's comments to GitHub: the
 //!   approve/reject review and the comment-only sync;
 //! - [`peek`] — the peek sheets: Ctrl/Cmd+click on a symbol resolves it
@@ -50,7 +55,10 @@ mod peek;
 mod session;
 mod view;
 
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, IntoElement, Pixels, Render,
@@ -105,13 +113,36 @@ pub(super) enum SidebarSection {
     Patches,
     Files,
     Comments,
-    /// The pull request's conversation comments — the ones posted on
-    /// the request itself. Only a pull-request review carries it.
-    Discussion,
     View,
     /// The pull-request review controls: the verdict buttons and the
     /// review comment. Only a pull-request review carries it.
     PullRequest,
+}
+
+/// The review page's tabs: the pull request's discussion — title,
+/// description, conversation — or the diff itself. Only a
+/// pull-request review carries tabs, and only once its discussion
+/// fetch lands with something in it: a request carrying neither
+/// description nor comments stands at the diff alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ReviewTab {
+    /// The diff itself — the session's standing view, and the only
+    /// one a review without a discussion carries.
+    #[default]
+    Diff,
+    /// The pull request's discussion: the title over the description
+    /// and the conversation comments.
+    Discussion,
+}
+
+/// Whether the pull request carries something to discuss: a description
+/// beyond whitespace, or a comment at least. GitHub's own conversation
+/// view — the measure the review's tab bar stands on: a request
+/// carrying neither stands at the diff alone.
+pub(super) fn has_discussion_content(
+    timeline: &rediff_core::github::PullRequestDiscussion,
+) -> bool {
+    !timeline.body.trim().is_empty() || !timeline.comments.is_empty()
 }
 
 /// The Review screen's state. `loading` and `outdated` are independent
@@ -144,9 +175,6 @@ pub struct ReviewScreen {
     repo_root: PathBuf,
     /// What this session reviews: the staged index or a branch.
     pub target: ReviewTarget,
-    /// The header breadcrumb the worker named; `None` while the review
-    /// runs.
-    description: Option<worker::ReviewDescription>,
     /// The loading state takes the page while a dispatch runs. Read from
     /// outside (the Project screen's duplicate-click guard).
     pub loading: bool,
@@ -252,21 +280,52 @@ pub struct ReviewScreen {
     /// controls at the sidebar's bottom. Only a pull-request review
     /// draws the section; the flag stands for it alone.
     pub pr_open: bool,
-    /// The pull request's conversation comments — the ones posted on
-    /// the request itself: a bot's summary, the review discussion.
-    /// Fetched when the Discussion section first opens and refreshed
-    /// by its control and the PR watcher; empty until one lands.
-    pr_discussion: Vec<rediff_core::github::PullRequestComment>,
+    /// The pull request's discussion — the request's details over its
+    /// conversation comments. Fetched when the session starts (a
+    /// pull-request review's tabs stand on the answer) and refreshed
+    /// by the pane's control and the PR watcher; `None` until one
+    /// lands.
+    pr_timeline: Option<rediff_core::github::PullRequestDiscussion>,
     /// Whether a discussion fetch has landed since the session
-    /// started — the section stands up on its first open, and the
-    /// watcher's refresh reads whether one ever did.
+    /// started — the watcher's refresh reads whether one ever did,
+    /// and the first landing with content in it stands the Discussion
+    /// tab up.
     discussion_fetched: bool,
-    /// A discussion fetch is in flight: the section shows its loading
+    /// A discussion fetch is in flight: the pane shows its loading
     /// line, and a second fetch does not queue behind it.
     discussion_fetching: bool,
-    /// The Discussion section's own toggle — starts closed like every
-    /// list section; only a pull-request review draws it.
-    pub discussion_open: bool,
+    /// The tab the review page stands on — the pull request review's
+    /// discussion or the diff. Starts at the diff: the tabs stand
+    /// once the discussion lands with content in it, and that landing
+    /// picks the Discussion tab up. A review without a discussion
+    /// never leaves it.
+    review_tab: ReviewTab,
+    /// Whether the review job has been dispatched even once — the
+    /// pull-request review's first open stands on the conversation and
+    /// the split waits for the Diff tab (or for a discussion that
+    /// carries nothing): nothing is split until the reviewer asks for
+    /// the diff. Every other review dispatches at once through
+    /// [`start`](Self::start).
+    split_started: bool,
+    /// The discussion pane's comment box — a pull-request review's
+    /// textarea under the timeline, window-bound like the search input
+    /// and the review comment box. `None` until the deferred build
+    /// lands it and on every review that is no pull request.
+    discussion_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    /// The comment box's subscription; kept alive for the screen's
+    /// lifetime — dropping it detaches the wiring. Every change
+    /// re-draws the pane so the post button follows the text.
+    discussion_input_sub: Option<Subscription>,
+    /// A comment post is in flight: the pane's post button stands down
+    /// until the answer lands, and a second post does not queue behind
+    /// one.
+    posting_comment: bool,
+    /// The `<details>` blocks' stand: the conversation's collapsible
+    /// sections, keyed by the item they ride — `0` for the description,
+    /// the comment's ID for a comment row — and the block's index
+    /// within it. An absent key stands at the block's own default:
+    /// GitHub's `<details>` opens collapsed unless it carries `open`.
+    details_open: HashMap<(u64, usize), bool>,
     /// The reviewer behind the comments: the repository's git identity
     /// and the signed-in GitHub account's face, read once when the
     /// session starts. Every comment the screen writes is stamped with
@@ -396,7 +455,6 @@ impl ReviewScreen {
             cancel: None,
             diff_mode,
             target,
-            description: None,
             loading: true,
             failed: None,
             blocked: None,
@@ -423,17 +481,22 @@ impl ReviewScreen {
             patches_open: true,
             files_open: false,
             comments_open: false,
-            discussion_open: false,
             view_open: false,
             pr_open: false,
-            pr_discussion: Vec::new(),
+            pr_timeline: None,
             discussion_fetched: false,
             discussion_fetching: false,
+            review_tab: ReviewTab::default(),
+            split_started: false,
             reviewer,
             pending_deletions: Vec::new(),
             // The window-bound pieces: the deferred build stands them
             // up once the dispatch that raised this page has landed.
             review_body: None,
+            discussion_input: None,
+            discussion_input_sub: None,
+            posting_comment: false,
+            details_open: HashMap::new(),
             publishing: false,
             expanded_files: HashSet::new(),
             search: None,
@@ -451,6 +514,117 @@ impl ReviewScreen {
         }
     }
 
+    /// Whether this session reviews a pull request — the kind that
+    /// carries tabs and a discussion.
+    pub(super) const fn is_pr_review(&self) -> bool {
+        matches!(self.target, ReviewTarget::PullRequest { .. })
+    }
+
+    /// Whether the page stands on the conversation: a pull-request
+    /// review whose split has not run yet — the discussion loads and
+    /// stands first, and the diff waits for the reviewer's Diff tab.
+    /// Every other review, and every pull-request review once its
+    /// split has run, stands on the diff.
+    pub(super) const fn discussion_stands(&self) -> bool {
+        self.is_pr_review() && !self.split_started
+    }
+
+    /// The tab bar's click: stand the picked tab up. The pane swaps —
+    /// the discussion takes the window's whole width, the diff's
+    /// sidebar and panes ride beneath the Diff tab. The Diff tab's
+    /// first open calls for the deferred split: the review job rides
+    /// then, the cache answering when the split has run before.
+    pub(super) fn set_review_tab(&mut self, tab: ReviewTab, cx: &mut Context<Self>) {
+        if self.review_tab != tab {
+            self.review_tab = tab;
+            if tab == ReviewTab::Diff {
+                self.ensure_split(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Whether the tab bar stands: a pull-request review whose
+    /// discussion has landed with something in it — a description or
+    /// a comment. A request carrying neither stands at the diff
+    /// alone, the tab bar nowhere.
+    pub(super) fn tabs_stand(&self) -> bool {
+        self.is_pr_review()
+            && self
+                .pr_timeline
+                .as_ref()
+                .is_some_and(has_discussion_content)
+    }
+
+    /// Whether the discussion pane stands over the diff: a
+    /// pull-request review before its split has run — the conversation
+    /// loading or standing — or the Discussion tab picked once the
+    /// tabs stand. The search reads it: the query filters the
+    /// conversation's comments while the pane stands, the chunks
+    /// otherwise.
+    pub(super) fn discussion_visible(&self) -> bool {
+        self.discussion_stands() || (self.tabs_stand() && self.review_tab == ReviewTab::Discussion)
+    }
+
+    /// The search input's placeholder, with the window at hand: the
+    /// event-dispatch sites ride it — a `window_handle.update` from
+    /// inside dispatch would re-enter the window's own update. The
+    /// label follows what the query filters: the conversation's
+    /// comments while the discussion stands, the chunks otherwise.
+    pub(super) fn sync_search_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = self.search.clone() else {
+            return;
+        };
+        let placeholder = self.search_placeholder();
+        search.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+        });
+    }
+
+    /// [`sync_search_placeholder`](Self::sync_search_placeholder) from
+    /// a context without the window at hand — the spawn, the watcher:
+    /// the round trip rides the window handle, the pattern
+    /// `apply_pull_requests` in the picker rides. At the deferred
+    /// build's landing the input stands not yet built, and the call
+    /// stands down: the build sets the label itself.
+    fn sync_search_placeholder_off_window(&self, cx: &mut Context<Self>) {
+        let Some(search) = self.search.clone() else {
+            return;
+        };
+        let placeholder = self.search_placeholder();
+        let _ = self.window_handle.update(cx, |_view, window, cx| {
+            search.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
+        });
+    }
+
+    /// The placeholder the search's context stands: the conversation's
+    /// comments while the discussion stands, the chunks otherwise.
+    fn search_placeholder(&self) -> gpui_kit::SharedString {
+        if self.discussion_visible() {
+            "Search comments…".into()
+        } else {
+            "Search chunks…".into()
+        }
+    }
+
+    /// One `<details>` block's stand flips: the block the pane draws
+    /// under `key` — the item's and the block's own index — opens or
+    /// closes from `default`, the stand its markup carries (GitHub's
+    /// `<details>` opens collapsed unless it carries `open`). The
+    /// reviewer's click stands over the default from then on.
+    pub(super) fn toggle_details(
+        &mut self,
+        key: (u64, usize),
+        default: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self.details_open.get(&key).copied().unwrap_or(default);
+        self.details_open.insert(key, !open);
+        cx.notify();
+    }
+
     /// The window-bound pieces' deferred build: the topbar's search
     /// input and — on a pull-request review, the only review GitHub
     /// carries a review comment for — the section's review comment box.
@@ -461,11 +635,19 @@ impl ReviewScreen {
     /// search off the page during its own render.
     fn spawn_window_bound(cx: &Context<Self>, window_handle: AnyWindowHandle, pull_request: bool) {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let Some((search, review_body)) = window_handle
+            let Some((search, review_body, discussion_input)) = window_handle
                 .update(cx, |_view, window, cx| {
+                    // The search filters the chunks — or the
+                    // conversation's comments, on a pull-request
+                    // review whose page stands on the discussion.
                     let search = cx.new(|cx| {
                         let mut input = InputState::new(window, cx);
-                        input.set_placeholder("Search chunks…", window, cx);
+                        let placeholder = if pull_request {
+                            "Search comments…"
+                        } else {
+                            "Search chunks…"
+                        };
+                        input.set_placeholder(placeholder, window, cx);
                         input
                     });
                     let review_body = pull_request.then(|| {
@@ -474,7 +656,15 @@ impl ReviewScreen {
                                 .placeholder("Comment on the review…")
                         })
                     });
-                    (search, review_body)
+                    // The discussion pane's comment box — a
+                    // pull-request review alone carries it.
+                    let discussion_input = pull_request.then(|| {
+                        cx.new(|cx| {
+                            gpui_kit::component::input::TextareaState::new(window, cx)
+                                .placeholder("Leave a comment…")
+                        })
+                    });
+                    (search, review_body, discussion_input)
                 })
                 .ok()
             else {
@@ -489,6 +679,17 @@ impl ReviewScreen {
                 screen.search = Some(search);
                 screen.search_sub = Some(search_sub);
                 screen.review_body = review_body;
+                // The comment box's every change re-draws the pane: the
+                // post button follows the text it weighs.
+                if let Some(input) = discussion_input.clone() {
+                    let input_sub = cx.subscribe(&input, |_, _, ev: &InputEvent, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    });
+                    screen.discussion_input = Some(input);
+                    screen.discussion_input_sub = Some(input_sub);
+                }
                 cx.notify();
                 // The topbar's search reads off this page during the
                 // root's own render — wake it with the piece.
@@ -604,7 +805,9 @@ fn resolve_diff_style(pref: DiffModePref, files: &[DiffFile]) -> DiffMode {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::diff::DiffSide;
-    use rediff_core::github::{PullRequestComment, ReviewCommentSide, ReviewEvent};
+    use rediff_core::github::{
+        PullRequestComment, PullRequestDiscussion, ReviewCommentSide, ReviewEvent,
+    };
 
     use crate::{chunk_display, settings::TestsFilter};
 
@@ -2432,9 +2635,11 @@ mod tests {
             cx.debug_bounds("sidebar-pr-toggle").is_none(),
             "a working-tree review carries no pull-request section"
         );
-        // The pull-request review: the section stands.
+        // The pull-request review: the section stands — the page over
+        // the diff, the split having run.
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, _| screen.split_started = true);
         settle(cx);
         assert!(
             cx.debug_bounds("sidebar-pr-toggle").is_some(),
@@ -2445,56 +2650,163 @@ mod tests {
         assert!(!open, "the pull-request section starts closed");
     }
 
-    /// The Discussion section exists for pull-request reviews alone —
-    /// the shape the pull-request section carries — and its first open
-    /// stands it up: the fetch for the request's comments goes out at
-    /// once.
+    /// The discussion fetch stands on the pull-request review's open:
+    /// the pane's tabs stand on the answer, so the session's start
+    /// fires it — a working-tree review has no request to fetch, and a
+    /// fetch in flight is not queued behind.
     #[gpui_kit::test]
-    fn the_discussion_section_stands_up_on_its_first_open(cx: &mut gpui_kit::TestAppContext) {
+    fn the_discussion_fetch_rides_the_reviews_open(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
-        // The working-tree review: no Discussion section at all.
-        let (_screen, cx) = review_over(
+        // The working-tree review: no request, nothing to fetch.
+        let (screen, cx) = review_over(
             cx,
             DiffMode::Unified,
             &display,
             std::slice::from_ref(&first),
         );
         settle(cx);
-        assert!(
-            cx.debug_bounds("sidebar-discussion-toggle").is_none(),
-            "a working-tree review carries no discussion section"
-        );
-        // The pull-request review: the section stands, closed…
+        screen.update(cx, |screen, cx| {
+            screen.fetch_discussion(cx);
+            assert!(
+                !screen.discussion_fetching,
+                "a working-tree review fetches no discussion"
+            );
+        });
+        // The pull-request review: the fetch goes out…
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // The repo stands nowhere near the machine's own: the GitHub
+        // jobs ride `repo_root`, and a repository with no origin fails
+        // the context before any network — the git read alone refuses it.
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
         settle(cx);
-        assert!(
-            cx.debug_bounds("sidebar-discussion-toggle").is_some(),
-            "a pull-request review carries the section"
-        );
-        let open = cx.update(|_window, cx| screen.read(cx).discussion_open);
-        assert!(!open, "the discussion section starts closed");
-        // …and its first open asks for the comments: the fetch stands
-        // up at once — a section never opened never asks.
         screen.update(cx, |screen, cx| {
-            screen.toggle_sidebar_section(SidebarSection::Discussion, cx);
+            screen.fetch_discussion(cx);
+            assert!(screen.discussion_fetching, "the fetch went out");
+            // …and a second call with one in flight stands down.
+            screen.fetch_discussion(cx);
+            assert!(screen.discussion_fetching, "the in-flight fetch stands");
         });
-        let (open, fetching) = cx.update(|_window, cx| {
-            (
-                screen.read(cx).discussion_open,
-                screen.read(cx).discussion_fetching,
-            )
-        });
-        assert!(open, "the toggle opened the section");
-        assert!(fetching, "the first open dispatched the fetch");
     }
 
-    /// The Discussion section's fetch states: a section that has
-    /// fetched stands on its own — the root's update refreshes it only
-    /// once a fetch has landed, and a refresh in flight is not queued
-    /// behind.
+    /// A pull-request review's first open stands on the conversation:
+    /// the discussion fetch rides and nothing is split — the split
+    /// waits for the Diff tab's click, or for a discussion that
+    /// carries nothing. The working-tree review splits at once.
+    #[gpui_kit::test]
+    fn the_first_open_defers_the_split_to_the_conversation(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        // The pull-request review: the open stands the conversation —
+        // the fetch rides, the split waits. (The assertions ride
+        // synchronously: the fetch's failure would fall through to the
+        // split once it lands, and the deferral is what the open owes.)
+        let (screen, cx) = review_over_target(
+            cx,
+            DiffMode::Unified,
+            pr_target(),
+            &display,
+            std::slice::from_ref(&first),
+        );
+        // The repo stands nowhere near the machine's own: a repository
+        // with no origin fails the fetch before any network.
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
+        let (started, fetching) = screen.update(cx, |screen, cx| {
+            assert!(
+                screen.start(cx),
+                "the open stands — the fetch took the session"
+            );
+            (screen.split_started, screen.discussion_fetching)
+        });
+        assert!(!started, "nothing is split until the reviewer asks for it");
+        assert!(fetching, "the discussion fetch rides the open");
+        // Every other review splits at once: the working-tree review's
+        // open dispatches the review job — the spinner takes the page.
+        let (screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            std::slice::from_ref(&first),
+        );
+        screen.update(cx, |screen, cx| {
+            assert!(screen.start(cx), "the open stands");
+            assert!(screen.loading, "every other review splits at once");
+        });
+    }
+
+    /// The conversation stands first, and the split waits for the
+    /// reviewer's Diff tab: before the landing, the discussion pane
+    /// stands over the diff with no tabs and no sidebar; a landing
+    /// with content stands the tabs and picks Discussion, leaving the
+    /// split deferred; the Diff tab's click calls for it.
+    #[gpui_kit::test]
+    fn the_conversation_stands_first_and_the_diff_tab_calls_the_split(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // Before the landing: the conversation stands, the diff waits.
+        let stands = cx.update(|_window, cx| screen.read(cx).discussion_stands());
+        assert!(stands, "the conversation stands until the split runs");
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-loading").is_some(),
+            "the discussion pane stands over the diff"
+        );
+        assert!(
+            cx.debug_bounds("review-tabs").is_none(),
+            "the tabs wait on the landing"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-patches-toggle").is_none(),
+            "the diff's sidebar waits for the Diff tab"
+        );
+        // A landing with content stands the tabs, Discussion picked —
+        // the split still deferred…
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: "Fixes the thing.".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: Vec::new(),
+                },
+                cx,
+            );
+        });
+        settle(cx);
+        let (tab, started) =
+            cx.update(|_window, cx| (screen.read(cx).review_tab, screen.read(cx).split_started));
+        assert_eq!(tab, ReviewTab::Discussion, "the conversation stands first");
+        assert!(!started, "the landing leaves the split deferred");
+        assert!(
+            cx.debug_bounds("review-tabs").is_some(),
+            "the landing stands the tabs"
+        );
+        // …until the Diff tab's click calls for it: the review job rides.
+        screen.update(cx, |screen, cx| {
+            screen.set_review_tab(ReviewTab::Diff, cx);
+        });
+        let started = cx.update(|_window, cx| screen.read(cx).split_started);
+        assert!(started, "the Diff tab's click calls for the split");
+    }
+
+    /// The discussion pane's fetch states: a pane that has fetched
+    /// stands on its own — the root's update refreshes it only once a
+    /// fetch has landed, and a refresh in flight is not queued behind.
     #[gpui_kit::test]
     fn the_discussion_fetch_states_stand_the_section_up(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -2502,6 +2814,12 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // The repo stands nowhere near the machine's own: a repository
+        // with no origin fails the fetch before any network.
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
         screen.update(cx, |screen, cx| {
             // Never fetched: the root's update has nothing to refresh.
             screen.note_pr_discussion_updated(cx);
@@ -2558,36 +2876,391 @@ mod tests {
         });
     }
 
-    /// The Discussion section's rows: the fetched comments render —
-    /// the author over the posting time, the text beneath — once the
-    /// section opens, over the refresh control.
+    /// The tab bar's gate and the Discussion pane's rows: a
+    /// pull-request review whose discussion landed with content in it
+    /// stands the tabs — Discussion picked — and the pane renders the
+    /// whole timeline: the title, the description's author and body,
+    /// the comments under the refresh control. A request carrying
+    /// neither description nor comments stands at the diff alone, and
+    /// a working-tree review never stands tabs.
     #[gpui_kit::test]
-    fn the_discussion_rows_render_the_fetched_comments(cx: &mut gpui_kit::TestAppContext) {
+    fn the_tabs_stand_only_on_a_discussion_with_content(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        // The working-tree review: no tabs, ever.
+        let (_screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            std::slice::from_ref(&first),
+        );
+        settle(cx);
+        assert!(
+            cx.debug_bounds("review-tabs").is_none(),
+            "a working-tree review stands no tabs"
+        );
+        // The pull-request review before the fetch lands: the diff
+        // rides alone while the answer is out.
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        settle(cx);
+        assert!(
+            cx.debug_bounds("review-tabs").is_none(),
+            "the tabs wait on the discussion's landing"
+        );
+        // A landing with nothing in it — no description, no comments:
+        // the diff stands alone still, and the deferred split rides.
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: "   ".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: Vec::new(),
+                },
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("review-tabs").is_none(),
+            "a request carrying no conversation stands at the diff alone"
+        );
+        // The fall-through rides the split: nothing to discuss, the
+        // diff is all there is — the review job goes out at once.
+        let started = cx.update(|_window, cx| screen.read(cx).split_started);
+        assert!(
+            started,
+            "a discussion carrying nothing falls through to the diff — the split rides"
+        );
+        // The landing with content: the tabs stand, Discussion picked…
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: "Fixes the thing.\n\nSee the diff.".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: vec![PullRequestComment {
+                        id: 7,
+                        author: "Copilot".to_owned(),
+                        avatar_url: None,
+                        body: "Summary\n\nThe PR does things.".to_owned(),
+                        created_at: "2026-12-22T23:15:37Z".to_owned(),
+                    }],
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("review-tabs").is_some(),
+            "the landing with content stands the tabs"
+        );
+        let tab = cx.update(|_window, cx| screen.read(cx).review_tab);
+        assert_eq!(
+            tab,
+            ReviewTab::Discussion,
+            "the standing-up landing picks the Discussion tab"
+        );
+        // …and the pane renders the whole timeline over the diff: the
+        // description as the first item, the Activity heading, the
+        // comment — the title rides the header alone.
+        assert!(
+            cx.debug_bounds("discussion-item-0").is_some(),
+            "the description stands as the conversation's first item"
+        );
+        assert!(
+            cx.debug_bounds("discussion-activity").is_some(),
+            "the Activity heading stands over the comments"
+        );
+        assert!(
+            cx.debug_bounds("discussion-item-7").is_some(),
+            "the fetched comment renders as an item"
+        );
+    }
+
+    /// The search query filters the conversation's comments while the
+    /// discussion pane stands: the author or the text carrying the
+    /// query's word. The description stands regardless — it is the
+    /// conversation's opening, not a comment.
+    #[gpui_kit::test]
+    fn the_search_filters_the_conversations_comments(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.discussion_open = true;
-            screen.discussion_fetched = true;
-            screen.pr_discussion = vec![PullRequestComment {
-                id: 7,
-                author: "Copilot".to_owned(),
-                avatar_url: None,
-                body: "Summary\n\nThe PR does things.".to_owned(),
-                created_at: "2026-12-22T23:15:37Z".to_owned(),
-            }];
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: "Fixes the thing.".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: vec![
+                        PullRequestComment {
+                            id: 7,
+                            author: "Copilot".to_owned(),
+                            avatar_url: None,
+                            body: "The PR does things.".to_owned(),
+                            created_at: "2026-12-22T23:15:37Z".to_owned(),
+                        },
+                        PullRequestComment {
+                            id: 8,
+                            author: "octo".to_owned(),
+                            avatar_url: None,
+                            body: "Looks good.".to_owned(),
+                            created_at: "2026-12-22T23:20:00Z".to_owned(),
+                        },
+                    ],
+                },
+                cx,
+            );
             cx.notify();
         });
         settle(cx);
+        // No query: every comment stands.
         assert!(
-            cx.debug_bounds("discussion-row-7").is_some(),
-            "the fetched comment renders as a row"
+            cx.debug_bounds("discussion-item-7").is_some(),
+            "the comment stands unfiltered"
         );
         assert!(
-            cx.debug_bounds("discussion-refresh").is_some(),
-            "the refresh control heads the section"
+            cx.debug_bounds("discussion-item-8").is_some(),
+            "the comment stands unfiltered"
+        );
+        // The query: the author or the text carrying it…
+        screen.update(cx, |screen, _| screen.chunk_query = "copilot".to_owned());
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-item-7").is_some(),
+            "the author matches the query"
+        );
+        assert!(
+            cx.debug_bounds("discussion-item-8").is_none(),
+            "the comment the query misses stands aside"
+        );
+        assert!(
+            cx.debug_bounds("discussion-item-0").is_some(),
+            "the description stands regardless"
+        );
+        // A query matching no comment leaves them all aside.
+        screen.update(cx, |screen, _| screen.chunk_query = "zzz".to_owned());
+        settle(cx);
+        assert!(cx.debug_bounds("discussion-item-7").is_none());
+        assert!(cx.debug_bounds("discussion-item-8").is_none());
+    }
+
+    /// The search's label follows the pane: the discussion stands
+    /// visible from the open, through its landing, until the Diff tab
+    /// takes the search back to the chunks — and the Discussion tab
+    /// gives it back.
+    #[gpui_kit::test]
+    fn the_search_follows_the_pane(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        let visible = cx.update(|_window, cx| screen.read(cx).discussion_visible());
+        assert!(visible, "the conversation stands from the open");
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: "Fixes the thing.".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: Vec::new(),
+                },
+                cx,
+            );
+        });
+        let visible = cx.update(|_window, cx| screen.read(cx).discussion_visible());
+        assert!(visible, "the landed conversation stands");
+        screen.update(cx, |screen, cx| {
+            screen.set_review_tab(ReviewTab::Diff, cx);
+        });
+        let visible = cx.update(|_window, cx| screen.read(cx).discussion_visible());
+        assert!(!visible, "the Diff tab stands the search on the chunks");
+        screen.update(cx, |screen, cx| {
+            screen.set_review_tab(ReviewTab::Discussion, cx);
+        });
+        let visible = cx.update(|_window, cx| screen.read(cx).discussion_visible());
+        assert!(visible, "the Discussion tab gives the search back");
+    }
+
+    /// The `<details>` block in a comment stands collapsible: the
+    /// summary's header toggles the body's stand — collapsed to start,
+    /// the click opens it, and a second click closes it again.
+    #[gpui_kit::test]
+    fn the_details_block_collapses_and_opens(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(
+                PullRequestDiscussion {
+                    body: String::new(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    comments: vec![PullRequestComment {
+                        id: 7,
+                        author: "Copilot".to_owned(),
+                        avatar_url: None,
+                        body: "Before.\n\n<details>\n<summary>Full log</summary>\nThe log rides.\n</details>"
+                            .to_owned(),
+                        created_at: "2026-12-22T23:15:37Z".to_owned(),
+                    }],
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        settle(cx);
+        // The header stands; the body starts collapsed. The prose
+        // before the block rides index 0 — the block itself stands at
+        // index 1.
+        assert!(
+            cx.debug_bounds("details-toggle-7-1").is_some(),
+            "the summary's header stands"
+        );
+        assert!(
+            cx.debug_bounds("discussion-details-body-7-1").is_none(),
+            "the body starts collapsed"
+        );
+        // The click opens it…
+        let toggle = cx
+            .debug_bounds("details-toggle-7-1")
+            .expect("the header stands");
+        cx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-details-body-7-1").is_some(),
+            "the click opened the body"
+        );
+        // …and a second click closes it again.
+        let toggle = cx
+            .debug_bounds("details-toggle-7-1")
+            .expect("the header stands");
+        cx.simulate_click(toggle.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        assert!(
+            cx.debug_bounds("discussion-details-body-7-1").is_none(),
+            "the second click closed the body"
+        );
+    }
+
+    /// The comment box's post: the textarea's text rides the worker,
+    /// one post stands at a time — a second click while the first runs
+    /// stands down — and the failure leaves the text standing for
+    /// another try.
+    #[gpui_kit::test]
+    fn the_comment_post_stands_one_at_a_time(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // The box over a real window, with text in it. The repo stands
+        // nowhere near the machine's own: a repository with no origin
+        // fails the post before any network — the git read alone
+        // refuses it.
+        let repo = crate::testutil::repo_with_branches();
+        cx.update(|window, cx| {
+            screen.update(cx, |screen, cx| {
+                screen.repo_root = repo.path().to_path_buf();
+                let input = cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx));
+                input.update(cx, |input, cx| input.set_value("ship it", window, cx));
+                screen.discussion_input = Some(input);
+            });
+        });
+        // The post rides…
+        screen.update(cx, |screen, cx| {
+            screen.post_discussion_comment(cx);
+            assert!(screen.posting_comment, "the post stands while it rides");
+            // …and a second click while it runs stands down.
+            screen.post_discussion_comment(cx);
+            assert!(screen.posting_comment, "the second post stands down");
+        });
+        // The answer: the test repo is no GitHub origin — the post
+        // fails, the spinner comes down, and the text stands. The
+        // worker's answer arrives from its own thread: parking stands
+        // allowed for the wake the reply triggers, and the loop runs
+        // until it lands.
+        cx.cx.dispatcher.allow_parking();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+            let posting = cx.update(|_window, cx| screen.read(cx).posting_comment);
+            if !posting {
+                break;
+            }
+        }
+        let (posting, text) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            let text = screen
+                .discussion_input
+                .as_ref()
+                .map(|input| input.read(cx).value().to_string());
+            (screen.posting_comment, text)
+        });
+        assert!(!posting, "the failure ends the post");
+        assert_eq!(
+            text.as_deref(),
+            Some("ship it"),
+            "the text stands for another try"
+        );
+    }
+
+    /// A refresh landing under tabs already standing leaves the
+    /// reviewer's tab alone — the fresh list reads into whatever tab
+    /// they stand on, Discussion or Diff.
+    #[gpui_kit::test]
+    fn a_refresh_lands_on_the_reviewers_tab(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        let timeline = || PullRequestDiscussion {
+            body: "Fixes the thing.".to_owned(),
+            author: "octo".to_owned(),
+            author_avatar: None,
+            created_at: "2026-12-01T10:00:00Z".to_owned(),
+            comments: Vec::new(),
+        };
+        // The first landing stands the tabs and picks Discussion…
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(timeline(), cx);
+        });
+        let tab = cx.update(|_window, cx| screen.read(cx).review_tab);
+        assert_eq!(
+            tab,
+            ReviewTab::Discussion,
+            "the first landing picks Discussion"
+        );
+        // …the reviewer moves to the diff…
+        screen.update(cx, |screen, cx| {
+            screen.set_review_tab(ReviewTab::Diff, cx);
+        });
+        // …and a refresh landing with more in it leaves them there.
+        screen.update(cx, |screen, cx| {
+            screen.note_discussion_landed(timeline(), cx);
+        });
+        let tab = cx.update(|_window, cx| screen.read(cx).review_tab);
+        assert_eq!(
+            tab,
+            ReviewTab::Diff,
+            "the refresh reads into the reviewer's tab"
         );
     }
 
@@ -2605,6 +3278,8 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // The page stands over the diff — the split has run.
+        screen.update(cx, |screen, _| screen.split_started = true);
         cx.update(|window, cx| {
             screen.update(cx, |screen, cx| {
                 screen.review_body = Some(cx.new(|cx| {
@@ -2724,6 +3399,8 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
+            // The page stands over the diff — the split has run.
+            screen.split_started = true;
             screen.comments_open = true;
             cx.notify();
         });
@@ -3126,6 +3803,8 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
+            // The page stands over the diff — the split has run.
+            screen.split_started = true;
             screen.save_comment(
                 "f.txt".to_owned(),
                 DiffSide::Modified,

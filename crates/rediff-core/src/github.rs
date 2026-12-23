@@ -188,6 +188,30 @@ pub struct PullRequestComment {
     pub created_at: String,
 }
 
+/// A pull request's discussion: the request's own description over
+/// its conversation comments.
+///
+/// The description carries its author, the time it was posted, and
+/// the Markdown body. The review screen's Discussion tab reads the
+/// whole thing; the title rides the review target, GitHub's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestDiscussion {
+    /// The pull request's description — Markdown, as GitHub carries it;
+    /// empty when the author left it blank.
+    pub body: String,
+    /// The author's login; empty when GitHub reports no user (a
+    /// deleted account).
+    pub author: String,
+    /// The author's avatar image URL, when GitHub reports one.
+    pub author_avatar: Option<String>,
+    /// When the pull request was opened — the API's `created_at`,
+    /// ISO 8601. The description's timestamp reads it.
+    pub created_at: String,
+    /// The conversation comments, oldest first — the ones posted on
+    /// the request itself.
+    pub comments: Vec<PullRequestComment>,
+}
+
 /// The JSON the review-submission API carries: the commit the review
 /// weighs, the event, the optional review body, and the inline comments.
 /// Pure construction — the shape a test can pin without a network.
@@ -568,6 +592,75 @@ impl GithubClient {
             page += 1;
         }
         Ok(listed)
+    }
+
+    /// The pull request `number`'s discussion: the request's own
+    /// details — the description, its author, the opening time — over
+    /// the conversation comments. One read of the request's page and
+    /// one walk of its comments; either failing fails the whole, the
+    /// caller standing with whatever it held before.
+    pub async fn fetch_pull_request_discussion(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+    ) -> RediffResult<PullRequestDiscussion> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/pulls/{number}",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(self.token.expose_secret())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
+        let status = response.status();
+        let body = response.text().await.map_err(|err| {
+            RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
+        })?;
+        check_api_status(status, &body)?;
+        let details: ApiPullRequestDetails = serde_json::from_str(&body).map_err(|err| {
+            RediffError::GitHub(format!(
+                "the GitHub API's answer is not a pull-request page: {err}"
+            ))
+        })?;
+        let comments = self.list_pull_request_comments(repo, number).await?;
+        Ok(PullRequestDiscussion {
+            body: details.body,
+            author: details
+                .user
+                .as_ref()
+                .map(|user| user.login.trim().to_owned())
+                .filter(|login| !login.is_empty())
+                .unwrap_or_default(),
+            author_avatar: details.user.and_then(|user| user.avatar_url),
+            created_at: details.created_at,
+            comments,
+        })
+    }
+
+    /// Post one conversation comment on pull request `number` — the
+    /// kind the request's own discussion carries, posted on the
+    /// request itself rather than on a line of its diff. The pane's
+    /// comment box rides it; the refresh that follows reads the
+    /// comment into the timeline.
+    pub async fn post_pull_request_comment(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+        body: &str,
+    ) -> RediffResult<()> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/issues/{number}/comments",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let payload = serde_json::json!({ "body": body });
+        self.post_api_json(&url, payload).await.map(|_| ())
     }
 
     /// POST `payload` as JSON to `url` with the bearer token, surfacing
@@ -1070,6 +1163,19 @@ struct ApiPullRequest {
     base: Option<ApiHead>,
 }
 
+/// The JSON the pull-request-details API carries — the fields the
+/// discussion reads: the description, the opening time, and the author.
+#[derive(serde::Deserialize)]
+struct ApiPullRequestDetails {
+    #[serde(default)]
+    body: String,
+    /// When the pull request was opened — ISO 8601.
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    user: Option<ApiUser>,
+}
+
 #[derive(serde::Deserialize)]
 struct ApiUser {
     #[serde(default)]
@@ -1197,6 +1303,39 @@ fn to_pull_request_comment(api: ApiIssueComment) -> PullRequestComment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The details API's JSON reads into the fields the discussion
+    /// carries: the description, the opening time, the author's login
+    /// and face. A pull request carrying none of them stands empty
+    /// rather than failing — the API's optional fields default.
+    #[test]
+    fn the_details_json_reads_into_its_fields() {
+        let details: ApiPullRequestDetails = serde_json::from_str(
+            r#"{
+                "body": "Fixes the thing.\n\nSee the diff.",
+                "created_at": "2026-12-01T10:00:00Z",
+                "user": { "login": "octo", "avatar_url": "https://avatars.example/1" }
+            }"#,
+        )
+        .expect("the details parse");
+        assert_eq!(details.body, "Fixes the thing.\n\nSee the diff.");
+        assert_eq!(details.created_at, "2026-12-01T10:00:00Z");
+        let user = details.user.as_ref().expect("the author");
+        assert_eq!(user.login, "octo");
+        assert_eq!(
+            user.avatar_url.as_deref(),
+            Some("https://avatars.example/1"),
+            "the author's face rides along"
+        );
+
+        // A bare pull-request page: the body, the stamp, and the user
+        // stand empty — the tab shows what GitHub said, nothing more.
+        let bare: ApiPullRequestDetails =
+            serde_json::from_str(r#"{"number": 123}"#).expect("the bare page parses");
+        assert_eq!(bare.body, "");
+        assert_eq!(bare.created_at, "");
+        assert!(bare.user.is_none());
+    }
 
     #[test]
     fn the_scp_like_ssh_syntax_parses() {

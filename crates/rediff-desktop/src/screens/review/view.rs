@@ -13,8 +13,9 @@ use std::{
 };
 
 use gpui_kit::{
-    ClipboardItem, Context, DragMoveEvent, Entity, Focusable as _, FontWeight, MouseButton,
-    MouseDownEvent, WeakEntity, Window,
+    ClipboardItem, Context, DragMoveEvent, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, MouseButton, MouseDownEvent, StatefulInteractiveElement as _,
+    WeakEntity, Window,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -28,7 +29,9 @@ use gpui_kit::{
         input::{Enter, Input, InputState, Textarea, TextareaState},
         scroll::ScrollableElement as _,
         spinner::Spinner,
+        tab::{Tab, TabBar},
         tag::Tag,
+        text::TextView,
         v_flex,
     },
     div,
@@ -49,10 +52,17 @@ use crate::{
     worker::ReviewTarget,
 };
 
-use super::{ReviewScreen, SaveComment, SidebarSection, discussion, hover, peek};
+use super::{ReviewScreen, ReviewTab, SaveComment, SidebarSection, discussion, hover, peek};
 
 /// The entry: the whole review page.
 pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::AnyElement {
+    // A pull-request review stands on the conversation until the
+    // reviewer opens the Diff tab: the discussion loads and stands
+    // first, the split waits. The tabs stand once the discussion lands
+    // with content in it; the Discussion tab, once stood up, takes the
+    // window's whole width over the diff.
+    let discussion_up = screen.discussion_visible();
+    let tabs_stand = screen.tabs_stand();
     v_flex()
         .size_full()
         .child(screen.header())
@@ -62,7 +72,10 @@ pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_
         .when(screen.outdated, |this| {
             this.child(screen.outdated_banner(cx))
         })
-        .child(
+        .when(tabs_stand, |this| this.child(screen.review_tab_bar(cx)))
+        .child(if discussion_up {
+            screen.discussion_pane(cx)
+        } else {
             // `h_flex` centers its children across the cross axis
             // (gpui-base), so every pane carries an explicit `h_full` to
             // fill the row — without it each collapses to header height,
@@ -82,8 +95,9 @@ pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_
                             this.child(sidebar_resize_band(screen.weak_self.as_ref()))
                         })
                 })
-                .child(screen.center_pane(cx)),
-        )
+                .child(screen.center_pane(cx))
+                .into_any_element()
+        })
         .into_any_element()
 }
 
@@ -157,7 +171,7 @@ impl ReviewScreen {
             .child(
                 div()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(reviewing_title(&self.target, self.description.as_ref())),
+                    .child(reviewing_title(&self.target)),
             )
             .into_any_element()
     }
@@ -226,31 +240,18 @@ fn source_label(target: &ReviewTarget) -> String {
     }
 }
 
-/// The header's "Reviewing …" title: the source alone while the review
-/// runs, the full breadcrumb — source against its comparison — once the
-/// result names it.
-fn reviewing_title(
-    target: &ReviewTarget,
-    description: Option<&crate::worker::ReviewDescription>,
-) -> String {
-    let (source, comparison) = description.map_or_else(
-        || (source_label(target), None),
-        |description| (description.source.clone(), description.comparison.clone()),
-    );
-    match comparison {
-        // A branch or pull-request review weighs against its base:
-        // `feature → main @ 4a2f1c9`.
-        Some(comparison)
-            if matches!(
-                target,
-                ReviewTarget::Branch { .. } | ReviewTarget::PullRequest { .. }
-            ) =>
-        {
-            format!("Reviewing {source} → {comparison}")
+/// The header's "Reviewing …" title: what the review weighs, in the
+/// page's one heading — the pull request by its number and name, the
+/// branch by its name, the staged changes as such. The discussion pane
+/// carries no title of its own: the header stands as the one.
+fn reviewing_title(target: &ReviewTarget) -> String {
+    match target {
+        ReviewTarget::PullRequest { number, title, .. } if !title.trim().is_empty() => {
+            format!("Reviewing PR#{number}: {title}")
         }
-        // The working tree sits on a branch: `uncommitted changes on main`.
-        Some(comparison) => format!("Reviewing {source} on {comparison}"),
-        None => format!("Reviewing {source}"),
+        ReviewTarget::PullRequest { number, .. } => format!("Reviewing PR#{number}"),
+        ReviewTarget::Branch { branch } => format!("Reviewing branch {branch}"),
+        ReviewTarget::WorkingTree => "Reviewing staged changes".to_owned(),
     }
 }
 
@@ -261,19 +262,17 @@ fn reviewing_title(
 impl ReviewScreen {
     /// The review screen's one sidebar, down the window's left edge: the
     /// fold toggle on the top strip and the four collapsible sections —
-    /// patches, files, comments, view — plus the two a pull-request
-    /// review carries alone: the discussion and the review controls.
-    /// Each section carries its own actions: the re-generate control
-    /// closes the patches list, the copy control heads the comments,
-    /// the refresh control heads the discussion, and the view section
-    /// carries the diff viewer's settings. It rides in the flex row
-    /// beside the diff: it never overlays the diff, the diff takes the
-    /// width that is left, and every section stays open until its own
-    /// button closes it. The patches list starts open; files, comments,
-    /// the discussion, the view settings, and the review controls start
-    /// closed. Folded — the top strip's toggle — it shrinks to a slim
-    /// rail whose one button unfolds it, and the diff takes the window's
-    /// whole width.
+    /// patches, files, comments, view — plus the review controls a
+    /// pull-request review carries alone. Each section carries its own
+    /// actions: the re-generate control closes the patches list, the
+    /// copy control heads the comments, and the view section carries the
+    /// diff viewer's settings. It rides in the flex row beside the diff:
+    /// it never overlays the diff, the diff takes the width that is
+    /// left, and every section stays open until its own button closes
+    /// it. The patches list starts open; files, comments, the view
+    /// settings, and the review controls start closed. Folded — the top
+    /// strip's toggle — it shrinks to a slim rail whose one button
+    /// unfolds it, and the diff takes the window's whole width.
     fn sidebar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let weak = self.weak_self.clone();
         if self.sidebar_collapsed {
@@ -336,24 +335,6 @@ impl ReviewScreen {
                 this.child(copy_comments_strip(self))
                     .child(comment_rows(self, cx))
             })
-            // Discussion: the pull request's conversation comments —
-            // only a pull-request review carries the section. The count
-            // stands once a fetch has landed; before one, the section
-            // carries no number to show.
-            .when(self.pr_number().is_some(), |this| {
-                let count = self.discussion_fetched.then_some(self.pr_discussion.len());
-                this.child(section_header(
-                    SidebarSection::Discussion,
-                    "Discussion",
-                    count,
-                    self.discussion_open,
-                    weak.clone(),
-                    cx,
-                ))
-                .when(self.discussion_open, |this| {
-                    this.child(discussion_rows(self, cx))
-                })
-            })
             // View: the diff viewer's settings — Tests, layout, wrap.
             .child(section_header(
                 SidebarSection::View,
@@ -401,7 +382,6 @@ fn section_header(
         SidebarSection::Patches => "sidebar-patches-toggle",
         SidebarSection::Files => "sidebar-files-toggle",
         SidebarSection::Comments => "sidebar-comments-toggle",
-        SidebarSection::Discussion => "sidebar-discussion-toggle",
         SidebarSection::View => "sidebar-view-toggle",
         SidebarSection::PullRequest => "sidebar-pr-toggle",
     };
@@ -980,126 +960,426 @@ fn published_tag() -> gpui_kit::Div {
 }
 
 // ----------------------------------------------------------------------
-// The discussion — the pull request's conversation comments
+// The discussion — the pull request's conversation, the tab's pane
 // ----------------------------------------------------------------------
 
-/// The Discussion section's rows: the refresh control over the fetched
-/// comments — the author's face and name, the posting time, and the
-/// comment's text — or the states a fetch has not landed yet: its
-/// loading line, or the request that carries none. Read-only throughout:
-/// the section carries what GitHub holds, not what the reviewer writes.
-fn discussion_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    let muted = cx.theme().muted_foreground;
-    // The refresh control heads the section, over the rows — the same
-    // shape the comments section's copy strip carries.
-    let weak_refresh = screen.weak_self.clone();
-    let strip = div().flex_none().px_2().py_1().child(
-        Button::new("discussion-refresh")
-            .debug_selector(|| "discussion-refresh".to_owned())
-            .ghost()
-            .small()
-            .icon(IconName::RefreshCw)
-            .label("Refresh")
-            .tooltip("Fetch the pull request's comments again")
-            .accessibility_label("Refresh the pull request's comments")
-            .disabled(screen.discussion_fetching)
-            .loading(screen.discussion_fetching)
-            .on_click(move |_, _, cx| {
-                entity::with_weak(weak_refresh.as_ref(), cx, ReviewScreen::fetch_discussion);
-            }),
-    );
-    let body: gpui_kit::AnyElement =
-        if screen.discussion_fetching && screen.pr_discussion.is_empty() {
-            // The first fetch stands up: the loading line, not an empty
-            // request that is still being asked for.
-            div()
-                .flex_1()
-                .min_h_0()
-                .px_3()
-                .py_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("Loading the comments…"),
-                )
-                .into_any_element()
-        } else if screen.pr_discussion.is_empty() {
-            div()
-                .flex_1()
-                .min_h_0()
-                .px_3()
-                .py_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("No comments on this pull request."),
-                )
-                .into_any_element()
-        } else {
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .gap_1()
-                .p_1()
-                .overflow_y_scrollbar()
-                .children(
-                    screen
-                        .pr_discussion
-                        .iter()
-                        .map(|comment| discussion_row(comment, cx)),
-                )
-                .into_any_element()
+impl ReviewScreen {
+    /// The review's tab bar: Discussion over Diff — standing on a
+    /// pull-request review whose discussion landed with content in it.
+    /// The click stands the picked tab up: the discussion pane takes
+    /// the window's whole width, the diff's sidebar and panes ride
+    /// beneath the Diff tab.
+    pub(super) fn review_tab_bar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let selected = match self.review_tab {
+            ReviewTab::Discussion => 0,
+            ReviewTab::Diff => 1,
         };
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .child(strip)
-        .child(body)
+        // The click handler outlives the render — own the handle.
+        let weak = self.weak_self.clone();
+        div()
+            .flex_none()
+            .px_4()
+            .debug_selector(|| "review-tabs".to_owned())
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                TabBar::new("review-tab-bar")
+                    .underline()
+                    .selected_index(selected)
+                    .on_click(move |ix, window, cx| {
+                        let tab = if *ix == 0 {
+                            ReviewTab::Discussion
+                        } else {
+                            ReviewTab::Diff
+                        };
+                        // The window rides the click: the search's
+                        // label follows the tab, and its setter takes
+                        // the window at hand — a handle round trip
+                        // from inside event dispatch would re-enter
+                        // the window's own update.
+                        entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                            screen.set_review_tab(tab, cx);
+                            screen.sync_search_placeholder(window, cx);
+                        });
+                    })
+                    .children([Tab::new().label("Discussion"), Tab::new().label("Diff")]),
+            )
+            .into_any_element()
+    }
+
+    /// The Discussion pane: the pull request's whole conversation in
+    /// GitHub's shape — the description as the first item, an
+    /// `Activity` heading over the comments, and the comment box at
+    /// the bottom. It takes the window's whole width: the diff's
+    /// sidebar and panes ride beneath the Diff tab. The search's query
+    /// filters the comments while the pane stands.
+    pub(super) fn discussion_pane(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let muted = cx.theme().muted_foreground;
+        // The fetch stands on its own: the pane loads while the answer
+        // rides, and the tabs stand once it lands.
+        let body: gpui_kit::AnyElement = self.pr_timeline.as_ref().map_or_else(
+            || {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px_3()
+                    .py_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "discussion-loading".to_owned())
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Loading the discussion…"),
+                    )
+                    .into_any_element()
+            },
+            |timeline| {
+                // The query filters the conversation's comments — the
+                // author or the text carrying it, lowercased both ways.
+                let query = self.chunk_query.trim();
+                let comments: Vec<&PullRequestComment> = timeline
+                    .comments
+                    .iter()
+                    .filter(|comment| {
+                        query.is_empty()
+                            || comment.author.to_lowercase().contains(query)
+                            || comment.body.to_lowercase().contains(query)
+                    })
+                    .collect();
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    // The description: the conversation's first item —
+                    // the request's own opening, in the comments' shape.
+                    .when(!timeline.body.trim().is_empty(), |this| {
+                        this.child(self.discussion_item(
+                            0,
+                            &timeline.author,
+                            timeline.author_avatar.as_deref(),
+                            &timeline.created_at,
+                            &timeline.body,
+                            cx,
+                        ))
+                    })
+                    // Activity: the heading over the comments.
+                    .when(!timeline.comments.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .debug_selector(|| "discussion-activity".to_owned())
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .pt_2()
+                                .child("Activity"),
+                        )
+                    })
+                    // The comments, in the order they were posted —
+                    // the query's filter standing between.
+                    .children(comments.iter().map(|comment| {
+                        self.discussion_item(
+                            comment.id,
+                            &comment.author,
+                            comment.avatar_url.as_deref(),
+                            &comment.created_at,
+                            &comment.body,
+                            cx,
+                        )
+                    }))
+                    // A query that matches no comment says so.
+                    .when(
+                        comments.is_empty() && !timeline.comments.is_empty(),
+                        |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child("No comments match."),
+                            )
+                        },
+                    )
+                    .into_any_element()
+            },
+        );
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .when_some(self.comment_box(cx), gpui_kit::ParentElement::child)
+            .into_any_element()
+    }
+
+    /// The pane's comment box: the textarea over the post button — the
+    /// one piece of the conversation the reviewer writes. It stands
+    /// once the timeline has landed and the window-bound textarea is
+    /// built; a pull-request review alone carries both. The post rides
+    /// the worker to GitHub; the refresh that follows stands the new
+    /// comment in the timeline.
+    fn comment_box(&self, cx: &gpui_kit::App) -> Option<gpui_kit::AnyElement> {
+        let input = self.discussion_input.clone()?;
+        // The box stands once the timeline has landed.
+        self.pr_timeline.as_ref()?;
+        let weak_post = self.weak_self.clone();
+        Some(
+            div()
+                .flex_none()
+                .px_4()
+                .py_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(Textarea::new(&input).w_full().h(rems(3.)))
+                .child(
+                    h_flex().justify_end().pt_2().child(
+                        Button::new("discussion-post")
+                            .debug_selector(|| "discussion-post".to_owned())
+                            .primary()
+                            .small()
+                            .label("Comment")
+                            .disabled(
+                                self.posting_comment || input.read(cx).value().trim().is_empty(),
+                            )
+                            .loading(self.posting_comment)
+                            .on_click(move |_, _, cx| {
+                                entity::with_weak(
+                                    weak_post.as_ref(),
+                                    cx,
+                                    Self::post_discussion_comment,
+                                );
+                            }),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// One conversation item — the description or a comment — in GitHub's
+    /// shape: the author's face and name over the posting time, the item's
+    /// text beneath. The text stands indented from the author line's left
+    /// edge — a few pixels' shift, the reading GitHub's conversation
+    /// carries — and rides the Markdown's blocks: prose and collapsibles
+    /// alike.
+    fn discussion_item(
+        &self,
+        item_id: u64,
+        author: &str,
+        avatar_url: Option<&str>,
+        stamp_source: &str,
+        body: &str,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement {
+        let muted = cx.theme().muted_foreground;
+        // The posting time reads at a glance — `3 days ago` — and the
+        // tooltip carries the absolute stamp's own words.
+        let relative = discussion::relative_time(stamp_source);
+        let absolute = discussion::format_timestamp(stamp_source);
+        v_flex()
+            .debug_selector(move || format!("discussion-item-{item_id}"))
+            .min_w_0()
+            .gap_1()
+            // The author line: the face, the name — a link to the
+            // profile — and the posting time right after it.
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .min_w_0()
+                    .child(comment_avatar(avatar_url, author, cx))
+                    .child(author_name(item_id, author, cx))
+                    .child(
+                        div()
+                            .id(format!("discussion-time-{item_id}"))
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| {
+                                    gpui_kit::component::tooltip::Tooltip::new(absolute.clone())
+                                })
+                                .into()
+                            })
+                            .text_xs()
+                            .text_color(muted)
+                            .child(relative),
+                    ),
+            )
+            // The item's text: indented to stand with the username's
+            // start — the avatar's width plus the row's gap between —
+            // and starting right beneath the author line.
+            .child(
+                div().pl_6().min_w_0().children(
+                    discussion::split_discussion_blocks(body)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, block)| self.discussion_block(item_id, ix, &block, cx)),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// One block of a conversation item's text as the pane draws it: prose
+    /// as a Markdown view with the conversation's extensions on it — the
+    /// alert surfaces, and the renderer's own autolinking turns bare URLs
+    /// into links; a `<details>` block as a collapsible — the summary's
+    /// header toggles the body's stand, and the body's own text rides the
+    /// same Markdown view.
+    fn discussion_block(
+        &self,
+        item_id: u64,
+        ix: usize,
+        block: &discussion::DiscussionBlock,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::AnyElement {
+        match block {
+            discussion::DiscussionBlock::Prose(text) => {
+                discussion_markdown(format!("discussion-prose-{item_id}-{ix}"), text)
+                    .into_any_element()
+            }
+            discussion::DiscussionBlock::Details {
+                summary,
+                body,
+                open,
+            } => {
+                let key = (item_id, ix);
+                let default = *open;
+                let is_open = self.details_open.get(&key).copied().unwrap_or(default);
+                let weak_toggle = self.weak_self.clone();
+                let mut element = v_flex()
+                    .debug_selector(move || format!("discussion-details-{item_id}-{ix}"))
+                    .min_w_0()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new(format!("details-toggle-{item_id}-{ix}"))
+                            .debug_selector(move || format!("details-toggle-{item_id}-{ix}"))
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .icon(if is_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(summary.clone())
+                            .on_click(move |_, _, cx| {
+                                entity::with_weak(weak_toggle.as_ref(), cx, |screen, cx| {
+                                    screen.toggle_details(key, default, cx);
+                                });
+                            }),
+                    );
+                if is_open {
+                    element = element.child(
+                        div()
+                            .debug_selector(move || {
+                                format!("discussion-details-body-{item_id}-{ix}")
+                            })
+                            .px_3()
+                            .pb_2()
+                            .child(discussion_markdown(
+                                format!("discussion-details-body-{item_id}-{ix}"),
+                                body,
+                            )),
+                    );
+                }
+                element.into_any_element()
+            }
+        }
+    }
+}
+
+/// The author's name as the conversation draws it: a link to their
+/// GitHub profile — the click opens it in the browser. A name GitHub
+/// reports none for (a deleted account) stands as plain text: there
+/// is no profile to open.
+fn author_name(item_id: u64, author: &str, _cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    if author.is_empty() {
+        return div().text_sm().into_any_element();
+    }
+    let url = format!("https://github.com/{author}");
+    Button::new(format!("author-link-{item_id}"))
+        .debug_selector(move || format!("author-link-{item_id}"))
+        .link()
+        .small()
+        .label(author.to_owned())
+        .on_click(move |_, _, cx| {
+            cx.open_url(&url);
+        })
         .into_any_element()
 }
 
-/// One conversation comment's row: the author's face and name over the
-/// posting time, the comment's text beneath — the reading the comments
-/// section's rows carry, read-only.
-fn discussion_row(comment: &PullRequestComment, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    let muted = cx.theme().muted_foreground;
-    let stamp = discussion::format_timestamp(&comment.created_at);
-    v_flex()
-        .debug_selector(|| format!("discussion-row-{}", comment.id))
-        .min_w_0()
-        .px_2()
-        .py_1()
+/// The conversation's Markdown view: the text as Markdown with the
+/// discussion's extensions on it — GitHub's alert markers stand as
+/// tinted surfaces. Every view of the pane rides it alike: a comment,
+/// the description, a collapsible's body.
+fn discussion_markdown(id: impl Into<gpui_kit::ElementId>, text: &str) -> TextView {
+    TextView::markdown(id, text).markdown_extensions(discussion_markdown_extensions())
+}
+
+/// The Markdown extensions the conversation's views ride: GitHub's
+/// alert markers — `> [!NOTE]` and kin — stand as tinted surfaces
+/// with their icon and title, GitHub's own shape. The names match
+/// case-insensitively, so `[!NOTE]` opens the `note` surface.
+fn discussion_markdown_extensions() -> gpui_kit::component::text::MarkdownExtensions {
+    gpui_kit::component::text::MarkdownExtensions::default()
+        .block_surface("note", |_, cx| {
+            alert_surface(cx, IconName::Info, "Note", cx.theme().colors.info)
+        })
+        .block_surface("tip", |_, cx| {
+            alert_surface(
+                cx,
+                gpui_kit::assets::IconName::Lightbulb,
+                "Tip",
+                cx.theme().colors.success,
+            )
+        })
+        .block_surface("important", |_, cx| {
+            alert_surface(
+                cx,
+                IconName::CircleAlert,
+                "Important",
+                cx.theme().colors.accent,
+            )
+        })
+        .block_surface("warning", |_, cx| {
+            alert_surface(
+                cx,
+                IconName::TriangleAlert,
+                "Warning",
+                cx.theme().colors.warning,
+            )
+        })
+        .block_surface("caution", |_, cx| {
+            alert_surface(
+                cx,
+                gpui_kit::assets::IconName::OctagonAlert,
+                "Caution",
+                cx.theme().colors.danger,
+            )
+        })
+}
+
+/// One alert surface's container: the tint, the shape, and the icon
+/// over the title — the Markdown's blocks ride appended beneath.
+fn alert_surface(
+    cx: &gpui_kit::App,
+    icon: impl Into<Icon>,
+    title: &str,
+    color: gpui_kit::Hsla,
+) -> gpui_kit::Div {
+    div()
+        .bg(color.alpha(0.12))
         .rounded(cx.theme().radius)
+        .p_3()
         .child(
-            // The author's line: the face, the name, and — at the
-            // right — the posting time.
             h_flex()
-                .gap_1()
+                .gap_2()
                 .items_center()
-                .min_w_0()
-                .child(comment_avatar(
-                    comment.avatar_url.as_deref(),
-                    &comment.author,
-                    cx,
-                ))
+                .child(Icon::new(icon).size_4().text_color(color))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(comment.author.clone()),
-                )
-                .child(div().flex_none().text_xs().text_color(muted).child(stamp)),
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title.to_owned()),
+                ),
         )
-        .child(
-            // The comment itself reads in full-strength foreground;
-            // no ellipsis, so it wraps to whole lines.
-            div().min_w_0().text_sm().child(comment.body.clone()),
-        )
-        .into_any_element()
 }
 
 /// The View section's rows: the diff viewer's settings — the Tests
@@ -2581,11 +2861,106 @@ fn sync_comments_button(weak: Option<WeakEntity<ReviewScreen>>) -> Button {
 mod tests {
     use super::*;
 
+    /// The header's title: what the review weighs — the pull request
+    /// by its number and name, the branch by its name, the staged
+    /// changes as such. The discussion pane carries no title of its
+    /// own: the header stands as the one.
+    #[test]
+    fn the_header_names_what_the_review_weighs() {
+        assert_eq!(
+            reviewing_title(&ReviewTarget::PullRequest {
+                number: 12,
+                title: "Add a thing".to_owned(),
+                base: "main".to_owned(),
+            }),
+            "Reviewing PR#12: Add a thing"
+        );
+        // A request carrying no title stands at its number alone.
+        assert_eq!(
+            reviewing_title(&ReviewTarget::PullRequest {
+                number: 7,
+                title: "   ".to_owned(),
+                base: "main".to_owned(),
+            }),
+            "Reviewing PR#7"
+        );
+        assert_eq!(
+            reviewing_title(&ReviewTarget::Branch {
+                branch: "feature-x".to_owned()
+            }),
+            "Reviewing branch feature-x"
+        );
+        assert_eq!(
+            reviewing_title(&ReviewTarget::WorkingTree),
+            "Reviewing staged changes"
+        );
+    }
+
     /// The details of the single file `patch` describes.
     fn details_of(patch: &str) -> FileDetails {
         let files = DiffFile::parse(patch).expect("the patch parses");
         assert_eq!(files.len(), 1, "the patch describes one file");
         FileDetails::from_diff_file(&files[0])
+    }
+
+    /// A view that draws one Markdown text the way the discussion pane
+    /// draws a comment's prose, recording the URL of every link it
+    /// draws — the very URL a click would hand to the browser.
+    struct LinkProbe {
+        text: String,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Render for LinkProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let seen = self.seen.clone();
+            div().child(
+                TextView::markdown("link-probe", &self.text)
+                    .markdown_extensions(discussion_markdown_extensions())
+                    .link(move |link, _| {
+                        seen.lock().unwrap().push(link.url.to_string());
+                        Some(link.clone())
+                    }),
+            )
+        }
+    }
+
+    /// A bare URL in a comment stands as a link that opens the URL
+    /// itself — no stray angle brackets riding into the destination.
+    #[gpui_kit::test]
+    fn a_bare_url_in_a_comment_opens_as_a_clean_link(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let body = "See https://example.com/review/abc?openGuide=true and www.example.com/guide.";
+        // The pane's prose path exactly: the block's text — raw, as the
+        // block splitter hands it — through the same Markdown view a
+        // comment rides, with a probe on the link.
+        let (_view, cx) = cx.add_window_view(|_, _| LinkProbe {
+            text: body.to_owned(),
+            seen: seen.clone(),
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        }
+        let drawn = seen.lock().unwrap().clone();
+        // Deduplicate across draw frames, keeping order.
+        let mut uniq: Vec<String> = Vec::new();
+        for u in drawn {
+            if !uniq.contains(&u) {
+                uniq.push(u);
+            }
+        }
+        assert_eq!(
+            uniq,
+            vec![
+                "https://example.com/review/abc?openGuide=true".to_owned(),
+                "http://www.example.com/guide".to_owned(),
+            ],
+            "both the https URL and the www URL must stand as clean links"
+        );
     }
 
     #[test]

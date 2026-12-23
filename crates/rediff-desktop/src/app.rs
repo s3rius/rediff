@@ -633,42 +633,45 @@ impl RediffApp {
             let weak = weak.clone();
             let layout = layout.clone();
             let groups = groups.clone();
-            dialog.close_button(false).p_0().content(move |content, _, _| {
-                let weak = weak.clone();
-                let layout = layout.clone();
-                let mut command = Command::new(&state)
-                    .large()
-                    .bordered(false)
-                    .placeholder("Type a command or search…")
-                    .footer(|_, _, cx| {
-                        h_flex()
-                            .gap_3()
-                            .px_3()
-                            .py_2()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("↑↓ Navigate")
-                            .child("Enter Select")
-                            .child("Esc Close")
-                    })
-                    .on_confirm(move |index, window, cx| {
-                        run_palette_command(&weak, &layout, &index, window, cx);
-                        // The entry ran: the dialog's job is done. The
-                        // cancel path stays the Dialog's own.
-                        window.close_dialog(cx);
-                    });
-                // The groups replay per render — the builder is
-                // re-runnable, so each pass stands them up from clones.
-                for (ix, group) in groups.iter().enumerate() {
-                    if ix > 0 {
-                        command = command.separator();
+            dialog
+                .close_button(false)
+                .p_0()
+                .content(move |content, _, _| {
+                    let weak = weak.clone();
+                    let layout = layout.clone();
+                    let mut command = Command::new(&state)
+                        .large()
+                        .bordered(false)
+                        .placeholder("Type a command or search…")
+                        .footer(|_, _, cx| {
+                            h_flex()
+                                .gap_3()
+                                .px_3()
+                                .py_2()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("↑↓ Navigate")
+                                .child("Enter Select")
+                                .child("Esc Close")
+                        })
+                        .on_confirm(move |index, window, cx| {
+                            run_palette_command(&weak, &layout, &index, window, cx);
+                            // The entry ran: the dialog's job is done. The
+                            // cancel path stays the Dialog's own.
+                            window.close_dialog(cx);
+                        });
+                    // The groups replay per render — the builder is
+                    // re-runnable, so each pass stands them up from clones.
+                    for (ix, group) in groups.iter().enumerate() {
+                        if ix > 0 {
+                            command = command.separator();
+                        }
+                        command = command.group(group.clone());
                     }
-                    command = command.group(group.clone());
-                }
-                content.child(command)
-            })
+                    content.child(command)
+                })
         });
     }
 
@@ -685,8 +688,7 @@ impl RediffApp {
         let has_project = self.current_project.is_some();
         let has_work = self.current_project.as_ref().is_some_and(|project| {
             let screen = project.read(cx);
-            screen.unstaged_count().is_some_and(|count| count > 0)
-                || screen.has_staged_changes()
+            screen.unstaged_count().is_some_and(|count| count > 0) || screen.has_staged_changes()
         });
         let (navigate, navigate_cmds) = palette_group(
             "Navigate",
@@ -734,7 +736,15 @@ impl RediffApp {
                 PaletteEntry {
                     label: "Stage all and open review",
                     icon: IconName::PackagePlus,
-                    keywords: &["stage", "open", "review", "add", "git", "uncommitted", "index"],
+                    keywords: &[
+                        "stage",
+                        "open",
+                        "review",
+                        "add",
+                        "git",
+                        "uncommitted",
+                        "index",
+                    ],
                     command: PaletteCommand::StageAll,
                     disabled: gated || !has_project || !has_work,
                 },
@@ -3174,13 +3184,7 @@ mod tests {
 
         // The Navigate group's first entry: the projects list.
         cx.update(|window, cx| {
-            run_palette_command(
-                &weak,
-                &layout,
-                &IndexPath::new(0).section(0),
-                window,
-                cx,
-            );
+            run_palette_command(&weak, &layout, &IndexPath::new(0).section(0), window, cx);
         });
         settle(cx);
         let on_recent =
@@ -3190,13 +3194,7 @@ mod tests {
         // The Settings group's GitHub entry (row 2): Settings at the
         // GitHub page (page 1).
         cx.update(|window, cx| {
-            run_palette_command(
-                &weak,
-                &layout,
-                &IndexPath::new(2).section(2),
-                window,
-                cx,
-            );
+            run_palette_command(&weak, &layout, &IndexPath::new(2).section(2), window, cx);
         });
         settle(cx);
         let (on_settings, page_ix) = cx.update(|_window, cx| {
@@ -3263,19 +3261,12 @@ mod tests {
         // The Project group's Local-branches entry (section 1, row 1).
         let (_groups, layout) = cx.update(|_window, cx| app.read(cx).palette_layout(cx));
         cx.update(|window, cx| {
-            run_palette_command(
-                &weak,
-                &layout,
-                &IndexPath::new(1).section(1),
-                window,
-                cx,
-            );
+            run_palette_command(&weak, &layout, &IndexPath::new(1).section(1), window, cx);
         });
         settle(cx);
 
-        let on_project = cx.update(|_window, cx| {
-            app.read(cx).current_page::<ProjectScreen>(cx).is_some()
-        });
+        let on_project =
+            cx.update(|_window, cx| app.read(cx).current_page::<ProjectScreen>(cx).is_some());
         assert!(on_project, "the entry stands the open project up");
         let tab = cx.update(|_window, cx| project.read(cx).active_tab(cx));
         assert_eq!(tab, ProjectTab::Local, "the entry lands the Local tab");
@@ -3283,13 +3274,7 @@ mod tests {
         // The Remote-branches entry (section 1, row 2) switches
         // likewise.
         cx.update(|window, cx| {
-            run_palette_command(
-                &weak,
-                &layout,
-                &IndexPath::new(2).section(1),
-                window,
-                cx,
-            );
+            run_palette_command(&weak, &layout, &IndexPath::new(2).section(1), window, cx);
         });
         settle(cx);
         let remote = cx.update(|_window, cx| project.read(cx).active_tab(cx));
@@ -3300,14 +3285,11 @@ mod tests {
     /// worker's `git add -A` lands — the leftover file stands in the
     /// index — and the staged review rises over it.
     #[gpui_kit::test]
-    fn the_palette_stage_all_entry_stages_and_opens_the_review(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
+    fn the_palette_stage_all_entry_stages_and_opens_the_review(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let repo = crate::testutil::repo_with_branches();
         // The leftover: an untracked file `git add -A` picks up.
-        std::fs::write(repo.path().join("leftover.txt"), "content\n")
-            .expect("writes the leftover");
+        std::fs::write(repo.path().join("leftover.txt"), "content\n").expect("writes the leftover");
 
         // The window stands under the component root: the stage's toast
         // drains through the notification layer, which rides its window
@@ -3372,13 +3354,7 @@ mod tests {
         // The Project group's stage-all entry (section 1, row 3).
         let (_groups, layout) = cx.update(|_window, cx| app.read(cx).palette_layout(cx));
         cx.update(|window, cx| {
-            run_palette_command(
-                &weak,
-                &layout,
-                &IndexPath::new(3).section(1),
-                window,
-                cx,
-            );
+            run_palette_command(&weak, &layout, &IndexPath::new(3).section(1), window, cx);
         });
 
         // Park until the stage lands: the leftover stands in the index.
@@ -3405,9 +3381,7 @@ mod tests {
 
         // …and the staged review rises over the picker once it lands.
         let review_up = wait_for(cx, |cx| {
-            cx.update(|_window, cx| {
-                app.read(cx).current_page::<ReviewScreen>(cx).is_some()
-            })
+            cx.update(|_window, cx| app.read(cx).current_page::<ReviewScreen>(cx).is_some())
         });
         assert!(
             review_up,
@@ -3504,22 +3478,14 @@ mod tests {
         // The Project group's stage-all entry (section 1, row 3).
         let (_groups, layout) = cx.update(|_window, cx| app.read(cx).palette_layout(cx));
         cx.update(|window, cx| {
-            run_palette_command(
-                &weak,
-                &layout,
-                &IndexPath::new(3).section(1),
-                window,
-                cx,
-            );
+            run_palette_command(&weak, &layout, &IndexPath::new(3).section(1), window, cx);
         });
 
         // The review rises with the entry — no stage round-trip holds
         // it back: with nothing left to stage, there is nothing to wait
         // for. (Had the entry staged first, the review would stand
         // only after the worker's answer — not yet.)
-        let up = cx.update(|_window, cx| {
-            app.read(cx).current_page::<ReviewScreen>(cx).is_some()
-        });
+        let up = cx.update(|_window, cx| app.read(cx).current_page::<ReviewScreen>(cx).is_some());
         assert!(
             up,
             "the review stands up with the entry, nothing left to stage"
@@ -3528,13 +3494,9 @@ mod tests {
         // And it stays: the session's own start lands without taking
         // the page back down.
         settle(cx);
-        let still_up = cx.update(|_window, cx| {
-            app.read(cx).current_page::<ReviewScreen>(cx).is_some()
-        });
-        assert!(
-            still_up,
-            "the review stays up through the session's start"
-        );
+        let still_up =
+            cx.update(|_window, cx| app.read(cx).current_page::<ReviewScreen>(cx).is_some());
+        assert!(still_up, "the review stays up through the session's start");
     }
 
     /// Enter on the selected row carries the whole selection: the
