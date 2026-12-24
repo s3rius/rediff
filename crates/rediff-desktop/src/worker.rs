@@ -41,7 +41,8 @@ use rediff_core::{
     config::{ContextMode, RediffConfig},
     git,
     github::{
-        self, GithubUser, PullRequest, PullRequestDiscussion, PullRequestReview, ReviewThread,
+        self, CheckRun, GithubUser, PendingWorkflowRun, PullRequest, PullRequestDiscussion,
+        PullRequestReview, ReviewThread, WorkflowJobLog,
     },
     observer::{SplitEvent, SplitObserver},
 };
@@ -266,6 +267,41 @@ pub enum Job {
         number: u64,
         reply: oneshot::Sender<Outcome>,
     },
+    /// The Checks section's read of a repository's pull request
+    /// `number`: the head's check runs and the workflow runs awaiting
+    /// approval on it — the head SHA resolved once for both reads,
+    /// each standing or failing on its own. A waiting run is a
+    /// workflow run, not a check run: its jobs do not exist until it
+    /// is approved, so the Checks API never carries it and the
+    /// section stands its rows from this read alone. Best-effort like
+    /// every GitHub read — the screen stands each complaint inline
+    /// instead of toasting it.
+    FetchChecks {
+        repo: PathBuf,
+        number: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// The log sheet's fetch: the log text of the job behind the
+    /// clicked check — its own GitHub page stands the job's ID whole,
+    /// the suite chain reads behind a page that stands none.
+    /// Best-effort like every GitHub read — the sheet stands the
+    /// complaint in its place.
+    FetchCheckLogs {
+        repo: PathBuf,
+        check: CheckRun,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Approve the workflow run `run_id` carries on `repo` — the fork
+    /// and first-time-contributor gate GitHub sets before a run from a
+    /// public fork starts. GitHub answers `201` when the run is
+    /// approved and starts; a run that stands no approval or a
+    /// reviewer without the repository's write access refuses as the
+    /// outcome's complaint, and the screen toasts the refusal.
+    ApproveWorkflowRun {
+        repo: PathBuf,
+        run_id: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
     /// Set the review thread `thread_id` carries resolved or
     /// unresolved — the whole thread stands or falls together. The
     /// thread's node ID is global: no repository-scoped URL, the client
@@ -456,14 +492,17 @@ impl Job {
             // The pull-request list, the feedback reads, and the avatar
             // ask are user-facing but not urgent: a watcher poll never
             // drops them, and neither do they jump a review the
-            // reviewer is waiting on. The thread's resolve and the
-            // comment's reply ride with them — the screen stands an
-            // optimistic card behind each, so no pane blocks on their
-            // answer.
+            // reviewer is waiting on. The thread's resolve, the
+            // comment's reply, and the workflow run's approval ride
+            // with them — each stands the screen's own busy stand, so
+            // no pane blocks on their answer.
             | Self::FetchPullRequests { .. }
             | Self::FetchPullRequestDiscussion { .. }
             | Self::FetchPullRequestReviews { .. }
             | Self::FetchReviewThreads { .. }
+            | Self::FetchChecks { .. }
+            | Self::FetchCheckLogs { .. }
+            | Self::ApproveWorkflowRun { .. }
             | Self::ResolveThread { .. }
             | Self::ReplyReviewComment { .. }
             | Self::DeleteReviewComment { .. }
@@ -487,6 +526,9 @@ impl Job {
             Self::FetchPullRequestDiscussion { .. } => "fetch-pr-discussion",
             Self::FetchPullRequestReviews { .. } => "fetch-pr-reviews",
             Self::FetchReviewThreads { .. } => "fetch-review-threads",
+            Self::FetchChecks { .. } => "fetch-checks",
+            Self::FetchCheckLogs { .. } => "fetch-check-logs",
+            Self::ApproveWorkflowRun { .. } => "approve-workflow-run",
             Self::ResolveThread { .. } => "resolve-thread",
             Self::ReplyReviewComment { .. } => "reply-review-comment",
             Self::DeleteReviewComment { .. } => "delete-review-comment",
@@ -693,6 +735,24 @@ pub struct HoverOutcome {
     pub defined: bool,
 }
 
+/// The Checks section's fetch's answer: the head's check runs and the
+/// workflow runs awaiting approval on it. The head SHA stands resolved
+/// once for both reads — and each read stands or fails on its own, the
+/// screen standing each complaint in its section's place. A fetch that
+/// fell before the reads began (no context, no head) stands the same
+/// complaint in both.
+#[derive(Debug)]
+pub struct ChecksAnswer {
+    /// The head's check runs: `Ok` with every check GitHub carries —
+    /// an empty list when the head carries none — `Err` when the read
+    /// itself failed.
+    pub checks: Result<Vec<CheckRun>, String>,
+    /// The head's workflow runs awaiting approval: `Ok` with every
+    /// waiting run GitHub carries — an empty list when the head's runs
+    /// all stand past the gate — `Err` when the read itself failed.
+    pub pending: Result<Vec<PendingWorkflowRun>, String>,
+}
+
 /// What comes back. Every failure path is a string — the UI surfaces it
 /// verbatim as a copyable notification.
 pub enum Outcome {
@@ -733,6 +793,22 @@ pub enum Outcome {
     /// list when the request carries none — `Err` when the fetch itself
     /// failed. The review screen renders them inline and answers them.
     ReviewThreads(Result<Vec<ReviewThread>, String>),
+    /// The Checks section's fetch's answer: the head's check runs and
+    /// the workflow runs awaiting approval on it — each read standing
+    /// or failing on its own ([`ChecksAnswer`]). The review sidebar's
+    /// Checks section reads them; the screen stands each complaint
+    /// inline.
+    Checks(ChecksAnswer),
+    /// One check's job logs: `Ok` with the job behind the clicked check
+    /// run over its log text — a log failure stands in the job's place —
+    /// `Err` when the chain itself failed. The log sheet reads them.
+    CheckLogs(Result<WorkflowJobLog, String>),
+    /// The run's approval: `Ok` with the approved run's ID — the key
+    /// the row was stood under — `Err` with the API's refusal when it
+    /// will not (a run that stands no approval, or a reviewer without
+    /// the repository's write access). The screen re-reads the section
+    /// and toasts the refusal.
+    WorkflowRunApproved(Result<u64, String>),
     /// The thread's resolved stand: `Ok` when GitHub stands the thread
     /// resolved or unresolved as asked — `Err` with the API's refusal
     /// when it will not (a reviewer without the repository's write
@@ -797,6 +873,28 @@ pub fn spawn() -> WorkerHandle {
         .name("rediff-review".to_owned())
         .spawn(move || run(&rx))
         .expect("the review worker thread spawns");
+    WorkerHandle { tx }
+}
+
+/// A worker handle that accepts jobs but never answers them: the inbox
+/// is kept open and unread, so every job stays queued with its reply
+/// sender intact.
+///
+/// Tests that read the state an action stands up — the optimistic reply,
+/// the withdrawn comment, the rewritten body — ride this handle. The real
+/// worker's GitHub reads fail fast without a sign-in (as on CI, where no
+/// token stands), and that fast answer would revert the stand before the
+/// test reads it. An unanswered inbox holds the stand: the awaiting task
+/// is resolved neither with an answer nor with a "lost job" (the sender
+/// is never dropped), so it stands pending and the read sees the stand.
+///
+/// The receiver is leaked on purpose — dropping it, or any job it would
+/// hold, closes the channel and drops the reply senders, resolving the
+/// awaiting tasks and reverting the stands. The leak dies with the process.
+#[cfg(test)]
+pub fn spawn_silent() -> WorkerHandle {
+    let (tx, rx) = mpsc::channel();
+    std::mem::forget(rx);
     WorkerHandle { tx }
 }
 
@@ -938,6 +1036,13 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
             // GitHub's own business — the origin URL and the stored
             // sign-in carry it, the repo path alone.
             dispatch_github_job(runtime, session.as_ref(), job);
+        }
+        Job::FetchChecks { .. } | Job::FetchCheckLogs { .. } | Job::ApproveWorkflowRun { .. } => {
+            // The checks' business — GitHub's own as well, stood out of
+            // the dispatcher's arms: the head's checks and the runs
+            // awaiting approval on it, the log sheet's workflow logs,
+            // and the run's approval.
+            dispatch_check_job(runtime, job);
         }
         Job::StageAll { .. }
         | Job::RepoFingerprint { .. }
@@ -1093,6 +1198,85 @@ fn dispatch_github_job(
         }
         _ => unreachable!("only the GitHub reads arrive"),
     }
+}
+
+/// The checks' business: the head's check runs and the log sheet's
+/// workflow logs, the runs awaiting approval, and their approval —
+/// GitHub's own business as well, stood out of the dispatcher's arms
+/// like the repo and peek jobs stand out of the session-bound ones.
+/// Each rides the origin URL and the stored sign-in — the repo path
+/// alone — and answers its reply.
+fn dispatch_check_job(runtime: &tokio::runtime::Runtime, job: Job) {
+    match job {
+        Job::FetchChecks {
+            repo,
+            number,
+            reply,
+        } => {
+            fetch_checks_job(runtime, &repo, number, reply);
+        }
+        Job::FetchCheckLogs { repo, check, reply } => {
+            fetch_check_logs_job(runtime, &repo, &check, reply);
+        }
+        Job::ApproveWorkflowRun {
+            repo,
+            run_id,
+            reply,
+        } => {
+            approve_workflow_run_job(runtime, &repo, run_id, reply);
+        }
+        _ => unreachable!("only the checks' business arrives"),
+    }
+}
+
+/// The Checks section's fetch's job body: stood out of the dispatch
+/// like the others — the head SHA resolved once, then the head's
+/// checks and the runs awaiting approval on it read beside it.
+fn fetch_checks_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    number: u64,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(fetch_checks(
+        repo,
+        number,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::Checks(outcome));
+}
+
+/// The log sheet's fetch's job body: stood out of the dispatch like
+/// the others — the job behind the clicked check and its log text.
+fn fetch_check_logs_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    check: &CheckRun,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(fetch_check_logs(
+        repo,
+        check,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::CheckLogs(outcome));
+}
+
+/// The approval's job body: stood out of the dispatch like the others —
+/// the run's approval posted, the run's ID riding back as the answer's
+/// key.
+fn approve_workflow_run_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    run_id: u64,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(approve_workflow_run(
+        repo,
+        run_id,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::WorkflowRunApproved(outcome.map(|()| run_id)));
 }
 
 /// The thread's resolve: the mutation keys on the thread's global node
@@ -1516,6 +1700,87 @@ async fn fetch_review_threads(
     let (client, github_repo) = github_context(repo, auth_file).await?;
     client
         .fetch_review_threads(&github_repo, number)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The Checks section's fetch of `repo`'s pull request `number`: the
+/// head SHA resolved once — the worker's own read of the request —
+/// then the checks of that commit and the runs awaiting approval on
+/// it read beside it, every page of them. Each read stands or fails
+/// on its own: a fetch that fell before the reads began — no context,
+/// no head — stands the same complaint in both. The origin URL and
+/// the stored sign-in carry the calls — the same context every GitHub
+/// read rides — the repo path alone.
+async fn fetch_checks(
+    repo: &std::path::Path,
+    number: u64,
+    auth_file: Option<&std::path::Path>,
+) -> ChecksAnswer {
+    // The common footing: the context and the head the reads anchor
+    // at. A fall here stands the complaint in both reads' places.
+    let resolved = async {
+        let (client, github_repo) = github_context(repo, auth_file).await?;
+        let sha = client
+            .pull_request_head_sha(&github_repo, number)
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok::<_, String>((client, github_repo, sha))
+    }
+    .await;
+    let (client, github_repo, sha) = match resolved {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            return ChecksAnswer {
+                checks: Err(err.clone()),
+                pending: Err(err),
+            };
+        }
+    };
+    // The two reads beside the one resolved head.
+    ChecksAnswer {
+        checks: client
+            .fetch_check_runs(&github_repo, &sha)
+            .await
+            .map_err(|err| err.to_string()),
+        pending: client
+            .fetch_workflow_runs_awaiting_approval(&github_repo, &sha)
+            .await
+            .map_err(|err| err.to_string()),
+    }
+}
+
+/// The log sheet's fetch: the log text of the job behind the clicked
+/// check — its own GitHub page stands the job's ID whole, the suite
+/// chain reads behind a page that stands none. The origin URL and the
+/// stored sign-in carry the call — the same context every GitHub read
+/// rides — the repo path alone.
+async fn fetch_check_logs(
+    repo: &std::path::Path,
+    check: &CheckRun,
+    auth_file: Option<&std::path::Path>,
+) -> Result<WorkflowJobLog, String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .fetch_job_logs(&github_repo, check)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The run's approval: the fork and first-time-contributor gate
+/// GitHub sets before a run from a public fork starts — the run's ID
+/// keys the call, the sign-in stands behind the bearer token. GitHub's
+/// refusal (a run that stands no approval, or a reviewer without the
+/// repository's write access) answers as the error: nothing here fakes
+/// the stand.
+async fn approve_workflow_run(
+    repo: &std::path::Path,
+    run_id: u64,
+    auth_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .approve_workflow_run(&github_repo, run_id)
         .await
         .map_err(|err| err.to_string())
 }

@@ -42,6 +42,13 @@
 //! - [`threads`] — the pull request's review threads: the poll that
 //!   keeps them current, the toasts their landings raise, and the
 //!   replies and resolves the threads answer with;
+//! - [`checks`] — the pull request head's check runs: the fetch and
+//!   the poll that keep the sidebar's Checks section current, the
+//!   display-state mapping the rows and badges ride, and the sorting
+//!   and time formatters they read;
+//! - [`check_sheet`] — the checks sheet: the right-side drawer a
+//!   completed Actions row opens, carrying the workflow run's jobs
+//!   and the completed ones' logs;
 //! - [`github`] — publishing the review's comments to GitHub: the
 //!   approve/reject review carrying every comment in the store as its
 //!   inline comments;
@@ -54,6 +61,8 @@
 //! - [`view`] — the elements: header, banner, sidebar, panes, diff
 //!   annotations, and the sidebar's row builders.
 
+mod check_sheet;
+mod checks;
 mod chunks;
 mod comment_controls;
 mod comments;
@@ -128,6 +137,12 @@ use view::render;
 /// never closes another, and none of them overlays the diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarSection {
+    /// The head commit's check runs — every check GitHub carries on
+    /// it, each row over its live status. Only a pull-request review
+    /// carries it, and it stands above the reviews list. A completed
+    /// Actions row opens its workflow run's log sheet; every other
+    /// row opens its check's GitHub page.
+    Checks,
     /// The pull request's submitted reviews — the compact list every
     /// row of which opens its review's sheet. Only a pull-request
     /// review carries it, and it stands above the chunk list.
@@ -318,10 +333,14 @@ pub struct ReviewScreen {
     resize_origin: Option<(Pixels, Pixels)>,
     /// The sidebar's sections, each open or closed on its own toggle.
     /// The patches list starts open — the review walks its patches
-    /// first; the reviews, files, comments, and the view settings start
-    /// closed and stay as the reviewer left them.
-    /// The reviews list stands above the chunk list — a pull-request
-    /// review carries it alone.
+    /// first — and the rest start closed: the checks' header carries
+    /// the head's CI standing as its per-state mini-badges, folded or
+    /// not, so the section announces itself shut. The reviews, the
+    /// files, the comments, and the view settings stay as the reviewer
+    /// left them. The checks list stands above the reviews list, which
+    /// stands above the chunk list — a pull-request review carries both
+    /// alone.
+    pub checks_open: bool,
     pub reviews_open: bool,
     pub patches_open: bool,
     pub files_open: bool,
@@ -359,6 +378,28 @@ pub struct ReviewScreen {
     /// A threads fetch is in flight: the poll does not queue behind it,
     /// and a slow API never stacks polls.
     threads_fetching: bool,
+    /// The PR head's check runs: `None` until the first fetch lands,
+    /// `Some` (possibly empty) after — the section reads the difference
+    /// between "never fetched" and "no checks".
+    checks: Option<Vec<rediff_core::github::CheckRun>>,
+    /// The last fetch's complaint, standing inline until a fetch lands.
+    checks_error: Option<String>,
+    /// The checks' fetch — the head's check runs and the runs awaiting
+    /// approval on it — is in flight: the poll does not queue behind
+    /// it, and a slow API never stacks polls.
+    checks_fetching: bool,
+    /// The PR head's workflow runs awaiting approval — the fork and
+    /// first-time-contributor gate. `None` until the first fetch lands,
+    /// `Some` (possibly empty) after: a waiting run is a workflow run,
+    /// not a check run, so the Checks section stands its rows above the
+    /// check runs, each over its Approve button.
+    pending_runs: Option<Vec<rediff_core::github::PendingWorkflowRun>>,
+    /// The last pending-runs fetch's complaint, standing inline until a
+    /// fetch lands — the section's own, never a toast.
+    pending_runs_error: Option<String>,
+    /// The run whose approval is in flight: its row's Approve button
+    /// stands the spinner and ignores its click until the answer lands.
+    approving_run: Option<u64>,
     /// The comment database IDs the previous threads' answer carried —
     /// the baseline the poll's diff weighs new comments against.
     /// `None` until the first fetch lands: the first answer stands its
@@ -570,6 +611,11 @@ impl ReviewScreen {
             sidebar_collapsed: false,
             sidebar_width: None,
             resize_origin: None,
+            // Checks stand folded from the first paint: the section's
+            // header carries the head's CI standing as its per-state
+            // mini-badges, folded or open — the rows open under the
+            // reviewer's own click.
+            checks_open: false,
             reviews_open: false,
             patches_open: true,
             files_open: false,
@@ -584,6 +630,12 @@ impl ReviewScreen {
             reviews_fetching: false,
             review_threads: None,
             threads_fetching: false,
+            checks: None,
+            checks_error: None,
+            checks_fetching: false,
+            pending_runs: None,
+            pending_runs_error: None,
+            approving_run: None,
             comment_baseline: None,
             review_baseline: None,
             own_comment_ids: HashSet::new(),
@@ -828,8 +880,8 @@ fn resolve_diff_style(pref: DiffModePref, files: &[DiffFile]) -> DiffMode {
 mod tests {
     use gpui_kit::component::diff::DiffSide;
     use rediff_core::github::{
-        PullRequestDiscussion, PullRequestReview, ReviewCommentSide, ReviewEvent, ReviewState,
-        ReviewThread, ThreadComment,
+        PendingWorkflowRun, PullRequestDiscussion, PullRequestReview, ReviewCommentSide,
+        ReviewEvent, ReviewState, ReviewThread, ThreadComment,
     };
 
     use crate::{chunk_display, settings::TestsFilter};
@@ -1762,6 +1814,160 @@ mod tests {
             !patches && files && comments && view,
             "the view settings open on their own"
         );
+    }
+
+    /// The checks section starts folded like the rest: its header
+    /// carries the head's CI standing as the per-state mini-badges,
+    /// folded or open, and the rows open under the reviewer's own
+    /// click — the toggle moves checks alone, patches standing as
+    /// they were.
+    #[gpui_kit::test]
+    fn the_checks_section_starts_folded(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        let open = cx.update(|_window, cx| screen.read(cx).checks_open);
+        assert!(!open, "the section starts folded");
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_section(SidebarSection::Checks, cx);
+        });
+        let (open, patches) = cx.update(|_window, cx| {
+            let s = screen.read(cx);
+            (s.checks_open, s.patches_open)
+        });
+        assert!(open, "the toggle opens the checks section");
+        assert!(patches, "the patches section stands as it was");
+    }
+
+    /// The checks' fetch rides the pull-request review's open and
+    /// the guards stand: a working-tree review has no pull request to
+    /// read, and a fetch in flight is not queued behind. The repo
+    /// stands nowhere near the machine's own — a repository with no
+    /// origin fails the fetch before any network.
+    #[gpui_kit::test]
+    fn the_checks_fetch_rides_the_pull_request_open(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        // The working-tree review: no pull request, nothing to read.
+        let (screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            std::slice::from_ref(&first),
+        );
+        settle(cx);
+        screen.update(cx, |screen, cx| {
+            screen.fetch_checks(cx);
+            assert!(
+                !screen.checks_fetching,
+                "a working-tree review fetches no checks"
+            );
+        });
+        // The pull-request review: the fetch goes out…
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
+        // The fetch rides the real worker: its answer wakes the awaiting
+        // task from the worker's own thread, and the repo has no origin,
+        // so the fetch fails fast — parking stands allowed or the test
+        // races the landing.
+        cx.cx.dispatcher.allow_parking();
+        screen.update(cx, |screen, cx| {
+            screen.fetch_checks(cx);
+            assert!(screen.checks_fetching, "the fetch went out");
+            // …and a second call with one in flight stands down.
+            screen.fetch_checks(cx);
+            assert!(screen.checks_fetching, "the in-flight fetch stands");
+        });
+    }
+
+    /// The runs awaiting approval stand in the Checks section: their
+    /// rows above the check runs, each over its Approve button, and the
+    /// header's badge names them even folded — a waiting run carries no
+    /// check runs of its own, so the state badges alone would never
+    /// stand it up.
+    #[gpui_kit::test]
+    fn the_awaiting_runs_stand_rows_and_a_header_badge(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, _| {
+            screen.split_started = true;
+        });
+        // The runs stand: the header's badge names them while the
+        // section stays folded by default.
+        screen.update(cx, |screen, _| {
+            screen.pending_runs = Some(vec![PendingWorkflowRun {
+                id: 7,
+                name: "CI".to_owned(),
+                html_url: None,
+            }]);
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("checks-badge-pending").is_some(),
+            "the header's badge stands the awaiting runs while folded"
+        );
+        // The section opens: the run stands its row over its Approve
+        // button, and the approval in flight stands the button's busy
+        // state without dropping it.
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_section(SidebarSection::Checks, cx);
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("pending-run-row-7").is_some(),
+            "the awaiting run stands its row"
+        );
+        assert!(
+            cx.debug_bounds("approve-workflow-run-7").is_some(),
+            "the row stands its Approve button"
+        );
+        screen.update(cx, |screen, _| {
+            screen.approving_run = Some(7);
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("approve-workflow-run-7").is_some(),
+            "the approval in flight stands the button's busy state"
+        );
+    }
+
+    /// The approval rides the row's button: one at a time — the
+    /// in-flight run stands the screen's busy state and a second call
+    /// stands down until the answer lands. The repo has no origin, so
+    /// the approval fails fast; parking stands allowed or the test
+    /// races the landing.
+    #[gpui_kit::test]
+    fn the_workflow_run_approval_rides_one_at_a_time(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
+        cx.cx.dispatcher.allow_parking();
+        screen.update(cx, |screen, cx| {
+            screen.approve_workflow_run(7, cx);
+            assert_eq!(screen.approving_run, Some(7), "the approval went out");
+            // …and a second call with one in flight stands down.
+            screen.approve_workflow_run(8, cx);
+            assert_eq!(
+                screen.approving_run,
+                Some(7),
+                "the in-flight approval stands, the second never rides"
+            );
+        });
     }
 
     /// The whole sidebar folds and unfolds: folded by default stands
@@ -4231,6 +4437,11 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // This test reads the optimistic stand the post stands up: the
+        // worker's answer — fast-failing without a sign-in, as on CI —
+        // must not revert it before the read, so the inbox is drained
+        // but never answered.
+        screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
             screen.review_threads = Some(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
@@ -4327,6 +4538,11 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // This test reads the withdrawal and the in-flight stand the click
+        // stands up: the worker's answer — fast-failing without a sign-in,
+        // as on CI — must not lift either before the read, so the inbox is
+        // drained but never answered.
+        screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
             screen.reviewer.login = Some("reviewer_10".to_owned());
             screen.review_threads = Some(vec![thread_fixture(
@@ -4378,6 +4594,11 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // This test reads the rewritten body the save stands up: the
+        // worker's answer — fast-failing without a sign-in, as on CI —
+        // must not restore the old body before the read, so the inbox is
+        // drained but never answered.
+        screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
             screen.reviewer.login = Some("reviewer_10".to_owned());
             screen.review_threads = Some(vec![thread_fixture(

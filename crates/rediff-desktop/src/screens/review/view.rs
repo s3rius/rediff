@@ -55,7 +55,7 @@ use crate::{
 };
 
 use super::{
-    ReviewScreen, SaveComment, SidebarSection,
+    ReviewScreen, SaveComment, SidebarSection, checks,
     comment_controls::{CommentSurface, comment_action_row, edit_composer, reply_composer},
     details, discussion, hover, peek,
     threads::OptimisticReply,
@@ -379,6 +379,16 @@ impl ReviewScreen {
             .border_r_1()
             .border_color(cx.theme().border)
             .child(sidebar_top_strip(weak.as_ref(), cx))
+            // Checks: the head commit's check runs — above the reviews
+            // list, a pull-request review carries the section alone.
+            // Every completed Actions row opens its run's log sheet;
+            // every other row carrying a page opens it in the browser.
+            .when(self.pr_number().is_some(), |this| {
+                this.child(checks_header(self, cx))
+                    .when(self.checks_open, |this| {
+                        this.child(checks::check_rows(self, cx))
+                    })
+            })
             // Reviews: the pull request's submitted reviews, above the
             // chunk list — a pull-request review carries the section
             // alone. Every row opens its review's sheet.
@@ -386,10 +396,12 @@ impl ReviewScreen {
                 this.child(section_header(
                     SidebarSection::Reviews,
                     "Reviews",
-                    self.sidebar_reviews.as_ref().map(Vec::len),
+                    self.sidebar_reviews
+                        .as_ref()
+                        .map(Vec::len)
+                        .map(|count| sidebar_count(count, cx)),
                     self.reviews_open,
                     weak.clone(),
-                    cx,
                 ))
                 .when(self.reviews_open, |this| {
                     this.child(review_sidebar_rows(self, cx))
@@ -399,10 +411,9 @@ impl ReviewScreen {
             .child(section_header(
                 SidebarSection::Patches,
                 "Patches",
-                Some(patches_count),
+                Some(sidebar_count(patches_count, cx)),
                 self.patches_open,
                 weak.clone(),
-                cx,
             ))
             .when(self.patches_open, |this| {
                 this.child(patch_rows(self, cx)).child(regenerate_footer(
@@ -414,10 +425,9 @@ impl ReviewScreen {
             .child(section_header(
                 SidebarSection::Files,
                 "Files",
-                Some(files_count),
+                Some(sidebar_count(files_count, cx)),
                 self.files_open,
                 weak.clone(),
-                cx,
             ))
             .when(self.files_open, |this| {
                 this.child(file_sidebar_rows(self, cx))
@@ -426,10 +436,9 @@ impl ReviewScreen {
             .child(section_header(
                 SidebarSection::Comments,
                 "Comments",
-                Some(comments_count),
+                Some(sidebar_count(comments_count, cx)),
                 self.comments_open,
                 weak.clone(),
-                cx,
             ))
             .when(self.comments_open, |this| {
                 this.child(copy_comments_strip(self))
@@ -442,7 +451,6 @@ impl ReviewScreen {
                 None,
                 self.view_open,
                 weak.clone(),
-                cx,
             ))
             .when(self.view_open, |this| {
                 this.child(view_settings_rows(self, cx))
@@ -458,7 +466,6 @@ impl ReviewScreen {
                     None,
                     self.pr_open,
                     weak,
-                    cx,
                 ))
                 .when(self.pr_open, |this| this.child(pr_review_rows(self, cx)))
             })
@@ -467,18 +474,19 @@ impl ReviewScreen {
 }
 
 /// A sidebar section's toggle button: the disclosure chevron, the title,
-/// and — for the sections that hold a list — the row count on the right.
-/// Clicking it opens or closes the section's list — one section's toggle
-/// never touches another's state.
+/// and — for the sections that hold a list — the badge on the right:
+/// the row count for most, the per-state mini-badges for the Checks
+/// section. Clicking it opens or closes the section's list — one
+/// section's toggle never touches another's state.
 fn section_header(
     section: SidebarSection,
     title: &'static str,
-    count: Option<usize>,
+    badge: Option<gpui_kit::AnyElement>,
     open: bool,
     weak: Option<WeakEntity<ReviewScreen>>,
-    cx: &gpui_kit::App,
 ) -> Button {
     let id = match section {
+        SidebarSection::Checks => "sidebar-checks-toggle",
         SidebarSection::Reviews => "sidebar-reviews-toggle",
         SidebarSection::Patches => "sidebar-patches-toggle",
         SidebarSection::Files => "sidebar-files-toggle",
@@ -486,7 +494,6 @@ fn section_header(
         SidebarSection::View => "sidebar-view-toggle",
         SidebarSection::PullRequest => "sidebar-pr-toggle",
     };
-    let muted = cx.theme().muted_foreground;
     let verb = if open { "Hide" } else { "Show" };
     let mut button = Button::new(id)
         .debug_selector(|| id.to_owned())
@@ -507,16 +514,40 @@ fn section_header(
                 screen.toggle_sidebar_section(section, cx);
             });
         });
-    if let Some(count) = count {
-        button = button.child(
-            div()
-                .ml_auto()
-                .text_sm()
-                .text_color(muted)
-                .child(count.to_string()),
-        );
+    if let Some(badge) = badge {
+        button = button.child(badge);
+    } else {
+        // No badge standing: the Button's own content row centers the
+        // icon and label otherwise, and every header must stand the
+        // same — an empty auto-margin child still pushes them to the
+        // left, the badge's own footing.
+        button = button.child(div().ml_auto());
     }
     button
+}
+
+/// The Checks section's header: the toggle with its per-state
+/// mini-badges — the rows ride the sidebar's chain beneath it.
+fn checks_header(screen: &ReviewScreen, cx: &gpui_kit::App) -> Button {
+    section_header(
+        SidebarSection::Checks,
+        "Checks",
+        checks::checks_header_badge(screen, cx),
+        screen.checks_open,
+        screen.weak_self.clone(),
+    )
+}
+
+/// The plain row count a section header's badge slot carries: the
+/// section's row count, muted, at the right.
+fn sidebar_count(count: usize, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    div()
+        .ml_auto()
+        .text_sm()
+        .text_color(muted)
+        .child(count.to_string())
+        .into_any_element()
 }
 
 /// One file of the current chunk, as the files sidebar's row reads it:

@@ -355,6 +355,7 @@ impl ReviewScreen {
         cx: &mut Context<Self>,
     ) {
         let open = match section {
+            SidebarSection::Checks => &mut self.checks_open,
             SidebarSection::Reviews => &mut self.reviews_open,
             SidebarSection::Patches => &mut self.patches_open,
             SidebarSection::Files => &mut self.files_open,
