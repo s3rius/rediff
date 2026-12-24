@@ -72,6 +72,11 @@ sha2.workspace = true
 # and its kin stand up as the emoji themselves before the render reads
 # them; the lookup library behind the replacement.
 emojis = "0.9.1"
+# The Markdown parse behind the `<details>` split: the body's mdast tree
+# tells where the disclosure blocks stand. The same crate gpui-kit's
+# Markdown pipeline rides (gpui-base pins 1.0), so cargo unifies the two
+# and the tree carries no second copy.
+markdown = "1.0"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -12,7 +12,6 @@ mod autodownload;
 mod chunk_display;
 mod comments;
 mod config;
-mod discussion_cache;
 mod entity;
 mod github_auth;
 mod highlight;
@@ -27,6 +26,7 @@ mod split_cache;
 #[cfg(test)]
 mod testutil;
 mod theme;
+mod thread_cache;
 mod ui;
 mod update;
 mod worker;
@@ -41,12 +41,24 @@ use gpui_kit::{
 };
 
 // The default component bundle carries every icon the components reach
-// for; the app reaches beyond it twice: the sidebar's projects-list
-// item wants the catalog's List icon, and the command palette's
-// stage-all entry the PackagePlus one — neither is in the bundle.
-// `with_assets` takes a single source, so the two compose here: the
-// bundle answers first, the extra second.
-gpui_kit::assets::icon_assets!(CatalogIcons, [List, PackagePlus]);
+// for; the app reaches beyond it: the sidebar's projects-list item
+// wants the catalog's List, the command palette the PackagePlus,
+// FolderPlus, and Git's trio, and the review sheet's jump arrow the
+// ArrowUpRight — none of them in the bundle, and each left out of this
+// list drawing blank. `with_assets` takes a single source, so the two
+// compose here: the bundle answers first, the extra second.
+gpui_kit::assets::icon_assets!(
+    CatalogIcons,
+    [
+        List,
+        PackagePlus,
+        ArrowUpRight,
+        FolderPlus,
+        GitPullRequest,
+        GitBranch,
+        GitFork
+    ]
+);
 
 /// The app's asset source: the default icon bundle plus the catalog icons
 /// the app reaches for beyond it.
@@ -113,10 +125,8 @@ fn main() {
             // at the root, which knows which page is on top. Bare
             // characters (`/`, `n`, `p`) stay text inside an input: the
             // root's handlers let them propagate while a caret is in one.
-            // The conversation adds vim's motions on top — `j`/`k` step
-            // the review page's list, `G` and `gg` jump the conversation's
-            // ends (`g` arms the pair), and Ctrl+Tab cycles the review
-            // page's tabs; the bare characters keep the same
+            // The review page adds vim's step on top — `j`/`k` walk the
+            // diff's chunks; the bare characters keep the same
             // stay-text discipline. ESC cancels a running split — bound
             // globally like the rest, but the root hands the stroke to
             // any focused input first. The comment composer's save key
@@ -131,9 +141,6 @@ fn main() {
                 gpui_kit::KeyBinding::new("up", MoveUp, None),
                 gpui_kit::KeyBinding::new("j", screens::review::VimDown, None),
                 gpui_kit::KeyBinding::new("k", screens::review::VimUp, None),
-                gpui_kit::KeyBinding::new("g", screens::review::VimG, None),
-                gpui_kit::KeyBinding::new("G", screens::review::GoToLastComment, None),
-                gpui_kit::KeyBinding::new("ctrl-tab", screens::review::NextTab, None),
                 gpui_kit::KeyBinding::new(
                     "enter",
                     Enter {
@@ -193,4 +200,29 @@ fn init_logging() {
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every icon the app draws beyond the component bundle stands in
+    /// the asset source: a catalog icon left out of the list draws
+    /// blank — the review sheet's jump arrow once did exactly that,
+    /// the button clickable and the arrow invisible.
+    #[test]
+    fn the_asset_source_carries_every_icon_beyond_the_bundle() {
+        for path in [
+            "icons/list.svg",
+            "icons/package-plus.svg",
+            "icons/arrow-up-right.svg",
+            "icons/folder-plus.svg",
+            "icons/git-pull-request.svg",
+            "icons/git-branch.svg",
+            "icons/git-fork.svg",
+        ] {
+            let loaded = AppAssets.load(path).expect("the asset source answers");
+            assert!(loaded.is_some(), "{path} stands in the asset source");
+        }
+    }
 }

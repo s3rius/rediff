@@ -5,13 +5,20 @@
 //! Three halves live here and in [`crate::git`]:
 //!
 //! * [`GithubClient`] lists a repository's open pull requests, reads
-//!   their discussions and reviews, and publishes the review — every
-//!   call riding octocrab's request pipeline (the bearer header, the
-//!   retries, the redirects, the error mapping) over the workspace's
-//!   reqwest transport. The answers are read by this module's own
-//!   shapes: the API's leniency — a null it may send, an account
-//!   GitHub has lost, a state it has not spelled yet — stands in
-//!   every read, and one unspelled field never rejects a whole answer.
+//!   their discussions, reviews, and review threads, and publishes the
+//!   review — every call riding octocrab's request pipeline (the
+//!   bearer header, the retries, the redirects, the error mapping) over
+//!   the workspace's reqwest transport. The answers are read by this
+//!   module's own shapes: the API's leniency — a null it may send, an
+//!   account GitHub has lost, a state it has not spelled yet — stands
+//!   in every read, and one unspelled field never rejects a whole
+//!   answer. The review threads — GitHub's own grouping of a pull
+//!   request's feedback into resolvable threads — ride the GraphQL
+//!   side: [`GithubClient::fetch_review_threads`] reads them,
+//!   [`GithubClient::set_review_thread_resolved`] stands their resolved
+//!   state, and [`GithubClient::reply_to_review_comment`] answers
+//!   them; [`review_counters`] joins the threads with the reviews for
+//!   the sidebar's `resolved/total` counters.
 //! * The OAuth device flow — [`request_device_code`] and
 //!   [`await_device_authorization`], with [`refresh_access_token`]
 //!   renewing the token when it expires — signs the user in. No
@@ -81,6 +88,64 @@ const REVIEW_DECISIONS_QUERY: &str = r"query ReviewDecisions($owner: String!, $n
         reviewDecision
       }
     }
+  }
+}";
+/// The GraphQL query the review threads ride: the pull request's
+/// [`reviewThreads`](https://docs.github.com/en/graphql/reference/objects#pullrequestreviewthread)
+/// — each over its node ID, its resolved stand, and the side it was
+/// placed on — with every comment it carries: both IDs the API's
+/// operations key on (`databaseId` for the REST replies, the node ID
+/// for the nesting), the author (nullable — a deleted account's
+/// comment carries none), the text, the stamp, the anchor, and the
+/// reply's parent. One page of a hundred threads; the fetch walks the
+/// pages with the connection's own cursor. A thread carrying more than
+/// a hundred comments stands with its first hundred — GitHub's own
+/// threads stay far below that.
+///
+/// The schema's own spellings ride the query: `isResolved` is the
+/// resolved stand, and a comment carries no side of its own — the
+/// thread's `diffSide` is the side every comment in it rides.
+const REVIEW_THREADS_QUERY: &str = r"query ReviewThreads($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          diffSide
+          comments(first: 100) {
+            nodes {
+              databaseId
+              id
+              body
+              author { login avatarUrl }
+              createdAt
+              path
+              line
+              originalLine
+              replyTo { id }
+            }
+          }
+        }
+      }
+    }
+  }
+}";
+/// The GraphQL mutation that resolves a review thread: the thread's
+/// node ID is the whole input — the ID is global, the repository
+/// follows from it. The answer carries the thread back, its resolved
+/// stand read from it.
+const RESOLVE_THREAD_MUTATION: &str = r"mutation ResolveReviewThread($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) {
+    thread { id isResolved }
+  }
+}";
+/// The GraphQL mutation that un-resolves a review thread — the resolve
+/// stood back down, keyed by the same thread node ID.
+const UNRESOLVE_THREAD_MUTATION: &str = r"mutation UnresolveReviewThread($threadId: ID!) {
+  unresolveReviewThread(input: { threadId: $threadId }) {
+    thread { id isResolved }
   }
 }";
 
@@ -228,39 +293,14 @@ pub struct ReviewComment {
     pub body: String,
 }
 
-/// One conversation comment on a pull request — posted on the request
-/// itself rather than on a line of its diff.
-///
-/// A bot's summary, a reviewer's question, anything the Conversation
-/// tab carries: the comments the API's issue endpoint lists for the
-/// request. They stand apart from the diff's inline [`ReviewComment`]s,
-/// which ride lines. The serde derives ride the discussion's own: the
-/// cache stands conversations between sessions (see the desktop's
-/// `discussion_cache`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PullRequestComment {
-    /// The comment's ID — GitHub's own, stable across edits.
-    pub id: u64,
-    /// The author's login; empty when GitHub reports no user (a
-    /// deleted account).
-    pub author: String,
-    /// The author's avatar image URL, when GitHub reports one.
-    pub avatar_url: Option<String>,
-    /// The comment's text — Markdown, as GitHub carries it.
-    pub body: String,
-    /// When the comment was posted — the API's `created_at`, ISO 8601.
-    pub created_at: String,
-}
-
-/// A pull request's discussion: the request's own description over
-/// its conversation comments.
+/// A pull request's description — the request's own opening, as the
+/// review screen's header carries it once.
 ///
 /// The description carries its author, the time it was posted, and
-/// the Markdown body. The review screen's Discussion tab reads the
-/// whole thing; the title rides the review target, GitHub's own. The
-/// serde derives carry the discussion cache: the last fetched answer
-/// stands on disk between sessions (see the desktop's
-/// `discussion_cache`).
+/// the Markdown body. The conversation comments that once rode beside
+/// it are dropped from the UI entirely: issue and conversation
+/// comments appear nowhere on the review page — the request's feedback
+/// lives in its review threads, which ride their own fetch.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PullRequestDiscussion {
     /// The pull request's description — Markdown, as GitHub carries it;
@@ -274,9 +314,6 @@ pub struct PullRequestDiscussion {
     /// When the pull request was opened — the API's `created_at`,
     /// ISO 8601. The description's timestamp reads it.
     pub created_at: String,
-    /// The conversation comments, oldest first — the ones posted on
-    /// the request itself.
-    pub comments: Vec<PullRequestComment>,
 }
 
 /// The state a submitted review carries — the API's own spelling.
@@ -364,12 +401,13 @@ pub fn review_verdict(reviews: &[PullRequestReview]) -> Option<PullRequestVerdic
 }
 
 /// One inline comment riding a review — anchored at a file and a line
-/// of its diff, unlike the conversation's own [`PullRequestComment`]s,
-/// which ride the request itself.
+/// of its diff.
 ///
-/// The review page's Reviews tab lists a review's comments beneath
-/// its message. The serde derives ride the review's own: the cache stands reviews
-/// between sessions (see the desktop's `reviews_cache`).
+/// The review page's threads carry the pull request's inline feedback:
+/// each thread's comments ride lines, unlike the issue and conversation
+/// comments, which appear nowhere on the page. The serde derives ride
+/// the review's own: the cache stands reviews between sessions (see the
+/// desktop's `reviews_cache`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReviewThreadComment {
     /// The comment's ID — GitHub's own, stable across edits.
@@ -422,6 +460,134 @@ pub struct PullRequestReview {
     pub comments: Vec<ReviewThreadComment>,
 }
 
+/// One GitHub review thread: the resolved state and the comments it
+/// carries — the shape the GraphQL `reviewThreads` read answers with,
+/// and the one the review screen renders its feedback in.
+///
+/// A thread is GitHub's own grouping: the root comment and every reply
+/// beneath it, standing or un-resolved as a whole. The review screen
+/// renders each thread at its anchor line; the resolve mutations key on
+/// the node ID, the replies on the comments' database IDs.
+///
+/// The serde derives carry the thread cache: the last fetched threads
+/// stand on disk between sessions (see the desktop's `thread_cache`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReviewThread {
+    /// The thread's GraphQL node ID — the resolve and unresolve
+    /// mutations key on it.
+    pub node_id: String,
+    /// Whether GitHub marks the thread resolved.
+    pub resolved: bool,
+    /// The thread's comments in the order GitHub sent them — the root
+    /// first, its replies beneath.
+    pub comments: Vec<ThreadComment>,
+}
+
+/// One comment inside a [`ReviewThread`] — the GraphQL shape of a
+/// review comment, carrying both IDs the API's operations key on.
+///
+/// The [`ThreadComment::database_id`] is the REST side's key — the
+/// replies endpoint posts under it — and the [`ThreadComment::node_id`]
+/// is the GraphQL side's, which the reply nesting reads. The comment
+/// rides the thread's side: GraphQL carries no side per comment, the
+/// thread's own `diffSide` standing for every comment in it.
+///
+/// The serde derives ride the thread's: the cache stands threads
+/// between sessions exactly as they fell.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ThreadComment {
+    /// The comment's REST database ID — the replies endpoint's key.
+    pub database_id: u64,
+    /// The comment's GraphQL node ID — the reply nesting's key.
+    pub node_id: String,
+    /// The author's login; empty when GitHub reports no user (a
+    /// deleted account).
+    pub author: String,
+    /// The author's avatar image URL, when GitHub reports one.
+    pub avatar_url: Option<String>,
+    /// The comment's text — Markdown, as GitHub carries it.
+    pub body: String,
+    /// When the comment was posted — GraphQL's `createdAt`, ISO 8601.
+    pub created_at: String,
+    /// The repository-relative file path the comment speaks to.
+    pub path: String,
+    /// The anchor line — the range's last line for a multi-line
+    /// comment, `None` for a file-level thread (GitHub reports neither
+    /// side's line for those).
+    pub line: Option<u32>,
+    /// The side of the diff the comment rides — the thread's own side.
+    pub side: ReviewCommentSide,
+    /// The node ID of the comment this one replies to; `None` for a
+    /// thread's root comment.
+    pub reply_to: Option<String>,
+}
+
+/// A review's inline-comment counts for the sidebar's row.
+///
+/// How many of the review's comments stand in threads GitHub marks
+/// resolved, and how many it carries altogether — replies included. A
+/// review without inline comments stands `0/0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReviewCounters {
+    /// The comments whose thread stands resolved.
+    pub resolved: usize,
+    /// Every comment the review carries, replies included.
+    pub total: usize,
+}
+
+/// The resolution index the attribution join rides on: each thread
+/// comment's database ID mapped to whether the thread carrying it
+/// stands resolved.
+///
+/// A comment rides exactly one thread, so the map carries one entry
+/// per comment every thread answers with; a comment no thread carries
+/// stands out of it — the readers count it unresolved, the honest
+/// default for a thread the fetch never answered.
+#[must_use]
+pub fn thread_resolution_index(threads: &[ReviewThread]) -> std::collections::HashMap<u64, bool> {
+    threads
+        .iter()
+        .flat_map(|thread| {
+            thread
+                .comments
+                .iter()
+                .map(move |comment| (comment.database_id, thread.resolved))
+        })
+        .collect()
+}
+
+/// The comment counters for each of `reviews`, keyed by the review's
+/// ID — the join the sidebar's rows read.
+///
+/// The attribution rides the REST side: each review stands with the
+/// comments its own post carried (`pull_request_review_id`, joined at
+/// fetch time), replies included — and each comment's database ID
+/// finds its thread's resolved stand in [`thread_resolution_index`]. A
+/// comment whose thread the threads' answer never carried counts toward
+/// the total alone. The GraphQL side carries no review attribution of
+/// its own worth the join's keep — the REST list runs beside the
+/// threads' fetch every poll cycle anyway — so the join is the chosen
+/// path, both answers fetched per cycle.
+#[must_use]
+pub fn review_counters(
+    reviews: &[PullRequestReview],
+    threads: &[ReviewThread],
+) -> std::collections::HashMap<u64, ReviewCounters> {
+    let resolution = thread_resolution_index(threads);
+    reviews
+        .iter()
+        .map(|review| {
+            let total = review.comments.len();
+            let resolved = review
+                .comments
+                .iter()
+                .filter(|comment| resolution.get(&comment.id).copied().unwrap_or(false))
+                .count();
+            (review.id, ReviewCounters { resolved, total })
+        })
+        .collect()
+}
+
 /// The JSON the review-submission API carries: the commit the review
 /// weighs, the event, the optional review body, and the inline comments.
 /// Pure construction — the shape a test can pin without a network.
@@ -446,6 +612,28 @@ fn comment_payload(comment: &ReviewComment) -> serde_json::Value {
         "side": comment.side.as_str(),
         "line": comment.line,
         "body": comment.body,
+    })
+}
+
+/// The JSON the replies API carries: the reply's text under the body.
+/// Pure construction — the shape a test can pin without a network.
+fn reply_payload(body: &str) -> serde_json::Value {
+    serde_json::json!({ "body": body })
+}
+
+/// The JSON the resolve mutations carry: the query the stand picks —
+/// resolve or unresolve — and the thread's node ID as the whole
+/// variable. Pure construction — the shape a test can pin without a
+/// network.
+fn resolve_thread_payload(thread_id: &str, resolved: bool) -> serde_json::Value {
+    let query = if resolved {
+        RESOLVE_THREAD_MUTATION
+    } else {
+        UNRESOLVE_THREAD_MUTATION
+    };
+    serde_json::json!({
+        "query": query,
+        "variables": { "threadId": thread_id },
     })
 }
 
@@ -719,6 +907,34 @@ impl GithubClient {
         Ok(())
     }
 
+    /// Rewrite the review comment `comment_id` carries' body — the
+    /// REST comments endpoint, keyed by the comment's database ID, the
+    /// reviewer's own comment under their own sign-in. The answer
+    /// carries the edited comment; the call stands or falls by its
+    /// status alone, GitHub's reading of the body riding the answer.
+    pub async fn update_review_comment(
+        &self,
+        repo: &GithubRepo,
+        comment_id: u64,
+        body: &str,
+    ) -> RediffResult<()> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/pulls/comments/{comment_id}",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let payload = serde_json::json!({ "body": body });
+        // The PATCH answers the edited comment itself — a JSON value
+        // the caller has no use for; the status carries the whole
+        // story, and any complaint travels the error map.
+        let _: serde_json::Value = self
+            .octo
+            .patch(&url, Some(&payload))
+            .await
+            .map_err(|err| github_error(&err, "is not an edited comment"))?;
+        Ok(())
+    }
+
     /// The pull request's review comments, every page of them: the
     /// list the deletion match reads for comments published before
     /// their IDs were captured.
@@ -750,44 +966,11 @@ impl GithubClient {
         Ok(listed)
     }
 
-    /// The pull request's conversation comments, every page of them:
-    /// the ones posted on the request itself — a bot's summary, the
-    /// review discussion — not the diff's inline review comments. The
-    /// API spells them issue comments: a pull request is an issue
-    /// whose conversation the endpoint carries.
-    pub async fn list_pull_request_comments(
-        &self,
-        repo: &GithubRepo,
-        number: u64,
-    ) -> RediffResult<Vec<PullRequestComment>> {
-        let mut listed = Vec::new();
-        let mut page = 1u32;
-        loop {
-            let url = format!(
-                "{API_BASE}/repos/{}/{}/issues/{number}/comments?per_page={PAGE_SIZE}&page={page}",
-                urlencoding::encode(&repo.owner),
-                urlencoding::encode(&repo.name),
-            );
-            let page_listed: Vec<ApiIssueComment> = self
-                .octo
-                .get(&url, None::<&()>)
-                .await
-                .map_err(|err| github_error(&err, "is not a comment list"))?;
-            let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
-            listed.extend(page_listed.into_iter().map(to_pull_request_comment));
-            if last {
-                break;
-            }
-            page += 1;
-        }
-        Ok(listed)
-    }
-
-    /// The pull request `number`'s discussion: the request's own
-    /// details — the description, its author, the opening time — over
-    /// the conversation comments. One read of the request's page and
-    /// one walk of its comments; either failing fails the whole, the
-    /// caller standing with whatever it held before.
+    /// The pull request `number`'s description: the request's own
+    /// details — the description, its author, the opening time — and
+    /// nothing else. The conversation comments are dropped from the UI
+    /// entirely (the review screen keeps the description once, in its
+    /// header); the fetch reads the request's page alone.
     pub async fn fetch_pull_request_discussion(
         &self,
         repo: &GithubRepo,
@@ -803,7 +986,6 @@ impl GithubClient {
             .get(&url, None::<&()>)
             .await
             .map_err(|err| github_error(&err, "is not a pull-request page"))?;
-        let comments = self.list_pull_request_comments(repo, number).await?;
         Ok(PullRequestDiscussion {
             body: details.body,
             author: details
@@ -814,7 +996,6 @@ impl GithubClient {
                 .unwrap_or_default(),
             author_avatar: details.user.and_then(|user| user.avatar_url),
             created_at: details.created_at,
-            comments,
         })
     }
 
@@ -896,25 +1077,113 @@ impl GithubClient {
         Ok(listed)
     }
 
-    /// Post one conversation comment on pull request `number` — the
-    /// kind the request's own discussion carries, posted on the
-    /// request itself rather than on a line of its diff. The pane's
-    /// comment box rides it; the refresh that follows reads the
-    /// comment into the timeline.
-    pub async fn post_pull_request_comment(
+    /// The pull request `number`'s review threads: every thread GitHub
+    /// carries — its node ID, its resolved stand, and every comment it
+    /// carries with both IDs the API's operations key on — every page
+    /// of them, the connection's own cursor walking past the first
+    /// hundred. One GraphQL call per page; the threads' order stands as
+    /// the API sent it.
+    ///
+    /// The fetch answers the whole list or fails whole: an `errors`
+    /// entry fails the read in as many words (GraphQL carries them with
+    /// 200 — the envelope decides), and a page that will not read fails
+    /// the walk — the caller standing with whatever it held before.
+    pub async fn fetch_review_threads(
         &self,
         repo: &GithubRepo,
         number: u64,
-        body: &str,
+    ) -> RediffResult<Vec<ReviewThread>> {
+        let mut threads = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let payload = serde_json::json!({
+                "query": REVIEW_THREADS_QUERY,
+                "variables": {
+                    "owner": repo.owner,
+                    "name": repo.name,
+                    "number": number,
+                    "after": after,
+                },
+            });
+            let envelope: ApiThreadsEnvelope = self
+                .octo
+                .post(&format!("{API_BASE}/graphql"), Some(&payload))
+                .await
+                .map_err(|err| github_error(&err, "is not a threads answer"))?;
+            let page = threads_from_envelope(envelope)?;
+            // The walk's next step: the connection's own cursor, taken
+            // only when it says another page stands — a cursor GitHub
+            // did not send ends the walk where it stands.
+            let next = page
+                .page_info
+                .filter(|info| info.has_next_page)
+                .and_then(|info| info.end_cursor)
+                .map(|cursor| cursor.trim().to_owned())
+                .filter(|cursor| !cursor.is_empty());
+            threads.extend(page.threads);
+            let Some(cursor) = next else {
+                break;
+            };
+            after = Some(cursor);
+        }
+        Ok(threads)
+    }
+
+    /// Set the thread `thread_id` carries resolved or unresolved — the
+    /// whole thread stands or falls together, GitHub's own rule. The
+    /// thread's node ID is the whole input: it is global, and the
+    /// repository follows from it.
+    ///
+    /// GitHub may refuse a reviewer without the repository's write
+    /// access — the refusal arrives as the answer's own complaint and
+    /// fails the call in as many words; nothing here fakes the stand.
+    pub async fn set_review_thread_resolved(
+        &self,
+        thread_id: &str,
+        resolved: bool,
     ) -> RediffResult<()> {
+        let payload = resolve_thread_payload(thread_id, resolved);
+        let envelope: ApiThreadsEnvelope = self
+            .octo
+            .post(&format!("{API_BASE}/graphql"), Some(&payload))
+            .await
+            .map_err(|err| github_error(&err, "is not a resolution answer"))?;
+        // The mutation's success is the absence of a complaint: an
+        // `errors` entry fails the call in as many words.
+        if let Some(error) = envelope.errors.first() {
+            return Err(RediffError::GitHub(format!(
+                "the GitHub API's GraphQL answer carries an error: {}",
+                error.message
+            )));
+        }
+        Ok(())
+    }
+
+    /// Post a reply to the review comment `comment_id` carries — the
+    /// REST replies endpoint, keyed by the comment's database ID. The
+    /// reply lands immediately (the screen's optimistic card stands
+    /// behind it); the answer carries the new comment's ID, the key
+    /// every later operation on it rides.
+    pub async fn reply_to_review_comment(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+        comment_id: u64,
+        body: &str,
+    ) -> RediffResult<u64> {
         let url = format!(
-            "{API_BASE}/repos/{}/{}/issues/{number}/comments",
+            "{API_BASE}/repos/{}/{}/pulls/{number}/comments/{comment_id}/replies",
             urlencoding::encode(&repo.owner),
             urlencoding::encode(&repo.name),
         );
-        let payload = serde_json::json!({ "body": body });
-        self.post_api_json(&url, &payload).await?;
-        Ok(())
+        let payload = reply_payload(body);
+        let answer = self.post_api_json(&url, &payload).await?;
+        answer
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                RediffError::GitHub("the GitHub API's answer carries no comment id".to_owned())
+            })
     }
 
     /// POST `payload` as JSON to `url`, reading the answer as JSON —
@@ -1529,44 +1798,6 @@ fn to_pull_request(api: &ApiPullRequest) -> PullRequest {
     }
 }
 
-/// One conversation comment as the API's issue-comment entry carries
-/// it: the ID, the author (a deleted account's comment stands without
-/// one), the text, and the posting time.
-#[derive(serde::Deserialize)]
-struct ApiIssueComment {
-    id: u64,
-    #[serde(default)]
-    user: Option<ApiUser>,
-    #[serde(default, deserialize_with = "null_as_empty")]
-    body: String,
-    #[serde(default, deserialize_with = "null_as_empty")]
-    created_at: String,
-}
-
-/// One API entry as a [`PullRequestComment`]: the author and the avatar
-/// ride the entry's user, a deleted account's comment standing without
-/// either.
-fn to_pull_request_comment(api: ApiIssueComment) -> PullRequestComment {
-    PullRequestComment {
-        id: api.id,
-        author: api
-            .user
-            .as_ref()
-            .map(|user| user.login.trim().to_owned())
-            .filter(|login| !login.is_empty())
-            .unwrap_or_default(),
-        avatar_url: api
-            .user
-            .as_ref()
-            .and_then(|user| user.avatar_url.as_deref())
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned),
-        body: api.body,
-        created_at: api.created_at.trim().to_owned(),
-    }
-}
-
 /// One submitted review as the API's list carries it: the ID, the
 /// reviewer (a deleted account's review stands without one), the
 /// state's own spelling, the message — `null` for a review left
@@ -1586,8 +1817,11 @@ struct ApiPullRequestReview {
 }
 
 /// One inline review comment as the API's list carries it: the anchor
-/// (the file, the side, the line), the author, the text, and the
-/// review the comment rides — absent when no review carries it.
+/// (the file, the side, the line), the author, the text, and the review
+/// the comment's own post carried — absent when no review carries it.
+/// A reply's `in_reply_to_id` (the comment it answers) rides the list
+/// unread: the grouping keys on the post's own filing, and the nesting
+/// reads the threads' own reply chains.
 #[derive(serde::Deserialize)]
 struct ApiReviewThreadComment {
     id: u64,
@@ -1604,8 +1838,8 @@ struct ApiReviewThreadComment {
     /// The side's own spelling — `LEFT` or `RIGHT`.
     #[serde(default)]
     side: Option<String>,
-    /// The review the comment rides — absent when no review carries
-    /// it: the comment rides no review's thread.
+    /// The review the comment's own post carried — absent when no
+    /// review carries it: the comment rides no review's thread.
     #[serde(default)]
     pull_request_review_id: Option<u64>,
 }
@@ -1706,6 +1940,230 @@ fn decisions_from_envelope(
         .collect())
 }
 
+// ----------------------------------------------------------------------
+// The review threads' GraphQL shapes
+// ----------------------------------------------------------------------
+
+/// The threads query's answer envelope: `data` stands when the query
+/// ran and `errors` names what failed — GitHub answers both with 200,
+/// so the envelope decides. The same shape every GraphQL read of this
+/// module reads.
+#[derive(serde::Deserialize)]
+struct ApiThreadsEnvelope {
+    #[serde(default)]
+    data: Option<ApiThreadsData>,
+    #[serde(default)]
+    errors: Vec<ApiGraphQLError>,
+}
+
+/// The threads query's `data`: the repository the query named.
+#[derive(serde::Deserialize)]
+struct ApiThreadsData {
+    #[serde(default)]
+    repository: Option<ApiThreadsRepository>,
+}
+
+/// The repository's pull request — GraphQL's camelCase spelling rides
+/// the struct.
+#[derive(serde::Deserialize)]
+struct ApiThreadsRepository {
+    #[serde(rename = "pullRequest", default)]
+    pull_request: Option<ApiThreadsPullRequest>,
+}
+
+/// The pull request's review-threads connection.
+#[derive(serde::Deserialize)]
+struct ApiThreadsPullRequest {
+    #[serde(rename = "reviewThreads", default)]
+    review_threads: Option<ApiThreadConnection>,
+}
+
+/// One page of the threads connection: the page's info — whether
+/// another page stands and the cursor it stands behind — and the
+/// threads' nodes.
+#[derive(serde::Deserialize)]
+struct ApiThreadConnection {
+    #[serde(rename = "pageInfo", default)]
+    page_info: Option<ApiThreadPageInfo>,
+    #[serde(default)]
+    nodes: Vec<ApiThreadNode>,
+}
+
+/// The connection's page info: GraphQL's own camelCase spelling.
+#[derive(serde::Deserialize, Clone, Debug)]
+struct ApiThreadPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
+}
+
+/// One thread's node: its node ID, its resolved stand, the side it was
+/// placed on, and the comments' connection.
+#[derive(serde::Deserialize)]
+struct ApiThreadNode {
+    #[serde(default)]
+    id: String,
+    #[serde(rename = "isResolved", default)]
+    resolved: bool,
+    #[serde(rename = "diffSide", default)]
+    diff_side: Option<String>,
+    #[serde(default)]
+    comments: Option<ApiThreadComments>,
+}
+
+/// A thread's comments connection — the thread's comments, the root
+/// first and its replies beneath, in the order GitHub sent them.
+#[derive(serde::Deserialize)]
+struct ApiThreadComments {
+    #[serde(default)]
+    nodes: Vec<ApiThreadCommentNode>,
+}
+
+/// One comment inside a thread as the GraphQL answer carries it: both
+/// IDs, the author (nullable — a deleted account's comment carries no
+/// author), the text, the stamp, the anchor's two spellings, and the
+/// reply's parent. Every field but the two IDs defaults — one unspelled
+/// null must not fail the whole answer.
+#[derive(serde::Deserialize)]
+struct ApiThreadCommentNode {
+    /// The REST database ID — deprecated in the schema, still the shape
+    /// every read of the comment's REST side keys on; a comment the API
+    /// reports without one stands out of the answer (no operation could
+    /// ever ride it).
+    #[serde(rename = "databaseId", default)]
+    database_id: Option<u64>,
+    #[serde(default)]
+    id: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    body: String,
+    #[serde(default)]
+    author: Option<ApiActor>,
+    #[serde(rename = "createdAt", default, deserialize_with = "null_as_empty")]
+    created_at: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    path: String,
+    /// The anchor on the side the comment rides — the range's last
+    /// line for a multi-line comment.
+    #[serde(default)]
+    line: Option<u32>,
+    /// The anchor's other side's spelling: a LEFT-side comment's line
+    /// can arrive here instead, and the file-level thread carries
+    /// neither.
+    #[serde(rename = "originalLine", default)]
+    original_line: Option<u32>,
+    /// The comment this one replies to — absent on a thread's root.
+    #[serde(rename = "replyTo", default)]
+    reply_to: Option<ApiReplyTarget>,
+}
+
+/// The reply's parent, as far as the nesting reads it: the answered
+/// comment's node ID.
+#[derive(serde::Deserialize)]
+struct ApiReplyTarget {
+    #[serde(default)]
+    id: String,
+}
+
+/// The comment's author as the GraphQL answer carries it: the login
+/// and the avatar image — a deleted account's comment stands without
+/// the author at all. GraphQL's camelCase spelling rides the struct.
+#[derive(serde::Deserialize)]
+struct ApiActor {
+    #[serde(default, deserialize_with = "null_as_empty")]
+    login: String,
+    #[serde(rename = "avatarUrl", default)]
+    avatar_url: Option<String>,
+}
+
+/// One page of the threads answer: the threads it carried and the
+/// connection's page info, for the walk's next step.
+#[derive(Debug)]
+struct ThreadsPage {
+    threads: Vec<ReviewThread>,
+    page_info: Option<ApiThreadPageInfo>,
+}
+
+/// The threads answer read into [`ReviewThread`]s: the errors fail the
+/// read in as many words — GraphQL carries them with 200 — and an
+/// answer carrying neither data nor errors stands nothing: the query
+/// ran, the pull request simply carried no threads (or no such pull
+/// request — GitHub reports neither as a complaint here).
+fn threads_from_envelope(envelope: ApiThreadsEnvelope) -> RediffResult<ThreadsPage> {
+    if let Some(error) = envelope.errors.first() {
+        return Err(RediffError::GitHub(format!(
+            "the GitHub API's GraphQL answer carries an error: {}",
+            error.message
+        )));
+    }
+    let connection = envelope
+        .data
+        .and_then(|data| data.repository)
+        .and_then(|repository| repository.pull_request)
+        .and_then(|pull_request| pull_request.review_threads);
+    let page_info = connection
+        .as_ref()
+        .and_then(|connection| connection.page_info.clone());
+    let threads = connection.map_or_else(Vec::new, |connection| {
+        connection.nodes.into_iter().map(to_review_thread).collect()
+    });
+    Ok(ThreadsPage { threads, page_info })
+}
+
+/// One thread's node as a [`ReviewThread`]: the side reads through
+/// [`review_side`] — the thread's own, standing for every comment in
+/// it — and the comments follow, the ones GitHub reported without a
+/// database ID standing out (no operation could ever ride them).
+fn to_review_thread(node: ApiThreadNode) -> ReviewThread {
+    let side = review_side(node.diff_side.as_deref());
+    ReviewThread {
+        node_id: node.id.trim().to_owned(),
+        resolved: node.resolved,
+        comments: node.comments.map_or_else(Vec::new, |comments| {
+            comments
+                .nodes
+                .into_iter()
+                .filter_map(|comment| to_thread_comment(comment, side))
+                .collect()
+        }),
+    }
+}
+
+/// One thread comment's node as a [`ThreadComment`]: the author and the
+/// avatar ride the entry's author, a deleted account's comment standing
+/// without either; the anchor takes the side's own line, falling back
+/// to the other side's spelling — a LEFT-side comment's line can arrive
+/// as `originalLine` — and a file-level thread's stands `None`.
+fn to_thread_comment(node: ApiThreadCommentNode, side: ReviewCommentSide) -> Option<ThreadComment> {
+    let database_id = node.database_id?;
+    Some(ThreadComment {
+        database_id,
+        node_id: node.id.trim().to_owned(),
+        author: node
+            .author
+            .as_ref()
+            .map(|actor| actor.login.trim().to_owned())
+            .filter(|login| !login.is_empty())
+            .unwrap_or_default(),
+        avatar_url: node
+            .author
+            .as_ref()
+            .and_then(|actor| actor.avatar_url.as_deref())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned),
+        body: node.body,
+        created_at: node.created_at.trim().to_owned(),
+        path: node.path.trim().to_owned(),
+        line: node.line.or(node.original_line),
+        side,
+        reply_to: node
+            .reply_to
+            .map(|target| target.id.trim().to_owned())
+            .filter(|id| !id.is_empty()),
+    })
+}
+
 /// One API entry as a [`PullRequestReview`]: the reviewer and the face
 /// ride the entry's user, a deleted account's review standing without
 /// either; the state reads through [`ReviewState::from_api`], an
@@ -1774,15 +2232,24 @@ fn review_side(side: Option<&str>) -> ReviewCommentSide {
 }
 
 /// Group the API's inline comments under the reviews they ride: each
-/// review stands with its own comments, in the order the list carried
-/// them — oldest first. A comment no review carries stands aside —
-/// it rides no review's thread — and one whose review the list never
-/// answered stands aside the same.
+/// review stands with the comments its own post carried, in the order
+/// the list carried them — oldest first. A comment no review carries
+/// stands aside — it rides no review's thread — and one whose review
+/// the list never answered stands aside the same.
+///
+/// A reply stands under the review its own post carried: GitHub files
+/// every reply under a review of its own, and the reply-created review
+/// stands with its replies — the review sheet stands a reply flat when
+/// the thread's root rides another review. The counters read the
+/// grouped shape: a review's total counts every comment its own post
+/// carried, replies included.
 fn attach_review_comments(
     mut reviews: Vec<PullRequestReview>,
     listed: Vec<ApiReviewThreadComment>,
 ) -> Vec<PullRequestReview> {
     for comment in listed {
+        // The standing attribution: the comment's own review — GitHub
+        // files every reply under a review of its own.
         let Some(review_id) = comment.pull_request_review_id else {
             continue;
         };
@@ -2072,6 +2539,426 @@ mod tests {
         );
     }
 
+    /// Every comment stands under the review its own post carried:
+    /// GitHub files every reply under a review of its own, and the
+    /// grouping keys on that filing — the reply-created review stands
+    /// with its replies, and the sheet stands one flat when its
+    /// thread's root rides another review. A chain that leaves the
+    /// list rides the review the comment's own post carried all the
+    /// same.
+    #[test]
+    fn every_comment_rides_the_review_its_own_post_carried() {
+        let reviews = vec![
+            PullRequestReview {
+                id: 80,
+                author: "root-author".to_owned(),
+                avatar_url: None,
+                state: ReviewState::Commented,
+                body: String::new(),
+                submitted_at: None,
+                comments: Vec::new(),
+            },
+            // The review GitHub files the replies under — they stand
+            // with it, the sheet standing them flat when the thread's
+            // root rides review 80.
+            PullRequestReview {
+                id: 81,
+                author: "replier".to_owned(),
+                avatar_url: None,
+                state: ReviewState::Commented,
+                body: String::new(),
+                submitted_at: None,
+                comments: Vec::new(),
+            },
+            PullRequestReview {
+                id: 82,
+                author: "lost-root-author".to_owned(),
+                avatar_url: None,
+                state: ReviewState::Commented,
+                body: String::new(),
+                submitted_at: None,
+                comments: Vec::new(),
+            },
+        ];
+        let listed: Vec<ApiReviewThreadComment> = serde_json::from_str(
+            r#"[
+                { "id": 1, "body": "Root.", "pull_request_review_id": 80 },
+                { "id": 2, "body": "Reply.", "pull_request_review_id": 81, "in_reply_to_id": 1 },
+                { "id": 3, "body": "Reply to reply.", "pull_request_review_id": 81, "in_reply_to_id": 2 },
+                { "id": 4, "body": "Orphan reply.", "pull_request_review_id": 82, "in_reply_to_id": 99 }
+            ]"#,
+        )
+        .expect("the list parses");
+        let grouped = attach_review_comments(reviews, listed);
+        assert_eq!(
+            grouped[0].comments.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![1],
+            "the root rides the review its own post carried"
+        );
+        assert_eq!(
+            grouped[1].comments.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![2, 3],
+            "the replies ride the review their own posts carried"
+        );
+        assert_eq!(
+            grouped[2].comments.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![4],
+            "a chain that leaves the list rides the review the comment's own post carried"
+        );
+    }
+
+    /// The threads answer reads into [`ReviewThread`]s: the resolved
+    /// stand, the thread's side standing for every comment in it, both
+    /// IDs per comment, the reply nesting, and the anchor's two
+    /// spellings — a LEFT-side comment's line can arrive as
+    /// `originalLine`, and a file-level thread's stands none. A
+    /// deleted account's comment stands without its author, and a
+    /// comment the API reports without a database ID stands out of the
+    /// answer: no operation could ever ride it.
+    #[test]
+    fn the_threads_answer_reads_into_its_threads() {
+        let envelope: ApiThreadsEnvelope = serde_json::from_str(
+            r#"{
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewThreads": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [
+                                    {
+                                        "id": "THREAD_1",
+                                        "isResolved": true,
+                                        "diffSide": "RIGHT",
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "databaseId": 101,
+                                                    "id": "COMMENT_101",
+                                                    "body": "Root here.",
+                                                    "author": { "login": "octo", "avatarUrl": "https://avatars.example/1" },
+                                                    "createdAt": "2026-12-24T10:00:00Z",
+                                                    "path": "src/main.rs",
+                                                    "line": 42,
+                                                    "originalLine": 40,
+                                                    "replyTo": null
+                                                },
+                                                {
+                                                    "databaseId": 102,
+                                                    "id": "COMMENT_102",
+                                                    "body": "Reply here.",
+                                                    "author": null,
+                                                    "createdAt": "2026-12-24T10:05:00Z",
+                                                    "path": "src/main.rs",
+                                                    "line": 42,
+                                                    "replyTo": { "id": "COMMENT_101" }
+                                                },
+                                                {
+                                                    "databaseId": null,
+                                                    "id": "COMMENT_103",
+                                                    "body": "No database ID.",
+                                                    "author": { "login": "ghost" }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("the answer parses");
+        let page = threads_from_envelope(envelope).expect("the answer stands");
+        assert!(
+            !page
+                .page_info
+                .as_ref()
+                .is_some_and(|info| info.has_next_page)
+        );
+        assert_eq!(page.threads.len(), 1);
+
+        let thread = &page.threads[0];
+        assert_eq!(thread.node_id, "THREAD_1");
+        assert!(thread.resolved);
+        // The comment without a database ID stands out of the answer.
+        assert_eq!(thread.comments.len(), 2);
+        let root = &thread.comments[0];
+        assert_eq!(root.database_id, 101);
+        assert_eq!(root.node_id, "COMMENT_101");
+        assert_eq!(root.author, "octo");
+        assert_eq!(
+            root.avatar_url.as_deref(),
+            Some("https://avatars.example/1")
+        );
+        assert_eq!(root.body, "Root here.");
+        assert_eq!(root.created_at, "2026-12-24T10:00:00Z");
+        assert_eq!(root.path, "src/main.rs");
+        assert_eq!(
+            root.line,
+            Some(42),
+            "the side's own line stands as the anchor"
+        );
+        assert_eq!(root.side, ReviewCommentSide::Modified);
+        assert_eq!(root.reply_to, None, "the root carries no parent");
+        let reply = &thread.comments[1];
+        assert_eq!(
+            reply.author, "",
+            "a deleted account's comment stands without one"
+        );
+        assert_eq!(reply.avatar_url, None);
+        assert_eq!(reply.reply_to.as_deref(), Some("COMMENT_101"));
+    }
+
+    /// The file-level thread carries no anchor at all, the LEFT-side
+    /// thread's comments ride the original side, and a comment whose
+    /// line arrived as `originalLine` anchors there — the side's own
+    /// line standing first.
+    #[test]
+    fn the_left_and_file_level_threads_read_their_anchors() {
+        let envelope: ApiThreadsEnvelope = serde_json::from_str(
+            r#"{
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewThreads": {
+                                "pageInfo": { "hasNextPage": true, "endCursor": "cursor-2" },
+                                "nodes": [
+                                    {
+                                        "id": "THREAD_2",
+                                        "isResolved": false,
+                                        "diffSide": "LEFT",
+                                        "comments": {
+                                            "nodes": [
+                                                {
+                                                    "databaseId": 201,
+                                                    "id": "COMMENT_201",
+                                                    "body": "File-level.",
+                                                    "author": { "login": "bot" },
+                                                    "createdAt": "2026-12-24T11:00:00Z",
+                                                    "path": "src/lib.rs",
+                                                    "line": null,
+                                                    "originalLine": null
+                                                },
+                                                {
+                                                    "databaseId": 202,
+                                                    "id": "COMMENT_202",
+                                                    "body": "Left-side line.",
+                                                    "author": { "login": "octo" },
+                                                    "createdAt": "2026-12-24T11:05:00Z",
+                                                    "path": "src/lib.rs",
+                                                    "line": null,
+                                                    "originalLine": 7
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("the answer parses");
+        let page = threads_from_envelope(envelope).expect("the answer stands");
+        assert!(
+            page.page_info
+                .as_ref()
+                .is_some_and(|info| info.has_next_page)
+        );
+        let thread = &page.threads[0];
+        assert!(!thread.resolved);
+        // The file-level thread: no anchor at all.
+        assert_eq!(thread.comments[0].line, None);
+        assert_eq!(thread.comments[0].side, ReviewCommentSide::Original);
+        // The LEFT-side comment whose line arrived as `originalLine`.
+        assert_eq!(thread.comments[1].line, Some(7));
+        assert_eq!(thread.comments[1].side, ReviewCommentSide::Original);
+    }
+
+    /// An `errors` entry fails the threads read in as many words —
+    /// GraphQL carries its errors with 200, so the envelope decides —
+    /// and an answer carrying neither data nor errors stands nothing:
+    /// the query ran, the pull request simply carried no threads.
+    #[test]
+    fn the_threads_answer_reads_its_errors_and_empties() {
+        let envelope: ApiThreadsEnvelope =
+            serde_json::from_str(r#"{"errors": [{"message": "Something broke"}], "data": null}"#)
+                .expect("the answer parses");
+        let err = threads_from_envelope(envelope).expect_err("the error fails the read");
+        assert!(
+            err.to_string().contains("Something broke"),
+            "the complaint names itself: {err}"
+        );
+
+        let envelope: ApiThreadsEnvelope =
+            serde_json::from_str(r#"{"data": {"repository": null}}"#).expect("the answer parses");
+        let page = threads_from_envelope(envelope).expect("stands");
+        assert!(page.threads.is_empty(), "the empty answer stands nothing");
+        assert!(page.page_info.is_none());
+    }
+
+    /// The resolve mutations' payload: the query the stand picks —
+    /// resolve or unresolve — and the thread's node ID as the whole
+    /// variable.
+    #[test]
+    fn the_resolve_payloads_carry_the_thread_and_the_stand() {
+        let resolved = resolve_thread_payload("THREAD_1", true);
+        assert!(
+            resolved["query"]
+                .as_str()
+                .is_some_and(|q| q.contains("resolveReviewThread")),
+            "the resolve mutation stands behind the resolve: {resolved}"
+        );
+        assert!(
+            !resolved["query"]
+                .as_str()
+                .is_some_and(|q| q.contains("unresolveReviewThread"))
+        );
+        assert_eq!(resolved["variables"]["threadId"], "THREAD_1");
+
+        let unresolved = resolve_thread_payload("THREAD_2", false);
+        assert!(
+            unresolved["query"]
+                .as_str()
+                .is_some_and(|q| q.contains("unresolveReviewThread")),
+            "the unresolve mutation stands behind the stand-down: {unresolved}"
+        );
+        assert_eq!(unresolved["variables"]["threadId"], "THREAD_2");
+    }
+
+    /// The replies payload: the reply's text under the body — the
+    /// shape the replies endpoint carries.
+    #[test]
+    fn the_reply_payload_carries_the_text() {
+        let payload = reply_payload("Looks good to me!");
+        assert_eq!(payload["body"], "Looks good to me!");
+    }
+
+    /// The resolution index maps every thread comment's database ID to
+    /// its thread's resolved stand; a comment no thread carries stands
+    /// out of it.
+    #[test]
+    fn the_resolution_index_maps_comments_to_their_threads() {
+        let threads = vec![ReviewThread {
+            node_id: "THREAD_1".to_owned(),
+            resolved: true,
+            comments: vec![
+                thread_comment(101, "COMMENT_101"),
+                thread_comment(102, "COMMENT_102"),
+            ],
+        }];
+        let index = thread_resolution_index(&threads);
+        assert_eq!(index.get(&101), Some(&true));
+        assert_eq!(index.get(&102), Some(&true));
+        assert_eq!(index.get(&999), None, "an unthreaded comment stands out");
+    }
+
+    /// The counters join the reviews with the threads: a review's total
+    /// counts every comment it carries — replies included — and its
+    /// resolved count reads each comment's thread's stand. A comment
+    /// whose thread the threads' answer never carried counts toward the
+    /// total alone, and a review without comments stands `0/0`.
+    #[test]
+    fn the_counters_join_the_reviews_with_the_threads() {
+        let reviews = vec![
+            PullRequestReview {
+                id: 80,
+                author: "octo".to_owned(),
+                avatar_url: None,
+                state: ReviewState::Commented,
+                body: String::new(),
+                submitted_at: None,
+                // The root plus the reply that rides it — both counted.
+                comments: vec![review_comment(101), review_comment(102)],
+            },
+            PullRequestReview {
+                id: 81,
+                author: "bot".to_owned(),
+                avatar_url: None,
+                state: ReviewState::Approved,
+                body: String::new(),
+                submitted_at: None,
+                // A comment whose thread the fetch never answered.
+                comments: vec![review_comment(301)],
+            },
+            PullRequestReview {
+                id: 82,
+                author: "quiet".to_owned(),
+                avatar_url: None,
+                state: ReviewState::Commented,
+                body: String::new(),
+                submitted_at: None,
+                comments: Vec::new(),
+            },
+        ];
+        // Thread 1 stands resolved and carries both of review 80's
+        // comments; review 81's comment rides no thread.
+        let threads = vec![ReviewThread {
+            node_id: "THREAD_1".to_owned(),
+            resolved: true,
+            comments: vec![
+                thread_comment(101, "COMMENT_101"),
+                thread_comment(102, "COMMENT_102"),
+            ],
+        }];
+        let counters = review_counters(&reviews, &threads);
+        assert_eq!(
+            counters.get(&80),
+            Some(&ReviewCounters {
+                resolved: 2,
+                total: 2
+            }),
+            "every comment of a resolved thread counts resolved"
+        );
+        assert_eq!(
+            counters.get(&81),
+            Some(&ReviewCounters {
+                resolved: 0,
+                total: 1
+            }),
+            "an unthreaded comment counts toward the total alone"
+        );
+        assert_eq!(
+            counters.get(&82),
+            Some(&ReviewCounters::default()),
+            "a review without comments stands 0/0"
+        );
+    }
+
+    /// A thread comment for the counter tests: the IDs are all the
+    /// counters read.
+    fn thread_comment(database_id: u64, node_id: &str) -> ThreadComment {
+        ThreadComment {
+            database_id,
+            node_id: node_id.to_owned(),
+            author: String::new(),
+            avatar_url: None,
+            body: String::new(),
+            created_at: String::new(),
+            path: String::new(),
+            line: None,
+            side: ReviewCommentSide::Modified,
+            reply_to: None,
+        }
+    }
+
+    /// A review comment for the counter tests: the database ID is all
+    /// the join reads.
+    fn review_comment(id: u64) -> ReviewThreadComment {
+        ReviewThreadComment {
+            id,
+            author: String::new(),
+            avatar_url: None,
+            body: String::new(),
+            created_at: String::new(),
+            path: String::new(),
+            line: None,
+            side: ReviewCommentSide::Modified,
+        }
+    }
+
     /// The verdict reads the reviews: an outstanding approval stands
     /// approved, an outstanding request for changes stands blocking —
     /// it outranks the approval when both stand — and dismissed,
@@ -2154,6 +3041,36 @@ mod tests {
         );
         let back: Vec<PullRequestReview> = serde_json::from_str(&raw).expect("deserializes");
         assert_eq!(back, reviews);
+    }
+
+    /// The thread's serde round trip: the cache stands threads between
+    /// sessions exactly as they fell — the resolved stands, the sides
+    /// in their own spellings, and both IDs per comment whole.
+    #[test]
+    fn the_threads_round_trip_through_the_cache() {
+        let threads = vec![ReviewThread {
+            node_id: "THREAD_1".to_owned(),
+            resolved: true,
+            comments: vec![ThreadComment {
+                database_id: 101,
+                node_id: "COMMENT_101".to_owned(),
+                author: "octo".to_owned(),
+                avatar_url: Some("https://avatars.example/1".to_owned()),
+                body: "Root here.".to_owned(),
+                created_at: "2026-12-24T10:00:00Z".to_owned(),
+                path: "src/main.rs".to_owned(),
+                line: Some(42),
+                side: ReviewCommentSide::Original,
+                reply_to: None,
+            }],
+        }];
+        let raw = serde_json::to_string(&threads).expect("serializes");
+        assert!(
+            raw.contains("\"LEFT\"") && raw.contains("\"database_id\":101"),
+            "the sides and the IDs stand in their own spellings: {raw}"
+        );
+        let back: Vec<ReviewThread> = serde_json::from_str(&raw).expect("deserializes");
+        assert_eq!(back, threads);
     }
 
     #[test]
@@ -2317,59 +3234,6 @@ mod tests {
         ));
         assert_eq!(pr.head_sha, None);
         assert_eq!(pr.updated_at, "");
-    }
-
-    /// A conversation comment entry, the API's own shape.
-    fn api_comment(json: &str) -> PullRequestComment {
-        to_pull_request_comment(serde_json::from_str(json).expect("the comment parses"))
-    }
-
-    #[test]
-    fn a_conversation_comment_carries_its_author_face_and_time() {
-        // The shape the issue-comment list carries: the ID, the user
-        // with login and avatar, the text, the posting time.
-        let comment = api_comment(
-            r#"{
-                "id": 7971446319,
-                "user": {
-                    "login": "Copilot",
-                    "avatar_url": "https://avatars.githubusercontent.com/in/946600?v=4"
-                },
-                "body": "Setup failed:\n\n## Steps\n\nInstall the helper.",
-                "created_at": "2026-12-22T23:15:37Z"
-            }"#,
-        );
-        assert_eq!(comment.id, 7_971_446_319);
-        assert_eq!(comment.author, "Copilot");
-        assert_eq!(
-            comment.avatar_url.as_deref(),
-            Some("https://avatars.githubusercontent.com/in/946600?v=4")
-        );
-        // The body rides Markdown verbatim — the JSON's own escapes
-        // parsed into the text.
-        assert_eq!(
-            comment.body,
-            "Setup failed:\n\n## Steps\n\nInstall the helper."
-        );
-        assert_eq!(comment.created_at, "2026-12-22T23:15:37Z");
-    }
-
-    #[test]
-    fn a_comment_from_a_deleted_account_stands_without_its_author() {
-        // GitHub reports no user for a deleted account's comment: the
-        // comment stands with the empty author and no avatar, never
-        // rejected whole.
-        let comment = api_comment(r#"{ "id": 1, "user": null, "body": "was here" }"#);
-        assert_eq!(comment.id, 1);
-        assert_eq!(comment.author, "");
-        assert_eq!(comment.avatar_url, None);
-        assert_eq!(comment.body, "was here");
-        assert_eq!(comment.created_at, "");
-        // A blank avatar URL stands as none.
-        let comment = api_comment(
-            r#"{ "id": 2, "user": { "login": "x", "avatar_url": "  " }, "body": "b" }"#,
-        );
-        assert_eq!(comment.avatar_url, None);
     }
 
     /// A pull request for the diff tests: the number, the head SHA,

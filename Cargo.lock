@@ -9289,6 +9289,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui-kit",
+ "markdown",
  "octocrab",
  "rediff-core",
  "reqwest 0.13.1",

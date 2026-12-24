@@ -40,7 +40,9 @@ use rediff_core::{
     Definition, HoverDocs, LSPClient, SplitChunk, Splitter,
     config::{ContextMode, RediffConfig},
     git,
-    github::{self, GithubUser, PullRequest, PullRequestDiscussion, PullRequestReview},
+    github::{
+        self, GithubUser, PullRequest, PullRequestDiscussion, PullRequestReview, ReviewThread,
+    },
     observer::{SplitEvent, SplitObserver},
 };
 use secrecy::{ExposeSecret as _, SecretString};
@@ -67,6 +69,14 @@ pub const REPO_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_s
 /// every poll is a GitHub API call against the account's rate limit,
 /// and the news it carries does not age by the second.
 pub const PR_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The review screen's feedback poll period: how often an open review
+/// screen re-reads the pull request's review threads and reviews — new
+/// comments and reviews arriving while reviewing surface as toasts on
+/// the poll's landings. The pull-request watcher's own cadence: the
+/// news ages by the minute, not the second, and every poll is a GitHub
+/// API call against the account's rate limit.
+pub const FEEDBACK_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The display context every split carries is already whole-file
 /// (`--unified=1000000` in the core), so no widening is needed here.
@@ -224,11 +234,11 @@ pub enum Job {
         repo: PathBuf,
         reply: oneshot::Sender<Outcome>,
     },
-    /// The pull request `number`'s discussion: the request's own
-    /// details — the description, its author — over its conversation
-    /// comments. The review screen's Discussion tab reads them;
-    /// best-effort like every GitHub read, the screen toasting the
-    /// failure and standing with whatever it held before.
+    /// The pull request `number`'s description: the request's own
+    /// details — the description, its author, the opening time. The
+    /// review header carries it once; best-effort like every GitHub
+    /// read, the screen toasting the failure and standing with
+    /// whatever it held before.
     FetchPullRequestDiscussion {
         repo: PathBuf,
         number: u64,
@@ -236,7 +246,7 @@ pub enum Job {
     },
     /// The submitted reviews of `repo`'s pull request `number`: each
     /// review over the verdict it carries and the inline comments it
-    /// rides. The review page's Reviews tab reads them — and the
+    /// rides. The review page's sidebar list reads them — and the
     /// header's verdict badge — best-effort like every GitHub read,
     /// the screen toasting the failure and standing with whatever it
     /// held before.
@@ -245,14 +255,59 @@ pub enum Job {
         number: u64,
         reply: oneshot::Sender<Outcome>,
     },
-    /// Post one conversation comment on `repo`'s pull request
-    /// `number` — the discussion pane's comment box rides it: the
-    /// text goes to GitHub as a comment on the request itself, not on
-    /// a line of its diff. Replies with the outcome; the screen
-    /// refreshes the timeline on success and toasts the failure.
-    PostPullRequestComment {
+    /// The review threads of `repo`'s pull request `number`: GitHub's
+    /// own grouping of the request's feedback — resolved-able threads
+    /// over their comments — the review screen renders them inline and
+    /// answers them. The poll rides this job on its cadence;
+    /// best-effort like every GitHub read, the screen toasting the
+    /// failure and standing with whatever it held before.
+    FetchReviewThreads {
         repo: PathBuf,
         number: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Set the review thread `thread_id` carries resolved or
+    /// unresolved — the whole thread stands or falls together. The
+    /// thread's node ID is global: no repository-scoped URL, the client
+    /// rides the stored sign-in alone. GitHub may refuse a reviewer
+    /// without the repository's write access — the refusal answers as
+    /// the outcome's complaint, and the screen reverts its optimistic
+    /// stand and toasts it.
+    ResolveThread {
+        thread_id: String,
+        resolved: bool,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Post a reply to the review comment `database_id` carries on
+    /// `repo`'s pull request `number` — the thread's comment box rides
+    /// it, posting immediately. Answers with the new comment's ID —
+    /// the key every later operation on it rides — which the screen
+    /// stands against its own toasts.
+    ReplyReviewComment {
+        repo: PathBuf,
+        number: u64,
+        database_id: u64,
+        body: String,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Withdraw the review comment `database_id` carries from `repo`'s
+    /// pull request — the reviewer's own comment, under their own
+    /// sign-in. The screen stands the removal optimistically; GitHub's
+    /// refusal answers as the outcome's complaint, and the screen
+    /// reverts its stand and toasts it.
+    DeleteReviewComment {
+        repo: PathBuf,
+        database_id: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Rewrite the review comment `database_id` carries' body on `repo`'s
+    /// pull request — the reviewer's own comment, under their own
+    /// sign-in. The screen stands the edit optimistically; GitHub's
+    /// refusal answers as the outcome's complaint, and the screen
+    /// reverts its stand and toasts it.
+    UpdateReviewComment {
+        repo: PathBuf,
+        database_id: u64,
         body: String,
         reply: oneshot::Sender<Outcome>,
     },
@@ -276,18 +331,16 @@ pub enum Job {
         reply: oneshot::Sender<Outcome>,
     },
     /// Submit a review for pull request `number` on GitHub: the verdict
-    /// event, the optional review body, the inline comments, and the
-    /// pending deletions — all published as one against the pull
-    /// request's head commit: the sync happens upon the publish.
-    /// Replies with what landed; the screen marks exactly the comments
-    /// and empties the deletion queue the job carried.
+    /// event, the optional review body, and the inline comments — all
+    /// published as one against the pull request's head commit.
+    /// Replies with how it landed; the screen removes exactly the
+    /// comments it carried from the store.
     SubmitPullRequestReview {
         repo: PathBuf,
         number: u64,
         event: github::ReviewEvent,
         body: Option<String>,
         comments: Vec<github::ReviewComment>,
-        deletions: Vec<crate::comments::PendingDeletion>,
         reply: oneshot::Sender<Outcome>,
     },
     /// The signed-in account's face for the reviewer: the login and the
@@ -391,8 +444,7 @@ impl Job {
             | Self::Regenerate { .. }
             | Self::StageAll { .. }
             | Self::FetchPrBase { .. }
-            | Self::SubmitPullRequestReview { .. }
-            | Self::PostPullRequestComment { .. } => 2,
+            | Self::SubmitPullRequestReview { .. } => 2,
             // A peek is user-initiated but cheap: it queues with the
             // watchers rather than jumping a split — the language
             // servers it queries are the split's, and asking mid-split
@@ -401,12 +453,21 @@ impl Job {
             | Self::StopLsp
             | Self::Peek { .. }
             | Self::PeekFile { .. }
-            // The pull-request list and the avatar ask are user-facing
-            // but not urgent: a watcher poll never drops them, and
-            // neither do they jump a review the reviewer is waiting on.
+            // The pull-request list, the feedback reads, and the avatar
+            // ask are user-facing but not urgent: a watcher poll never
+            // drops them, and neither do they jump a review the
+            // reviewer is waiting on. The thread's resolve and the
+            // comment's reply ride with them — the screen stands an
+            // optimistic card behind each, so no pane blocks on their
+            // answer.
             | Self::FetchPullRequests { .. }
             | Self::FetchPullRequestDiscussion { .. }
             | Self::FetchPullRequestReviews { .. }
+            | Self::FetchReviewThreads { .. }
+            | Self::ResolveThread { .. }
+            | Self::ReplyReviewComment { .. }
+            | Self::DeleteReviewComment { .. }
+            | Self::UpdateReviewComment { .. }
             | Self::FetchUserAvatar { .. } => 1,
             // Hover rides with the watchers: the docs under the pointer
             // are the most transient job there is — the next hover event
@@ -425,10 +486,14 @@ impl Job {
             Self::FetchPullRequests { .. } => "fetch-pull-requests",
             Self::FetchPullRequestDiscussion { .. } => "fetch-pr-discussion",
             Self::FetchPullRequestReviews { .. } => "fetch-pr-reviews",
+            Self::FetchReviewThreads { .. } => "fetch-review-threads",
+            Self::ResolveThread { .. } => "resolve-thread",
+            Self::ReplyReviewComment { .. } => "reply-review-comment",
+            Self::DeleteReviewComment { .. } => "delete-review-comment",
+            Self::UpdateReviewComment { .. } => "update-review-comment",
             Self::StageAll { .. } => "stage-all",
             Self::FetchPrBase { .. } => "fetch-pr-base",
             Self::SubmitPullRequestReview { .. } => "submit-pr-review",
-            Self::PostPullRequestComment { .. } => "post-pr-comment",
             Self::FetchUserAvatar { .. } => "fetch-user-avatar",
             Self::RepoFingerprint { .. } => "repo-fingerprint",
             Self::Review { .. } => "review",
@@ -628,18 +693,6 @@ pub struct HoverOutcome {
     pub defined: bool,
 }
 
-/// What a GitHub publish landed with: the published comments' GitHub
-/// IDs — in dispatch order, `None` where the publish carries no ID (a
-/// review's inline comments; GitHub names them only on their own
-/// posts) — and the count of pending deletions that went through.
-#[derive(Debug)]
-pub struct PublishReport {
-    /// One ID slot per dispatched comment, in dispatch order.
-    pub ids: Vec<Option<u64>>,
-    /// The pending deletions that landed.
-    pub deleted: usize,
-}
-
 /// What comes back. Every failure path is a string — the UI surfaces it
 /// verbatim as a copyable notification.
 pub enum Outcome {
@@ -665,30 +718,46 @@ pub enum Outcome {
     /// picker hides the section then; `Err` when the fetch itself
     /// failed or the sign-in died.
     PullRequests(Result<Option<Vec<PullRequest>>, String>),
-    /// The pull request's discussion: `Ok` with the request's details
-    /// over its conversation comments — empty description and comment
-    /// list when the request carries none — `Err` when the fetch
-    /// itself failed. The review screen's Discussion tab reads it.
+    /// The pull request's description: `Ok` with the request's details
+    /// — its description, author, and opening time — `Err` when the
+    /// fetch itself failed. The review header carries it once.
     PullRequestDiscussion(Result<PullRequestDiscussion, String>),
     /// The pull request's submitted reviews: `Ok` with each review
     /// over the verdict it carries and its inline comments — an empty
     /// list when the request carries no review — `Err` when the fetch
-    /// itself failed. The review screen's Reviews tab and its header's
+    /// itself failed. The review screen's sidebar list and its header's
     /// verdict badge read them.
     PullRequestReviews(Result<Vec<PullRequestReview>, String>),
-    /// The comment box's post: `Ok` when the conversation comment
-    /// landed on the request, `Err` with the API's complaint — the
-    /// screen refreshes the discussion on success and toasts the
-    /// failure either way.
-    CommentPosted(Result<(), String>),
+    /// The pull request's review threads: `Ok` with every thread GitHub
+    /// carries — resolved-able threads over their comments — an empty
+    /// list when the request carries none — `Err` when the fetch itself
+    /// failed. The review screen renders them inline and answers them.
+    ReviewThreads(Result<Vec<ReviewThread>, String>),
+    /// The thread's resolved stand: `Ok` when GitHub stands the thread
+    /// resolved or unresolved as asked — `Err` with the API's refusal
+    /// when it will not (a reviewer without the repository's write
+    /// access, most often). The screen reverts its optimistic stand on
+    /// the refusal and toasts it.
+    ThreadResolved(Result<(), String>),
+    /// The reply's post: `Ok` with the new comment's ID — the key every
+    /// later operation on it rides — `Err` with the API's complaint. The
+    /// screen reverts its optimistic card and toasts the failure.
+    CommentReplied(Result<u64, String>),
+    /// The comment's withdrawal: `Ok` when GitHub carries the comment
+    /// no more — `Err` with the API's refusal when it will not. The
+    /// screen reverts its optimistic removal and toasts the refusal.
+    CommentDeleted(Result<(), String>),
+    /// The comment's edit: `Ok` when GitHub carries the new body — `Err`
+    /// with the API's refusal when it will not. The screen restores the
+    /// old body and toasts the refusal.
+    CommentUpdated(Result<(), String>),
     /// The stage-all job's answer: `Ok` when `git add -A` landed,
     /// `Err` with git's complaint — the screen toasts either.
     Staged(Result<(), String>),
-    /// The GitHub publish's answer: `Ok` with what landed — the
-    /// published comments' GitHub IDs and the deletions that went
-    /// through — `Err` with the API's complaint. The screen marks the
-    /// published comments and toasts either way.
-    Published(Result<PublishReport, String>),
+    /// The GitHub publish's answer: `Ok` when the review landed, `Err`
+    /// with the API's complaint. The screen removes the published
+    /// comments from the store and toasts either way.
+    Published(Result<(), String>),
     /// The signed-in account's face, via the API: `Ok` with the login
     /// and the avatar image — the review screen stamps the avatar onto
     /// its reviewer — `Err` when no sign-in stands or the API refused.
@@ -860,7 +929,11 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
         Job::FetchPullRequests { .. }
         | Job::FetchPullRequestDiscussion { .. }
         | Job::FetchPullRequestReviews { .. }
-        | Job::PostPullRequestComment { .. }
+        | Job::FetchReviewThreads { .. }
+        | Job::ResolveThread { .. }
+        | Job::ReplyReviewComment { .. }
+        | Job::DeleteReviewComment { .. }
+        | Job::UpdateReviewComment { .. }
         | Job::FetchUserAvatar { .. } => {
             // GitHub's own business — the origin URL and the stored
             // sign-in carry it, the repo path alone.
@@ -957,19 +1030,59 @@ fn dispatch_github_job(
             ));
             let _ = reply.send(Outcome::PullRequestReviews(outcome));
         }
-        Job::PostPullRequestComment {
+        Job::FetchReviewThreads {
             repo,
             number,
+            reply,
+        } => {
+            let outcome = runtime.block_on(fetch_review_threads(
+                &repo,
+                number,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::ReviewThreads(outcome));
+        }
+        Job::ResolveThread {
+            thread_id,
+            resolved,
+            reply,
+        } => {
+            resolve_thread_job(runtime, &thread_id, resolved, reply);
+        }
+        Job::ReplyReviewComment {
+            repo,
+            number,
+            database_id,
             body,
             reply,
         } => {
-            let outcome = runtime.block_on(post_pull_request_comment(
+            reply_review_comment_job(runtime, &repo, number, database_id, &body, reply);
+        }
+        Job::DeleteReviewComment {
+            repo,
+            database_id,
+            reply,
+        } => {
+            let outcome = runtime.block_on(delete_review_comment(
                 &repo,
-                number,
+                database_id,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::CommentDeleted(outcome));
+        }
+        Job::UpdateReviewComment {
+            repo,
+            database_id,
+            body,
+            reply,
+        } => {
+            let outcome = runtime.block_on(update_review_comment(
+                &repo,
+                database_id,
                 &body,
                 github_auth::default_path().as_deref(),
             ));
-            let _ = reply.send(Outcome::CommentPosted(outcome));
+            let _ = reply.send(Outcome::CommentUpdated(outcome));
         }
         Job::FetchUserAvatar { reply } => {
             // The face is the sign-in's own business — the store's
@@ -980,6 +1093,43 @@ fn dispatch_github_job(
         }
         _ => unreachable!("only the GitHub reads arrive"),
     }
+}
+
+/// The thread's resolve: the mutation keys on the thread's global node
+/// ID — no repository-scoped URL: the client rides the stored sign-in
+/// alone.
+fn resolve_thread_job(
+    runtime: &tokio::runtime::Runtime,
+    thread_id: &str,
+    resolved: bool,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(resolve_thread(
+        github_auth::default_path().as_deref(),
+        thread_id,
+        resolved,
+    ));
+    let _ = reply.send(Outcome::ThreadResolved(outcome));
+}
+
+/// The comment's reply: the text rides to GitHub under the review
+/// comment `comment_id` carries, on `repo`'s pull request `number`.
+fn reply_review_comment_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    number: u64,
+    comment_id: u64,
+    body: &str,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(reply_review_comment(
+        repo,
+        number,
+        comment_id,
+        body,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::CommentReplied(outcome));
 }
 
 /// The session-free jobs: the repository's own business, live or not —
@@ -1016,20 +1166,16 @@ fn dispatch_repo_job(runtime: &tokio::runtime::Runtime, job: Job) {
             event,
             body,
             comments,
-            deletions,
             reply,
         } => {
             // The publish is GitHub's own business — the origin URL
             // and the stored sign-in carry it, the repo path alone.
-            // The deletions ride the review: the sync happens upon the
-            // publish.
             let _ = reply.send(publish_outcome(
                 runtime,
                 &repo,
                 number,
                 Some((event, body)),
                 &comments,
-                &deletions,
             ));
         }
         _ => unreachable!("only the session-free jobs arrive"),
@@ -1358,18 +1504,85 @@ async fn fetch_pull_request_reviews(
         .map_err(|err| err.to_string())
 }
 
-/// The comment box's post: the text rides to GitHub as a conversation
-/// comment on the pull request — the same context every publish and
-/// fetch rides, the sign-in standing behind the bearer token.
-async fn post_pull_request_comment(
+/// The review threads of `repo`'s pull request `number`: GitHub's own
+/// grouping of the request's feedback — resolved-able threads over
+/// their comments — the origin URL and the stored sign-in carrying the
+/// call, the repo path alone.
+async fn fetch_review_threads(
     repo: &std::path::Path,
     number: u64,
+    auth_file: Option<&std::path::Path>,
+) -> Result<Vec<ReviewThread>, String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .fetch_review_threads(&github_repo, number)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The thread's resolved stand: the mutation keys on the thread's
+/// global node ID, so no repository-scoped URL rides it — the client
+/// builds from the stored sign-in alone. GitHub's refusal (a reviewer
+/// without the repository's write access, most often) answers as the
+/// error: nothing here fakes the stand.
+async fn resolve_thread(
+    auth_file: Option<&std::path::Path>,
+    thread_id: &str,
+    resolved: bool,
+) -> Result<(), String> {
+    let auth = current_auth(auth_file).await?;
+    let client = github::GithubClient::try_new(auth.access_token).map_err(|err| err.to_string())?;
+    client
+        .set_review_thread_resolved(thread_id, resolved)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The reply's post: the text rides to GitHub as a reply under the
+/// review comment `comment_id` carries — the same context every GitHub
+/// read rides, the sign-in standing behind the bearer token. Answers
+/// with the new comment's ID.
+async fn reply_review_comment(
+    repo: &std::path::Path,
+    number: u64,
+    comment_id: u64,
+    body: &str,
+    auth_file: Option<&std::path::Path>,
+) -> Result<u64, String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .reply_to_review_comment(&github_repo, number, comment_id, body)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The comment's withdrawal: the reviewer's own review comment deleted
+/// from `repo`'s pull request — the same context every GitHub read
+/// rides, the sign-in standing behind the bearer token.
+async fn delete_review_comment(
+    repo: &std::path::Path,
+    comment_id: u64,
+    auth_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .delete_review_comment(&github_repo, comment_id)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The comment's edit: the reviewer's own review comment's body
+/// rewritten on `repo`'s pull request — the same context every GitHub
+/// read rides, the sign-in standing behind the bearer token.
+async fn update_review_comment(
+    repo: &std::path::Path,
+    comment_id: u64,
     body: &str,
     auth_file: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let (client, github_repo) = github_context(repo, auth_file).await?;
     client
-        .post_pull_request_comment(&github_repo, number, body)
+        .update_review_comment(&github_repo, comment_id, body)
         .await
         .map_err(|err| err.to_string())
 }
@@ -1466,17 +1679,16 @@ async fn fetch_user_avatar(auth_file: Option<&std::path::Path>) -> Result<Github
     Ok(user)
 }
 
-/// The two GitHub publish jobs' shared body: run [`publish_to_github`]
-/// on the worker's runtime and wrap its answer as the outcome the
-/// screen reads. The sign-in stands at the store's default path — the
-/// same one every GitHub call reads.
+/// The review publish's body: run [`publish_to_github`] on the worker's
+/// runtime and wrap its answer as the outcome the screen reads. The
+/// sign-in stands at the store's default path — the same one every
+/// GitHub call reads.
 fn publish_outcome(
     runtime: &tokio::runtime::Runtime,
     repo: &std::path::Path,
     number: u64,
     review: Option<(github::ReviewEvent, Option<String>)>,
     comments: &[github::ReviewComment],
-    deletions: &[crate::comments::PendingDeletion],
 ) -> Outcome {
     Outcome::Published(runtime.block_on(publish_to_github(
         repo,
@@ -1484,23 +1696,21 @@ fn publish_outcome(
         number,
         review,
         comments,
-        deletions,
     )))
 }
 
-/// The review or the comment sync `repo`'s pull request `number`
-/// publishes to GitHub: the head commit the publish is anchored at, the
-/// pending deletions carried, the review submitted with its inline
-/// comments when one stands, or every comment posted on its own.
-/// Answers with what landed — the screen marks exactly those.
+/// The review `repo`'s pull request `number` publishes to GitHub: the
+/// head commit the publish is anchored at, the review submitted with
+/// its inline comments when one stands, or every comment posted on its
+/// own. Answers with how it landed — the screen removes the comments
+/// it carried from the store.
 async fn publish_to_github(
     repo: &std::path::Path,
     auth_file: Option<&std::path::Path>,
     number: u64,
     review: Option<(github::ReviewEvent, Option<String>)>,
     comments: &[github::ReviewComment],
-    deletions: &[crate::comments::PendingDeletion],
-) -> Result<PublishReport, String> {
+) -> Result<(), String> {
     let (client, github_repo) = github_context(repo, auth_file).await?;
     // The anchor: the pull request's head commit — the commit GitHub
     // weighs the review or the comment against.
@@ -1508,11 +1718,6 @@ async fn publish_to_github(
         .pull_request_head_sha(&github_repo, number)
         .await
         .map_err(|err| err.to_string())?;
-    // Deletions ride first: a publish that lands after a failed
-    // deletion would duplicate the retry's posts, while a deletion
-    // retry after a landed publish finds its comments gone — and the
-    // delete is idempotent, GitHub's 404 reading as deleted.
-    let deleted = delete_pending(&client, &github_repo, number, deletions).await?;
     if let Some((event, body)) = review {
         client
             .submit_review(
@@ -1526,88 +1731,22 @@ async fn publish_to_github(
             .await
             .map_err(|err| err.to_string())?;
         // A review's inline comments carry no captured IDs: GitHub
-        // names them only on their own posts — the deletion match
-        // finds them by file, anchor, and text when one stands.
-        return Ok(PublishReport {
-            ids: vec![None; comments.len()],
-            deleted,
-        });
+        // names them only on their own posts — and the publish removes
+        // the landed comments from the store anyway, so there is no ID
+        // to stand beside them.
+        return Ok(());
     }
     // No review: every comment stands on its own — one post each, in
     // order, so a failure names the comment that refused. Each post's
-    // answer carries the new comment's ID — the deletion's key.
-    let mut ids = Vec::with_capacity(comments.len());
+    // answer carries the new comment's ID — nothing stands beside it
+    // any more: the publish removes the landed comments from the store.
     for (ix, comment) in comments.iter().enumerate() {
-        let id = client
+        client
             .create_review_comment(&github_repo, number, &commit_id, comment)
             .await
             .map_err(|err| format!("comment {} of {}: {err}", ix + 1, comments.len()))?;
-        ids.push(Some(id));
     }
-    Ok(PublishReport { ids, deleted })
-}
-
-/// The pending deletions' trip: every entry GitHub carries goes. An
-/// entry with an ID deletes directly; the entries without one match
-/// against the pull request's comments — one list fetch for them all,
-/// read by file, anchor, and text. A comment the list does not carry
-/// stands as deleted: GitHub already lost it.
-async fn delete_pending(
-    client: &github::GithubClient,
-    github_repo: &github::GithubRepo,
-    number: u64,
-    deletions: &[crate::comments::PendingDeletion],
-) -> Result<usize, String> {
-    if deletions.is_empty() {
-        return Ok(0);
-    }
-    // The list the ID-less entries match against — fetched once, and
-    // only when an entry needs it.
-    let listed = if deletions
-        .iter()
-        .any(|deletion| deletion.github_id.is_none())
-    {
-        Some(
-            client
-                .list_review_comments(github_repo, number)
-                .await
-                .map_err(|err| format!("the pull request's comments could not be listed: {err}"))?,
-        )
-    } else {
-        None
-    };
-    let mut deleted = 0;
-    for (ix, deletion) in deletions.iter().enumerate() {
-        let id = deletion.github_id.map_or_else(
-            || {
-                listed.as_ref().and_then(|listed| {
-                    // The anchor: the range's last line — the line the
-                    // publish anchored GitHub's comment at.
-                    let anchor = u32::try_from(deletion.end).unwrap_or(u32::MAX);
-                    listed
-                        .iter()
-                        .find(|listed| {
-                            github::listed_comment_matches(
-                                listed,
-                                &deletion.path,
-                                anchor,
-                                &deletion.text,
-                            )
-                        })
-                        .map(|listed| listed.id)
-                })
-            },
-            Some,
-        );
-        // No match: GitHub already lost the comment — nothing to delete.
-        let Some(id) = id else { continue };
-        client
-            .delete_review_comment(github_repo, id)
-            .await
-            .map_err(|err| format!("deleted comment {} of {}: {err}", ix + 1, deletions.len()))?;
-        deleted += 1;
-    }
-    Ok(deleted)
+    Ok(())
 }
 
 /// The current [`RepoState`] of a review target: the fingerprint the
@@ -3209,7 +3348,7 @@ mod tests {
 
         // No origin at all.
         let err = runtime()
-            .block_on(publish_to_github(repo, auth_file, 1, None, &[], &[]))
+            .block_on(publish_to_github(repo, auth_file, 1, None, &[]))
             .expect_err("the missing origin fails the publish");
         assert!(err.contains("no `origin` remote"), "{err}");
 
@@ -3224,7 +3363,7 @@ mod tests {
             ],
         );
         let err = runtime()
-            .block_on(publish_to_github(repo, auth_file, 1, None, &[], &[]))
+            .block_on(publish_to_github(repo, auth_file, 1, None, &[]))
             .expect_err("the gitlab origin fails the publish");
         assert!(err.contains("no GitHub repository"), "{err}");
 
@@ -3240,7 +3379,7 @@ mod tests {
             ],
         );
         let err = runtime()
-            .block_on(publish_to_github(repo, auth_file, 1, None, &[], &[]))
+            .block_on(publish_to_github(repo, auth_file, 1, None, &[]))
             .expect_err("the missing sign-in fails the publish");
         assert!(err.contains("no GitHub sign-in is stored"), "{err}");
     }
@@ -3273,7 +3412,6 @@ mod tests {
                 Some(auth_file.as_path()),
                 1,
                 None,
-                &[],
                 &[],
             ))
             .expect_err("the expired sign-in fails the publish");

@@ -34,3 +34,14 @@ Adding or reworking language-server support lives in the
 `add-lsp-support` skill (`.agents/skills/add-lsp-support/SKILL.md`) —
 read it when a task asks to add a server or touches
 `crates/rediff-core/src/lsp/servers/`.
+
+## Markdown
+
+Every Markdown body renders through one pipeline: gpui-kit's `TextView`,
+which rides **markdown-rs** (the `markdown` crate) with full GFM — tables,
+strikethrough, task lists, autolinks included. GitHub bodies (comments,
+review messages) additionally ride the `<details>` folding. Never add a
+second parser and never render a Markdown body as plain text. The
+machinery lives in the `markdown-rendering` skill
+(`.agents/skills/markdown-rendering/SKILL.md`) — read it when a task
+touches how bodies render or adds a surface that shows one.

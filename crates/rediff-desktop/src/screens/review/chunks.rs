@@ -210,6 +210,14 @@ impl ReviewScreen {
         }
     }
 
+    /// The review page's keyboard step — the arrow keys and vim's
+    /// `j`/`k`: step the chunks sidebar's highlight one row down or up.
+    /// The page stands on the diff from its open; this is the step's
+    /// whole walk.
+    pub fn navigate(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.navigate_chunks(down, cx);
+    }
+
     /// The stack indices of the chunks the Tests filter shows, in stack
     /// order — the rows of the chunks sidebar.
     pub(super) fn visible_chunk_indices(&self, cx: &gpui_kit::App) -> Vec<usize> {
@@ -347,6 +355,7 @@ impl ReviewScreen {
         cx: &mut Context<Self>,
     ) {
         let open = match section {
+            SidebarSection::Reviews => &mut self.reviews_open,
             SidebarSection::Patches => &mut self.patches_open,
             SidebarSection::Files => &mut self.files_open,
             SidebarSection::Comments => &mut self.comments_open,

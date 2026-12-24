@@ -4,11 +4,11 @@
 //! Opening a review stands the stored reviews up at once and the
 //! session's fetch replaces it when it lands: a cache remembers, it
 //! does not police — a fetch that fails leaves the stored answer
-//! standing, and the pane renders it until a fresh one arrives.
+//! standing, and the page renders it until a fresh one arrives.
 //!
-//! The conversation's own cache is [`crate::discussion_cache`]'s —
-//! reviews ride their own directory, their own fetch's answer: the two
-//! reads fail on their own, and neither stands in the other's way.
+//! The threads' own cache is [`crate::thread_cache`]'s — reviews ride
+//! their own directory, their own fetch's answer: the two reads fail
+//! on their own, and neither stands in the other's way.
 //!
 //! Every read and write is best-effort, the pull-request cache's rule:
 //! a missing, unreadable, or corrupt file is an empty cache, and a

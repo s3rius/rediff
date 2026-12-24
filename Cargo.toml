@@ -7,14 +7,6 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-# CLI: clap derive for argument parsing; the XDG config location.
-clap = { version = "4", features = ["derive"] }
-diffy = "0.5"
-directories = "6"
-# Core: the protocol types the query answers deserialize into — positions,
-# ranges, URIs, symbols, locations, hovers. urlencoding builds file URIs for
-# paths.
-lsp-types = "0.97"
 # async-lsp drives the language servers in rediff's own `LspProcess` (which
 # replaced lsp-bridge and its unread-stderr deadlock). Pinned off default
 # features: only the tracing integration is wanted — the server-side
@@ -23,12 +15,14 @@ lsp-types = "0.97"
 # see gluon-lang/lsp-types#284); `LspProcess` keeps that version an internal
 # detail behind a JSON boundary, so the two coexist without either leaking.
 async-lsp = { version = "0.2", default-features = false, features = ["tracing"] }
-# Bridges tokio's ChildStdin/ChildStdout to the futures-io traits async-lsp's
-# `run_buffered` speaks; `compat` carries the adapters. The write side is
-# `compat_write`, not `compat`.
-tokio-util = { version = "0.7", features = ["compat"] }
-rig = { version = "0.47", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
-schemars = { version = "1", features = ["derive"] }
+# CLI: clap derive for argument parsing; the XDG config location.
+clap = { version = "4", features = ["derive"] }
+diffy = "0.5"
+directories = "6"
+# Core: the protocol types the query answers deserialize into — positions,
+# ranges, URIs, symbols, locations, hovers. urlencoding builds file URIs for
+# paths.
+lsp-types = "0.97"
 # The GitHub API client: the pull-request list, the reviews, and the
 # comments ride octocrab, whose `reqwest` feature is its optional
 # transport — the workspace's own reqwest below, so the tree keeps a
@@ -38,14 +32,16 @@ schemars = { version = "1", features = ["derive"] }
 # flow stays on reqwest's form posts: octocrab's device flow loses the
 # token endpoint's error classification (its `TokenResponse` names only
 # pending and slow-down) and carries no refresh grant.
-octocrab = { version = "0.55", default-features = false, features = ["reqwest", "follow-redirect", "retry", "tracing"] }
+octocrab = { version = "0.55", default-features = false, features = ["follow-redirect", "reqwest", "retry", "tracing"] }
 # HTTP: the device flow's form posts (core), octocrab's transport, and
 # the LSP auto-download (desktop). Pinned to 0.13 so it unifies with
 # rig's copy in the tree (rustls TLS, the workspace's stack; the system
 # certificate store verifies GitHub's chains). The `form` feature
 # carries the device flow's urlencoded posts; `stream` carries the
 # desktop's gpui HTTP adapter's streaming request bodies.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs", "form", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "rustls", "rustls-native-certs", "stream"] }
+rig = { version = "0.47", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
+schemars = { version = "1", features = ["derive"] }
 # Core: the LLM API key rides as a SecretString — redacted Debug, no
 # plaintext Serialize, zeroized on drop.
 secrecy = { version = "0.10", features = ["serde"] }
@@ -70,6 +66,10 @@ tokio = {
     "time",
   ]
 }
+# Bridges tokio's ChildStdin/ChildStdout to the futures-io traits async-lsp's
+# `run_buffered` speaks; `compat` carries the adapters. The write side is
+# `compat_write`, not `compat`.
+tokio-util = { version = "0.7", features = ["compat"] }
 toml = "1"
 topological-sort = "0.3.1"
 tracing = "0.1"
@@ -91,6 +91,10 @@ pedantic = { level = "warn", priority = -1 }
 # below override them.
 [workspace.lints.rust]
 unexpected_cfgs = "allow"
+
+[profile.dev]
+lto = "off"
+incremental = true
 
 [profile.release]
 strip = "debuginfo"

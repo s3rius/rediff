@@ -46,9 +46,13 @@ use gpui_kit::component::diff::DiffSide;
 /// A comment also carries its author's face: the [`DiffComment::author`]
 /// name and the [`DiffComment::avatar_url`] image stamped when the
 /// comment was written — the reviewer's identity at write time, kept
-/// with the comment for as long as it stands. [`DiffComment::published`]
-/// says whether GitHub already carries the comment: the publish
-/// carries exactly the ones that stand unpublished.
+/// with the comment for as long as it stands.
+///
+/// Every comment the store carries is a draft: GitHub carries none of
+/// them until a publish lands, and the publish removes exactly the
+/// comments it carried — GitHub carries them from then on, standing up
+/// as the pull request's threads. A published comment therefore never
+/// stands in the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffComment {
     pub path: String,
@@ -71,16 +75,6 @@ pub struct DiffComment {
     /// account carries one — `None` renders the author's initial in its
     /// place.
     pub avatar_url: Option<String>,
-    /// Whether GitHub already carries this comment: the publish
-    /// carries the unpublished ones and marks them so after it lands.
-    pub published: bool,
-    /// The ID GitHub's comment carries — the deletion's key, captured
-    /// when a publish posts the comment on its own. `None` for a
-    /// comment GitHub carries without a captured ID (a review's inline
-    /// comments, a publish from before the ID was captured): the
-    /// publish matches the file, the anchor, and the text against the
-    /// pull request's comments to find it then.
-    pub github_id: Option<u64>,
 }
 
 /// The reviewer behind the comments: the identity the repository's git
@@ -170,40 +164,6 @@ pub const fn side_name(side: DiffSide) -> &'static str {
     }
 }
 
-/// A comment deleted locally that GitHub may still carry: the deleted
-/// comment's identity — the range it spoke to, its text, and its face —
-/// plus the GitHub comment's ID when the publish captured one. The ID
-/// deletes directly; without one, the publish matches the file, the
-/// anchor, and the text against the pull request's comments and deletes
-/// what it finds. The queue stands until a publish lands: a crash
-/// between the deletion and the publish leaves it to delete on the
-/// next one — and until then, the list offers the comment's
-/// restoration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingDeletion {
-    /// The commented file's repository-relative path.
-    pub path: String,
-    /// The diff side the comment rode.
-    pub side: DiffSide,
-    /// The range's first line, as the comment's identity spells it.
-    pub start: usize,
-    /// The range's last line — the anchor the publish anchored GitHub's
-    /// comment at, and the match reads.
-    pub end: usize,
-    /// The comment's text — the match reads it beside the file and the
-    /// anchor.
-    pub text: String,
-    /// The lines' content as the comment stood when it was written —
-    /// the baseline a restoration's outdated verdict is judged against.
-    pub line_content: String,
-    /// The comment's author name, stamped at write time.
-    pub author: String,
-    /// The author's avatar image URL, when one was stamped.
-    pub avatar_url: Option<String>,
-    /// The GitHub comment's ID, when the publish captured one.
-    pub github_id: Option<u64>,
-}
-
 /// Every comment as clipboard text with its position: the path, line and
 /// side on one line, the comment's lines under it, a blank line between
 /// comments.
@@ -249,7 +209,10 @@ const KEY_VERSION: &[u8] = b"rediff-comments-v2\n";
 /// The on-disk shape: the side as the clipboard spells it. The fields
 /// v2 grew later (`author`, `avatar_url`, `published`) carry serde
 /// defaults — a file written before them reads back with the defaults
-/// standing in, never rejected.
+/// standing in, never rejected. `published` stands for the migration's
+/// read alone: a file written before the publish deleted landed
+/// comments carries `published` entries, and the load drops them —
+/// every entry this build writes stands a draft, `published` false.
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredComment {
     path: String,
@@ -264,37 +227,11 @@ struct StoredComment {
     avatar_url: Option<String>,
     #[serde(default)]
     published: bool,
-    #[serde(default)]
-    github_id: Option<u64>,
-}
-
-/// A pending deletion as the file carries it: the deleted comment's
-/// identity, its text, and its face, plus the GitHub ID when the
-/// publish captured one. The side reads as the clipboard spells it.
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredDeletion {
-    path: String,
-    side: String,
-    start: usize,
-    end: usize,
-    text: String,
-    #[serde(default)]
-    line_content: String,
-    #[serde(default)]
-    author: String,
-    #[serde(default)]
-    avatar_url: Option<String>,
-    #[serde(default)]
-    github_id: Option<u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct CommentFile {
     comments: Vec<StoredComment>,
-    /// The deletions GitHub may still carry — the queue the publish
-    /// empties. A file written before them reads with none standing in.
-    #[serde(default)]
-    deleted: Vec<StoredDeletion>,
 }
 
 /// The file for one review, under the data directory's `comments/`,
@@ -337,49 +274,53 @@ fn file_name(repo: &Path, target: &ReviewTarget) -> String {
     format!("{hex}.json")
 }
 
-/// Load one review's comments and its pending deletions. A missing
-/// file is simply an empty review — the first change writes it; a broken
-/// one warns and reads empty, never fatal.
-pub fn load(path: &Path) -> (Vec<DiffComment>, Vec<PendingDeletion>) {
-    let empty = (Vec::new(), Vec::new());
+/// Load one review's comments. A missing file is simply an empty
+/// review — the first change writes it; a broken one warns and reads
+/// empty, never fatal.
+///
+/// The load carries the store's migration: published comments left the
+/// store when their publish landed — GitHub carries them now, and the
+/// threads' fetch stands them up as threads — so a persisted `published`
+/// entry (a store written before the publish deleted landed comments)
+/// drops here. A file written since never carries one. The deletion
+/// queue those entries rode is gone with the model: a file carrying
+/// one reads its comments, the queue's entries ignored.
+pub fn load(path: &Path) -> Vec<DiffComment> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return empty,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(err) => {
             tracing::warn!("cannot read the comments file {}: {err}", path.display());
-            return empty;
+            return Vec::new();
         }
     };
     match serde_json::from_str::<CommentFile>(&raw) {
-        Ok(file) => (
-            file.comments
-                .into_iter()
-                .filter_map(stored_to_comment)
-                .collect(),
-            file.deleted
-                .into_iter()
-                .filter_map(stored_deletion_to_pending)
-                .collect(),
-        ),
+        Ok(file) => file
+            .comments
+            .into_iter()
+            // The migration: GitHub carries the published ones —
+            // they stand as threads, not as local drafts.
+            .filter(|stored| !stored.published)
+            .filter_map(stored_to_comment)
+            .collect(),
         Err(err) => {
             tracing::warn!(
                 "ignoring the corrupt comments file {}: {err}",
                 path.display()
             );
-            empty
+            Vec::new()
         }
     }
 }
 
-/// Write one review's comments and its pending deletions — atomically:
-/// a temp file in the same directory, renamed over the target, so an
-/// interrupted write never leaves a truncated file behind (the split
-/// cache's own rule). `false` when the write did not happen; every
-/// failure step warns and the temp file removes itself when dropped.
-pub fn save(path: &Path, comments: &[DiffComment], deletions: &[PendingDeletion]) -> bool {
+/// Write one review's comments — atomically: a temp file in the same
+/// directory, renamed over the target, so an interrupted write never
+/// leaves a truncated file behind (the split cache's own rule).
+/// `false` when the write did not happen; every failure step warns and
+/// the temp file removes itself when dropped.
+pub fn save(path: &Path, comments: &[DiffComment]) -> bool {
     let file = CommentFile {
         comments: comments.iter().map(comment_to_stored).collect(),
-        deleted: deletions.iter().map(pending_to_stored_deletion).collect(),
     };
     let raw = match serde_json::to_string_pretty(&file) {
         Ok(raw) => raw,
@@ -433,8 +374,9 @@ fn comment_to_stored(comment: &DiffComment) -> StoredComment {
         line_content: comment.line_content.clone(),
         author: comment.author.clone(),
         avatar_url: comment.avatar_url.clone(),
-        published: comment.published,
-        github_id: comment.github_id,
+        // Every entry this build writes stands a draft — the published
+        // ones left the store when their publish landed.
+        published: false,
     }
 }
 
@@ -458,45 +400,6 @@ fn stored_to_comment(stored: StoredComment) -> Option<DiffComment> {
         // The retired web-endpoint stamp goes: the comment stops asking
         // for it, and the API's avatar stands in its place.
         avatar_url: stored.avatar_url.filter(|url| !retired_avatar_url(url)),
-        published: stored.published,
-        github_id: stored.github_id,
-    })
-}
-
-fn pending_to_stored_deletion(deletion: &PendingDeletion) -> StoredDeletion {
-    StoredDeletion {
-        path: deletion.path.clone(),
-        side: side_name(deletion.side).to_owned(),
-        start: deletion.start,
-        end: deletion.end,
-        text: deletion.text.clone(),
-        line_content: deletion.line_content.clone(),
-        author: deletion.author.clone(),
-        avatar_url: deletion.avatar_url.clone(),
-        github_id: deletion.github_id,
-    }
-}
-
-fn stored_deletion_to_pending(stored: StoredDeletion) -> Option<PendingDeletion> {
-    let side = match stored.side.as_str() {
-        // The spellings [`side_name`] writes.
-        "original" => DiffSide::Original,
-        "modified" => DiffSide::Modified,
-        // A side this build does not know: an entry from a future shape —
-        // skipped rather than guessed at.
-        _ => return None,
-    };
-    Some(PendingDeletion {
-        path: stored.path,
-        side,
-        start: stored.start,
-        end: stored.end,
-        text: stored.text,
-        line_content: stored.line_content,
-        author: stored.author,
-        // The retired web-endpoint stamp goes, as it does for a comment.
-        avatar_url: stored.avatar_url.filter(|url| !retired_avatar_url(url)),
-        github_id: stored.github_id,
     })
 }
 
@@ -526,28 +429,6 @@ mod tests {
             line_content: lines_content((start..=end).map(|n| format!("line {n}"))),
             author: "Serhiy S.".to_owned(),
             avatar_url: Some("https://avatars.githubusercontent.com/u/1?v=4".to_owned()),
-            published: false,
-            github_id: None,
-        }
-    }
-
-    fn pending(
-        path: &str,
-        side: DiffSide,
-        start: usize,
-        end: usize,
-        text: &str,
-    ) -> PendingDeletion {
-        PendingDeletion {
-            path: path.to_owned(),
-            side,
-            start,
-            end,
-            text: text.to_owned(),
-            line_content: String::new(),
-            author: String::new(),
-            avatar_url: None,
-            github_id: None,
         }
     }
 
@@ -664,13 +545,10 @@ mod tests {
                 "keep them\ntogether",
             ),
         ];
-        assert!(save(&path, &comments, &[]), "the write happens");
-        assert_eq!(
-            load(&path),
-            (comments, Vec::new()),
-            "the store reads back verbatim"
-        );
-        // The author, the avatar, and the published flag ride along.
+        assert!(save(&path, &comments), "the write happens");
+        assert_eq!(load(&path), comments, "the store reads back verbatim");
+        // The author and the avatar ride along; the published flag
+        // stands false — every entry this build writes is a draft.
         let raw = fs::read_to_string(&path).expect("read");
         assert!(raw.contains("Serhiy S."), "the author is on disk: {raw}");
         assert!(raw.contains("published"), "the flag is on disk: {raw}");
@@ -678,65 +556,49 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).expect("read dir").count(), 1);
         // An empty store writes an empty file — deleting the last
         // comment persists the deletion, not a stale file.
-        assert!(save(&path, &[], &[]));
+        assert!(save(&path, &[]));
         assert!(
-            load(&path).0.is_empty(),
+            load(&path).is_empty(),
             "the deletion persisted, not a stale file"
         );
     }
 
+    /// The store's migration: a file written before the publish deleted
+    /// landed comments stands with `published` entries and a deletion
+    /// queue beside them — GitHub carries those comments now, and the
+    /// queue queued their GitHub-side deletions under the old model.
+    /// The load drops both: the unpublished comments survive, the
+    /// published ones go, and the queue's entries read as nothing —
+    /// the queue stands with the model that filled it.
     #[test]
-    fn the_github_id_and_the_pending_deletions_ride_the_file() {
-        // A published comment's GitHub ID and the deletions GitHub may
-        // still carry stand beside the comments across a round trip —
-        // the deletion queue survives a crash between the deletion and
-        // the publish that empties it.
+    fn the_migration_drops_the_published_and_the_queue() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("comments.json");
-        let mut published = comment("f.txt", DiffSide::Modified, 10, 10, "check this");
-        published.published = true;
-        published.github_id = Some(4242);
-        let comments = vec![published];
-        // The deletion carries its face and line content too — what a
-        // restoration rebuilds the comment from.
-        let mut deletion = pending("g.txt", DiffSide::Original, 3, 3, "gone from here");
-        deletion.line_content = "line three".to_owned();
-        deletion.author = "Serhiy S.".to_owned();
-        deletion.avatar_url = Some("https://avatars.githubusercontent.com/u/1?v=4".to_owned());
-        let deletions = vec![deletion];
-        assert!(save(&path, &comments, &deletions), "the write happens");
-        let raw = fs::read_to_string(&path).expect("read");
-        assert!(raw.contains("4242"), "the GitHub ID is on disk: {raw}");
-        assert!(
-            raw.contains("gone from here"),
-            "the deletion queue is on disk: {raw}"
-        );
-        assert_eq!(
-            load(&path),
-            (comments, deletions),
-            "both read back verbatim"
-        );
-    }
-
-    #[test]
-    fn a_file_written_before_the_deletion_queue_reads_back() {
-        // The deletion queue joined the file additively: a file written
-        // before it — no such key — reads back with none standing in,
-        // never rejected.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("comments.json");
+        // The old shape, hand-written: a draft, a published entry with
+        // its GitHub ID, and a deletion queue riding beside them.
         fs::write(
             &path,
-            r#"{"comments":[{"path":"f.txt","side":"modified","start":1,"end":1,"text":"old","line_content":"line 1","published":true}]}"#,
+            r#"{
+                "comments": [
+                    {"path":"d.txt","side":"modified","start":1,"end":1,"text":"a draft","line_content":"line 1"},
+                    {"path":"f.txt","side":"modified","start":10,"end":10,"text":"check this","line_content":"line 10","author":"Serhiy S.","published":true,"github_id":4242}
+                ],
+                "deleted": [
+                    {"path":"g.txt","side":"original","start":3,"end":3,"text":"gone from here","github_id":7}
+                ]
+            }"#,
         )
         .expect("writes");
-        let (comments, deletions) = load(&path);
-        assert_eq!(comments.len(), 1, "the old entry survives the shape");
-        assert!(comments[0].published);
-        assert_eq!(comments[0].github_id, None, "no ID stands by default");
-        assert!(deletions.is_empty(), "no deletion queue stands by default");
+        let comments = load(&path);
+        assert_eq!(
+            comments.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            vec!["d.txt"],
+            "the unpublished comment survives the migration; the published one drops"
+        );
     }
 
+    /// A file standing without the v2 fields reads back with the
+    /// defaults standing in — never rejected.
     #[test]
     fn a_file_written_before_the_author_fields_reads_back() {
         // The v2 shape grew the author, avatar, and published fields
@@ -749,12 +611,11 @@ mod tests {
             r#"{"comments":[{"path":"f.txt","side":"modified","start":1,"end":1,"text":"old","line_content":"line 1"}]}"#,
         )
         .expect("writes");
-        let (loaded, _deletions) = load(&path);
+        let loaded = load(&path);
         assert_eq!(loaded.len(), 1, "the old entry survives the shape");
         assert_eq!(loaded[0].text, "old");
         assert_eq!(loaded[0].author, "", "no author stands by default");
         assert_eq!(loaded[0].avatar_url, None);
-        assert!(!loaded[0].published, "unpublished by default");
     }
 
     #[test]
@@ -774,7 +635,7 @@ mod tests {
             ]}"#,
         )
         .expect("writes");
-        let (loaded, _deletions) = load(&path);
+        let loaded = load(&path);
         assert_eq!(loaded.len(), 2, "both entries survive the shape");
         assert_eq!(loaded[0].avatar_url, None, "the retired stamp is discarded");
         assert_eq!(
@@ -788,13 +649,13 @@ mod tests {
     fn a_missing_or_broken_file_reads_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(
-            load(&dir.path().join("nosuch.json")).0.is_empty(),
+            load(&dir.path().join("nosuch.json")).is_empty(),
             "a missing file is an empty review"
         );
         let broken = dir.path().join("broken.json");
         fs::write(&broken, "{ not json").expect("writes");
         assert!(
-            load(&broken).0.is_empty(),
+            load(&broken).is_empty(),
             "a broken file warns and reads empty"
         );
         let future = dir.path().join("future.json");
@@ -804,7 +665,7 @@ mod tests {
         )
         .expect("writes");
         assert!(
-            load(&future).0.is_empty(),
+            load(&future).is_empty(),
             "an entry with a side this build does not know is skipped"
         );
     }

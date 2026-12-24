@@ -1,39 +1,34 @@
-//! The pull request's discussion — the Discussion tab's whole life:
-//! the fetch from GitHub (the request's details over its conversation
-//! comments), the pane's state, and the refresh the root's PR watcher
-//! raises. These are the comments posted on the request itself — a
-//! bot's summary, the review discussion — not the diff's inline
-//! comments: the reviewer's own comments and their store live in
-//! [`crate::comments`] and [`super::comments`].
+//! The pull request's description — the request's own opening, fetched
+//! from GitHub — beside the text helpers the page's Markdown bodies
+//! share: the posting-time reading and the emoji shortcodes. These are
+//! the request's own words, not the diff's feedback: the review
+//! threads and the reviews ride their own fetches ([`super::threads`],
+//! [`super::reviews`]), and the conversation comments the pane once
+//! carried are dropped from the UI entirely.
 //!
-//! The fetch stands up on the session's start: the cached answer —
-//! the last fetched conversation, [`crate::discussion_cache`]'s —
-//! stands at the open and the fetch replaces it when it lands. The
-//! root's PR watcher raises
+//! The fetch stands up on the session's start and keeps its answer on
+//! the session's state — the page renders no description of it, the
+//! header's row the whole of it. The root's PR watcher raises
 //! [`note_pr_request_updated`](ReviewScreen::note_pr_request_updated)
 //! when the request the page reviews moves: a fetch already landed
-//! refreshes, so the pane reads the fresh list. The reviews' own life
-//! rides [`super::reviews`].
+//! refreshes, keeping the answer current.
 
 use std::borrow::Cow;
 
 use gpui_kit::{Context, WeakEntity};
 
-use crate::{app::Toast, discussion_cache, worker};
+use crate::{app::Toast, worker};
 
 use super::ReviewScreen;
 
 impl ReviewScreen {
-    /// Fetch the pull request's discussion: the pane's rows stand on
-    /// the answer — the request's details over its conversation
-    /// comments. Guarded — a fetch in flight is not queued behind, and
-    /// a target that is no pull request has nothing to fetch. The
-    /// status bar carries the fetch from its start to its end. The
-    /// failure toasts the API's complaint; whatever the pane held
-    /// before stands — the cached answer keeps rendering, and with
-    /// nothing beneath it the pane's complaint takes the place — the
-    /// page never falls through to the diff on its own anymore. The
-    /// answer lands in the cache: the next open stands it up at once.
+    /// Fetch the pull request's description: the answer stands on the
+    /// session's state — the page renders no description of it. Guarded
+    /// — a fetch in flight is not queued behind, and a target that is no
+    /// pull request has nothing to fetch. The status bar carries the
+    /// fetch from its start to its end. The failure toasts the API's
+    /// complaint; the session simply stands without an answer until one
+    /// lands.
     pub(super) fn fetch_discussion(&mut self, cx: &mut Context<Self>) {
         let Some(number) = self.pr_number() else {
             return;
@@ -42,13 +37,10 @@ impl ReviewScreen {
             return;
         }
         self.discussion_fetching = true;
-        // A retry rides over the last fetch's complaint: the pane's
-        // loading line takes the wait while the new fetch runs.
-        self.discussion_failed = false;
         crate::app::busy(
             self.weak.as_ref(),
             crate::app::BUSY_DISCUSSION,
-            Some("Fetching the discussion…"),
+            Some("Fetching the pull request…"),
             cx,
         );
         cx.notify();
@@ -60,7 +52,6 @@ impl ReviewScreen {
             reply: tx,
         }) {
             self.discussion_fetching = false;
-            self.discussion_failed = true;
             crate::app::busy(self.weak.as_ref(), crate::app::BUSY_DISCUSSION, None, cx);
             crate::app::toast(
                 self.weak.as_ref(),
@@ -87,185 +78,20 @@ impl ReviewScreen {
                 // the answer was.
                 crate::app::busy(screen.weak.as_ref(), crate::app::BUSY_DISCUSSION, None, cx);
                 match outcome {
-                    Some(worker::Outcome::PullRequestDiscussion(Ok(timeline))) => {
-                        // The answer stands in the cache: the next
-                        // open renders it at once, this session's fetch
-                        // replacing it as it lands.
-                        discussion_cache::store(
-                            discussion_cache::default_dir().as_deref(),
-                            &screen.repo_root,
-                            number,
-                            &timeline,
-                        );
-                        screen.note_discussion_landed(timeline, cx);
+                    Some(worker::Outcome::PullRequestDiscussion(Ok(discussion))) => {
+                        screen.note_discussion_landed(discussion);
                     }
                     Some(worker::Outcome::PullRequestDiscussion(Err(err))) => {
                         crate::app::toast(
                             screen.weak.as_ref(),
                             Toast::Error,
-                            format!("could not load the pull request's discussion: {err}"),
-                            cx,
-                        );
-                        // The conversation could not be read: the pane
-                        // stands the complaint over its own place — or
-                        // keeps rendering the answer standing beneath.
-                        screen.discussion_failed = true;
-                    }
-                    // The job was dropped or the worker went away
-                    // mid-fetch: the complaint stands the same way —
-                    // the pane never falls through to the diff.
-                    _ => {
-                        screen.discussion_failed = true;
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Stand the cached conversation up at the open: the last fetched
-    /// answer renders at once and this session's fetch replaces it
-    /// when it lands. A miss stands nothing — the pane's loading line
-    /// takes the wait. An answer already standing outranks the cache:
-    /// this session's fetch is fresher than the last one stored.
-    pub(super) fn load_cached_discussion(&mut self, dir: Option<&std::path::Path>) {
-        let Some(number) = self.pr_number() else {
-            return;
-        };
-        if self.pr_timeline.is_some() {
-            return;
-        }
-        if let Some(timeline) = discussion_cache::lookup(dir, &self.repo_root, number) {
-            self.pr_timeline = Some(timeline);
-        }
-    }
-
-    /// A discussion fetch landed with an answer: the timeline stands
-    /// as the pane's rows, replacing whatever stood before — the
-    /// cached answer or a prior refresh. The reviewer's tab stands
-    /// wherever they left it: a landing never moves it. Crate-visible:
-    /// the root's keyboard test stands a conversation up without the
-    /// network's round trip.
-    pub(crate) fn note_discussion_landed(
-        &mut self,
-        timeline: rediff_core::github::PullRequestDiscussion,
-        cx: &mut Context<Self>,
-    ) {
-        self.pr_timeline = Some(timeline);
-        self.discussion_fetched = true;
-        self.discussion_failed = false;
-        // The search's label follows the pane.
-        self.sync_search_placeholder_off_window(cx);
-    }
-
-    /// The root's PR watcher raised an update for the request this
-    /// page reviews: each section whose fetch already landed refreshes
-    /// — the pane reads the fresh list — while one that never landed
-    /// stands until the start's fetch does anyway. A fetch in flight
-    /// is left to land; its answer is the fresh list all the same. The
-    /// conversation and the reviews refresh on their own footing: one
-    /// section's state never gates the other's.
-    pub fn note_pr_request_updated(&mut self, cx: &mut Context<Self>) {
-        if self.discussion_fetched && !self.discussion_fetching {
-            self.fetch_discussion(cx);
-        }
-        if self.reviews_fetched && !self.reviews_fetching {
-            self.fetch_reviews(cx);
-        }
-    }
-
-    /// The comment box's post: the textarea's text rides the worker to
-    /// GitHub as a conversation comment on the request — posted on the
-    /// request itself, the shape the pane's timeline carries. One post
-    /// stands at a time: a second click while the first runs stands
-    /// down. The status bar carries the post from its start to its
-    /// end. The answer: success empties the box and refreshes the
-    /// discussion, so the comment stands in the timeline a moment
-    /// later; the failure toasts the API's complaint and leaves the
-    /// text standing for another try. Crate-visible: the root's
-    /// status-bar test posts through it.
-    pub(crate) fn post_discussion_comment(&mut self, cx: &mut Context<Self>) {
-        let Some(number) = self.pr_number() else {
-            return;
-        };
-        let Some(input) = self.discussion_input.clone() else {
-            return;
-        };
-        let body = input.read(cx).value().trim().to_owned();
-        if body.is_empty() || self.posting_comment {
-            return;
-        }
-        self.posting_comment = true;
-        crate::app::busy(
-            self.weak.as_ref(),
-            crate::app::BUSY_POST_COMMENT,
-            Some("Posting comment…"),
-            cx,
-        );
-        cx.notify();
-        let repo = self.repo_root.clone();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::PostPullRequestComment {
-            repo,
-            number,
-            body,
-            reply: tx,
-        }) {
-            self.posting_comment = false;
-            crate::app::busy(self.weak.as_ref(), crate::app::BUSY_POST_COMMENT, None, cx);
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-            return;
-        }
-        // The root's handle rides the post: should the page go before
-        // the answer lands, the status bar's entry still clears.
-        let root = self.weak.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            let Some(screen) = this.upgrade() else {
-                // The page is gone: the post's business ends anyway —
-                // the status bar's entry clears through the root.
-                crate::app::busy(root.as_ref(), crate::app::BUSY_POST_COMMENT, None, cx);
-                return;
-            };
-            screen.update(cx, |screen, cx| {
-                // The post's business ends with the answer, whatever
-                // the answer was.
-                crate::app::busy(
-                    screen.weak.as_ref(),
-                    crate::app::BUSY_POST_COMMENT,
-                    None,
-                    cx,
-                );
-                screen.posting_comment = false;
-                match outcome {
-                    Some(worker::Outcome::CommentPosted(Ok(()))) => {
-                        // The box empties — the round trip rides the
-                        // window handle, safe outside event dispatch —
-                        // and the timeline refreshes: the comment stands
-                        // in it a moment later.
-                        if let Some(input) = screen.discussion_input.clone() {
-                            let _ = screen.window_handle.update(cx, |_view, window, cx| {
-                                input.update(cx, |input, cx| input.set_value("", window, cx));
-                            });
-                        }
-                        screen.fetch_discussion(cx);
-                    }
-                    Some(worker::Outcome::CommentPosted(Err(err))) => {
-                        crate::app::toast(
-                            screen.weak.as_ref(),
-                            Toast::Error,
-                            format!("could not post the comment: {err}"),
+                            format!("could not load the pull request's description: {err}"),
                             cx,
                         );
                     }
                     // The job was dropped or the worker went away
-                    // mid-post: the text stands for another try.
+                    // mid-fetch: the header stands without its item
+                    // until an answer lands.
                     _ => {}
                 }
                 cx.notify();
@@ -274,106 +100,33 @@ impl ReviewScreen {
         .detach();
     }
 
-    /// The review page's keyboard step — the arrow keys and vim's
-    /// `j`/`k`: the conversation's comments while the discussion pane
-    /// stands, the diff's chunks otherwise. The reviews pane stands
-    /// still: its rows carry no selection to step — the pane rides the
-    /// wheel. The same step either way.
-    pub fn navigate(&mut self, down: bool, cx: &mut Context<Self>) {
-        if self.discussion_visible() {
-            self.navigate_comments(down, cx);
-        } else if !self.reviews_visible() {
-            self.navigate_chunks(down, cx);
+    /// A description fetch landed with an answer: the session's state
+    /// stands over it, replacing whatever stood before. Crate-visible:
+    /// the root's tests stand a description up without the network's
+    /// round trip.
+    pub(crate) fn note_discussion_landed(
+        &mut self,
+        discussion: rediff_core::github::PullRequestDiscussion,
+    ) {
+        self.pr_timeline = Some(discussion);
+        self.discussion_fetched = true;
+    }
+
+    /// The root's PR watcher raised an update for the request this
+    /// page reviews: each fetch already landed refreshes — the session
+    /// stands the fresh description, the sidebar's list the fresh
+    /// reviews — while one that never landed stands until the start's
+    /// fetch does anyway. A fetch in flight is left to land; its answer
+    /// is the fresh list all the same. The description and the reviews
+    /// refresh on their own footing: one's state never gates the
+    /// other's.
+    pub fn note_pr_request_updated(&mut self, cx: &mut Context<Self>) {
+        if self.discussion_fetched && !self.discussion_fetching {
+            self.fetch_discussion(cx);
         }
-    }
-
-    /// The conversation's keyboard walk: step the selection through
-    /// the visible comments — the query's filter standing between —
-    /// clamped at both ends; a step from no selection, or one the
-    /// query filtered out, lands on the first. The stepped comment
-    /// scrolls into view and the pane outlines it.
-    pub fn navigate_comments(&mut self, down: bool, cx: &mut Context<Self>) {
-        if !self.discussion_visible() {
-            return;
+        if self.reviews_fetched && !self.reviews_fetching {
+            self.fetch_reviews(cx);
         }
-        let visible = self.visible_comments();
-        let current = self
-            .selected_comment
-            .and_then(|id| visible.iter().position(|comment| comment.id == id));
-        // step_row clamps into the set — an empty one steps nowhere.
-        let Some(next) = super::chunks::step_row(current, down, visible.len()) else {
-            return;
-        };
-        if current == Some(next) {
-            return;
-        }
-        let comment = visible[next];
-        self.selected_comment = Some(comment.id);
-        cx.notify();
-        self.scroll_comment_into_view(next);
-    }
-
-    /// vim's `gg`: the conversation's top — the first comment.
-    pub fn go_to_first_comment(&mut self, cx: &mut Context<Self>) {
-        self.jump_comments(false, cx);
-    }
-
-    /// vim's `G`: the conversation's bottom — the last comment.
-    pub fn go_to_last_comment(&mut self, cx: &mut Context<Self>) {
-        self.jump_comments(true, cx);
-    }
-
-    /// A jump to one of the conversation's ends: the selection stands
-    /// on the first or the last visible comment — the query's filter
-    /// standing between — and the pane outlines and scrolls to it. A
-    /// pane whose query shows no comment stands still.
-    fn jump_comments(&mut self, to_end: bool, cx: &mut Context<Self>) {
-        if !self.discussion_visible() {
-            return;
-        }
-        let visible = self.visible_comments();
-        let Some(ix) = (!visible.is_empty()).then(|| if to_end { visible.len() - 1 } else { 0 })
-        else {
-            return;
-        };
-        let comment = visible[ix];
-        if self.selected_comment == Some(comment.id) {
-            return;
-        }
-        self.selected_comment = Some(comment.id);
-        cx.notify();
-        self.scroll_comment_into_view(ix);
-    }
-
-    /// The conversation's comments as the pane draws them: the query's
-    /// filter standing between — the same list the pane renders and
-    /// the keyboard walk steps.
-    pub(super) fn visible_comments(&self) -> Vec<&rediff_core::github::PullRequestComment> {
-        let Some(timeline) = self.pr_timeline.as_ref() else {
-            return Vec::new();
-        };
-        let query = self.chunk_query.trim();
-        timeline
-            .comments
-            .iter()
-            .filter(|comment| {
-                query.is_empty()
-                    || comment.author.to_lowercase().contains(query)
-                    || comment.body.to_lowercase().contains(query)
-            })
-            .collect()
-    }
-
-    /// Bring the comment at `position` in the visible list into view:
-    /// the pane's scroll container counts its direct children, and
-    /// ahead of the comments stand the description and the Activity
-    /// heading whenever they render.
-    fn scroll_comment_into_view(&self, position: usize) {
-        let ahead = self.pr_timeline.as_ref().map_or(0, |timeline| {
-            usize::from(!timeline.body.trim().is_empty())
-                + usize::from(!timeline.comments.is_empty())
-        });
-        self.discussion_scroll.scroll_to_item(ahead + position);
     }
 }
 
@@ -436,7 +189,7 @@ const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
 
-/// A stamp's age as the pane reads it at a glance: relative to now —
+/// A stamp's age as the page reads it at a glance: relative to now —
 /// `just now`, minutes, hours, days, weeks, months, years — the
 /// buckets GitHub's own conversation carries. The tooltip rides the
 /// absolute stamp's own words. A stamp that does not carry the API's
@@ -451,7 +204,7 @@ pub(super) fn relative_time(stamp: &str) -> String {
     relative_age(epoch, now)
 }
 
-/// The age between two epoch seconds as the pane's words: under a
+/// The age between two epoch seconds as the page's words: under a
 /// minute stands `just now`, then minutes, hours, days — up to the
 /// week — weeks — up to the four-week mark — months, up to the year —
 /// and years. A stamp from the future stands at `just now` like any
@@ -488,7 +241,7 @@ fn plural(count: i64, unit: &str) -> String {
 
 /// The stamp's epoch seconds: the API's ISO 8601 shape —
 /// `YYYY-MM-DDTHH:MM:SSZ` — read as UTC. A stamp that does not carry
-/// the shape is `None`, and the pane stands with the stamp as it is.
+/// the shape is `None`, and the row stands with the stamp as it is.
 fn stamp_epoch_secs(stamp: &str) -> Option<i64> {
     let bytes = stamp.as_bytes();
     if bytes.len() < 20
@@ -521,280 +274,11 @@ const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-// ----------------------------------------------------------------------
-// The conversation's Markdown: `<details>` blocks and bare URLs
-// ----------------------------------------------------------------------
-
-/// The length of the opening tag's name — `<details`.
-const OPEN_TAG_LEN: usize = "<details".len();
-/// The length of the closing tag's name — `</details`.
-const CLOSE_TAG_LEN: usize = "</details".len();
-/// The length of the summary's closing tag — `</summary>`.
-const CLOSE_SUMMARY_LEN: usize = "</summary>".len();
-
-/// One block of a conversation item's Markdown as the pane renders it:
-/// prose standing as Markdown, or a `<details>` block standing as a
-/// collapsible — GitHub's own shape for long output.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum DiscussionBlock {
-    /// Prose — the Markdown as it stands.
-    Prose(String),
-    /// A `<details>` block: the summary's text as its header, the
-    /// content beneath as blocks of its own — prose and nested
-    /// `<details>` alike, GitHub's own nesting — and the stand its
-    /// `open` attribute carries: GitHub's blocks open collapsed unless
-    /// they carry it.
-    Details {
-        summary: String,
-        blocks: Vec<Self>,
-        open: bool,
-    },
-}
-
-/// Split a conversation item's Markdown into prose and `<details>`
-/// blocks, in the order they stand. The scan rides the line shapes
-/// GitHub's own Markdown carries: a line-opening `<details>` opens a
-/// block, and a `<summary>` tag's text stands as the header. The
-/// blocks nest the way GitHub's do: the content between a block's tags
-/// is read again as blocks of its own, so a `<details>` standing
-/// inside one collapses within it. A block that never closes runs to
-/// the Markdown's end.
-pub(super) fn split_discussion_blocks(markdown: &str) -> Vec<DiscussionBlock> {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let mut blocks: Vec<DiscussionBlock> = Vec::new();
-    let mut prose = String::new();
-    let mut ix = 0;
-    while ix < lines.len() {
-        let line = lines[ix];
-        ix += 1;
-        // The lowercased line maps onto the original's bytes: ASCII
-        // folding never moves a byte boundary.
-        let lower = line.to_ascii_lowercase();
-        if !opens_details(&lower) {
-            prose.push_str(line);
-            prose.push('\n');
-            continue;
-        }
-        if !prose.trim().is_empty() {
-            blocks.push(DiscussionBlock::Prose(std::mem::take(&mut prose)));
-        }
-        // The opening tag's own line: its attributes, and whatever of
-        // the block stands beside it on the same line.
-        let tag_end = lower.find('>').map_or(lower.len(), |end| end + 1);
-        let open = has_open_attribute(&lower[..tag_end]);
-        // The content rides the depth-aware collection: the nested
-        // tags balance, and the closing one that empties the depth is
-        // the block's own.
-        let (inner, rest) = collect_details_content(&lines, &mut ix, &line[tag_end..]);
-        blocks.push(parse_details_inner(&inner, open));
-        // Whatever stands after the closing tag on its line is the
-        // outer content's — prose it joins.
-        if !rest.trim().is_empty() {
-            prose.push_str(&rest);
-            prose.push('\n');
-        }
-    }
-    if !prose.trim().is_empty() {
-        blocks.push(DiscussionBlock::Prose(prose));
-    }
-    blocks
-}
-
-/// Whether the line opens a `<details>` block: the tag stands at the
-/// line's start — leading whitespace aside, GitHub's own rule for the
-/// collapsible — with a boundary after the name, so `<detailsfoo`
-/// stands as ordinary text.
-fn opens_details(lower: &str) -> bool {
-    let trimmed = lower.trim_start();
-    let offset = lower.len() - trimmed.len();
-    trimmed.starts_with("<details") && tag_boundary(lower, offset + OPEN_TAG_LEN)
-}
-
-/// Collect one `<details>` block's content — what stands between its
-/// opening tag and its closing one — with the depth standing on the
-/// nested tags: every well-formed opening tag opens one more level,
-/// every closing one closes a level, and the closing tag that empties
-/// the depth is the block's own. Tags mid-line count like any other,
-/// GitHub's HTML allowing them wherever they stand. Returns the
-/// content and whatever of the closing line stands after the closing
-/// tag — the outer content's first chunk.
-fn collect_details_content(lines: &[&str], ix: &mut usize, opener_rest: &str) -> (String, String) {
-    let mut depth = 1usize;
-    let mut inner = String::new();
-    // The opener line's remainder stands as the content's first chunk;
-    // the lines join it as the scan walks on. Two positions walk the
-    // chunk: `scanned`, where the tag search stands — carrying past
-    // each line as it joins — and `consumed`, where the content stood
-    // when it last stood in the block: everything between them is
-    // content the next tag's arrival carries into the block.
-    let mut chunk = String::from(opener_rest);
-    let mut lower = chunk.to_ascii_lowercase();
-    let mut scanned = 0usize;
-    let mut consumed = 0usize;
-    loop {
-        if let Some((pos, closing, tag_len)) = next_details_tag(&lower, scanned) {
-            // The content between the consumed point and this tag
-            // stands in the block's content.
-            inner.push_str(&chunk[consumed..pos]);
-            if closing && depth == 1 {
-                // The block's own closing tag: the chunk's remainder
-                // stands after it — the outer content's first chunk.
-                let rest = chunk[pos + tag_len..].to_owned();
-                return (inner, rest);
-            }
-            if closing {
-                // A nested block's closing tag: it belongs to the
-                // nested content — the read that follows matches it
-                // with the opener standing before it.
-                depth -= 1;
-                inner.push_str(&chunk[pos..pos + tag_len]);
-            } else {
-                // An opening tag: its name stands in the content — the
-                // read that follows takes the tag as its own,
-                // attributes and angle included.
-                depth += 1;
-                inner.push_str(&chunk[pos..pos + OPEN_TAG_LEN]);
-            }
-            // The tag's text has stood in the content; the scan and
-            // the consumed point carry past it together.
-            scanned = pos + if closing { tag_len } else { OPEN_TAG_LEN };
-            consumed = scanned;
-        } else {
-            // No tag stands in the chunk's remainder: the next line
-            // joins it, the scan carrying on where it left off.
-            scanned = chunk.len();
-            let Some(line) = lines.get(*ix) else {
-                // The Markdown ended: the block never closes — it runs
-                // to its end.
-                inner.push_str(&chunk[consumed..]);
-                return (inner, String::new());
-            };
-            *ix += 1;
-            chunk.push('\n');
-            chunk.push_str(line);
-            lower.push('\n');
-            lower.push_str(&line.to_ascii_lowercase());
-        }
-    }
-}
-
-/// The next well-formed details tag in `lower` at or after `from`: its
-/// position, whether it closes, and the length of the tag text the
-/// scan carries past. A closing tag's text runs through its angle —
-/// `</details >` and kin stand whole; an opening tag's name is what
-/// the scan carries past, its attributes and angle belonging to the
-/// nested content's text.
-fn next_details_tag(lower: &str, from: usize) -> Option<(usize, bool, usize)> {
-    let open = first_tag_at(lower, from, "<details");
-    let close = first_tag_at(lower, from, "</details");
-    match (open, close) {
-        (Some(o), Some(c)) if c < o => Some((c, true, closing_tag_len(lower, c))),
-        (Some(o), _) => Some((o, false, OPEN_TAG_LEN)),
-        (None, Some(c)) => Some((c, true, closing_tag_len(lower, c))),
-        (None, None) => None,
-    }
-}
-
-/// The first well-formed occurrence of `tag`'s name at or after
-/// `from`: a boundary after the name — the angle closing it, or
-/// whitespace before its attributes — so a name running into other
-/// letters (`<detailsfoo`) is no tag at all.
-fn first_tag_at(lower: &str, from: usize, tag: &str) -> Option<usize> {
-    let mut pos = from;
-    while let Some(found) = lower[pos..].find(tag) {
-        let at = pos + found;
-        if tag_boundary(lower, at + tag.len()) {
-            return Some(at);
-        }
-        pos = at + 1;
-    }
-    None
-}
-
-/// A closing tag's full text: the name through its angle — `</details >`
-/// stands whole, whitespace and all. A malformed tag without its angle
-/// carries past the name alone.
-fn closing_tag_len(lower: &str, at: usize) -> usize {
-    let after = at + CLOSE_TAG_LEN;
-    lower[after..]
-        .find('>')
-        .map_or(CLOSE_TAG_LEN, |angle| CLOSE_TAG_LEN + angle + 1)
-}
-
-/// Whether the byte at `i` stands as a tag name's boundary — the angle
-/// closing the name, or whitespace between name and attributes.
-fn tag_boundary(lower: &str, i: usize) -> bool {
-    matches!(
-        lower.as_bytes().get(i),
-        Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')
-    )
-}
-
-/// Whether a `<details>` opening tag carries the `open` attribute —
-/// GitHub's blocks open collapsed unless it stands. The tag's own
-/// `>` rides the last attribute, so it splits with the rest.
-fn has_open_attribute(tag: &str) -> bool {
-    tag.split([' ', '\t', '"', '\'', '=', '>'])
-        .any(|token| token == "open")
-}
-
-/// Read one `<details>` block's inner content — what stands between
-/// the opening tag and the closing one — into its summary, its body's
-/// blocks, and the `open` stand. The content reads again as blocks of
-/// its own — prose and nested `<details>` alike — so the nesting
-/// GitHub allows collapses within the block. A block carrying no
-/// summary stands under a plain "Details" header.
-fn parse_details_inner(inner: &str, open: bool) -> DiscussionBlock {
-    let (summary, body) = split_summary(inner);
-    DiscussionBlock::Details {
-        summary: summary
-            .filter(|summary| !summary.trim().is_empty())
-            .unwrap_or_else(|| "Details".to_owned()),
-        blocks: split_discussion_blocks(&body),
-        open,
-    }
-}
-
-/// The summary tag's text and the block's body. The summary stands as
-/// the header only when its tag precedes any nested block's: a nested
-/// `<details>` standing first means the outer block carries no summary
-/// of its own — the plain header takes its place, and the nested
-/// block's own header stands within. Content standing beside the
-/// summary tag — before it or after the closing one — joins the body.
-fn split_summary(inner: &str) -> (Option<String>, String) {
-    let lower = inner.to_ascii_lowercase();
-    let nested = first_tag_at(&lower, 0, "<details");
-    if let Some(start) = first_tag_at(&lower, 0, "<summary")
-        && nested.is_none_or(|nested| start < nested)
-        && let Some(angle) = lower[start..].find('>')
-        && let Some(close) = lower[start + angle + 1..].find("</summary>")
-    {
-        let tag_end = start + angle + 1;
-        let summary_end = tag_end + close;
-        let summary = inner[tag_end..summary_end].trim().to_owned();
-        let before = inner[..start].trim();
-        let after = inner[summary_end + CLOSE_SUMMARY_LEN..].trim();
-        return (Some(summary), join_trimmed(before, after));
-    }
-    (None, inner.trim().to_owned())
-}
-
-/// Two trimmed halves of a details block's content, joined as the
-/// body: either standing alone, or a blank line between them.
-fn join_trimmed(before: &str, after: &str) -> String {
-    match (before.is_empty(), after.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => after.to_owned(),
-        (false, true) => before.to_owned(),
-        (false, false) => format!("{before}\n\n{after}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        DAY, DiscussionBlock, HOUR, MINUTE, format_timestamp, relative_age,
-        replace_emoji_shortcodes, split_discussion_blocks, stamp_epoch_secs,
+        DAY, HOUR, MINUTE, format_timestamp, relative_age, replace_emoji_shortcodes,
+        stamp_epoch_secs,
     };
 
     /// The conversation's Markdown view stands markup as rendering, not
@@ -950,239 +434,5 @@ mod tests {
         assert_eq!(relative_age(now - 28 * DAY, now), "1 month ago");
         assert_eq!(relative_age(now - 365 * DAY + 1, now), "12 months ago");
         assert_eq!(relative_age(now - 400 * DAY, now), "1 year ago");
-    }
-
-    /// The prose around a `<details>` block stands as prose, the block
-    /// between its tags as a collapsible: the summary's text as the
-    /// header, the content beneath as the body's blocks.
-    #[test]
-    fn the_blocks_split_prose_from_details() {
-        let markdown = "Before.\n\n<details>\n<summary>Full log</summary>\n\n```\nthe log\n```\n\n</details>\n\nAfter.";
-        let blocks = split_discussion_blocks(markdown);
-        assert_eq!(blocks.len(), 3, "prose, block, prose");
-        match &blocks[0] {
-            DiscussionBlock::Prose(text) => assert_eq!(text.trim(), "Before."),
-            DiscussionBlock::Details { .. } => panic!("expected prose, got details"),
-        }
-        match &blocks[1] {
-            DiscussionBlock::Details {
-                summary,
-                blocks,
-                open,
-            } => {
-                assert_eq!(summary, "Full log");
-                assert!(!open);
-                assert_eq!(blocks.len(), 1, "the log stands as one prose block");
-                match &blocks[0] {
-                    DiscussionBlock::Prose(text) => assert_eq!(text.trim(), "```\nthe log\n```"),
-                    DiscussionBlock::Details { .. } => panic!("expected prose, got details"),
-                }
-            }
-            DiscussionBlock::Prose(_) => panic!("expected details, got prose"),
-        }
-        match &blocks[2] {
-            DiscussionBlock::Prose(text) => assert_eq!(text.trim(), "After."),
-            DiscussionBlock::Details { .. } => panic!("expected prose, got details"),
-        }
-    }
-
-    /// A block carrying the `open` attribute stands open; one standing
-    /// on a single line splits the same; one carrying no summary
-    /// stands under a plain header; one that never closes runs to the
-    /// Markdown's end.
-    #[test]
-    fn the_details_shapes_stand() {
-        let open = split_discussion_blocks("<details open>\n<summary>S</summary>\nB\n</details>");
-        assert_eq!(open.len(), 1);
-        assert_eq!(
-            open[0],
-            DiscussionBlock::Details {
-                summary: "S".to_owned(),
-                blocks: vec![DiscussionBlock::Prose("B\n".to_owned())],
-                open: true,
-            }
-        );
-
-        let single = split_discussion_blocks("<details><summary>S</summary>B</details>");
-        assert_eq!(
-            single,
-            vec![DiscussionBlock::Details {
-                summary: "S".to_owned(),
-                blocks: vec![DiscussionBlock::Prose("B\n".to_owned())],
-                open: false,
-            }]
-        );
-
-        let headerless = split_discussion_blocks("<details>\njust the body\n</details>");
-        assert_eq!(
-            headerless,
-            vec![DiscussionBlock::Details {
-                summary: "Details".to_owned(),
-                blocks: vec![DiscussionBlock::Prose("just the body\n".to_owned())],
-                open: false,
-            }]
-        );
-
-        let unclosed = split_discussion_blocks("<details>\n<summary>S</summary>\nB");
-        assert_eq!(
-            unclosed,
-            vec![DiscussionBlock::Details {
-                summary: "S".to_owned(),
-                blocks: vec![DiscussionBlock::Prose("B\n".to_owned())],
-                open: false,
-            }]
-        );
-    }
-
-    /// The blocks nest the way GitHub's do: a `<details>` standing
-    /// inside one collapses within it, its own summary its own header
-    /// — and the depth balances, so the outer block's closing tag is
-    /// the one that stands after the nested one. No stray closing tag
-    /// leaks into the prose.
-    #[test]
-    fn the_details_blocks_nest() {
-        let markdown = "<details>\n<summary>Outer</summary>\n\n<details>\n<summary>In</summary>\ninner\n</details>\n\n</details>";
-        let blocks = split_discussion_blocks(markdown);
-        assert_eq!(blocks.len(), 1, "the nesting stands as one block");
-        match &blocks[0] {
-            DiscussionBlock::Details {
-                summary,
-                blocks,
-                open,
-            } => {
-                assert_eq!(summary, "Outer");
-                assert!(!open);
-                assert_eq!(blocks.len(), 1, "the nested block stands within");
-                match &blocks[0] {
-                    DiscussionBlock::Details {
-                        summary,
-                        blocks,
-                        open,
-                    } => {
-                        assert_eq!(summary, "In");
-                        assert!(!open);
-                        assert_eq!(*blocks, vec![DiscussionBlock::Prose("inner\n".to_owned())]);
-                    }
-                    DiscussionBlock::Prose(_) => panic!("expected the nested details"),
-                }
-            }
-            DiscussionBlock::Prose(_) => panic!("expected the outer details"),
-        }
-    }
-
-    /// A mid-line nested tag balances the depth like any other: the
-    /// closing tag that empties it is the block's own, and whatever
-    /// stands after that closing tag on its line joins the prose —
-    /// never lost.
-    #[test]
-    fn the_mid_line_tags_balance_and_the_rest_joins_the_prose() {
-        let markdown =
-            "<details>\n<summary>S</summary>\na <details>b</details> c\n</details> trailing";
-        let blocks = split_discussion_blocks(markdown);
-        assert_eq!(blocks.len(), 2, "the block, then the prose after it");
-        match &blocks[0] {
-            DiscussionBlock::Details {
-                summary, blocks, ..
-            } => {
-                assert_eq!(summary, "S");
-                // The mid-line nested tag stands as content's text —
-                // not a line-opening block — but it balanced the depth,
-                // so the body carries it whole.
-                match &blocks[0] {
-                    DiscussionBlock::Prose(text) => {
-                        assert!(text.contains("a <details>b</details> c"), "{text:?}");
-                    }
-                    DiscussionBlock::Details { .. } => panic!("expected prose"),
-                }
-            }
-            DiscussionBlock::Prose(_) => panic!("expected the block"),
-        }
-        match &blocks[1] {
-            DiscussionBlock::Prose(text) => assert_eq!(text.trim(), "trailing"),
-            DiscussionBlock::Details { .. } => panic!("expected the trailing prose"),
-        }
-    }
-
-    /// The summary stands as the header only when it precedes any
-    /// nested block's: a nested `<details>` standing first leaves the
-    /// outer block without one — the plain header stands, and the
-    /// stray summary tag rides the body's text.
-    #[test]
-    fn the_summary_stands_only_before_a_nested_block() {
-        let nested_first = split_discussion_blocks(
-            "<details>\n<details>\n<summary>In</summary>\ninner\n</details>\n</details>",
-        );
-        match &nested_first[0] {
-            DiscussionBlock::Details { summary, .. } => {
-                assert_eq!(summary, "Details", "the outer block carries no summary");
-            }
-            DiscussionBlock::Prose(_) => panic!("expected the outer details"),
-        }
-
-        // The empty summary tag stands under the plain header too.
-        let empty = split_discussion_blocks("<details>\n<summary></summary>\nB\n</details>");
-        match &empty[0] {
-            DiscussionBlock::Details { summary, .. } => assert_eq!(summary, "Details"),
-            DiscussionBlock::Prose(_) => panic!("expected the details"),
-        }
-    }
-
-    /// The body's HTML rides through as content's text — tables, bold,
-    /// the whole armory: the parse keeps it whole, and the Markdown
-    /// view beneath stands it up as HTML the way the pane renders the
-    /// conversation's own.
-    #[test]
-    fn the_html_rides_the_body_whole() {
-        let markdown = "<details>\n<summary>Log</summary>\n\n<table><tr><td>cell</td></tr></table>\n\nsee <b>bold</b>\n\n</details>";
-        let blocks = split_discussion_blocks(markdown);
-        match &blocks[0] {
-            DiscussionBlock::Details {
-                summary, blocks, ..
-            } => {
-                assert_eq!(summary, "Log");
-                // The body stands as its prose — the HTML within it
-                // rides whole for the Markdown view to stand up.
-                assert_eq!(blocks.len(), 1);
-                match &blocks[0] {
-                    DiscussionBlock::Prose(text) => {
-                        assert!(
-                            text.contains("<table><tr><td>cell</td></tr></table>"),
-                            "{text:?}"
-                        );
-                        assert!(text.contains("see <b>bold</b>"), "{text:?}");
-                    }
-                    DiscussionBlock::Details { .. } => panic!("expected prose"),
-                }
-            }
-            DiscussionBlock::Prose(_) => panic!("expected the details"),
-        }
-    }
-
-    /// A tag name running into other letters is no tag at all:
-    /// `<detailsfoo` stands as ordinary prose, and the block beneath a
-    /// real `<details>` is untouched by it.
-    #[test]
-    fn a_name_running_into_other_letters_is_no_tag() {
-        let blocks = split_discussion_blocks(
-            "<detailsfoo>\n\n<details>\n<summary>S</summary>\nB\n</details>",
-        );
-        assert!(
-            matches!(&blocks[0], DiscussionBlock::Prose(text) if text.contains("<detailsfoo>"))
-        );
-        assert!(matches!(&blocks[1], DiscussionBlock::Details { summary, .. } if summary == "S"));
-    }
-
-    /// Plain Markdown stands as a single prose block — the common
-    /// comment carries no collapsible at all.
-    #[test]
-    fn prose_without_details_stands_as_one_block() {
-        let blocks = split_discussion_blocks("Looks good to me.\n\n- one\n- two");
-        assert_eq!(blocks.len(), 1);
-        match &blocks[0] {
-            DiscussionBlock::Prose(text) => {
-                assert_eq!(text.trim(), "Looks good to me.\n\n- one\n- two");
-            }
-            DiscussionBlock::Details { .. } => panic!("expected prose, got details"),
-        }
     }
 }
