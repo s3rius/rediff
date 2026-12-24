@@ -34,7 +34,7 @@ impl ReviewScreen {
     /// carries: GitHub carries none of them until a publish lands, and
     /// the publish removes exactly the comments it carried.
     pub(super) fn draft_comments(&self) -> &[DiffComment] {
-        &self.comments
+        self.feedback.comments()
     }
 
     /// The drafts' identities — the same ids the cards, the sidebar
@@ -167,7 +167,7 @@ impl ReviewScreen {
                             // the reviews both re-read, and a failure right
                             // behind the publish carries the publish's own
                             // word.
-                            screen.just_published = true;
+                            screen.feedback.note_published();
                             screen.refetch_after_publish(cx);
                             // The review landed: the box resets — the
                             // submission stands, not a draft to repeat.
@@ -233,14 +233,7 @@ impl ReviewScreen {
     /// and the refetch that follows stands them up with ~zero gap. The
     /// store keeps only what is new after the publish.
     pub(super) fn remove_published(&mut self, ids: &[String], cx: &mut Context<Self>) {
-        self.comments.retain(|comment| {
-            !ids.contains(&crate::comments::comment_id(
-                &comment.path,
-                comment.side,
-                comment.start,
-                comment.end,
-            ))
-        });
+        self.feedback.remove_comments(ids);
         self.persist_comments(cx);
         cx.notify();
     }

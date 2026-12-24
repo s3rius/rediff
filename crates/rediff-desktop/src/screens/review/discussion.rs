@@ -34,10 +34,9 @@ impl ReviewScreen {
         let Some(number) = self.pr_number() else {
             return;
         };
-        if self.discussion_fetching {
+        if !self.feedback.begin_discussion_fetch() {
             return;
         }
-        self.discussion_fetching = true;
         cx.notify();
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -60,7 +59,7 @@ impl ReviewScreen {
                     "Fetching the pull request…".to_owned(),
                 )),
                 on_gone: Some(Rc::new(|screen: &mut Self, cx| {
-                    screen.discussion_fetching = false;
+                    screen.feedback.end_discussion_fetch();
                     crate::app::toast(
                         screen.weak.as_ref(),
                         Toast::Error,
@@ -69,7 +68,7 @@ impl ReviewScreen {
                     );
                 })),
                 on_outcome: Rc::new(move |screen: &mut Self, outcome, cx| {
-                    screen.discussion_fetching = false;
+                    screen.feedback.end_discussion_fetch();
                     // The fetch's business ends with the answer, whatever
                     // the answer was.
                     match outcome {
@@ -103,8 +102,7 @@ impl ReviewScreen {
         &mut self,
         discussion: rediff_core::github::PullRequestDiscussion,
     ) {
-        self.pr_timeline = Some(discussion);
-        self.discussion_fetched = true;
+        self.feedback.note_discussion_landed(discussion);
     }
 
     /// The root's PR watcher raised an update for the request this
@@ -116,10 +114,13 @@ impl ReviewScreen {
     /// refresh on their own footing: one's state never gates the
     /// other's.
     pub fn note_pr_request_updated(&mut self, cx: &mut Context<Self>) {
-        if self.discussion_fetched && !self.discussion_fetching {
+        // Each fetch guards its own in-flight footing — a fetch in
+        // flight is left to land; its answer is the fresh list all the
+        // same.
+        if self.feedback.discussion_fetched() {
             self.fetch_discussion(cx);
         }
-        if self.reviews_fetched && !self.reviews_fetching {
+        if self.feedback.reviews_fetched() {
             self.fetch_reviews(cx);
         }
     }

@@ -58,10 +58,14 @@ use super::{
     comment_controls::{
         CommentSurface, comment_action_row, draft_composer, edit_composer, reply_composer,
     },
-    details, discussion, hover,
+    details, discussion,
+    feedback::{
+        OptimisticReply, ThreadPinReason, is_file_thread_annotation, is_line_thread_annotation,
+        thread_anchor_resolves, thread_file_annotation_id, thread_line_annotation_id,
+    },
+    hover,
     menu::{layout_dropdown, tests_dropdown, wrap_switch},
     peek,
-    threads::OptimisticReply,
 };
 
 /// The entry: the whole review page.
@@ -179,9 +183,9 @@ impl ReviewScreen {
                     .child(reviewing_title(&self.target)),
             )
             .when_some(
-                self.pr_reviews
-                    .as_ref()
-                    .and_then(|reviews| rediff_core::github::review_verdict(reviews)),
+                self.feedback
+                    .reviews()
+                    .and_then(rediff_core::github::review_verdict),
                 |this, verdict| {
                     // The request's verdict at a glance: the approval or
                     // the request for changes the reviews stand — the
@@ -343,7 +347,7 @@ impl ReviewScreen {
         }
         let patches_count = self.visible_chunk_indices(cx).len();
         let files_count = self.diff_state.read(cx).files().len();
-        let comments_count = self.comments.len();
+        let comments_count = self.feedback.comments().len();
 
         v_flex()
             .debug_selector(|| "review-sidebar".to_owned())
@@ -835,7 +839,7 @@ fn review_sidebar_row(
 }
 
 fn comment_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    if screen.comments.is_empty() {
+    if screen.feedback.comments().is_empty() {
         return ui::status::quiet_line("No comments on this review yet.", cx).into_any_element();
     }
 
@@ -847,7 +851,8 @@ fn comment_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyEleme
         .overflow_y_scrollbar()
         .children(
             screen
-                .comments
+                .feedback
+                .comments()
                 .iter()
                 .map(|comment| comment_row(screen, comment, cx)),
         )
@@ -867,7 +872,7 @@ fn comment_row(
 ) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
     let id = comment_id(&comment.path, comment.side, comment.start, comment.end);
-    let outdated = screen.comment_outdated.contains(&id);
+    let outdated = screen.feedback.is_comment_outdated(comment);
     let position = if comment.start == comment.end {
         format!("{}:{}", comment.path, comment.start)
     } else {
@@ -1765,7 +1770,7 @@ impl ReviewScreen {
         let weak_copy = weak_review.clone();
         let weak_comment = weak_review.clone();
         let weak_find = weak_review.clone();
-        let outdated_card: Rc<HashSet<String>> = Rc::new(self.comment_outdated.clone());
+        let outdated_card: Rc<HashSet<String>> = Rc::new(self.feedback.comment_outdated().clone());
         // The jumped-to comment's card flashes while this flag stands; a
         // timer clears it and the next render drops the wash.
         let comment_flash = self.comment_flash.clone();
@@ -2452,10 +2457,10 @@ type DraftAt = (String, DiffSide, usize, usize);
 fn draft_snapshot(screen: &ReviewScreen) -> (Option<DraftAt>, Option<Entity<TextareaState>>) {
     (
         screen
-            .draft
-            .as_ref()
+            .feedback
+            .draft()
             .map(|draft| (draft.path.clone(), draft.side, draft.start, draft.end)),
-        screen.draft.as_ref().map(|draft| draft.input.clone()),
+        screen.feedback.draft().map(|draft| draft.input.clone()),
     )
 }
 
@@ -2477,13 +2482,14 @@ fn comment_annotation(path: &str, side: DiffSide, start: usize, end: usize) -> D
 fn comment_snapshot(screen: &ReviewScreen) -> (Rc<Vec<DiffComment>>, Vec<DiffAnnotation>) {
     // The draft's range owns its annotation while it stands — the
     // composer replaces the card there.
-    let draft = screen.draft.as_ref();
+    let draft = screen.feedback.draft();
     let under_draft = |comment: &DiffComment| {
         draft.is_some_and(|draft| comment.covers(&draft.path, draft.side, draft.start, draft.end))
     };
     let comments: Rc<Vec<DiffComment>> = Rc::new(
         screen
-            .comments
+            .feedback
+            .comments()
             .iter()
             .filter(|comment| !under_draft(comment))
             .cloned()
@@ -2737,7 +2743,7 @@ fn copy_comments_button(weak: Option<WeakEntity<ReviewScreen>>) -> Button {
         .accessibility_label("Copy this review's comments")
         .on_click(move |_, _, cx| {
             entity::with_weak(weak.as_ref(), cx, |screen, cx| {
-                if screen.comments.is_empty() {
+                if screen.feedback.comments().is_empty() {
                     // A hint, not a failure: the plain toast that fades.
                     crate::app::toast(
                         screen.weak.as_ref(),
@@ -2782,35 +2788,6 @@ fn copy_comments_button(weak: Option<WeakEntity<ReviewScreen>>) -> Button {
 // ----------------------------------------------------------------------
 // The review threads: placement, cards, and the reply composer
 // ----------------------------------------------------------------------
-
-/// Why a thread rides displaced: the reason tag its pin carries. The
-/// verdict rides the placement judgement — [`thread_anchor_resolves`] —
-/// extended from the local comments' outdated judgement to the fetched
-/// ones: it drives the tag alone, never the counters (resolved only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ThreadPinReason {
-    /// The anchor line stands in the split's diff, but between the
-    /// rendered change clusters — or the Tests filter sliced its hunk
-    /// out of the installed view.
-    Gap,
-    /// The anchor line moved with a re-split: no chunk of the split
-    /// carries it any more.
-    Outdated,
-    /// The thread is file-level — no line to ride; the pin stands at
-    /// the file block's top.
-    FileLevel,
-}
-
-impl ThreadPinReason {
-    /// The tag's word.
-    pub(super) const fn label(self) -> &'static str {
-        match self {
-            Self::Gap => "gap",
-            Self::Outdated => "outdated",
-            Self::FileLevel => "file-level",
-        }
-    }
-}
 
 /// One review thread as the Diff's render callback draws it: the
 /// comments root-first, the resolved stand, and the placement facts a
@@ -2874,39 +2851,25 @@ fn thread_render_state(
         expanded: Rc::new(screen.expanded_threads.clone()),
         folded: Rc::new(screen.folded_threads.clone()),
         details_open: Rc::new(screen.details_open.clone()),
-        optimistic: Rc::new(screen.optimistic_replies.clone()),
+        optimistic: Rc::new(screen.feedback.optimistic_replies().to_vec()),
         reply_parent: screen
-            .reply_draft
-            .as_ref()
+            .feedback
+            .reply_draft()
             .map(|draft| draft.parent_database_id),
-        reply_input: screen.reply_draft.as_ref().map(|draft| draft.input.clone()),
+        reply_input: screen
+            .feedback
+            .reply_draft()
+            .map(|draft| draft.input.clone()),
         my_login: screen.reviewer.login.clone(),
         edit_parent: screen
-            .edit_draft
-            .as_ref()
+            .feedback
+            .edit_draft()
             .map(|draft| draft.parent_database_id),
-        edit_input: screen.edit_draft.as_ref().map(|draft| draft.input.clone()),
+        edit_input: screen
+            .feedback
+            .edit_draft()
+            .map(|draft| draft.input.clone()),
     }
-}
-
-/// The annotation ID a thread's card rides: `thread-{node_id}` for a
-/// line-anchored thread — inline or pinned — and `thread-file-{node_id}`
-/// for a file-level one. The prefixes never cross the comment cards'
-/// (`comment-…`) or each other's.
-fn thread_line_annotation_id(node_id: &str) -> String {
-    format!("thread-{node_id}")
-}
-
-fn thread_file_annotation_id(node_id: &str) -> String {
-    format!("thread-file-{node_id}")
-}
-
-fn is_file_thread_annotation(id: &str) -> bool {
-    id.starts_with("thread-file-")
-}
-
-fn is_line_thread_annotation(id: &str) -> bool {
-    id.starts_with("thread-") && !is_file_thread_annotation(id)
 }
 
 /// The review threads as the Diff consumes them: one card snapshot per
@@ -2928,7 +2891,7 @@ fn thread_snapshot(
 ) -> (Rc<HashMap<String, ThreadCard>>, Vec<DiffAnnotation>) {
     let mut cards = HashMap::new();
     let mut annotations = Vec::new();
-    let Some(threads) = screen.review_threads.as_ref() else {
+    let Some(threads) = screen.feedback.threads() else {
         return (Rc::new(cards), annotations);
     };
     let diff_state = screen.diff_state.read(cx);
@@ -3005,40 +2968,6 @@ fn thread_snapshot(
         );
     }
     (Rc::new(cards), annotations)
-}
-
-/// Whether the split's raw diffs carry the anchor line — the judgement
-/// [`refresh_comment_outdated`](super::ReviewScreen::refresh_comment_outdated)
-/// rides for the local comments, extended to the fetched ones. A line no
-/// chunk carries moved with a re-split; a line a chunk carries but the
-/// installed view does not render stands between its change clusters (or
-/// the Tests filter sliced its hunk out).
-pub(super) fn thread_anchor_resolves(
-    chunks: &[SplitChunk],
-    path: &str,
-    side: DiffSide,
-    line: usize,
-) -> bool {
-    for chunk in chunks {
-        // The cheap pre-filter: a chunk that never mentions the path
-        // cannot carry its file — skip the parse.
-        if !chunk.diff.contains(path) {
-            continue;
-        }
-        let Ok(files) = DiffFile::parse(&chunk.diff) else {
-            continue;
-        };
-        let Some(file) = files.iter().find(|file| file.path().as_str() == path) else {
-            continue;
-        };
-        if file
-            .source_lines()
-            .any(|(position, _)| position.side() == side && position.line() == line)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// The nearest rendered line to the anchor: the installed file's own
@@ -3488,51 +3417,6 @@ mod tests {
         );
     }
 
-    /// A chunk carrying the hunk around line 10 — the shape the split
-    /// produces: lines 3 through 17 render, line 10 changed to TEN.
-    fn chunk_with_ten() -> SplitChunk {
-        SplitChunk {
-            title: "chunk 0".to_owned(),
-            diff: chunk_display::fixtures::chunk_patch(10, "TEN"),
-            diff_without_tests: String::new(),
-            diff_only_tests: String::new(),
-            hunk_ids: vec![0],
-            test_hunks: Vec::new(),
-        }
-    }
-
-    /// The anchor judgement — the outdated verdict extended to the
-    /// fetched comments: a line the split's chunks carry resolves; a
-    /// line beyond them moved with a re-split and does not.
-    #[test]
-    fn the_anchor_judgement_weighs_the_chunks() {
-        let chunks = [chunk_with_ten()];
-        assert!(
-            thread_anchor_resolves(&chunks, "f.txt", DiffSide::Modified, 10),
-            "the changed line resolves"
-        );
-        assert!(
-            thread_anchor_resolves(&chunks, "f.txt", DiffSide::Original, 10),
-            "the original side's line resolves too"
-        );
-        assert!(
-            thread_anchor_resolves(&chunks, "f.txt", DiffSide::Modified, 3),
-            "a context line of the hunk resolves"
-        );
-        assert!(
-            !thread_anchor_resolves(&chunks, "f.txt", DiffSide::Modified, 50),
-            "a line beyond the chunk does not resolve"
-        );
-        assert!(
-            !thread_anchor_resolves(&chunks, "other.txt", DiffSide::Modified, 10),
-            "a file no chunk carries does not resolve"
-        );
-        assert!(
-            !thread_anchor_resolves(&[], "f.txt", DiffSide::Modified, 10),
-            "no chunks at all resolves nothing"
-        );
-    }
-
     /// The nearest rendered line: the anchor's own side stands first,
     /// the nearer line wins, and a file the view does not carry stands
     /// nothing.
@@ -3551,24 +3435,6 @@ mod tests {
         assert_eq!(nearest.line(), 12);
         // A file the view does not carry stands nothing.
         assert!(nearest_rendered_line(&files, "other.txt", DiffSide::Modified, 50).is_none());
-    }
-
-    /// The thread's annotation ids stand apart from the comment cards'
-    /// and from each other's: a file-level thread's never reads as a
-    /// line-anchored one's, and neither ever crosses a comment's.
-    #[test]
-    fn the_thread_annotation_ids_stand_apart() {
-        assert!(is_line_thread_annotation("thread-PRRT_123"));
-        assert!(!is_file_thread_annotation("thread-PRRT_123"));
-        assert!(is_file_thread_annotation("thread-file-PRRT_123"));
-        assert!(!is_line_thread_annotation("thread-file-PRRT_123"));
-        assert!(!is_line_thread_annotation("comment-f.txt-modified-10-10"));
-        assert!(!is_file_thread_annotation("comment-f.txt-modified-10-10"));
-        assert_eq!(thread_line_annotation_id("PRRT_123"), "thread-PRRT_123");
-        assert_eq!(
-            thread_file_annotation_id("PRRT_123"),
-            "thread-file-PRRT_123"
-        );
     }
 
     /// The bar's split line reads every split stage: the readiness wait

@@ -68,6 +68,7 @@ mod comment_controls;
 mod comments;
 mod details;
 mod discussion;
+mod feedback;
 mod find;
 mod github;
 mod hover;
@@ -127,7 +128,7 @@ pub use actions::{
     CancelSplit, FindInDiff, NextChange, PreviousChange, SaveComment, VimDown, VimUp,
 };
 
-use comments::DraftComment;
+use feedback::FeedbackStore;
 use find::Find;
 use view::render;
 
@@ -284,31 +285,17 @@ pub struct ReviewScreen {
     /// supersedes it.
     copied_file: Option<String>,
     diff_state: Entity<DiffState>,
-    /// The review's comments: one per diff position, spanning every
-    /// chunk of the split — and every change lands on disk in the
-    /// review's comments file, so closing the app keeps them and
-    /// reopening the same review reads them back. Comments belong to
-    /// this review's target alone; they never cross reviews.
-    comments: Vec<crate::comments::DiffComment>,
-    /// The comments whose covered lines no longer read as they did when
-    /// the comment was written — the [`comment_id`](crate::comments::comment_id)s
-    /// of the outdated ones. Recomputed whenever the store or the split
-    /// changes; the cards, the sidebar rows, and the copy control all
-    /// read the verdict from here.
-    comment_outdated: HashSet<String>,
+    /// The feedback store: the fetched feedback (the description, the
+    /// reviews, the threads), the drafts and composers, the optimistic
+    /// stands, the baselines, and the comments cluster — the screens and
+    /// the sheets ask it, never touch its fields. See
+    /// [`FeedbackStore`](feedback::FeedbackStore).
+    feedback: FeedbackStore,
     /// The comment a jump just landed on: its card flashes for a moment
     /// so the eye catches it among the diff's lines. Cleared by a timer
     /// (a newer jump supersedes it, the comparison keeping an older one
     /// from wiping the fresh flash) — the same shape as `copied_file`.
     comment_flash: Option<String>,
-    /// The file the comments ride: derived from the repo and the target
-    /// when the review starts, written on every change. `None` while the
-    /// identity is unknown or the platform has no data directory —
-    /// comments then live in memory alone.
-    comment_path: Option<PathBuf>,
-    /// The open inline composer: at most one position being commented;
-    /// the view draws its box beneath that line.
-    draft: Option<DraftComment>,
     /// The context mode the regenerate dialog stands at: set when the
     /// dialog opens — prefilled with the configured mode — and switched
     /// for one split alone; `None` while no dialog stands. The config
@@ -351,34 +338,6 @@ pub struct ReviewScreen {
     /// controls at the sidebar's bottom. Only a pull-request review
     /// draws the section; the flag stands for it alone.
     pub pr_open: bool,
-    /// The pull request's description — the request's own opening. The
-    /// session's fetch stands it up when it lands, and the PR watcher's
-    /// refresh stands a fresh one up too; `None` until one stands. The
-    /// page renders no description of it — the fetch keeps the answer
-    /// standing, the header's row is the whole of it.
-    pr_timeline: Option<rediff_core::github::PullRequestDiscussion>,
-    /// Whether a description fetch has landed since the session
-    /// started — the watcher's refresh reads whether one ever did.
-    discussion_fetched: bool,
-    /// A description fetch is in flight: a second fetch does not queue
-    /// behind it.
-    discussion_fetching: bool,
-    /// The pull request's submitted reviews — each over the verdict it
-    /// carries and the inline comments it rides. The cache stands the
-    /// last fetched answer up at the open, the session's fetch
-    /// replaces it when it lands, and the PR watcher's refresh stands
-    /// a fresh one up too; `None` until one stands. The header's
-    /// verdict badge reads them on every tab.
-    pr_reviews: Option<Vec<rediff_core::github::PullRequestReview>>,
-    /// The pull request's review threads — GitHub's own grouping of
-    /// the request's feedback into resolved-able threads. The cache
-    /// stands the last fetched answer up at the open and the poll's
-    /// fetch replaces it when it lands; the inline cards render them,
-    /// the replies and resolves answer them. `None` until one stands.
-    review_threads: Option<Vec<rediff_core::github::ReviewThread>>,
-    /// A threads fetch is in flight: the poll does not queue behind it,
-    /// and a slow API never stacks polls.
-    threads_fetching: bool,
     /// The PR head's check runs: `None` until the first fetch lands,
     /// `Some` (possibly empty) after — the section reads the difference
     /// between "never fetched" and "no checks".
@@ -401,29 +360,6 @@ pub struct ReviewScreen {
     /// The run whose approval is in flight: its row's Approve button
     /// stands the spinner and ignores its click until the answer lands.
     approving_run: Option<u64>,
-    /// The comment database IDs the previous threads' answer carried —
-    /// the baseline the poll's diff weighs new comments against.
-    /// `None` until the first fetch lands: the first answer stands its
-    /// baseline silently — what moved before the poll stood up is news
-    /// the poll never saw.
-    comment_baseline: Option<HashSet<u64>>,
-    /// The review IDs the previous reviews' answer carried — the
-    /// baseline the poll's diff weighs new reviews against. `None`
-    /// until the first landing stands it, silently.
-    review_baseline: Option<HashSet<u64>>,
-    /// The database IDs of the reviewer's own just-posted replies —
-    /// the poll's toasts stay silent on them: the reviewer's own
-    /// actions never toast.
-    own_comment_ids: HashSet<u64>,
-    /// The replies the reviewer posted that GitHub has not carried back
-    /// yet: each stands optimistic in its thread — a card beneath the
-    /// comment it answers — until the fetch brings the real one or the
-    /// failure reverts it. See [`OptimisticReply`](threads::OptimisticReply).
-    optimistic_replies: Vec<threads::OptimisticReply>,
-    /// The last optimistic reply's sequence number — every new reply
-    /// takes the next one, so a landing or a failure finds the reply it
-    /// answers for and no neighbour's.
-    next_reply_seq: u64,
     /// The thread comments whose resolved strips the reviewer expanded:
     /// a resolved thread stands collapsed by nature (a strip naming the
     /// comments it carries); the set carries the ones the reviewer
@@ -439,53 +375,12 @@ pub struct ReviewScreen {
     /// comment's id and the block's path within it (`0` at the top,
     /// `0/1` for a nested one), the same footing the thread stands ride.
     details_open: HashMap<String, bool>,
-    /// The comments the reviewer's delete is in flight on: GitHub has
-    /// not carried the removal back yet — a poll landing in the window
-    /// stands the comments out until the answer lands either way. Keyed
-    /// by the comment's database ID.
-    pending_deletes: HashSet<u64>,
-    /// The comments the reviewer's edit is in flight on: the old body
-    /// and the new — a poll landing in the window stands the new body
-    /// over, and the failure restores the old. Keyed by the comment's
-    /// database ID.
-    pending_edits: HashMap<u64, (String, String)>,
-    /// The open edit composer — the thread comment being edited and
-    /// its box, standing beneath the comment it answers. One at a
-    /// time, the same footing the reply composer rides.
-    edit_draft: Option<threads::ReplyDraft>,
-    /// The review sheet's open edit composer — the sheet's own, standing
-    /// beside the inline threads', never shared with it: the sheet's
-    /// edits are written in the sheet.
-    sheet_edit_draft: Option<threads::ReplyDraft>,
-    /// The open reply composer — the thread comment being answered and
-    /// its box. One reply at a time, the same footing the draft
-    /// composer rides.
-    reply_draft: Option<threads::ReplyDraft>,
-    /// The review sheet's open reply composer — the sheet's own draft,
-    /// standing beside the inline threads' composer, never shared with
-    /// it: the sheet's replies are written in the sheet.
-    sheet_reply_draft: Option<threads::ReplyDraft>,
-    /// A publish just landed and its refetch is owed: a fetch failure
-    /// right behind it carries the publish's own word — the
-    /// just-published comments are on GitHub; they stand at the next
-    /// successful refresh.
-    just_published: bool,
-    /// The feedback poll's failure streak has toasted its complaint —
-    /// the rest of the streak stays quiet until one lands, the
-    /// pull-request watcher's own rule.
-    feedback_error_toasted: bool,
     /// Every review the sidebar's list renders, oldest first, with its
     /// resolved/total counter and the thread index it stands over: the
     /// row's click lands the reviewer on the review's first unresolved
     /// comment — or its first comment when all stand resolved. `None`
     /// until the first reviews' answer stands.
     sidebar_reviews: Option<Vec<SidebarReviewRow>>,
-    /// Whether a reviews fetch has landed since the session started —
-    /// the watcher's refresh reads whether one ever did.
-    reviews_fetched: bool,
-    /// A reviews fetch is in flight: a second fetch does not queue
-    /// behind it.
-    reviews_fetching: bool,
     /// Whether the review job has been dispatched even once. Every
     /// review dispatches at once through [`start`](Self::start) — a
     /// pull-request review's first open splits with the rest.
@@ -602,11 +497,8 @@ impl ReviewScreen {
             jump_highlight: None,
             copied_file: None,
             diff_state,
-            comments: Vec::new(),
-            comment_outdated: HashSet::new(),
+            feedback: FeedbackStore::default(),
             comment_flash: None,
-            comment_path: None,
-            draft: None,
             regen_context_mode: None,
             selected_file: None,
             sidebar_collapsed: false,
@@ -623,36 +515,15 @@ impl ReviewScreen {
             comments_open: false,
             view_open: false,
             pr_open: false,
-            pr_timeline: None,
-            discussion_fetched: false,
-            discussion_fetching: false,
-            pr_reviews: None,
-            reviews_fetched: false,
-            reviews_fetching: false,
-            review_threads: None,
-            threads_fetching: false,
             checks: None,
             checks_error: None,
             checks_fetching: false,
             pending_runs: None,
             pending_runs_error: None,
             approving_run: None,
-            comment_baseline: None,
-            review_baseline: None,
-            own_comment_ids: HashSet::new(),
-            optimistic_replies: Vec::new(),
-            next_reply_seq: 0,
             expanded_threads: HashSet::new(),
             folded_threads: HashSet::new(),
             details_open: HashMap::new(),
-            pending_deletes: HashSet::new(),
-            pending_edits: HashMap::new(),
-            edit_draft: None,
-            sheet_edit_draft: None,
-            reply_draft: None,
-            sheet_reply_draft: None,
-            just_published: false,
-            feedback_error_toasted: false,
             sidebar_reviews: None,
             split_started: false,
             reviewer,
@@ -1220,8 +1091,8 @@ mod tests {
         let typed = cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .draft
-                .as_ref()
+                .feedback
+                .draft()
                 .map(|draft| draft.input.read(cx).value().to_string())
         });
         assert_eq!(
@@ -1233,7 +1104,7 @@ mod tests {
         // the store.
         cx.simulate_keystrokes("ctrl-enter");
         settle(cx);
-        let stored = cx.update(|_window, cx| screen.read(cx).comments.clone());
+        let stored = cx.update(|_window, cx| screen.read(cx).feedback.comments().to_vec());
         assert_eq!(stored.len(), 1, "Ctrl+Enter saved the comment");
         assert_eq!(
             stored[0].text, "check this",
@@ -1241,7 +1112,7 @@ mod tests {
         );
         assert_eq!(stored[0].start, 10);
         assert_eq!(stored[0].end, 10);
-        let draft_gone = cx.update(|_window, cx| screen.read(cx).draft.is_none());
+        let draft_gone = cx.update(|_window, cx| screen.read(cx).feedback.draft().is_none());
         assert!(draft_gone, "the composer closed after the save");
         assert!(
             cx.debug_bounds("comment-card").is_some(),
@@ -1290,7 +1161,9 @@ mod tests {
             &display,
             &[first.clone(), second.clone()],
         );
-        screen.update(cx, |screen, _| screen.comment_path = Some(file.clone()));
+        screen.update(cx, |screen, _| {
+            screen.feedback.note_comment_path(file.clone());
+        });
         screen.update(cx, |screen, cx| {
             screen.save_comment(
                 "f.txt".to_owned(),
@@ -1312,9 +1185,9 @@ mod tests {
         // The second session: a fresh screen over the same file reads
         // the store back.
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
-        screen.update(cx, |screen, _| screen.comment_path = Some(file));
-        screen.update(cx, |screen, _| screen.read_stored_comments());
-        let loaded = cx.update(|_window, cx| screen.read(cx).comments.clone());
+        screen.update(cx, |screen, _| screen.feedback.note_comment_path(file));
+        screen.update(cx, |screen, _| screen.feedback.read_stored_comments());
+        let loaded = cx.update(|_window, cx| screen.read(cx).feedback.comments().to_vec());
         assert_eq!(loaded.len(), 1, "the reopened review carries the comment");
         assert_eq!(loaded[0].path, "f.txt");
         assert_eq!(loaded[0].side, DiffSide::Modified);
@@ -1648,7 +1521,8 @@ mod tests {
             cx.update(|_window, cx| {
                 screen
                     .read(cx)
-                    .comment_outdated
+                    .feedback
+                    .comment_outdated()
                     .contains("comment-f.txt-modified-10-10")
             })
         };
@@ -2992,12 +2866,12 @@ mod tests {
         screen.update(cx, |screen, cx| {
             screen.fetch_discussion(cx);
             assert!(
-                !screen.discussion_fetching,
+                !screen.feedback.discussion_fetching(),
                 "a working-tree review fetches no discussion"
             );
             screen.fetch_reviews(cx);
             assert!(
-                !screen.reviews_fetching,
+                !screen.feedback.reviews_fetching(),
                 "a working-tree review fetches no reviews"
             );
         });
@@ -3021,17 +2895,23 @@ mod tests {
         cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
             screen.fetch_discussion(cx);
-            assert!(screen.discussion_fetching, "the fetch went out");
+            assert!(screen.feedback.discussion_fetching(), "the fetch went out");
             // …and a second call with one in flight stands down.
             screen.fetch_discussion(cx);
-            assert!(screen.discussion_fetching, "the in-flight fetch stands");
+            assert!(
+                screen.feedback.discussion_fetching(),
+                "the in-flight fetch stands"
+            );
             // The reviews ride the open the same way: the fetch goes
             // out, and a second call with one in flight stands down.
             screen.fetch_reviews(cx);
-            assert!(screen.reviews_fetching, "the reviews fetch went out");
+            assert!(
+                screen.feedback.reviews_fetching(),
+                "the reviews fetch went out"
+            );
             screen.fetch_reviews(cx);
             assert!(
-                screen.reviews_fetching,
+                screen.feedback.reviews_fetching(),
                 "the in-flight reviews fetch stands"
             );
         });
@@ -3077,8 +2957,8 @@ mod tests {
             (
                 screen.split_started,
                 screen.loading,
-                screen.discussion_fetching,
-                screen.reviews_fetching,
+                screen.feedback.discussion_fetching(),
+                screen.feedback.reviews_fetching(),
             )
         });
         assert!(started, "the split dispatches at the open");
@@ -3167,36 +3047,47 @@ mod tests {
             // Never fetched: the root's update has nothing to refresh.
             screen.note_pr_request_updated(cx);
             assert!(
-                !screen.discussion_fetching,
+                !screen.feedback.discussion_fetching(),
                 "an unfetched section is not refreshed"
             );
-            assert!(!screen.reviews_fetching, "neither is an unfetched one");
+            assert!(
+                !screen.feedback.reviews_fetching(),
+                "neither is an unfetched one"
+            );
             // Fetched: the update dispatches a refresh…
-            screen.discussion_fetched = true;
+            screen.note_discussion_landed(rediff_core::github::PullRequestDiscussion {
+                body: String::new(),
+                author: "octo".to_owned(),
+                author_avatar: None,
+                created_at: "2026-12-24T10:00:00Z".to_owned(),
+            });
             screen.note_pr_request_updated(cx);
             assert!(
-                screen.discussion_fetching,
+                screen.feedback.discussion_fetching(),
                 "the update refreshed the fetched section"
             );
             assert!(
-                !screen.reviews_fetching,
+                !screen.feedback.reviews_fetching(),
                 "the unfetched reviews stand until their fetch lands"
             );
             // …and a refresh in flight is not queued behind: a second
             // update stands down.
             screen.note_pr_request_updated(cx);
-            assert!(screen.discussion_fetching, "the in-flight refresh stands");
+            assert!(
+                screen.feedback.discussion_fetching(),
+                "the in-flight refresh stands"
+            );
             // The reviews ride their own footing: once fetched, the
             // same update refreshes them while the description's
             // refresh stands in flight.
-            screen.reviews_fetched = true;
+            screen.note_reviews_landed(vec![], cx);
             screen.note_pr_request_updated(cx);
             assert!(
-                screen.reviews_fetching,
+                screen.feedback.reviews_fetching(),
                 "the update refreshed the fetched reviews"
             );
             assert!(
-                screen.discussion_fetching,
+                screen.feedback.discussion_fetching(),
                 "the description's refresh stands"
             );
         });
@@ -3568,9 +3459,9 @@ mod tests {
         let verdict = cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .pr_reviews
-                .as_ref()
-                .and_then(|reviews| rediff_core::github::review_verdict(reviews))
+                .feedback
+                .reviews()
+                .and_then(rediff_core::github::review_verdict)
         });
         assert_eq!(
             verdict,
@@ -3589,9 +3480,9 @@ mod tests {
         let verdict = cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .pr_reviews
-                .as_ref()
-                .and_then(|reviews| rediff_core::github::review_verdict(reviews))
+                .feedback
+                .reviews()
+                .and_then(rediff_core::github::review_verdict)
         });
         assert_eq!(
             verdict,
@@ -3900,7 +3791,7 @@ mod tests {
                 cx,
             );
         });
-        let comment = cx.update(|_window, cx| screen.read(cx).comments[0].clone());
+        let comment = cx.update(|_window, cx| screen.read(cx).feedback.comments()[0].clone());
         assert_eq!(comment.author, "Serhiy S.", "the git name leads");
         assert_eq!(
             comment.avatar_url.as_deref(),
@@ -3997,7 +3888,8 @@ mod tests {
         let paths = cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .comments
+                .feedback
+                .comments()
                 .iter()
                 .map(|c| c.path.clone())
                 .collect::<Vec<_>>()
@@ -4043,7 +3935,7 @@ mod tests {
             screen.save_comment("f.txt".to_owned(), DiffSide::Modified, 10, 10, "", cx);
             screen.save_comment("g.txt".to_owned(), DiffSide::Original, 3, 3, "", cx);
         });
-        let comments = cx.update(|_window, cx| screen.read(cx).comments.len());
+        let comments = cx.update(|_window, cx| screen.read(cx).feedback.comments().len());
         assert_eq!(comments, 0, "both drafts left the store");
     }
 
@@ -4089,7 +3981,7 @@ mod tests {
         wait_for(cx, |cx| {
             !cx.update(|_window, cx| screen.read(cx).publishing)
         });
-        let drafts = cx.update(|_window, cx| screen.read(cx).comments.len());
+        let drafts = cx.update(|_window, cx| screen.read(cx).feedback.comments().len());
         assert_eq!(
             drafts, 1,
             "the failure left the draft standing for the next try"
@@ -4135,7 +4027,7 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
@@ -4162,7 +4054,7 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![
                     thread_comment_fixture(10, Some(10)),
                     thread_comment_fixture(11, Some(10)),
@@ -4206,7 +4098,7 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![
                     thread_comment_fixture(10, Some(10)),
                     thread_comment_fixture(11, Some(10)),
@@ -4260,7 +4152,9 @@ mod tests {
             "<details>\n<summary>Click to expand</summary>\n\nHidden content.\n\n</details>"
                 .to_owned();
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(vec![comment], false)]);
+            screen
+                .feedback
+                .stand_cached_threads(vec![thread_fixture(vec![comment], false)]);
             cx.notify();
         });
         settle(cx);
@@ -4309,7 +4203,9 @@ mod tests {
         comment.body =
             "<details open>\n<summary>Shown</summary>\n\nVisible content.\n\n</details>".to_owned();
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(vec![comment], false)]);
+            screen
+                .feedback
+                .stand_cached_threads(vec![thread_fixture(vec![comment], false)]);
             cx.notify();
         });
         settle(cx);
@@ -4352,7 +4248,7 @@ mod tests {
             // Line 50 stands beyond the chunk's hunk — no chunk of the
             // split carries it: the pin's reason is the re-split that
             // moved it.
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(50, Some(50))],
                 false,
             )]);
@@ -4378,7 +4274,7 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, None)],
                 false,
             )]);
@@ -4404,19 +4300,13 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
-            screen
-                .optimistic_replies
-                .push(super::threads::OptimisticReply {
-                    seq: 1,
-                    parent_database_id: 10,
-                    body: "Looks good to me.".to_owned(),
-                    posted: false,
-                    comment_id: None,
-                });
+            // The optimistic card stands up through the store's own
+            // hand: the fresh store's first reply takes seq 1.
+            screen.feedback.begin_reply(10, "Looks good to me.");
             cx.notify();
         });
         settle(cx);
@@ -4444,7 +4334,7 @@ mod tests {
         // but never answered.
         screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
@@ -4468,9 +4358,10 @@ mod tests {
         let (draft_gone, posted) = cx.update(|_window, cx| {
             let screen = screen.read(cx);
             (
-                screen.reply_draft.is_none(),
+                screen.feedback.reply_draft().is_none(),
                 screen
-                    .optimistic_replies
+                    .feedback
+                    .optimistic_replies()
                     .iter()
                     .map(|reply| (reply.parent_database_id, reply.posted, reply.body.clone()))
                     .collect::<Vec<_>>(),
@@ -4502,7 +4393,7 @@ mod tests {
         // at the door.
         screen.update(cx, |screen, _| screen.worker = worker::spawn_dead());
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
@@ -4522,9 +4413,10 @@ mod tests {
         let (draft_gone, stands) = cx.update(|_window, cx| {
             let screen = screen.read(cx);
             (
-                screen.reply_draft.is_none(),
+                screen.feedback.reply_draft().is_none(),
                 screen
-                    .optimistic_replies
+                    .feedback
+                    .optimistic_replies()
                     .iter()
                     .map(|reply| reply.parent_database_id)
                     .collect::<Vec<_>>(),
@@ -4548,7 +4440,7 @@ mod tests {
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
             screen.reviewer.login = Some("reviewer_10".to_owned());
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![
                     thread_comment_fixture(10, Some(10)),
                     thread_comment_fixture(11, Some(10)),
@@ -4599,7 +4491,7 @@ mod tests {
         screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
             screen.reviewer.login = Some("reviewer_10".to_owned());
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
@@ -4613,7 +4505,7 @@ mod tests {
         let (gone, pending) = cx.update(|_window, cx| {
             let screen = screen.read(cx);
             (
-                screen.review_threads.as_ref().is_none_or(|threads| {
+                screen.feedback.threads().is_none_or(|threads| {
                     threads.iter().all(|thread| {
                         thread
                             .comments
@@ -4621,7 +4513,7 @@ mod tests {
                             .all(|comment| comment.database_id != 10)
                     })
                 }),
-                screen.pending_deletes.contains(&10),
+                screen.feedback.pending_deletes().contains(&10),
             )
         });
         assert!(gone, "the comment leaves the threads at once");
@@ -4655,7 +4547,7 @@ mod tests {
         screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
             screen.reviewer.login = Some("reviewer_10".to_owned());
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
@@ -4676,8 +4568,8 @@ mod tests {
         let prefill = cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .edit_draft
-                .as_ref()
+                .feedback
+                .edit_draft()
                 .map(|draft| draft.input.read(cx).value().to_string())
         });
         assert_eq!(
@@ -4691,8 +4583,8 @@ mod tests {
             .update(|_window, cx| {
                 screen
                     .read(cx)
-                    .edit_draft
-                    .as_ref()
+                    .feedback
+                    .edit_draft()
                     .map(|draft| draft.input.clone())
             })
             .expect("the composer stands");
@@ -4708,8 +4600,8 @@ mod tests {
         let (draft_gone, body) = cx.update(|_window, cx| {
             let screen = screen.read(cx);
             (
-                screen.edit_draft.is_none(),
-                screen.review_threads.as_ref().and_then(|threads| {
+                screen.feedback.edit_draft().is_none(),
+                screen.feedback.threads().and_then(|threads| {
                     threads.first().and_then(|thread| {
                         thread.comments.first().map(|comment| comment.body.clone())
                     })

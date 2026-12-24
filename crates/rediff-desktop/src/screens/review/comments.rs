@@ -1,10 +1,15 @@
 //! The comment side of the review screen: the reviewer's comments on
-//! diff ranges — the store, its persistence, the outdated judgement,
-//! and the inline composer. Comments belong to one review alone (the
-//! target's file on disk) and never cross reviews; each one carries the
-//! content of its lines as it stood at write time, so a split that
-//! moves the content marks the comment outdated instead of letting it
-//! read as current. The comment's own shape
+//! diff ranges, the outdated judgement, the inline composer, and the
+//! jump a sidebar row or a toast's action rides. Comments belong to one
+//! review alone (the target's file on disk) and never cross reviews;
+//! each one carries the content of its lines as it stood at write time,
+//! so a split that moves the content marks the comment outdated instead
+//! of letting it read as current.
+//!
+//! The store itself lives in the [`feedback store`](super::feedback):
+//! this file is the screen's orchestration around it — the composer's
+//! window-bound stands, the persistence's toast, the jump's navigation,
+//! and the flash's timer. The comment's own shape
 //! ([`DiffComment`](crate::comments::DiffComment)), its identity
 //! ([`comment_id`](crate::comments::comment_id)), and its clipboard
 //! formatting live in [`crate::comments`] beside the store.
@@ -12,108 +17,22 @@
 use std::time::Duration;
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, WeakEntity, Window,
+    AppContext as _, Context, Focusable as _, WeakEntity, Window,
     component::{
-        diff::{DiffFile, DiffLinePosition, DiffSide},
+        diff::{DiffLinePosition, DiffSide},
         input::TextareaState,
     },
 };
 
 use crate::{app::Toast, comments};
 
-use super::ReviewScreen;
+use super::{ReviewScreen, feedback, feedback::DraftComment};
 
 /// How long a jumped-to comment's card stays flashed before it lapses —
 /// a moment, long enough for the eye to catch it among the diff's lines.
 const COMMENT_FLASH: Duration = Duration::from_millis(1500);
 
-/// The inline composer's draft: the range being commented and the box
-/// that collects the text. The composer rides the annotation beneath the
-/// range's last line — a comment is written where it sits, never in a
-/// popup.
-pub(super) struct DraftComment {
-    pub path: String,
-    pub side: DiffSide,
-    pub start: usize,
-    pub end: usize,
-    pub input: Entity<TextareaState>,
-}
-
 impl ReviewScreen {
-    /// The comment covering a diff range, if any: the composer pre-fills
-    /// from it, and the card renders its text.
-    pub(super) fn comment_at(
-        &self,
-        path: &str,
-        side: DiffSide,
-        start: usize,
-        end: usize,
-    ) -> Option<&comments::DiffComment> {
-        self.comments
-            .iter()
-            .find(|comment| comment.covers(path, side, start, end))
-    }
-
-    /// Whether a comment is outdated: its covered lines no longer read
-    /// as they did when it was written. The verdict set is recomputed
-    /// whenever the store or the split changes — see
-    /// [`refresh_comment_outdated`](Self::refresh_comment_outdated).
-    pub(super) fn is_comment_outdated(&self, comment: &comments::DiffComment) -> bool {
-        self.comment_outdated.contains(&comments::comment_id(
-            &comment.path,
-            comment.side,
-            comment.start,
-            comment.end,
-        ))
-    }
-
-    /// The current content of the lines a comment covers, resolved from
-    /// the split's raw chunk diffs: the first chunk carrying the file
-    /// whose lines on the comment's side span the range completely wins,
-    /// and its lines — each without its ending — join into the string
-    /// [`comments::lines_content`] compares against. `None` when no
-    /// chunk carries the whole range: the file left the split, or the
-    /// lines moved past it.
-    ///
-    /// The raw chunk diffs are the source, not the installed view: the
-    /// Tests filter slices hunks out of the install without touching a
-    /// line's content, and a comment must keep its verdict across chunk
-    /// switches and filter changes alike.
-    fn resolve_comment_content(
-        chunks: &[rediff_core::SplitChunk],
-        path: &str,
-        side: DiffSide,
-        start: usize,
-        end: usize,
-    ) -> Option<String> {
-        for chunk in chunks {
-            // The cheap pre-filter: a chunk that never mentions the path
-            // cannot carry its file — skip the parse.
-            if !chunk.diff.contains(path) {
-                continue;
-            }
-            let Ok(files) = DiffFile::parse(&chunk.diff) else {
-                continue;
-            };
-            let Some(file) = files.iter().find(|file| file.path().as_str() == path) else {
-                continue;
-            };
-            let wanted = (start..=end).collect::<Vec<_>>();
-            let mut content: Vec<String> = Vec::new();
-            for (position, text) in file.source_lines() {
-                if position.side() == side && wanted.contains(&position.line()) {
-                    content.push(text.to_string());
-                }
-            }
-            // Every line of the range must resolve on this chunk's
-            // rendering — a partial hit is another chunk's business.
-            if content.len() == wanted.len() {
-                return Some(comments::lines_content(content));
-            }
-        }
-        None
-    }
-
     /// Recompute the outdated verdicts over the whole store: each
     /// comment's stored line content against the split's current content
     /// at its range. A comment whose lines no longer resolve — the file
@@ -128,41 +47,15 @@ impl ReviewScreen {
         let Some(chunks) = self.chunks.as_ref() else {
             return;
         };
-        let outdated = self
-            .comments
-            .iter()
-            .filter(|comment| {
-                let current = Self::resolve_comment_content(
-                    chunks,
-                    &comment.path,
-                    comment.side,
-                    comment.start,
-                    comment.end,
-                );
-                // Unresolved or different content: the line the comment
-                // sat on is no longer the line it spoke to.
-                current.as_deref() != Some(comment.line_content.as_str())
-            })
-            .map(|comment| {
-                comments::comment_id(&comment.path, comment.side, comment.start, comment.end)
-            })
-            .collect();
-        self.comment_outdated = outdated;
+        self.feedback.refresh_comment_outdated(chunks);
         cx.notify();
     }
 
     /// Save the comment over a diff range: the store's entry for it is
-    /// replaced, a new one pushed; an empty text removes it. A written
-    /// comment stamps the lines' current content as it stands — the
-    /// baseline its outdated verdict is judged against later — and the
-    /// reviewer's face: the author name and avatar from the session's
-    /// identity. The store spans every chunk of the split — switching
-    /// chunks keeps it, and each chunk's view renders the comments its
-    /// lines carry.
-    ///
-    /// Every comment the store carries is a draft: GitHub carries none
-    /// of them until a publish lands, so a removal simply loses the
-    /// comment — there is nothing on GitHub for it to take with it.
+    /// replaced, a new one pushed; an empty text removes it. The
+    /// write-time content stamp and the reviewer's face ride the store;
+    /// every change lands on disk right away — closing the app keeps
+    /// the comments — and the verdicts recompute behind it.
     pub(super) fn save_comment(
         &mut self,
         path: String,
@@ -172,45 +65,15 @@ impl ReviewScreen {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let text = text.trim().to_owned();
-        match self
-            .comments
-            .iter()
-            .position(|comment| comment.covers(&path, side, start, end))
-        {
-            Some(ix) if text.is_empty() => {
-                // The comment goes — the store simply loses it.
-                self.comments.remove(ix);
-            }
-            Some(ix) => self.comments[ix].text = text,
-            None if !text.is_empty() => {
-                // The lines' content at write time: resolved from the
-                // split's raw diffs, the same source the verdict reads.
-                // Unresolvable (no split yet) stamps empty — the next
-                // refresh judges it then.
-                let line_content = self
-                    .chunks
-                    .as_ref()
-                    .and_then(|chunks| {
-                        Self::resolve_comment_content(chunks, &path, side, start, end)
-                    })
-                    .unwrap_or_default();
-                self.comments.push(comments::DiffComment {
-                    path,
-                    side,
-                    start,
-                    end,
-                    text,
-                    line_content,
-                    // The reviewer's face at write time — the name and
-                    // the avatar the session's identity carries. The
-                    // comment is a draft: GitHub does not carry it yet.
-                    author: self.reviewer.display_name(),
-                    avatar_url: self.reviewer.avatar(),
-                });
-            }
-            None => {}
-        }
+        self.feedback.save_comment(
+            path,
+            side,
+            start,
+            end,
+            text,
+            self.chunks.as_deref(),
+            &self.reviewer,
+        );
         // Every change lands on disk right away: closing the app keeps
         // the comments.
         self.persist_comments(cx);
@@ -228,19 +91,7 @@ impl ReviewScreen {
         let Some(path) = comments::file_for(&repo, &self.target) else {
             return;
         };
-        if self.comment_path.as_deref() == Some(path.as_path()) {
-            return;
-        }
-        self.comment_path = Some(path);
-        self.read_stored_comments();
-    }
-
-    /// Read the file at the screen's comment path into the store.
-    pub(super) fn read_stored_comments(&mut self) {
-        let Some(path) = self.comment_path.clone() else {
-            return;
-        };
-        self.comments = comments::load(&path);
+        self.feedback.note_comment_path(path);
     }
 
     /// Write the store to its file. A failed write is surfaced: losing
@@ -248,10 +99,10 @@ impl ReviewScreen {
     /// prevent. With no path — an unknown identity or no data directory
     /// — comments live in memory alone and nothing warns.
     pub(super) fn persist_comments(&self, cx: &mut Context<Self>) {
-        let Some(path) = self.comment_path.as_ref() else {
+        let Some(path) = self.feedback.comment_path() else {
             return;
         };
-        if !comments::save(path, &self.comments) {
+        if !comments::save(path, self.feedback.comments()) {
             crate::app::toast(
                 self.weak.as_ref(),
                 Toast::Error,
@@ -266,9 +117,10 @@ impl ReviewScreen {
     /// global: another review's comments are not in this store to begin
     /// with, and a comment whose lines moved is not worth copying.
     pub(super) fn copyable_comments(&self) -> Vec<&comments::DiffComment> {
-        self.comments
+        self.feedback
+            .comments()
             .iter()
-            .filter(|comment| !self.is_comment_outdated(comment))
+            .filter(|comment| !self.feedback.is_comment_outdated(comment))
             .collect()
     }
 
@@ -292,6 +144,7 @@ impl ReviewScreen {
         cx: &mut Context<Self>,
     ) {
         let existing = self
+            .feedback
             .comment_at(&path, side, start, end)
             .map_or_default(|comment| comment.text.clone());
         let input =
@@ -302,7 +155,7 @@ impl ReviewScreen {
             });
         }
         input.focus_handle(cx).focus(window, cx);
-        self.draft = Some(DraftComment {
+        self.feedback.open_draft(DraftComment {
             path,
             side,
             start,
@@ -316,7 +169,7 @@ impl ReviewScreen {
     /// range; an empty text discards the comment. The composer closes
     /// either way.
     pub(super) fn save_draft(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.draft.take() else {
+        let Some(draft) = self.feedback.take_draft() else {
             return;
         };
         let text = draft.input.read(cx).value().to_string();
@@ -325,7 +178,7 @@ impl ReviewScreen {
 
     /// Discard the open composer without saving.
     pub(super) fn cancel_draft(&mut self, cx: &mut Context<Self>) {
-        self.draft = None;
+        self.feedback.close_draft();
         cx.notify();
     }
 
@@ -357,7 +210,7 @@ impl ReviewScreen {
         // The patch whose own edits mark a line of the range: the one
         // the comment spoke to a change.
         let owner = visible.iter().copied().find(|&ix| {
-            chunk_of(ix).is_some_and(|diff| marks_change(diff, path, side, start, end))
+            chunk_of(ix).is_some_and(|diff| feedback::marks_change(diff, path, side, start, end))
         });
         // Fallback: the first patch rendering the file at all — a
         // comment on unchanged context has no owning change, and any
@@ -404,71 +257,4 @@ impl ReviewScreen {
         .detach();
         cx.notify();
     }
-}
-
-/// Whether `diff` marks one of `start..=end` on `side` as one of its own
-/// changes — an added line on the modified side, a deleted one on the
-/// original — in the section for `path`. The patch that owns a change
-/// marks it; the patches that merely render the line as context (a file
-/// scattered over several patches renders whole in each) do not. Pure
-/// text surgery over the unified-diff shape: the `@@` header seeds the
-/// two line counters, a context line advances both, a `-` the original
-/// and a `+` the modified.
-fn marks_change(diff: &str, path: &str, side: DiffSide, start: usize, end: usize) -> bool {
-    let mut in_section = false;
-    let mut old_line = 0;
-    let mut new_line = 0;
-    for raw in diff.lines() {
-        if let Some(header) = raw.strip_prefix("diff --git ") {
-            in_section = header.contains(path);
-            continue;
-        }
-        if !in_section {
-            continue;
-        }
-        if let Some(rest) = raw.strip_prefix("@@ ") {
-            // `@@ -old_start[,old_count] +new_start[,new_count] @@`
-            let mut parts = rest.split(' ');
-            if let Some(o) = parts.next().and_then(|p| p.strip_prefix('-')) {
-                old_line = o
-                    .split(',')
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(0);
-            }
-            if let Some(n) = parts.next().and_then(|p| p.strip_prefix('+')) {
-                new_line = n
-                    .split(',')
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(0);
-            }
-            continue;
-        }
-        if raw.starts_with('\\') {
-            // `\ No newline at end of file` — no line of its own.
-            continue;
-        }
-        match raw.bytes().next() {
-            Some(b' ') => {
-                // Context: a line of both sides, a change on neither.
-                old_line += 1;
-                new_line += 1;
-            }
-            Some(b'-') => {
-                if side == DiffSide::Original && (start..=end).contains(&old_line) {
-                    return true;
-                }
-                old_line += 1;
-            }
-            Some(b'+') => {
-                if side == DiffSide::Modified && (start..=end).contains(&new_line) {
-                    return true;
-                }
-                new_line += 1;
-            }
-            _ => {}
-        }
-    }
-    false
 }

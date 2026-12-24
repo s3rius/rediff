@@ -30,12 +30,15 @@ decisions land here so future reviews share the vocabulary.
   crossing it owns, so the crossing's end settles the entry and the
   "screen died mid-job" fallback handles have nothing left to fall back
   to. Root-owned flows stand their entries directly on the root.
-- **the feedback store** — the deep module (`screens/review/feedback.rs`)
-  owning drafts, optimistic concurrency, baselines, and the news diff for
-  review comments and threads — plus the fetched feedback state (discussion,
-  reviews, threads); callers ask for snapshots, never touch its fields. Also
-  owns the annotation vocabulary (`ThreadPinReason`, `thread_anchor_resolves`)
-  its rendering consumes.
+- **the feedback store** — `screens/review/feedback.rs`: a plain field of
+  the review screen (not a child entity) owning the fetched feedback
+  (discussion, reviews, threads), the drafts and composers, the optimistic
+  stands, the baselines and the news diff, the comments cluster, and the
+  annotation vocabulary (`ThreadPinReason`, `thread_anchor_resolves`) its
+  rendering consumes. Screens and sheets ask it — snapshots to read,
+  operations to write — and never touch its fields; the screen's
+  orchestration (toasts, caches, the sidebar's rebuild, the fetches'
+  crossings) rides around the store's word.
 - **the watcher** — the poll loop keeping PR freshness current: cadence,
   baseline, in-flight guard, error streak (`src/watcher.rs`). It reports
   updates as semantic GPUI events the screens subscribe to; the open-time
