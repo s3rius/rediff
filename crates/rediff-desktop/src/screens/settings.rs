@@ -10,8 +10,7 @@ use std::collections::HashMap;
 
 use futures::{StreamExt as _, channel::oneshot};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, IntoElement, Render, SharedString, WeakEntity,
-    Window,
+    AppContext as _, Context, Entity, IntoElement, Render, SharedString, WeakEntity, Window,
     component::{
         ActiveTheme as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -37,6 +36,7 @@ use crate::{
     config::{self, LspServerDraft},
     entity, github_auth,
     settings::{DiffModePref, TestsFilter},
+    ui,
     update::{self, CheckOutcome, InstallTarget, UpdateView},
 };
 
@@ -86,7 +86,7 @@ const CONTEXT_MODE_OPTIONS: [(ContextMode, &str); 2] = [
 ];
 
 /// The provider as its config spelling — the serde rename the TOML uses.
-/// [`api_type_spelling_matches_serde`] pins it to the derive.
+/// `api_type_spelling_matches_serde` pins it to the derive.
 const fn api_type_str(api_type: LLMApiType) -> &'static str {
     match api_type {
         LLMApiType::OpenAI => "openai",
@@ -102,7 +102,7 @@ fn api_type_from(spelling: &str) -> LLMApiType {
 }
 
 /// The reasoning level as its config spelling — the serde rename the
-/// TOML uses. [`reasoning_spelling_matches_serde`] pins it to the derive.
+/// TOML uses. `reasoning_spelling_matches_serde` pins it to the derive.
 fn reasoning_str(reasoning: Reasoning) -> &'static str {
     reasoning.as_str()
 }
@@ -119,7 +119,7 @@ fn reasoning_from(spelling: &str) -> Reasoning {
 }
 
 /// The context mode as its config spelling — the serde rename the TOML
-/// uses. [`context_mode_spelling_matches_serde`] pins it to the derive.
+/// uses. `context_mode_spelling_matches_serde` pins it to the derive.
 const fn context_mode_str(context_mode: ContextMode) -> &'static str {
     match context_mode {
         ContextMode::Minimal => "minimal",
@@ -1109,10 +1109,10 @@ fn github_account_group(
                     .gap_2()
                     .child(status_line(
                         &format!("Visit {verification_uri} and enter the code"),
-                        Some(copy_button(
+                        Some(ui::copy::copy_button(
+                            "copy-github-uri",
                             verification_uri,
                             "Copy the verification URL",
-                            "copy-github-uri",
                         )),
                         muted,
                     ))
@@ -1126,10 +1126,10 @@ fn github_account_group(
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .child(user_code.clone()),
                             )
-                            .child(copy_button(
+                            .child(ui::copy::copy_button(
+                                "copy-github-user-code",
                                 user_code,
                                 "Copy the code",
-                                "copy-github-user-code",
                             )),
                     )
                     .child(
@@ -1195,20 +1195,6 @@ fn sign_out_button(weak: Option<WeakEntity<SettingsScreen>>) -> Button {
             entity::with_weak(weak.as_ref(), cx, |screen, cx| {
                 screen.sign_out_github(cx);
             });
-        })
-}
-
-/// A copy control: `text` onto the clipboard at one click. The
-/// device flow's code and verification URL are labels gpui does not
-/// select — the button is how they reach the reviewer's paste.
-fn copy_button(text: String, tooltip: &'static str, id: &'static str) -> Button {
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .icon(IconName::Copy)
-        .tooltip(tooltip)
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         })
 }
 

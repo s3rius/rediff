@@ -6,31 +6,30 @@
 //! config is incomplete, in which case the startup gate holds it in
 //! Settings until it validates.
 
+mod activity;
 mod app;
 mod autodownload;
-mod check_logs_cache;
-mod checks_cache;
+mod cache;
 #[cfg(test)]
 mod chunk_display;
 mod comments;
 mod config;
+mod dispatch;
 mod entity;
 mod github_auth;
 mod highlight;
+mod hover_card;
 mod http_client;
-mod pr_cache;
 mod recent;
-mod reviews_cache;
 mod root_guard;
 mod screens;
 mod settings;
-mod split_cache;
 #[cfg(test)]
 mod testutil;
 mod theme;
-mod thread_cache;
 mod ui;
 mod update;
+mod watcher;
 mod worker;
 
 use std::{borrow::Cow, path::PathBuf};
@@ -96,8 +95,8 @@ fn main() {
     // The caches are per-repository now: the old single files — every
     // project's splits in one, every repository's pull requests in one
     // — would stand beside the new layout forever. Remove them.
-    split_cache::remove_legacy();
-    pr_cache::remove_legacy();
+    cache::splits::remove_legacy();
+    cache::pr::remove_legacy();
 
     // An in-place update parks its predecessor beside the running app
     // — the Windows exe's `.old`, the macOS bundle's `.old` sibling —

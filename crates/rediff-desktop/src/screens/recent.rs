@@ -18,7 +18,6 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
-        empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
         input::{InputEvent, InputState},
         scroll::ScrollableElement as _,
@@ -28,7 +27,7 @@ use gpui_kit::{
     prelude::*,
 };
 
-use crate::{app::RediffApp, entity, recent::RecentStore};
+use crate::{app::RediffApp, entity, recent::RecentStore, ui};
 
 pub struct RecentScreen {
     /// Set by the root right after construction; row clicks and the Open
@@ -141,7 +140,7 @@ impl RecentScreen {
     }
 
     /// Enter in the search: open the selected project, if any — the
-    /// selection clears the filter on its way out ([`open_project`]).
+    /// selection clears the filter on its way out ([`Self::open_project`]).
     /// Returns whether a project was opened.
     pub fn confirm_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(path) = self
@@ -290,22 +289,14 @@ impl Render for RecentScreen {
             // query keeps none of them. The open row still stands on
             // top, over the empty state that explains the gap.
             let empty = if has_recents {
-                Empty::new().header(
-                    EmptyHeader::new()
-                        .title(EmptyTitle::new().child("No matching projects"))
-                        .description(
-                            EmptyDescription::new()
-                                .child(format!("No recent project matches “{}”.", self.query)),
-                        ),
+                ui::status::empty_state(
+                    "No matching projects",
+                    format!("No recent project matches “{}”.", self.query),
                 )
             } else {
-                Empty::new().header(
-                    EmptyHeader::new()
-                        .title(EmptyTitle::new().child("No recent projects"))
-                        .description(
-                            EmptyDescription::new()
-                                .child("Open a folder to start reviewing its branches."),
-                        ),
+                ui::status::empty_state(
+                    "No recent projects",
+                    "Open a folder to start reviewing its branches.",
                 )
             };
             v_flex()

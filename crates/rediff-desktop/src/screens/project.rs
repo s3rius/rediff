@@ -12,6 +12,7 @@
 //! active tab's rows and follows the reviewer across tabs.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, FontWeight, IntoElement,
@@ -39,11 +40,15 @@ use rediff_core::{
 };
 
 use crate::{
-    app::{self, RediffApp, Toast},
+    activity::{self, Activity},
+    app::{RediffApp, Toast},
+    cache,
     comments::Reviewer,
-    entity, pr_cache,
+    dispatch, entity,
     screens::review::ReviewScreen,
     settings::DiffModePref,
+    ui,
+    watcher::{self, Watcher},
     worker::{self, Outcome, ProjectInfo, ReviewTarget, WorkerHandle},
 };
 
@@ -119,6 +124,10 @@ pub struct ProjectScreen {
     subs: Vec<Subscription>,
     window_handle: AnyWindowHandle,
     worker: WorkerHandle,
+    /// The app's PR watcher: its fresh-list news stands the picker's
+    /// rows up, and the review pages raised from here ride its events
+    /// too. `None` in a harness without a root.
+    watcher: Option<Entity<Watcher>>,
     /// Stamps every dispatched job; superseded results are ignored.
     generation: u64,
     /// A stage-all (`git add -A`) is in flight: the strip's button
@@ -137,6 +146,7 @@ impl ProjectScreen {
         info: &ProjectInfo,
         window_handle: AnyWindowHandle,
         worker: WorkerHandle,
+        watcher: Option<Entity<Watcher>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -147,7 +157,8 @@ impl ProjectScreen {
         // the last fetched pull requests while the fresh fetch runs in
         // the background — the cache is a floor under the list, never
         // the list itself.
-        if let Some(cached) = pr_cache::lookup(pr_cache::default_dir().as_deref(), &info.repo_root)
+        if let Some(cached) =
+            cache::pr::lookup(cache::pr::default_dir().as_deref(), &info.repo_root)
         {
             delegate.update_pull_requests(&cached, true);
         }
@@ -160,7 +171,7 @@ impl ProjectScreen {
             input
         });
         let list = cx.new(|cx| ListState::new(delegate, window, cx));
-        let subs = Self::wire(cx, &search, &list);
+        let subs = Self::wire(cx, &search, &list, watcher.as_ref());
         Self::spawn_repo_watch(cx);
         Self {
             weak,
@@ -174,6 +185,7 @@ impl ProjectScreen {
             subs,
             window_handle,
             worker,
+            watcher,
             generation: 0,
             staging: false,
         }
@@ -200,7 +212,7 @@ impl ProjectScreen {
             .current()
             .cloned()
             .and_then(|view| view.downcast::<ReviewScreen>().ok())
-            .is_some_and(|review| review.update(cx, |r, _| r.loading && r.target == target));
+            .is_some_and(|review| review.update(cx, |r, _| r.loading() && r.target == target));
         if already {
             return;
         }
@@ -229,6 +241,7 @@ impl ProjectScreen {
                 stack.clone(),
                 self.window_handle,
                 self.worker.clone(),
+                self.watcher.clone(),
                 self.repo_root.clone(),
                 target,
                 mode,
@@ -265,11 +278,13 @@ impl ProjectScreen {
 
     /// Search + list event wiring. Every search change re-filters the
     /// picker list instantly; Enter confirms the selected row — clicks
-    /// are handled by the rows themselves.
+    /// are handled by the rows themselves. The watcher's fresh-list
+    /// news stands the picker's rows up on its landing.
     fn wire(
         cx: &mut Context<Self>,
         search: &Entity<InputState>,
         list: &Entity<ListState<PickerDelegate>>,
+        watcher: Option<&Entity<Watcher>>,
     ) -> Vec<Subscription> {
         let search_sub = cx.subscribe(search, |screen, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -283,7 +298,30 @@ impl ProjectScreen {
                 screen.open_review(target, cx);
             }
         });
-        vec![search_sub, list_sub]
+        let mut subs = vec![search_sub, list_sub];
+        if let Some(watcher) = watcher {
+            let watcher_sub = cx.subscribe(watcher, |screen, _watcher, ev: &watcher::Event, cx| {
+                screen.on_watch_event(ev, cx);
+            });
+            subs.push(watcher_sub);
+        }
+        subs
+    }
+
+    /// The watcher's news as the screen's own: the fresh list stands
+    /// the picker's rows up — and the cache with it. The rows swap only
+    /// when what they show moved: a list differing only in the head or
+    /// the activity stamp leaves the picker — and its selection —
+    /// undisturbed.
+    fn on_watch_event(&self, ev: &watcher::Event, cx: &mut Context<Self>) {
+        let watcher::Event::Fetched(pulls) = ev else {
+            return;
+        };
+        if self.apply_pulled_requests(pulls, cx) {
+            // The fresh list stands in the cache too: the next entry
+            // stands up on it at once.
+            cache::pr::store(cache::pr::default_dir().as_deref(), self.repo_root(), pulls);
+        }
     }
 
     /// The `/` keybinding: put the cursor in the branch search. Takes
@@ -372,84 +410,67 @@ impl ProjectScreen {
         self.staging = true;
         let repo = self.repo_root.clone();
         let count = self.info.unstaged.unwrap_or_default();
-        crate::app::busy(
-            self.weak.as_ref(),
-            crate::app::BUSY_STAGE_ALL,
-            Some("Staging changes…"),
-            cx,
-        );
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::StageAll { repo, reply: tx }) {
-            self.staging = false;
-            crate::app::busy(self.weak.as_ref(), crate::app::BUSY_STAGE_ALL, None, cx);
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-            return;
-        }
-        // The root's handle rides along: should the screen go
-        // mid-stage, the bar's entry still owes its ending word.
         let weak_root = self.weak.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            match this.upgrade() {
-                Some(screen) => {
-                    screen.update(cx, |screen, cx| {
-                        screen.staging = false;
-                        crate::app::busy(
-                            screen.weak.as_ref(),
-                            crate::app::BUSY_STAGE_ALL,
-                            None,
-                            cx,
-                        );
-                        match outcome {
-                            Some(Outcome::Staged(Ok(()))) => {
-                                crate::app::toast(
-                                    screen.weak.as_ref(),
-                                    Toast::Success,
-                                    format!(
-                                        "Staged {count} file{} into the index",
-                                        if count == 1 { "" } else { "s" },
-                                    ),
-                                    cx,
-                                );
-                                screen.refresh_branches(cx);
-                                if then_open_review {
-                                    screen.open_review(ReviewTarget::WorkingTree, cx);
-                                }
-                            }
-                            Some(Outcome::Staged(Err(err))) => {
-                                crate::app::toast(
-                                    screen.weak.as_ref(),
-                                    Toast::Error,
-                                    format!("cannot stage the changes: {err}"),
-                                    cx,
-                                );
-                            }
-                            // The job was dropped (a newer one took over) or
-                            // the worker went away mid-job: nothing landed.
-                            _ => {
-                                crate::app::toast(
-                                    screen.weak.as_ref(),
-                                    Toast::Error,
-                                    "the stage-all job was lost — try again",
-                                    cx,
-                                );
+        let handle = self.worker.clone();
+        dispatch::cross(
+            cx,
+            self,
+            weak_root.as_ref(),
+            &handle,
+            worker::Job::StageAll { repo, reply: tx },
+            rx,
+            dispatch::Crossing {
+                bar: Some((Activity::StageAll, "Staging changes…".to_owned())),
+                on_gone: Some(Rc::new(|screen: &mut Self, cx| {
+                    screen.staging = false;
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Error,
+                        "the review worker is gone — restart the app",
+                        cx,
+                    );
+                })),
+                on_outcome: Rc::new(move |screen: &mut Self, outcome, cx| {
+                    screen.staging = false;
+                    match outcome {
+                        Some(Outcome::Staged(Ok(()))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Success,
+                                format!(
+                                    "Staged {count} file{} into the index",
+                                    if count == 1 { "" } else { "s" },
+                                ),
+                                cx,
+                            );
+                            screen.refresh_branches(cx);
+                            if then_open_review {
+                                screen.open_review(ReviewTarget::WorkingTree, cx);
                             }
                         }
-                    });
-                }
-                None => {
-                    // The screen is gone: the bar's entry still owes its
-                    // ending word.
-                    crate::app::busy(weak_root.as_ref(), crate::app::BUSY_STAGE_ALL, None, cx);
-                }
-            }
-        })
-        .detach();
+                        Some(Outcome::Staged(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("cannot stage the changes: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped (a newer one took over) or
+                        // the worker went away mid-job: nothing landed.
+                        _ => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                "the stage-all job was lost — try again",
+                                cx,
+                            );
+                        }
+                    }
+                }),
+            },
+        );
     }
 
     /// The repo watcher: while this page is the one on top of the stack,
@@ -499,9 +520,9 @@ impl ProjectScreen {
         true
     }
 
-    /// The repository root the screen was opened at — the root's PR
-    /// watcher reads it to fetch the project's pull requests on its own
-    /// cadence.
+    /// The repository root the screen was opened at — the PR watcher's
+    /// tick asks the root for it to fetch the project's pull requests
+    /// on its own cadence.
     pub fn repo_root(&self) -> &std::path::Path {
         &self.repo_root
     }
@@ -726,14 +747,14 @@ fn apply_pull_outcome(
     outcome: Option<Outcome>,
     cx: &mut Context<ProjectScreen>,
 ) {
-    app::busy(screen.weak.as_ref(), app::BUSY_PULL_REQUESTS, None, cx);
+    activity::clear(screen.weak.as_ref(), Activity::PullRequests, cx);
     match outcome {
         Some(Outcome::PullRequests(Ok(Some(pulls)))) => {
             screen.apply_pull_requests(&pulls, true, cx);
             // The fresh list replaces the stored one: the next entry
             // stands up on it at once.
-            pr_cache::store(
-                pr_cache::default_dir().as_deref(),
+            cache::pr::store(
+                cache::pr::default_dir().as_deref(),
                 &screen.repo_root,
                 &pulls,
             );
@@ -762,42 +783,27 @@ impl ProjectScreen {
         let count = self.info.unstaged.unwrap_or_default();
         // The handler outlives the render — own the handle.
         let weak = self.weak_self.clone();
-        h_flex()
-            .flex_none()
-            .gap_2()
-            .items_center()
-            .px_3()
-            .py_2()
-            .debug_selector(|| "stage-all-strip".to_owned())
-            .border_b_1()
-            .border_color(cx.theme().border)
-            // A faint wash of the warning color: the strip reads as an
-            // alert in both themes — the same language the review's
-            // outdated banner speaks. The leftovers are real: the
-            // staged review would never read them.
-            .bg(cx.theme().colors.warning.alpha(0.12))
-            .child(
-                Icon::new(IconName::TriangleAlert)
-                    .size_4()
-                    .text_color(cx.theme().warning),
-            )
-            .child(div().flex_1().text_sm().child(format!(
+        ui::banner::warning(
+            format!(
                 "{count} file{} not in the index — untracked and unstaged changes stay out of the staged review.",
                 if count == 1 { "" } else { "s" },
-            )))
-            .child(
-                Button::new("stage-all")
-                    .warning()
-                    .small()
-                    .icon(IconName::Plus)
-                    .label(if self.staging { "Staging…" } else { "Stage all" })
-                    .disabled(self.staging)
-                    .tooltip("Run git add -A: stage every uncommitted change so the staged review reads it")
-                    .on_click(move |_, _, cx| {
-                        entity::with_weak(weak.as_ref(), cx, Self::stage_all);
-                    }),
-            )
-            .into_any_element()
+            ),
+            cx,
+        )
+        .debug_selector(|| "stage-all-strip".to_owned())
+        .child(
+            Button::new("stage-all")
+                .warning()
+                .small()
+                .icon(IconName::Plus)
+                .label(if self.staging { "Staging…" } else { "Stage all" })
+                .disabled(self.staging)
+                .tooltip("Run git add -A: stage every uncommitted change so the staged review reads it")
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak.as_ref(), cx, Self::stage_all);
+                }),
+        )
+        .into_any_element()
     }
 
     /// The pinned staged row: the picker's own row language — the label
@@ -1421,24 +1427,14 @@ impl PickerDelegate {
                     // answer the request carries is what the row is
                     // read for — approved, or changes requested. A
                     // request carrying no verdict stands no badge.
-                    // The app's labels stand outlined, every one — the
-                    // verdict rides the same rule the review page's
-                    // header badge does, the list and the page reading
-                    // alike.
+                    // The tag rides the app's one verdict shape — the
+                    // list and the review page reading alike.
                     .when_some(pr.review_decision, |this, decision| {
-                        let (tag, verdict) = match decision {
-                            ReviewDecision::Approved => {
-                                (Tag::success().outline().small(), "approved")
-                            }
-                            ReviewDecision::ChangesRequested => {
-                                (Tag::danger().outline().small(), "changes requested")
-                            }
-                        };
                         this.child(
                             div()
                                 .debug_selector(|| "pr-row-verdict".to_owned())
                                 .flex_none()
-                                .child(tag.child(verdict)),
+                                .child(ui::tag::review_decision_tag(decision)),
                         )
                     })
                     .when(pr.fork, |this| {
@@ -2101,6 +2097,7 @@ mod tests {
                     &info,
                     window_handle,
                     worker.clone(),
+                    None,
                     window,
                     cx,
                 )
@@ -2169,6 +2166,7 @@ mod tests {
                 &info,
                 window.window_handle(),
                 worker.clone(),
+                None,
                 window,
                 cx,
             )
@@ -2217,6 +2215,7 @@ mod tests {
                 &info,
                 window.window_handle(),
                 worker.clone(),
+                None,
                 window,
                 cx,
             )
@@ -2284,6 +2283,7 @@ mod tests {
                 &info,
                 window.window_handle(),
                 worker.clone(),
+                None,
                 window,
                 cx,
             )
@@ -2337,6 +2337,7 @@ mod tests {
                 &info,
                 window.window_handle(),
                 worker.clone(),
+                None,
                 window,
                 cx,
             )
@@ -2371,6 +2372,7 @@ mod tests {
                 &info,
                 window.window_handle(),
                 worker.clone(),
+                None,
                 window,
                 cx,
             )
@@ -2433,6 +2435,7 @@ mod tests {
                     &info,
                     window_handle,
                     worker.clone(),
+                    None,
                     window,
                     cx,
                 )
@@ -2450,7 +2453,8 @@ mod tests {
         let busy = cx.update(|_window, cx| app.read(cx).busy.clone());
         assert!(staging, "the screen's stage flag stands");
         assert!(
-            busy.iter().any(|(key, _)| key == app::BUSY_STAGE_ALL),
+            busy.iter()
+                .any(|entry| entry.activity == Activity::StageAll),
             "the bar's entry stands with it: {busy:?}"
         );
 
@@ -2482,7 +2486,9 @@ mod tests {
         assert!(!staging, "the stage's landing carries the flag down");
         let busy = cx.update(|_window, cx| app.read(cx).busy.clone());
         assert!(
-            !busy.iter().any(|(key, _)| key == app::BUSY_STAGE_ALL),
+            !busy
+                .iter()
+                .any(|entry| entry.activity == Activity::StageAll),
             "the landing carries the bar's entry down: {busy:?}"
         );
     }

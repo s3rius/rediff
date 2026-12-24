@@ -1,6 +1,6 @@
 //! The pull request's reviews — their fetch from GitHub (each submitted
 //! review over the verdict it carries and the inline comments it
-//! rides), the standing answers, and the refresh the root's PR watcher
+//! rides), the standing answers, and the refresh the PR watcher
 //! raises. These are the reviews reviewers submitted on the request —
 //! approvals, requests for changes — not the reviewer's own comments:
 //! those live in [`crate::comments`] and [`super::comments`], and
@@ -8,9 +8,9 @@
 //!
 //! The fetch stands up on the session's start, beside the description's:
 //! the cached answer — the last fetched reviews,
-//! [`crate::reviews_cache`]'s — stands at the open and the fetch
+//! [`crate::cache::reviews`]'s — stands at the open and the fetch
 //! replaces it when it lands. The header's verdict badge reads the
-//! same answer. The root's PR watcher raises
+//! same answer. The PR watcher raises
 //! [`ReviewScreen::note_pr_request_updated`] when the request the page
 //! reviews moves: a fetch already landed refreshes, so the list reads
 //! the fresh reviews.
@@ -19,13 +19,15 @@
 //! chronological order over its resolved/total counters (joined with
 //! the review threads' resolution index — see [`super::threads`]), the
 //! reply-created shells folded into the review that owns the thread
-//! (see [`super::threads::reply_roots`]). [`ReviewScreen::rebuild_sidebar_rows`]
+//! (see [`super::feedback::reply_roots`]). [`ReviewScreen::rebuild_sidebar_rows`]
 //! stands the rows up from the standing answers; every landing of the
 //! reviews' or the threads' fetch rebuilds them.
 
-use gpui_kit::{Context, WeakEntity};
+use std::rc::Rc;
 
-use crate::{app::Toast, reviews_cache, worker};
+use gpui_kit::Context;
+
+use crate::{activity::Activity, app::Toast, cache, dispatch, worker};
 
 use super::{ReviewScreen, SidebarReviewRow};
 
@@ -44,79 +46,69 @@ impl ReviewScreen {
         let Some(number) = self.pr_number() else {
             return;
         };
-        if self.reviews_fetching {
+        if !self.feedback.begin_reviews_fetch() {
             return;
         }
-        self.reviews_fetching = true;
-        crate::app::busy(
-            self.weak.as_ref(),
-            crate::app::BUSY_REVIEWS,
-            Some("Fetching reviews…"),
-            cx,
-        );
         cx.notify();
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::FetchPullRequestReviews {
-            repo,
-            number,
-            reply: tx,
-        }) {
-            self.reviews_fetching = false;
-            crate::app::busy(self.weak.as_ref(), crate::app::BUSY_REVIEWS, None, cx);
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-            return;
-        }
-        // The root's handle rides the fetch: should the page go before
-        // the answer lands, the status bar's entry still clears.
-        let root = self.weak.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            let Some(screen) = this.upgrade() else {
-                // The page is gone: the fetch's business ends anyway —
-                // the status bar's entry clears through the root.
-                crate::app::busy(root.as_ref(), crate::app::BUSY_REVIEWS, None, cx);
-                return;
-            };
-            screen.update(cx, |screen, cx| {
-                screen.reviews_fetching = false;
-                // The fetch's business ends with the answer, whatever
-                // the answer was.
-                crate::app::busy(screen.weak.as_ref(), crate::app::BUSY_REVIEWS, None, cx);
-                match outcome {
-                    Some(worker::Outcome::PullRequestReviews(Ok(reviews))) => {
-                        // The answer stands in the cache: the next
-                        // open renders it at once, this session's fetch
-                        // replacing it as it lands.
-                        reviews_cache::store(
-                            reviews_cache::default_dir().as_deref(),
-                            &screen.repo_root,
-                            number,
-                            &reviews,
-                        );
-                        screen.note_reviews_landed(reviews, cx);
+        let weak_root = self.weak.clone();
+        let handle = self.worker.clone();
+        dispatch::cross(
+            cx,
+            self,
+            weak_root.as_ref(),
+            &handle,
+            worker::Job::FetchPullRequestReviews {
+                repo,
+                number,
+                reply: tx,
+            },
+            rx,
+            dispatch::Crossing {
+                bar: Some((Activity::Reviews, "Fetching reviews…".to_owned())),
+                on_gone: Some(Rc::new(|screen: &mut Self, cx| {
+                    screen.feedback.end_reviews_fetch();
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Error,
+                        "the review worker is gone — restart the app",
+                        cx,
+                    );
+                })),
+                on_outcome: Rc::new(move |screen: &mut Self, outcome, cx| {
+                    screen.feedback.end_reviews_fetch();
+                    // The fetch's business ends with the answer, whatever
+                    // the answer was.
+                    match outcome {
+                        Some(worker::Outcome::PullRequestReviews(Ok(reviews))) => {
+                            // The answer stands in the cache: the next
+                            // open renders it at once, this session's fetch
+                            // replacing it as it lands.
+                            cache::reviews::store(
+                                cache::reviews::default_dir().as_deref(),
+                                &screen.repo_root,
+                                number,
+                                &reviews,
+                            );
+                            screen.note_reviews_landed(reviews, cx);
+                        }
+                        Some(worker::Outcome::PullRequestReviews(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("could not load the pull request's reviews: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped or the worker went away
+                        // mid-fetch: the answer standing keeps rendering.
+                        _ => {}
                     }
-                    Some(worker::Outcome::PullRequestReviews(Err(err))) => {
-                        crate::app::toast(
-                            screen.weak.as_ref(),
-                            Toast::Error,
-                            format!("could not load the pull request's reviews: {err}"),
-                            cx,
-                        );
-                    }
-                    // The job was dropped or the worker went away
-                    // mid-fetch: the answer standing keeps rendering.
-                    _ => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                }),
+            },
+        );
     }
 
     /// Stand the cached reviews up at the open: the last fetched
@@ -132,11 +124,14 @@ impl ReviewScreen {
         let Some(number) = self.pr_number() else {
             return;
         };
-        if self.pr_reviews.is_some() {
+        // An answer already standing outranks the cache: this session's
+        // fetch is fresher than the last one stored.
+        if self.feedback.reviews().is_some() {
             return;
         }
-        if let Some(reviews) = reviews_cache::lookup(dir, &self.repo_root, number) {
-            self.pr_reviews = Some(reviews);
+        if let Some(reviews) = cache::reviews::lookup(dir, &self.repo_root, number)
+            && self.feedback.stand_cached_reviews(reviews)
+        {
             self.rebuild_sidebar_rows(cx);
         }
     }
@@ -153,13 +148,7 @@ impl ReviewScreen {
     ) {
         // The in-flight stands ride over the answer — the same footing
         // the threads' landing rides, the sheet's reading of it.
-        let reviews = super::threads::apply_pending_review_stands(
-            reviews,
-            &self.pending_deletes,
-            &self.pending_edits,
-        );
-        self.pr_reviews = Some(reviews);
-        self.reviews_fetched = true;
+        self.feedback.note_reviews_landed(reviews);
         self.rebuild_sidebar_rows(cx);
         cx.notify();
     }
@@ -174,45 +163,9 @@ impl ReviewScreen {
     /// standing leaves the list standing — the quiet loading line
     /// waits for the reviews' first landing, not the threads'.
     pub(super) fn rebuild_sidebar_rows(&mut self, cx: &mut Context<Self>) {
-        if self.pr_reviews.is_some() {
-            let rows = sidebar_rows(self.pr_reviews.as_deref(), self.review_threads.as_deref());
-            // TEMPORARY DIAGNOSTIC — remove once the vanished-rows
-            // mystery stands solved: the standing answers and the rows
-            // they stand up, on disk where the reader can reach them.
-            if let Ok(mut log) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/opencode/rediff-sidebar-debug.log")
-            {
-                use std::io::Write as _;
-                let reviews: Vec<String> = self
-                    .pr_reviews
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|review| {
-                        let comments: Vec<String> = review
-                            .comments
-                            .iter()
-                            .map(|comment| comment.id.to_string())
-                            .collect();
-                        format!("{}[{}]", review.id, comments.join(","))
-                    })
-                    .collect();
-                let roots: Vec<String> =
-                    super::threads::reply_roots(self.review_threads.as_deref().unwrap_or_default())
-                        .iter()
-                        .map(|(id, root)| format!("{id}->{root}"))
-                        .collect();
-                let row_ids: Vec<u64> = rows.iter().map(|row| row.id).collect();
-                let _ = writeln!(
-                    log,
-                    "reviews=[{}] roots=[{}] rows={row_ids:?}",
-                    reviews.join(" "),
-                    roots.join(" ")
-                );
-            }
-            self.sidebar_reviews = Some(rows);
+        if let Some(reviews) = self.feedback.reviews() {
+            let rows = sidebar_rows(Some(reviews), self.feedback.threads());
+            self.sidebar.stand_reviews(rows);
         }
         cx.notify();
     }
@@ -221,17 +174,17 @@ impl ReviewScreen {
 /// The sidebar's rows from the standing answers: every review in
 /// chronological order (oldest first), each over its counters — the
 /// reply-created shells folded into the review that owns the thread
-/// (see [`reply_roots`]): a review standing with nothing but replies
-/// stands no row of its own, its replies rendering within the root's
-/// review alone. The row carries no anchor of its own any more — its
-/// click opens the review's sheet, and the jump stands on each comment
-/// within it.
+/// (see [`super::feedback::reply_roots`]): a review standing with
+/// nothing but replies stands no row of its own, its replies rendering
+/// within the root's review alone. The row carries no anchor of its
+/// own any more — its click opens the review's sheet, and the jump
+/// stands on each comment within it.
 ///
 /// The order rides `submitted_at` — the API's own ISO 8601 stamps sort
 /// as strings, the shape's fixed format making the lex order the time
 /// order; a stamp the shape allows but the endpoint never sends stands
-/// first. The counters ride [`review_counters`]: the REST attribution
-/// joined with the threads' resolution index.
+/// first. The counters ride [`rediff_core::github::review_counters`]:
+/// the REST attribution joined with the threads' resolution index.
 pub(super) fn sidebar_rows(
     reviews: Option<&[rediff_core::github::PullRequestReview]>,
     threads: Option<&[rediff_core::github::ReviewThread]>,
@@ -248,7 +201,7 @@ pub(super) fn sidebar_rows(
     // comment a reply whose chain the threads still carry a root for.
     // A shell carrying a chain-lost reply keeps its row: that reply
     // stands flat in the shell's own sheet, and folding would lose it.
-    let reply_roots = super::threads::reply_roots(threads);
+    let reply_roots = super::feedback::reply_roots(threads);
     let folded = |review: &rediff_core::github::PullRequestReview| {
         !review.comments.is_empty()
             && review.comments.iter().all(|comment| {

@@ -8,7 +8,7 @@
 //! letting go, or a newer word superseding the query all lower the card
 //! and the underline — unless the pointer rests over the card or in
 //! the reach between it and the word, which holds the card up while
-//! the docs are read and scrolled ([`crate::app::hover_card_holds`]);
+//! the docs are read and scrolled ([`crate::hover_card::holds`]);
 //! the word rules take over again once it leaves. The page keeps only
 //! the query's stamp and the anchor — the card itself rides the root,
 //! whose coordinate space the mouse's shares.
@@ -54,13 +54,13 @@ pub(super) fn symbol_hover(
         // The sheet gesture with no sheet standing — it closed under
         // the pointer: the gesture's home is gone. Stand down rather
         // than route the answer over the diff's coordinates.
-        if matches!(gesture, HoverGesture::Sheet) && screen.peek_sheets.is_empty() {
+        if matches!(gesture, HoverGesture::Sheet) && screen.peek_hover.peek_sheets().is_empty() {
             screen.hover_stand_down(cx);
             return;
         }
         let sheet = match gesture {
             HoverGesture::Diff => None,
-            HoverGesture::Sheet => screen.peek_sheets.last().cloned(),
+            HoverGesture::Sheet => screen.peek_hover.peek_top(),
         };
         screen.hover_at(hit, modifiers, window, sheet, cx);
     });
@@ -100,7 +100,7 @@ impl ReviewScreen {
         // The card's keep-open reach holds the gesture: the pointer
         // traveling to the card or resting inside it reads the docs,
         // it does not gesture — whatever stands, the word rules wait.
-        if crate::app::hover_card_holds(self.weak.as_ref(), window.mouse_position(), cx) {
+        if crate::hover_card::holds(self.weak.as_ref(), window.mouse_position(), cx) {
             return;
         }
         // The gesture's reach: the new side — the diff's Modified side,
@@ -124,7 +124,7 @@ impl ReviewScreen {
         let line = hit.position().line();
         // The standing word again: its answer is on its way, or the
         // card stands for it — neither re-dispatches.
-        let standing = self.hover_query.as_ref();
+        let standing = self.peek_hover.hover_query();
         if standing.is_some_and(|(q_path, q_line, q_word)| {
             q_path == &path && *q_line == line && q_word == &word
         }) {
@@ -135,22 +135,22 @@ impl ReviewScreen {
         // card lands beside it when the answer arrives. The word's own
         // span stands by as the underline: it draws once the servers
         // answer that the symbol has a definition.
-        self.hover_generation += 1;
-        let id = self.hover_generation;
+        let id = self.peek_hover.bump_hover_generation();
         // The span counts the line's bytes — the unit the diff's spans
         // share — and rides transparent: the underline alone carries
         // the emphasis, the way a link reads.
         let underline = DiffSpanHighlight::new(hit.position().clone(), start..start + word.len())
             .with_background(gpui_kit::transparent_black())
             .with_underline();
-        self.hover_query = Some((path.clone(), line, word));
-        self.hover_anchor = window.mouse_position();
+        self.peek_hover
+            .set_hover_query(Some((path.clone(), line, word)));
+        self.peek_hover.set_hover_anchor(window.mouse_position());
         // The standing underline lowers — the gesture moved to a new
         // word — before the new home takes the query's name.
         self.lower_hover_underline(cx);
-        self.hover_sheet = sheet;
-        self.hover_pending_underline = Some(underline);
-        crate::app::clear_hover_card(self.weak.as_ref(), cx);
+        self.peek_hover.set_hover_sheet(sheet);
+        self.peek_hover.set_hover_pending_underline(Some(underline));
+        crate::hover_card::clear(self.weak.as_ref(), cx);
         let (tx, rx) = oneshot::channel();
         if !self.worker.send(worker::Job::Hover {
             target: self.target.clone(),
@@ -165,8 +165,8 @@ impl ReviewScreen {
             // The worker is gone: no docs will come; the card stays
             // down and nothing underlines. Hover is a transient
             // gesture — no toast over it.
-            self.hover_query = None;
-            self.hover_pending_underline = None;
+            self.peek_hover.set_hover_query(None);
+            self.peek_hover.set_hover_pending_underline(None);
             return;
         }
         spawn_hover_watch(id, rx, cx);
@@ -178,11 +178,11 @@ impl ReviewScreen {
     /// root lowers its card. Crate-visible: the card's layer lowers it
     /// when the pointer leaves the card's reach.
     pub(crate) fn hover_stand_down(&mut self, cx: &mut Context<Self>) {
-        self.hover_generation += 1;
-        self.hover_query = None;
-        self.hover_pending_underline = None;
+        self.peek_hover.bump_hover_generation();
+        self.peek_hover.set_hover_query(None);
+        self.peek_hover.set_hover_pending_underline(None);
         self.lower_hover_underline(cx);
-        crate::app::clear_hover_card(self.weak.as_ref(), cx);
+        crate::hover_card::clear(self.weak.as_ref(), cx);
     }
 
     /// Lower the standing underline — the diff's, or the peek sheet's
@@ -191,10 +191,10 @@ impl ReviewScreen {
     /// gesture does not reach — punctuation, the modifier let go — and
     /// those redraw nothing.
     fn lower_hover_underline(&mut self, cx: &mut Context<Self>) {
-        if self.hover_underline.take().is_some() {
+        if self.peek_hover.take_hover_underline().is_some() {
             cx.notify();
         }
-        if let Some(sheet) = self.hover_sheet.take() {
+        if let Some(sheet) = self.peek_hover.take_hover_sheet() {
             sheet.update(cx, |sheet, cx| sheet.set_file_underline(None, cx));
         }
     }
@@ -211,7 +211,7 @@ impl ReviewScreen {
         outcome: Option<worker::Outcome>,
         cx: &mut Context<Self>,
     ) {
-        if self.hover_generation != id {
+        if self.peek_hover.hover_generation() != id {
             return;
         }
         let probe = match outcome {
@@ -222,11 +222,14 @@ impl ReviewScreen {
         // once the servers say the symbol has a definition — on the
         // home the gesture stands in, the diff or the sheet.
         let defined = probe.as_ref().is_some_and(|probe| probe.defined);
-        let underline = self.hover_pending_underline.take().filter(|_| defined);
-        match self.hover_sheet.take() {
+        let underline = self
+            .peek_hover
+            .take_hover_pending_underline()
+            .filter(|_| defined);
+        match self.peek_hover.take_hover_sheet() {
             None => {
-                let drew = self.hover_underline.is_some() || underline.is_some();
-                self.hover_underline = underline;
+                let drew = self.peek_hover.hover_underline().is_some() || underline.is_some();
+                self.peek_hover.set_hover_underline(underline);
                 if drew {
                     cx.notify();
                 }
@@ -240,7 +243,7 @@ impl ReviewScreen {
             .and_then(|probe| probe.docs)
             .filter(|docs| !docs.text.trim().is_empty());
         if let Some(docs) = docs {
-            crate::app::show_hover_card(self.weak.as_ref(), docs, self.hover_anchor, cx);
+            crate::hover_card::show(self.weak.as_ref(), docs, self.peek_hover.hover_anchor(), cx);
         }
     }
 }
@@ -293,6 +296,7 @@ mod tests {
                         stack,
                         window.window_handle(),
                         worker.clone(),
+                        None,
                         PathBuf::from("."),
                         ReviewTarget::WorkingTree,
                         DiffMode::Unified,
@@ -325,8 +329,10 @@ mod tests {
         let (screen, cx) = screen_on(cx);
         cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.hover_generation = 1;
-                screen.hover_pending_underline = Some(pending_underline());
+                screen.peek_hover.bump_hover_generation();
+                screen
+                    .peek_hover
+                    .set_hover_pending_underline(Some(pending_underline()));
                 screen.on_hover_outcome(
                     1,
                     Some(worker::Outcome::Hover(Ok(worker::HoverOutcome {
@@ -336,7 +342,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    screen.hover_underline.is_some(),
+                    screen.peek_hover.hover_underline().is_some(),
                     "the definition's answer underlines the word"
                 );
             });
@@ -350,8 +356,10 @@ mod tests {
         let (screen, cx) = screen_on(cx);
         cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.hover_generation = 1;
-                screen.hover_pending_underline = Some(pending_underline());
+                screen.peek_hover.bump_hover_generation();
+                screen
+                    .peek_hover
+                    .set_hover_pending_underline(Some(pending_underline()));
                 screen.on_hover_outcome(
                     1,
                     Some(worker::Outcome::Hover(Ok(worker::HoverOutcome {
@@ -364,7 +372,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    screen.hover_underline.is_none(),
+                    screen.peek_hover.hover_underline().is_none(),
                     "no definition, no underline — docs alone do not draw one"
                 );
             });
@@ -378,12 +386,19 @@ mod tests {
         let (screen, cx) = screen_on(cx);
         cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.hover_pending_underline = Some(pending_underline());
-                screen.hover_underline = Some(pending_underline());
+                screen
+                    .peek_hover
+                    .set_hover_pending_underline(Some(pending_underline()));
+                screen
+                    .peek_hover
+                    .set_hover_underline(Some(pending_underline()));
                 screen.hover_stand_down(cx);
-                assert!(screen.hover_underline.is_none(), "the underline lowers");
                 assert!(
-                    screen.hover_pending_underline.is_none(),
+                    screen.peek_hover.hover_underline().is_none(),
+                    "the underline lowers"
+                );
+                assert!(
+                    screen.peek_hover.hover_pending_underline().is_none(),
                     "the held-back span goes with it"
                 );
             });
@@ -397,8 +412,12 @@ mod tests {
         let (screen, cx) = screen_on(cx);
         cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.hover_generation = 2;
-                screen.hover_pending_underline = Some(pending_underline());
+                // Two dispatches stand: the stamp moved past the answer's.
+                screen.peek_hover.bump_hover_generation();
+                screen.peek_hover.bump_hover_generation();
+                screen
+                    .peek_hover
+                    .set_hover_pending_underline(Some(pending_underline()));
                 screen.on_hover_outcome(
                     1, // the stamp the dispatch left behind
                     Some(worker::Outcome::Hover(Ok(worker::HoverOutcome {
@@ -408,7 +427,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    screen.hover_underline.is_none(),
+                    screen.peek_hover.hover_underline().is_none(),
                     "a superseded answer draws nothing"
                 );
             });
@@ -438,6 +457,7 @@ mod tests {
                         stack.clone(),
                         window.window_handle(),
                         worker.clone(),
+                        None,
                         PathBuf::from("."),
                         ReviewTarget::WorkingTree,
                         DiffMode::Unified,
@@ -471,10 +491,11 @@ mod tests {
         );
         cx.update(|window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.hover_generation = 1;
+                screen.peek_hover.bump_hover_generation();
                 screen.hover_at(None, Modifiers::default(), window, None, cx);
                 assert_eq!(
-                    screen.hover_generation, 1,
+                    screen.peek_hover.hover_generation(),
+                    1,
                     "the stand-down under the card is held"
                 );
             });
@@ -490,7 +511,8 @@ mod tests {
             screen.update(cx, |screen, cx| {
                 screen.hover_at(None, Modifiers::default(), window, None, cx);
                 assert_eq!(
-                    screen.hover_generation, 2,
+                    screen.peek_hover.hover_generation(),
+                    2,
                     "off the reach, the stand-down stands"
                 );
             });

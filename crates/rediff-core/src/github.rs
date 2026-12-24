@@ -165,7 +165,7 @@ pub struct GithubRepo {
 
 /// One open pull request, as the review flow and the picker read it.
 /// The serde derives carry the picker's cache: the last fetched list
-/// stands on disk between entries (see the desktop's `pr_cache`).
+/// stands on disk between entries (see the desktop's `cache::pr`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PullRequest {
     /// The repository-scoped number: `#123` on the screen.
@@ -413,7 +413,7 @@ pub fn review_verdict(reviews: &[PullRequestReview]) -> Option<PullRequestVerdic
 /// each thread's comments ride lines, unlike the issue and conversation
 /// comments, which appear nowhere on the page. The serde derives ride
 /// the review's own: the cache stands reviews between sessions (see the
-/// desktop's `reviews_cache`).
+/// desktop's `cache::reviews`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReviewThreadComment {
     /// The comment's ID — GitHub's own, stable across edits.
@@ -441,7 +441,7 @@ pub struct ReviewThreadComment {
 /// comments — oldest first.
 ///
 /// The serde derives carry the review cache: the last fetched reviews
-/// stand on disk between sessions (see the desktop's `reviews_cache`).
+/// stand on disk between sessions (see the desktop's `cache::reviews`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PullRequestReview {
     /// The review's ID — GitHub's own; the review comments key under
@@ -476,7 +476,7 @@ pub struct PullRequestReview {
 /// the node ID, the replies on the comments' database IDs.
 ///
 /// The serde derives carry the thread cache: the last fetched threads
-/// stand on disk between sessions (see the desktop's `thread_cache`).
+/// stand on disk between sessions (see the desktop's `cache::threads`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReviewThread {
     /// The thread's GraphQL node ID — the resolve and unresolve
@@ -1458,7 +1458,7 @@ impl GithubClient {
     /// therefore its check runs — do not exist until it is approved, so
     /// the Checks API never carries it. This reads the head's runs off
     /// the Actions API and keeps the ones the gate holds — the shapes
-    /// [`gates_on_approval`] reads. A head carrying none stands an empty
+    /// `gates_on_approval` reads. A head carrying none stands an empty
     /// list.
     pub async fn fetch_workflow_runs_awaiting_approval(
         &self,

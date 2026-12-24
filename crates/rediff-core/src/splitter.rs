@@ -28,8 +28,8 @@ use crate::{
 /// rather than sliced out of this text.
 ///
 /// The Tests filter's two views ride along, rendered by the core at
-/// split time: [`diff_without_tests`] (test hunks out) and
-/// [`diff_only_tests`] (test hunks in). Both stand empty when the
+/// split time: [`Self::diff_without_tests`] (test hunks out) and
+/// [`Self::diff_only_tests`] (test hunks in). Both stand empty when the
 /// chunk carries no test hunks — `Without` is then the whole diff and
 /// `Only` has nothing to show.
 ///
@@ -56,7 +56,7 @@ pub struct SplitChunk {
 /// One splitting session over a repo: owns the LLM and LSP clients.
 ///
 /// The diff itself is parsed per [`split`](Splitter::split) call —
-/// [`DiffArranger`] is cheap to build and the expensive parts (LSP
+/// `DiffArranger` is cheap to build and the expensive parts (LSP
 /// servers, the LLM agent) live on the clients. The conversation
 /// history does not: it is a fresh array per split, so one split's
 /// diff never reaches the next split's prompt.

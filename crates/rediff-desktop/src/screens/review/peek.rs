@@ -23,8 +23,8 @@ use std::path::PathBuf;
 
 use futures::channel::oneshot;
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, DefiniteLength, Entity, HighlightStyle, IntoElement,
-    Render, WeakEntity, Window,
+    App, AppContext as _, ClickEvent, Context, Entity, HighlightStyle, IntoElement, Render,
+    WeakEntity, Window,
     component::{
         ActiveTheme as _, WindowExt as _,
         diff::{
@@ -46,10 +46,11 @@ use crate::{
     app::Toast,
     entity,
     settings::UiSettings,
+    ui,
     worker::{self, PeekContext, PeekKind, PeekLocation},
 };
 
-use super::{ReviewScreen, hover};
+use super::{ReviewScreen, hover, sheet};
 
 /// The fraction of the window a peek sheet covers: code needs width —
 /// the sheet's 350px default fits a sentence, not a line of it.
@@ -437,21 +438,7 @@ impl Render for PeekSheetView {
 /// The pane while the query is in flight: the spinner and the word
 /// being looked up.
 fn loading_pane(word: &str, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .child(Spinner::new())
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("Looking up `{word}`…")),
-        )
-        .into_any_element()
+    ui::status::loading_pane(format!("Looking up `{word}`…"), cx)
 }
 
 /// The picker's list: one row per location — `path:line`, the name when
@@ -606,12 +593,7 @@ fn file_pane(
     match (&file.error, &file.content) {
         (Some(error), _) => centered_text_pane(error.clone(), cx),
         // The read is still in flight.
-        (None, None) => div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
+        (None, None) => ui::status::centered()
             .child(Spinner::new())
             .into_any_element(),
         // An empty file carries no code to read.
@@ -671,13 +653,7 @@ fn file_pane(
 
 /// A centered muted-text pane: the peek sheets' errors and emptiness.
 fn centered_text_pane(text: String, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_2()
+    ui::status::centered()
         .px_4()
         .child(
             div()
@@ -720,26 +696,24 @@ impl PeekSheetView {
 fn peek_sheet_builder(
     weak: WeakEntity<ReviewScreen>,
 ) -> impl Fn(Sheet, &mut Window, &mut App) -> Sheet + 'static {
-    Box::new(move |sheet: Sheet, _: &mut Window, cx: &mut App| {
+    sheet::scaffold(SHEET_FRACTION, move |sheet, _, cx| {
         let weak_close = weak.clone();
-        let body = entity::read_weak(Some(&weak), cx, |screen| screen.peek_sheets.last().cloned())
-            .flatten();
-        let sheet = sheet
-            .size(DefiniteLength::Fraction(SHEET_FRACTION))
-            .on_close(move |_, window, cx| {
-                // The gesture that stood in the closing sheet dies with
-                // it — the card and the underline lower.
-                entity::with_weak(Some(&weak_close), cx, |screen, cx| {
-                    screen.hover_stand_down(cx);
-                });
-                let more = entity::with_weak(Some(&weak_close), cx, |screen, _| {
-                    screen.peek_sheets.pop();
-                    !screen.peek_sheets.is_empty()
-                });
-                if more == Some(true) {
-                    window.open_sheet(cx, peek_sheet_builder(weak_close.clone()));
-                }
+        let body =
+            entity::read_weak(Some(&weak), cx, |screen| screen.peek_hover.peek_top()).flatten();
+        let sheet = sheet.on_close(move |_, window, cx| {
+            // The gesture that stood in the closing sheet dies with
+            // it — the card and the underline lower.
+            entity::with_weak(Some(&weak_close), cx, |screen, cx| {
+                screen.hover_stand_down(cx);
             });
+            let more = entity::with_weak(Some(&weak_close), cx, |screen, _| {
+                screen.peek_hover.pop_peek_sheet();
+                !screen.peek_hover.peek_sheets().is_empty()
+            });
+            if more == Some(true) {
+                window.open_sheet(cx, peek_sheet_builder(weak_close.clone()));
+            }
+        });
         match body {
             Some(view) => sheet.child(view),
             None => sheet,
@@ -752,9 +726,7 @@ fn peek_sheet_builder(
 /// does not fire the unwind callback, so the stack stands.
 fn replace_top_sheet(window: &mut Window, cx: &mut App, weak: Option<&WeakEntity<ReviewScreen>>) {
     let Some(weak) = weak else { return };
-    if window.has_active_sheet(cx) {
-        window.close_sheet(cx);
-    }
+    sheet::close_active(window, cx);
     window.open_sheet(cx, peek_sheet_builder(weak.clone()));
 }
 
@@ -859,16 +831,15 @@ impl ReviewScreen {
             );
             return None;
         }
-        let deeper = !self.peek_sheets.is_empty();
+        let deeper = !self.peek_hover.peek_sheets().is_empty();
         // The click's home while the stack still stands as the click
         // found it: a pane on top means the query was dispatched from
         // code in a sheet, and a same-file jump lands back in it.
         let from_sheet = self
-            .peek_sheets
-            .last()
+            .peek_hover
+            .peek_top()
             .is_some_and(|top| top.read(cx).is_file_pane());
-        self.peek_generation += 1;
-        let id = self.peek_generation;
+        let id = self.peek_hover.bump_peek_generation();
         let view = cx.new(|_| {
             PeekSheetView::new(
                 self.weak_self.clone(),
@@ -880,7 +851,7 @@ impl ReviewScreen {
                 },
             )
         });
-        self.peek_sheets.push(view);
+        self.peek_hover.push_peek_sheet(view);
         self.spawn_peek_watch(id, rx, cx);
         Some(deeper)
     }
@@ -889,7 +860,7 @@ impl ReviewScreen {
     /// on the picker — the trip deeper. `false` when the top sheet is no
     /// picker or the row is gone.
     pub(super) fn peek_pick(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
-        let Some(top) = self.peek_sheets.last().cloned() else {
+        let Some(top) = self.peek_hover.peek_top() else {
             return false;
         };
         let Some((path, landing)) = top.read(cx).location_at(index) else {
@@ -898,8 +869,7 @@ impl ReviewScreen {
         // The pick travels deeper: the gesture that stood lowers with
         // the trip, as any sheet opening does.
         self.hover_stand_down(cx);
-        self.peek_generation += 1;
-        let id = self.peek_generation;
+        let id = self.peek_hover.bump_peek_generation();
         let diff_state = FileBody::new_diff_state(cx);
         let view = cx.new(|_| {
             PeekSheetView::new(
@@ -908,7 +878,7 @@ impl ReviewScreen {
                 PeekBody::File(FileBody::loading(path.clone(), landing, diff_state)),
             )
         });
-        self.peek_sheets.push(view);
+        self.peek_hover.push_peek_sheet(view);
         self.peek_dispatch_file(path, id, cx);
         // The picker stood beneath — the caller swaps it out.
         true
@@ -990,16 +960,17 @@ impl ReviewScreen {
         cx: &mut Context<Self>,
     ) -> PeekOutcomeAction {
         let Some(ix) = self
-            .peek_sheets
+            .peek_hover
+            .peek_sheets()
             .iter()
             .position(|view| view.read(cx).request == id)
         else {
             return PeekOutcomeAction::Quiet;
         };
-        if ix + 1 != self.peek_sheets.len() {
+        if ix + 1 != self.peek_hover.peek_sheets().len() {
             return PeekOutcomeAction::Quiet;
         }
-        let view = self.peek_sheets[ix].clone();
+        let view = self.peek_hover.peek_sheets()[ix].clone();
         // A same-file definition jumps in place: no sheet stands
         // between the reviewer and the spot — the view the click came
         // from scrolls to it and marks it, and the loading sheet leaves
@@ -1014,11 +985,11 @@ impl ReviewScreen {
             if jumps {
                 let location = &result.locations[0];
                 let from_sheet = view.read(cx).loading_from_sheet();
-                self.peek_sheets.remove(ix);
+                self.peek_hover.remove_peek_sheet(ix);
                 if from_sheet {
                     // The pane beneath the loading sheet stands again —
                     // the jump lands within it.
-                    if let Some(pane) = self.peek_sheets.last().cloned() {
+                    if let Some(pane) = self.peek_hover.peek_top() {
                         pane.update(cx, |view, cx| view.jump_to(location, cx));
                     }
                 } else {
@@ -1102,7 +1073,7 @@ impl ReviewScreen {
         if close {
             // The sheet leaves the stack with its close. The window owes
             // nothing: the loading sheet never stood in it.
-            self.peek_sheets.remove(ix);
+            self.peek_hover.remove_peek_sheet(ix);
             PeekOutcomeAction::Quiet
         } else {
             // The sheet stands with its answer — the window owes it the
@@ -1122,7 +1093,7 @@ impl ReviewScreen {
             DiffSide::Modified,
             location.line,
         );
-        if !self.diff_state.read(cx).has_line(&position) {
+        if !self.diff_view.diff_state().read(cx).has_line(&position) {
             crate::app::toast(
                 self.weak.as_ref(),
                 Toast::Info,
@@ -1135,9 +1106,9 @@ impl ReviewScreen {
             );
             return;
         }
-        let diff_state = self.diff_state.clone();
+        let diff_state = self.diff_view.diff_state();
         diff_state.update(cx, |state, cx| state.scroll_to_line(position, cx));
-        self.jump_highlight = jump_highlight(location);
+        self.diff_view.set_jump_highlight(jump_highlight(location));
         cx.notify();
     }
 
@@ -1150,16 +1121,17 @@ impl ReviewScreen {
         cx: &mut Context<Self>,
     ) {
         let Some(ix) = self
-            .peek_sheets
+            .peek_hover
+            .peek_sheets()
             .iter()
             .position(|view| view.read(cx).request == id)
         else {
             return;
         };
-        if ix + 1 != self.peek_sheets.len() {
+        if ix + 1 != self.peek_hover.peek_sheets().len() {
             return;
         }
-        let view = self.peek_sheets[ix].clone();
+        let view = self.peek_hover.peek_sheets()[ix].clone();
         match outcome {
             Some(worker::Outcome::PeekFile(Ok(file))) => {
                 let path = file.path.to_string_lossy().into_owned();
@@ -1217,7 +1189,8 @@ impl ReviewScreen {
     /// the message.
     fn peek_set_file_error(&self, id: u64, error: &str, cx: &mut Context<Self>) {
         let Some(view) = self
-            .peek_sheets
+            .peek_hover
+            .peek_sheets()
             .iter()
             .find(|view| view.read(cx).request == id)
             .cloned()
@@ -1238,16 +1211,14 @@ impl ReviewScreen {
     /// a spawned tick: `go_back` runs inside key dispatch, which holds
     /// the window.
     pub(super) fn close_peek_sheets(&mut self, cx: &Context<Self>) {
-        if self.peek_sheets.is_empty() {
+        if self.peek_hover.peek_sheets().is_empty() {
             return;
         }
-        self.peek_sheets.clear();
+        self.peek_hover.clear_peek_sheets();
         let handle = self.window_handle;
         cx.spawn(async move |_: WeakEntity<Self>, cx| {
             let _ = handle.update(cx, |_, window, cx| {
-                if window.has_active_sheet(cx) {
-                    window.close_sheet(cx);
-                }
+                sheet::close_active(window, cx);
             });
         })
         .detach();
@@ -1718,6 +1689,7 @@ mod tests {
                         stack,
                         window.window_handle(),
                         worker.clone(),
+                        None,
                         PathBuf::from("."),
                         ReviewTarget::WorkingTree,
                         DiffMode::Unified,
@@ -1738,7 +1710,7 @@ mod tests {
 
     /// The stack's depth — how many sheets the screen carries.
     fn sheet_count(screen: &Entity<ReviewScreen>, cx: &mut gpui_kit::VisualTestContext) -> usize {
-        cx.update(|_window, cx| screen.read(cx).peek_sheets.len())
+        cx.update(|_window, cx| screen.read(cx).peek_hover.peek_sheets().len())
     }
 
     /// Whether the window carries an open sheet.
@@ -1780,7 +1752,7 @@ mod tests {
                 // The real picker rides a query's generation — stand the
                 // counter where the click that produced it left it, so
                 // the pick's own sheet carries a fresh id.
-                screen.peek_generation += 1;
+                screen.peek_hover.bump_peek_generation();
                 let theme = cx.theme().highlight_theme.clone();
                 let rows = locations
                     .into_iter()
@@ -1789,7 +1761,7 @@ mod tests {
                 let view = cx.new(|_| {
                     PeekSheetView::new(
                         screen.weak_self.clone(),
-                        screen.peek_generation,
+                        screen.peek_hover.peek_generation(),
                         PeekBody::Picker {
                             kind: PeekKind::References,
                             word: "thing".to_owned(),
@@ -1797,7 +1769,7 @@ mod tests {
                         },
                     )
                 });
-                screen.peek_sheets.push(view);
+                screen.peek_hover.push_peek_sheet(view);
             });
             window.open_sheet(cx, peek_sheet_builder(screen_for_window.downgrade()));
         });
@@ -1821,7 +1793,7 @@ mod tests {
         let failed = |cx: &mut gpui_kit::VisualTestContext| {
             cx.update(|_window, cx| {
                 matches!(
-                    &screen.read(cx).peek_sheets[1].read(cx).body,
+                    &screen.read(cx).peek_hover.peek_sheets()[1].read(cx).body,
                     PeekBody::File(file) if file.error.is_some()
                 )
             })
@@ -1876,7 +1848,7 @@ mod tests {
         let screen_for_window = screen.clone();
         cx.update(|window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.peek_generation += 1;
+                screen.peek_hover.bump_peek_generation();
                 let theme = cx.theme().highlight_theme.clone();
                 let rows = locations
                     .into_iter()
@@ -1885,7 +1857,7 @@ mod tests {
                 let view = cx.new(|_| {
                     PeekSheetView::new(
                         screen.weak_self.clone(),
-                        screen.peek_generation,
+                        screen.peek_hover.peek_generation(),
                         PeekBody::Picker {
                             kind: PeekKind::Definition,
                             word: "thing".to_owned(),
@@ -1893,7 +1865,7 @@ mod tests {
                         },
                     )
                 });
-                screen.peek_sheets.push(view);
+                screen.peek_hover.push_peek_sheet(view);
             });
             window.open_sheet(cx, peek_sheet_builder(screen_for_window.downgrade()));
         });
@@ -1949,9 +1921,9 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.peek_sheets.clear();
-                screen.peek_generation += 1;
-                let id = screen.peek_generation;
+                screen.peek_hover.clear_peek_sheets();
+                screen.peek_hover.bump_peek_generation();
+                let id = screen.peek_hover.peek_generation();
                 let view = cx.new(|_| {
                     PeekSheetView::new(
                         screen.weak_self.clone(),
@@ -1963,7 +1935,7 @@ mod tests {
                         },
                     )
                 });
-                screen.peek_sheets.push(view);
+                screen.peek_hover.push_peek_sheet(view);
                 screen.spawn_peek_watch(id, rx, cx);
             });
         });
@@ -2011,7 +1983,8 @@ mod tests {
             screen.update(cx, |screen, cx| {
                 let files = DiffFile::parse(&patch).expect("the patch parses");
                 screen
-                    .diff_state
+                    .diff_view
+                    .diff_state()
                     .update(cx, |state, cx| state.set_files(files, cx));
             });
         });
@@ -2020,9 +1993,9 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.peek_sheets.clear();
-                screen.peek_generation += 1;
-                let id = screen.peek_generation;
+                screen.peek_hover.clear_peek_sheets();
+                screen.peek_hover.bump_peek_generation();
+                let id = screen.peek_hover.peek_generation();
                 let view = cx.new(|_| {
                     PeekSheetView::new(
                         screen.weak_self.clone(),
@@ -2034,7 +2007,7 @@ mod tests {
                         },
                     )
                 });
-                screen.peek_sheets.push(view);
+                screen.peek_hover.push_peek_sheet(view);
                 screen.spawn_peek_watch(id, rx, cx);
             });
         });
@@ -2062,12 +2035,12 @@ mod tests {
             "the watch takes the answer"
         );
         let jumped = |cx: &mut gpui_kit::VisualTestContext| {
-            cx.update(|_window, cx| screen.read(cx).jump_highlight.is_some())
+            cx.update(|_window, cx| screen.read(cx).diff_view.jump_highlight().is_some())
         };
         wait_for(cx, jumped);
         settle(cx);
         assert!(
-            cx.update(|_window, cx| screen.read(cx).jump_highlight.is_some()),
+            cx.update(|_window, cx| screen.read(cx).diff_view.jump_highlight().is_some()),
             "the jump landed in place"
         );
         assert!(!sheet_open(cx), "the jump opened no sheet");
@@ -2108,9 +2081,9 @@ mod tests {
         // the landing spot carried — while its read runs.
         let single = cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.peek_sheets.clear();
-                screen.peek_generation += 1;
-                let id = screen.peek_generation;
+                screen.peek_hover.clear_peek_sheets();
+                screen.peek_hover.bump_peek_generation();
+                let id = screen.peek_hover.peek_generation();
                 let view = cx.new(|_| {
                     PeekSheetView::new(
                         screen.weak_self.clone(),
@@ -2124,7 +2097,7 @@ mod tests {
                         },
                     )
                 });
-                screen.peek_sheets.push(view);
+                screen.peek_hover.push_peek_sheet(view);
                 let action =
                     screen.on_peek_outcome(id, outcome(vec![location(3, Some("alpha"))]), cx);
                 assert!(
@@ -2132,7 +2105,7 @@ mod tests {
                     "one location keeps the sheet — the window owes its open"
                 );
                 matches!(
-                    &screen.peek_sheets[0].read(cx).body,
+                    &screen.peek_hover.peek_sheets()[0].read(cx).body,
                     PeekBody::File(file)
                         if file.content.is_none()
                             && file.landing == Some(Landing { line: 3, start_char: 4, end_char: 10 })
@@ -2144,9 +2117,9 @@ mod tests {
         // Several locations: the picker takes the sheet, carrying them.
         let picked = cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.peek_sheets.clear();
-                screen.peek_generation += 1;
-                let id = screen.peek_generation;
+                screen.peek_hover.clear_peek_sheets();
+                screen.peek_hover.bump_peek_generation();
+                let id = screen.peek_hover.peek_generation();
                 let view = cx.new(|_| {
                     PeekSheetView::new(
                         screen.weak_self.clone(),
@@ -2160,7 +2133,7 @@ mod tests {
                         },
                     )
                 });
-                screen.peek_sheets.push(view);
+                screen.peek_hover.push_peek_sheet(view);
                 let action = screen.on_peek_outcome(
                     id,
                     outcome(vec![location(3, None), location(7, None)]),
@@ -2171,7 +2144,7 @@ mod tests {
                     "the picker keeps the sheet — the window owes its open"
                 );
                 matches!(
-                    &screen.peek_sheets[0].read(cx).body,
+                    &screen.peek_hover.peek_sheets()[0].read(cx).body,
                     PeekBody::Picker { kind, word, rows }
                         if *kind == PeekKind::Definition
                             && word == "thing"
@@ -2190,9 +2163,9 @@ mod tests {
         let (screen, cx) = peek_over(cx);
         let closed = cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.peek_sheets.clear();
-                screen.peek_generation += 1;
-                let id = screen.peek_generation;
+                screen.peek_hover.clear_peek_sheets();
+                screen.peek_hover.bump_peek_generation();
+                let id = screen.peek_hover.peek_generation();
                 let view = cx.new(|_| {
                     PeekSheetView::new(
                         screen.weak_self.clone(),
@@ -2204,7 +2177,7 @@ mod tests {
                         },
                     )
                 });
-                screen.peek_sheets.push(view);
+                screen.peek_hover.push_peek_sheet(view);
                 screen.on_peek_outcome(
                     id,
                     Some(worker::Outcome::Peek(Ok(worker::PeekOutcome {
@@ -2221,7 +2194,7 @@ mod tests {
             "an empty answer closes the sheet — the window owes nothing"
         );
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).peek_sheets.len()),
+            cx.update(|_window, cx| screen.read(cx).peek_hover.peek_sheets().len()),
             0,
             "the closed sheet left the stack"
         );
@@ -2235,9 +2208,9 @@ mod tests {
         let (screen, cx) = peek_over(cx);
         let outside = cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.peek_sheets.clear();
-                screen.peek_generation += 1;
-                let id = screen.peek_generation;
+                screen.peek_hover.clear_peek_sheets();
+                screen.peek_hover.bump_peek_generation();
+                let id = screen.peek_hover.peek_generation();
                 let view = cx.new(|_| {
                     PeekSheetView::new(
                         screen.weak_self.clone(),
@@ -2251,7 +2224,7 @@ mod tests {
                         },
                     )
                 });
-                screen.peek_sheets.push(view);
+                screen.peek_hover.push_peek_sheet(view);
                 screen.on_peek_outcome(
                     id,
                     Some(worker::Outcome::Peek(Ok(worker::PeekOutcome {
@@ -2268,7 +2241,7 @@ mod tests {
             "an outside-project answer closes the sheet — the window owes nothing"
         );
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).peek_sheets.len()),
+            cx.update(|_window, cx| screen.read(cx).peek_hover.peek_sheets().len()),
             0,
             "the closed sheet left the stack"
         );
@@ -2286,15 +2259,16 @@ mod tests {
             screen.update(cx, |screen, cx| {
                 let files = DiffFile::parse(&patch).expect("the patch parses");
                 screen
-                    .diff_state
+                    .diff_view
+                    .diff_state()
                     .update(cx, |state, cx| state.set_files(files, cx));
             });
         });
         cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.peek_sheets.clear();
-                screen.peek_generation += 1;
-                let id = screen.peek_generation;
+                screen.peek_hover.clear_peek_sheets();
+                screen.peek_hover.bump_peek_generation();
+                let id = screen.peek_hover.peek_generation();
                 let view = cx.new(|_| {
                     PeekSheetView::new(
                         screen.weak_self.clone(),
@@ -2306,7 +2280,7 @@ mod tests {
                         },
                     )
                 });
-                screen.peek_sheets.push(view);
+                screen.peek_hover.push_peek_sheet(view);
                 // `alpha` defined on line 1, bytes 3..8 — the context
                 // carries the line's own text.
                 let location = PeekLocation {
@@ -2333,10 +2307,10 @@ mod tests {
                     "the loading sheet leaves with the jump — the window owes nothing"
                 );
                 assert!(
-                    screen.peek_sheets.is_empty(),
+                    screen.peek_hover.peek_sheets().is_empty(),
                     "no file pane stands up for an in-place jump"
                 );
-                let mark = screen.jump_highlight.as_ref().expect("the spot marks");
+                let mark = screen.diff_view.jump_highlight().expect("the spot marks");
                 assert_eq!(mark.span(), 3..8, "the definition's own bytes");
                 assert_eq!(mark.position().line(), 1);
                 assert_eq!(mark.position().path().as_str(), "a.rs");
@@ -2352,9 +2326,9 @@ mod tests {
         let (screen, cx) = peek_over(cx);
         let marked = cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.peek_sheets.clear();
-                screen.peek_generation += 1;
-                let id = screen.peek_generation;
+                screen.peek_hover.clear_peek_sheets();
+                screen.peek_hover.bump_peek_generation();
+                let id = screen.peek_hover.peek_generation();
                 // The pane the click came over — beneath the loading one.
                 let diff_state = FileBody::new_diff_state(cx);
                 let pane = cx.new(|_| {
@@ -2364,7 +2338,7 @@ mod tests {
                         PeekBody::File(FileBody::loading(PathBuf::from("a.rs"), None, diff_state)),
                     )
                 });
-                screen.peek_sheets.push(pane);
+                screen.peek_hover.push_peek_sheet(pane);
                 let loading = cx.new(|_| {
                     PeekSheetView::new(
                         screen.weak_self.clone(),
@@ -2376,7 +2350,7 @@ mod tests {
                         },
                     )
                 });
-                screen.peek_sheets.push(loading);
+                screen.peek_hover.push_peek_sheet(loading);
                 let location = PeekLocation {
                     path: PathBuf::from("a.rs"),
                     line: 2,
@@ -2397,9 +2371,13 @@ mod tests {
                     matches!(action, PeekOutcomeAction::Quiet),
                     "the loading sheet leaves with the jump — the window owes nothing"
                 );
-                assert_eq!(screen.peek_sheets.len(), 1, "the pane beneath stands");
+                assert_eq!(
+                    screen.peek_hover.peek_sheets().len(),
+                    1,
+                    "the pane beneath stands"
+                );
                 matches!(
-                    &screen.peek_sheets[0].read(cx).body,
+                    &screen.peek_hover.peek_sheets()[0].read(cx).body,
                     PeekBody::File(file)
                         if file.landing
                             == Some(Landing {
@@ -2454,8 +2432,8 @@ mod tests {
         let content = "fn one() {}\nfn two() {}\n";
         cx.update(|_window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.peek_generation += 1;
-                let id = screen.peek_generation;
+                screen.peek_hover.bump_peek_generation();
+                let id = screen.peek_hover.peek_generation();
                 let diff_state = FileBody::new_diff_state(cx);
                 let view = cx.new(|_| {
                     PeekSheetView::new(
@@ -2464,7 +2442,7 @@ mod tests {
                         PeekBody::File(FileBody::loading(PathBuf::from("a.rs"), None, diff_state)),
                     )
                 });
-                screen.peek_sheets.push(view);
+                screen.peek_hover.push_peek_sheet(view);
                 screen.on_peek_file_outcome(
                     id,
                     Some(worker::Outcome::PeekFile(Ok(worker::PeekFileOutcome {
@@ -2473,7 +2451,7 @@ mod tests {
                     }))),
                     cx,
                 );
-                screen.peek_sheets[0].update(cx, |view, cx| {
+                screen.peek_hover.peek_sheets()[0].update(cx, |view, cx| {
                     let PeekBody::File(file) = &mut view.body else {
                         panic!("the pane stands");
                     };
@@ -2507,7 +2485,7 @@ mod tests {
                             },
                         )
                     });
-                    screen.peek_sheets.push(view);
+                    screen.peek_hover.push_peek_sheet(view);
                 }
             });
         });
@@ -2550,12 +2528,14 @@ mod tests {
                 });
                 // The dispatch the hover left behind: the stamp, the
                 // home, and the word's span held back for the answer.
-                screen.hover_generation = 1;
-                screen.hover_sheet = Some(sheet.clone());
-                screen.hover_pending_underline = Some(DiffSpanHighlight::new(
-                    DiffLinePosition::new("a.rs", DiffSide::Modified, 3),
-                    4..9,
-                ));
+                screen.peek_hover.bump_hover_generation();
+                screen.peek_hover.set_hover_sheet(Some(sheet.clone()));
+                screen
+                    .peek_hover
+                    .set_hover_pending_underline(Some(DiffSpanHighlight::new(
+                        DiffLinePosition::new("a.rs", DiffSide::Modified, 3),
+                        4..9,
+                    )));
                 screen.on_hover_outcome(
                     1,
                     Some(worker::Outcome::Hover(Ok(worker::HoverOutcome {
@@ -2573,7 +2553,10 @@ mod tests {
                     "the definition's answer underlines the sheet's word"
                 );
                 // ...and not on the diff beneath it.
-                assert!(screen.hover_underline.is_none(), "the diff stays plain");
+                assert!(
+                    screen.peek_hover.hover_underline().is_none(),
+                    "the diff stays plain"
+                );
             });
         });
     }

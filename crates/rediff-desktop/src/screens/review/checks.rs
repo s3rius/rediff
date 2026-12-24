@@ -21,7 +21,7 @@
 //! waiting run is fleeting.
 //!
 //! The open's fetch stands the cached answer up at once
-//! ([`crate::checks_cache`]) and replaces it when the fresh one lands;
+//! ([`crate::cache::checks`]) and replaces it when the fresh one lands;
 //! the drain drops same-class jobs behind a newer one, so a dropped
 //! fetch re-rides once. The open's fetch and the retry's click carry
 //! the status bar's entry from their start to their end; the poll and
@@ -38,9 +38,9 @@
 //! row stands inert.
 
 use gpui_kit::{
-    Context, Hsla, InteractiveElement as _, StatefulInteractiveElement as _, WeakEntity,
+    Context, Hsla, InteractiveElement as _, WeakEntity,
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Sizable as _, Size, button::Button, h_flex,
+        ActiveTheme as _, Disableable as _, IconName, Sizable as _, button::Button, h_flex,
         scroll::ScrollableElement as _, spinner::Spinner, v_flex,
     },
     div,
@@ -48,9 +48,156 @@ use gpui_kit::{
 };
 use rediff_core::github::{CheckRun, PendingWorkflowRun};
 
-use crate::{checks_cache, entity, worker};
+use crate::{
+    activity::{self, Activity},
+    cache, entity, ui, worker,
+};
 
 use super::ReviewScreen;
+
+/// The Checks section's standing state: the head's check runs, the
+/// runs awaiting approval on it, and the fetches' and the approval's
+/// in-flight stands. The section's own footing — the fetches'
+/// crossings ride the screen's dispatch machinery.
+#[derive(Default)]
+pub(super) struct Checks {
+    /// The PR head's check runs: `None` until the first fetch lands,
+    /// `Some` (possibly empty) after — the section reads the difference
+    /// between "never fetched" and "no checks".
+    runs: Option<Vec<CheckRun>>,
+    /// The last fetch's complaint, standing inline until a fetch lands.
+    error: Option<String>,
+    /// The checks' fetch — the head's check runs and the runs awaiting
+    /// approval on it — is in flight: the poll does not queue behind
+    /// it, and a slow API never stacks polls.
+    fetching: bool,
+    /// The PR head's workflow runs awaiting approval — the fork and
+    /// first-time-contributor gate. `None` until the first fetch lands,
+    /// `Some` (possibly empty) after: a waiting run is a workflow run,
+    /// not a check run, so the section stands its rows above the check
+    /// runs, each over its Approve button.
+    pending_runs: Option<Vec<PendingWorkflowRun>>,
+    /// The last pending-runs fetch's complaint, standing inline until a
+    /// fetch lands — the section's own, never a toast.
+    pending_runs_error: Option<String>,
+    /// The run whose approval is in flight: its row's Approve button
+    /// stands the spinner and ignores its click until the answer lands.
+    approving_run: Option<u64>,
+}
+
+impl Checks {
+    /// The head's check runs, as the last landing stood them.
+    pub(super) fn runs(&self) -> Option<&[CheckRun]> {
+        self.runs.as_deref()
+    }
+
+    /// The last fetch's complaint, standing inline when one does.
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// A fetch is in flight.
+    pub(super) const fn fetching(&self) -> bool {
+        self.fetching
+    }
+
+    /// The runs awaiting approval, as the last landing stood them.
+    pub(super) fn pending_runs(&self) -> Option<&[PendingWorkflowRun]> {
+        self.pending_runs.as_deref()
+    }
+
+    /// The last pending-runs fetch's complaint, standing inline when
+    /// one does.
+    pub(super) fn pending_runs_error(&self) -> Option<&str> {
+        self.pending_runs_error.as_deref()
+    }
+
+    /// The run whose approval is in flight, when one is.
+    pub(super) const fn approving_run(&self) -> Option<u64> {
+        self.approving_run
+    }
+
+    /// A fetch stands up: `false` when one is already in flight — the
+    /// poll does not queue behind it, and a slow API never stacks
+    /// polls.
+    pub(super) const fn begin_fetch(&mut self) -> bool {
+        if self.fetching {
+            return false;
+        }
+        self.fetching = true;
+        true
+    }
+
+    /// The fetch's in-flight stand comes down, whatever the answer was.
+    pub(super) const fn end_fetch(&mut self) {
+        self.fetching = false;
+    }
+
+    /// A cached answer stands up at the open — `false` when an answer
+    /// already stands: this session's fetch is fresher than the cache.
+    pub(super) fn stand_cached(&mut self, checks: Vec<CheckRun>) -> bool {
+        if self.runs.is_some() {
+            return false;
+        }
+        self.runs = Some(checks);
+        true
+    }
+
+    /// The fetch's answer lands: each read's answer stands over its own
+    /// dimension — the runs over the list and the pending runs over
+    /// theirs, a failed read's complaint standing inline until the next
+    /// fetch lands. The lists stand as they were.
+    pub(super) fn land(
+        &mut self,
+        checks: Result<Vec<CheckRun>, String>,
+        pending: Result<Vec<PendingWorkflowRun>, String>,
+    ) {
+        match checks {
+            Ok(checks) => {
+                self.runs = Some(checks);
+                self.error = None;
+            }
+            Err(err) => {
+                // The complaint stands inline until a fetch lands; the
+                // list stands as it was.
+                self.error = Some(err);
+            }
+        }
+        match pending {
+            Ok(runs) => {
+                self.pending_runs = Some(runs);
+                self.pending_runs_error = None;
+            }
+            Err(err) => {
+                self.pending_runs_error = Some(err);
+            }
+        }
+    }
+
+    /// An approval stands up: `false` when one is already in flight — a
+    /// second click while the first runs would queue a duplicate.
+    pub(super) const fn begin_approval(&mut self, run_id: u64) -> bool {
+        if self.approving_run.is_some() {
+            return false;
+        }
+        self.approving_run = Some(run_id);
+        true
+    }
+
+    /// The approval's in-flight stand comes down, whatever the answer
+    /// was.
+    pub(super) const fn end_approval(&mut self) {
+        self.approving_run = None;
+    }
+
+    /// The approved run leaves the pending list at once: the approval
+    /// landed, and the re-reads replace it.
+    pub(super) fn drop_approved_run(&mut self, run_id: u64) {
+        if let Some(runs) = self.pending_runs.as_mut() {
+            runs.retain(|run| run.id != run_id);
+        }
+    }
+}
 
 impl ReviewScreen {
     /// The checks' fetch, riding the status bar: the open's fetch and
@@ -91,17 +238,11 @@ impl ReviewScreen {
         let Some(number) = self.pr_number() else {
             return;
         };
-        if self.checks_fetching {
+        if !self.checks.begin_fetch() {
             return;
         }
-        self.checks_fetching = true;
         if !quiet {
-            crate::app::busy(
-                self.weak.as_ref(),
-                crate::app::BUSY_CHECKS,
-                Some("Fetching checks…"),
-                cx,
-            );
+            activity::acquire(self.weak.as_ref(), Activity::Checks, "Fetching checks…", cx);
         }
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -110,9 +251,9 @@ impl ReviewScreen {
             number,
             reply: tx,
         }) {
-            self.checks_fetching = false;
+            self.checks.end_fetch();
             if !quiet {
-                crate::app::busy(self.weak.as_ref(), crate::app::BUSY_CHECKS, None, cx);
+                activity::clear(self.weak.as_ref(), Activity::Checks, cx);
             }
             return;
         }
@@ -144,9 +285,9 @@ impl ReviewScreen {
             }
             if let Some(screen) = this.upgrade() {
                 screen.update(cx, |screen, cx| {
-                    screen.checks_fetching = false;
+                    screen.checks.end_fetch();
                     if !quiet {
-                        crate::app::busy(screen.weak.as_ref(), crate::app::BUSY_CHECKS, None, cx);
+                        activity::clear(screen.weak.as_ref(), Activity::Checks, cx);
                     }
                     // The staleness guard: the answer stands only for
                     // the pull request it was fetched for — a screen
@@ -164,41 +305,25 @@ impl ReviewScreen {
                         // without one — a waiting run is
                         // fleeting.
                         if let Ok(checks) = &answer.checks {
-                            checks_cache::store(
-                                checks_cache::default_dir().as_deref(),
+                            cache::checks::store(
+                                cache::checks::default_dir().as_deref(),
                                 &screen.repo_root,
                                 number,
                                 checks,
                             );
                         }
-                        match answer.checks {
-                            Ok(checks) => {
-                                screen.checks = Some(checks);
-                                screen.checks_error = None;
-                            }
-                            Err(err) => {
-                                // The complaint stands inline until
-                                // a fetch lands; the list stands as
-                                // it was.
-                                screen.checks_error = Some(err);
-                            }
-                        }
-                        match answer.pending {
-                            Ok(runs) => {
-                                screen.pending_runs = Some(runs);
-                                screen.pending_runs_error = None;
-                            }
-                            Err(err) => {
-                                screen.pending_runs_error = Some(err);
-                            }
-                        }
+                        // The answer stands over its own dimensions: the
+                        // runs over the list and the pending runs over
+                        // theirs; a failed read's complaint stands
+                        // inline until the next fetch lands.
+                        screen.checks.land(answer.checks, answer.pending);
                     }
                     cx.notify();
                 });
             } else if !quiet {
                 // The page is gone: the fetch's business ends anyway —
                 // the status bar's entry clears through the root.
-                crate::app::busy(root.as_ref(), crate::app::BUSY_CHECKS, None, cx);
+                activity::clear(root.as_ref(), Activity::Checks, cx);
             }
         })
         .detach();
@@ -217,11 +342,11 @@ impl ReviewScreen {
         let Some(number) = self.pr_number() else {
             return;
         };
-        if self.checks.is_some() {
+        if self.checks.runs().is_some() {
             return;
         }
-        if let Some(checks) = checks_cache::lookup(dir, &self.repo_root, number) {
-            self.checks = Some(checks);
+        if let Some(checks) = cache::checks::lookup(dir, &self.repo_root, number) {
+            self.checks.stand_cached(checks);
             cx.notify();
         }
     }
@@ -237,10 +362,9 @@ impl ReviewScreen {
     /// this one directly, unlike the background reads' standing
     /// complaints.
     pub(super) fn approve_workflow_run(&mut self, run_id: u64, cx: &mut Context<Self>) {
-        if self.approving_run.is_some() {
+        if !self.checks.begin_approval(run_id) {
             return;
         }
-        self.approving_run = Some(run_id);
         cx.notify();
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -249,7 +373,7 @@ impl ReviewScreen {
             run_id,
             reply: tx,
         }) {
-            self.approving_run = None;
+            self.checks.end_approval();
             crate::app::toast(
                 self.weak.as_ref(),
                 crate::app::Toast::Error,
@@ -263,14 +387,12 @@ impl ReviewScreen {
             let outcome = rx.await.ok();
             if let Some(screen) = this.upgrade() {
                 screen.update(cx, |screen, cx| {
-                    screen.approving_run = None;
+                    screen.checks.end_approval();
                     match outcome {
                         Some(worker::Outcome::WorkflowRunApproved(Ok(id))) => {
                             // The run leaves the list at once: the
                             // approval landed, the re-reads replace it.
-                            if let Some(runs) = screen.pending_runs.as_mut() {
-                                runs.retain(|run| run.id != id);
-                            }
+                            screen.checks.drop_approved_run(id);
                             crate::app::toast(
                                 screen.weak.as_ref(),
                                 crate::app::Toast::Success,
@@ -727,13 +849,13 @@ pub(super) fn check_click(run: &CheckRun) -> CheckClick {
 /// empty line never stand together. While no answer stands and a fetch
 /// rides, the section stands its own wait — the spinner over its words.
 pub(super) fn check_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    if let Some(error) = screen.checks_error.as_deref() {
+    if let Some(error) = screen.checks.error() {
         return checks_error_row(screen, error, cx);
     }
     // The runs awaiting approval stand above the check runs: nothing on
     // the head starts until they are approved.
-    let pending = screen.pending_runs.as_deref().unwrap_or_default();
-    let pending_error = screen.pending_runs_error.as_deref();
+    let pending = screen.checks.pending_runs().unwrap_or_default();
+    let pending_error = screen.checks.pending_runs_error();
     if pending.is_empty() && pending_error.is_none() {
         return checks_body(screen, cx);
     }
@@ -751,7 +873,7 @@ pub(super) fn check_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit:
         list = list.child(pending_error_row(error, cx));
     }
     list = list.children(pending.iter().map(|run| pending_run_row(screen, run, cx)));
-    match screen.checks.as_deref() {
+    match screen.checks.runs() {
         Some(checks) if !checks.is_empty() => {
             list = list.children(
                 sorted_checks(checks)
@@ -759,7 +881,7 @@ pub(super) fn check_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit:
                     .map(|run| check_row(screen, run, cx)),
             );
         }
-        None if screen.checks_fetching => {
+        None if screen.checks.fetching() => {
             list = list.child(checks_loading_row(cx));
         }
         _ => {
@@ -775,8 +897,8 @@ pub(super) fn check_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit:
 fn checks_body(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     // No answer standing yet: the fetch's spinner while one rides, the
     // quiet line standing the wait of a fetch that has not stood up.
-    let Some(checks) = screen.checks.as_deref() else {
-        return if screen.checks_fetching {
+    let Some(checks) = screen.checks.runs() else {
+        return if screen.checks.fetching() {
             checks_loading_row(cx)
         } else {
             no_checks_row(cx)
@@ -803,33 +925,15 @@ fn checks_body(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElemen
 /// The Checks section's wait: the fetch's spinner over its words — the
 /// section stands its own progress while no answer stands up.
 fn checks_loading_row(cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    let muted = cx.theme().muted_foreground;
-    h_flex()
-        .gap_2()
-        .items_center()
-        .px_3()
-        .py_2()
+    ui::status::loading_line("Fetching checks…", cx)
         .debug_selector(|| "checks-loading-row".to_owned())
-        .child(Spinner::new().with_size(Size::Small))
-        .child(div().text_sm().text_color(muted).child("Fetching checks…"))
         .into_any_element()
 }
 
 /// The Checks section's quiet line: no checks standing — an answer
 /// that carries none, or none fetched yet and none fetching.
 fn no_checks_row(cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    div()
-        .flex_1()
-        .min_h_0()
-        .px_3()
-        .py_2()
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("No checks yet"),
-        )
-        .into_any_element()
+    ui::status::quiet_line("No checks yet", cx).into_any_element()
 }
 
 /// The Checks section's error row (D2): the fetch's complaint standing
@@ -842,25 +946,12 @@ fn checks_error_row(
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let hover = cx.theme().list_hover;
     // The row's handler outlives the render — own the handle it rides.
     let weak = screen.weak_self.clone();
-    // The tooltip in its literal words — the Div's tooltip rides the
-    // view-builder form the sidebar's counters ride.
-    let tooltip = "Click to retry".to_owned();
-    v_flex()
-        .id("checks-error-row")
-        .debug_selector(|| "checks-error-row".to_owned())
-        .min_w_0()
-        .px_2()
-        .py_1()
-        .rounded(cx.theme().radius)
-        .cursor_pointer()
-        .hover(move |this| this.bg(hover))
-        .tooltip(move |_, cx| {
-            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()))
-                .into()
-        })
+    ui::row::Row::new("checks-error-row")
+        .debug_selector("checks-error-row")
+        // The tooltip in its literal words — the row's click retries.
+        .tooltip("Click to retry")
         .on_click(move |_, _, cx| {
             let weak = weak.clone();
             entity::with_weak(weak.as_ref(), cx, |screen, cx| {
@@ -892,11 +983,8 @@ fn checks_error_row(
 /// is background business, and the runs' rows need no hand to stand.
 fn pending_error_row(error: &str, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    div()
-        .debug_selector(|| "pending-runs-error-row".to_owned())
-        .min_w_0()
-        .px_2()
-        .py_1()
+    ui::row::Row::new("pending-runs-error-row")
+        .debug_selector("pending-runs-error-row")
         .child(
             h_flex()
                 .gap_2()
@@ -925,40 +1013,28 @@ fn pending_error_row(error: &str, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
 /// name (truncated), and the time — the row's click routes per D6.
 fn check_row(screen: &ReviewScreen, run: &CheckRun, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let hover = cx.theme().list_hover;
     let display = check_display(run);
     let time = check_time_text(run);
     // The row's handler outlives the render — own the handle it rides.
     let weak = screen.weak_self.clone();
     let check_id = run.id;
-    let mut row = v_flex()
-        .id(format!("check-sidebar-row-{check_id}"))
-        .debug_selector(move || format!("check-sidebar-row-{check_id}"))
-        .min_w_0()
-        .px_2()
-        .py_1()
-        .rounded(cx.theme().radius);
+    let row_id = format!("check-sidebar-row-{check_id}");
+    let mut row = ui::row::Row::new(row_id.clone()).debug_selector(row_id);
     // The clickable rows light up on hover and carry their click; the
     // inert ones stand still.
     match check_click(run) {
         CheckClick::Sheet => {
-            row = row
-                .cursor_pointer()
-                .hover(move |this| this.bg(hover))
-                .on_click(move |_, window, cx| {
-                    let weak = weak.clone();
-                    entity::with_weak(weak.as_ref(), cx, move |screen, cx| {
-                        screen.open_check_sheet(check_id, window, cx);
-                    });
+            row = row.on_click(move |_, window, cx| {
+                let weak = weak.clone();
+                entity::with_weak(weak.as_ref(), cx, move |screen, cx| {
+                    screen.open_check_sheet(check_id, window, cx);
                 });
+            });
         }
         CheckClick::Url(url) => {
-            row = row
-                .cursor_pointer()
-                .hover(move |this| this.bg(hover))
-                .on_click(move |_, _, cx| {
-                    cx.open_url(&url);
-                });
+            row = row.on_click(move |_, _, cx| {
+                cx.open_url(&url);
+            });
         }
         CheckClick::Inert => {}
     }
@@ -1001,25 +1077,16 @@ fn pending_run_row(
     run: &PendingWorkflowRun,
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
-    let hover = cx.theme().list_hover;
     let run_id = run.id;
-    let mut row = v_flex()
-        .id(format!("pending-run-row-{run_id}"))
-        .debug_selector(move || format!("pending-run-row-{run_id}"))
-        .min_w_0()
-        .px_2()
-        .py_1()
-        .rounded(cx.theme().radius);
+    let row_id = format!("pending-run-row-{run_id}");
+    let mut row = ui::row::Row::new(row_id.clone()).debug_selector(row_id);
     // The row carries the run's page when it has one.
     if let Some(url) = run.html_url.clone() {
-        row = row
-            .cursor_pointer()
-            .hover(move |this| this.bg(hover))
-            .on_click(move |_, _, cx| {
-                cx.open_url(&url);
-            });
+        row = row.on_click(move |_, _, cx| {
+            cx.open_url(&url);
+        });
     }
-    let approving = screen.approving_run == Some(run_id);
+    let approving = screen.checks.approving_run() == Some(run_id);
     // The button's handler outlives the render — own the handle it rides.
     let weak_approve = screen.weak_self.clone();
     let approve = Button::new(format!("approve-workflow-run-{run_id}"))
@@ -1077,13 +1144,13 @@ pub(super) fn checks_header_badge(
     cx: &gpui_kit::App,
 ) -> Option<gpui_kit::AnyElement> {
     let mut children: Vec<gpui_kit::AnyElement> = Vec::new();
-    if let Some(pending) = screen.pending_runs.as_deref()
+    if let Some(pending) = screen.checks.pending_runs()
         && !pending.is_empty()
     {
         children.push(pending_runs_badge(pending.len(), cx));
     }
     children.extend(
-        check_badges(screen.checks.as_deref().unwrap_or_default())
+        check_badges(screen.checks.runs().unwrap_or_default())
             .into_iter()
             .map(|badge| check_badge(badge, cx)),
     );
@@ -1102,32 +1169,45 @@ pub(super) fn checks_header_badge(
     )
 }
 
-/// The pending runs' header badge: the action-required icon and the
-/// count, tinted the warning tint the rows tint them.
-fn pending_runs_badge(count: usize, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+/// One mini-badge: the state's icon and count, tinted together — the
+/// header's at-a-glance stand, whatever the state.
+fn count_badge(
+    status: gpui_kit::AnyElement,
+    count: usize,
+    color: Hsla,
+    debug_selector: String,
+) -> gpui_kit::AnyElement {
     h_flex()
         .gap_1()
         .items_center()
         .text_xs()
-        .text_color(cx.theme().colors.warning)
-        .debug_selector(|| "checks-badge-pending".to_owned())
-        .child(check_status_element(CheckDisplay::ActionRequired, cx))
+        .text_color(color)
+        .debug_selector(move || debug_selector)
+        .child(status)
         .child(count.to_string())
         .into_any_element()
+}
+
+/// The pending runs' header badge: the action-required icon and the
+/// count, tinted the warning tint the rows tint them.
+fn pending_runs_badge(count: usize, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    count_badge(
+        check_status_element(CheckDisplay::ActionRequired, cx),
+        count,
+        cx.theme().colors.warning,
+        "checks-badge-pending".to_owned(),
+    )
 }
 
 /// One mini-badge: the state's icon and count, tinted together.
 fn check_badge(badge: CheckBadge, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let display = badge.display;
-    h_flex()
-        .gap_1()
-        .items_center()
-        .text_xs()
-        .text_color(check_status_color(display, cx))
-        .debug_selector(move || format!("checks-badge-{display:?}"))
-        .child(check_status_element(display, cx))
-        .child(badge.count.to_string())
-        .into_any_element()
+    count_badge(
+        check_status_element(display, cx),
+        badge.count,
+        check_status_color(display, cx),
+        format!("checks-badge-{display:?}"),
+    )
 }
 
 /// The display state's icon element, tinted the way the rows tint it

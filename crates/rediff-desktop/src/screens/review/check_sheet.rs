@@ -30,8 +30,8 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::{
-    ClipboardItem, Context, DefiniteLength, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, Render, StatefulInteractiveElement as _, WeakEntity, Window,
+    ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, Render,
+    StatefulInteractiveElement as _, WeakEntity, Window,
     base::SelectableText,
     component::{
         ActiveTheme as _, Placement, Sizable as _, WindowExt as _,
@@ -49,8 +49,9 @@ use gpui_kit::{
 use rediff_core::github::{CheckRun, WorkflowJobLog, WorkflowJobStep};
 
 use crate::{
+    activity::{self, Activity},
     app::{self, RediffApp},
-    check_logs_cache, entity,
+    cache, entity,
     worker::{self, WorkerHandle},
 };
 
@@ -60,6 +61,7 @@ use super::{
         CheckClick, check_click, check_display, check_status_element, display_from, job_time_text,
         stamp_epoch_secs, strip_ansi,
     },
+    sheet,
 };
 
 /// The fraction of the window the sheet covers: log lines need width —
@@ -616,8 +618,8 @@ impl CheckSheetView {
         // this check renders while the fresh fetch replaces it when it
         // lands — a cache remembers, it does not police. A miss stands
         // nothing: the fetch's spinner covers the wait.
-        if let Some(cached) = check_logs_cache::lookup(
-            check_logs_cache::default_dir().as_deref(),
+        if let Some(cached) = cache::logs::lookup(
+            cache::logs::default_dir().as_deref(),
             &view.repo_root,
             check.id,
         ) {
@@ -649,10 +651,10 @@ impl CheckSheetView {
         // The status bar carries the fetch from its start to its end —
         // the one wait the sheet carries. A stored answer already
         // stands: the list renders it, the bar carries the refresh.
-        crate::app::busy(
+        activity::acquire(
             view.app_weak.as_ref(),
-            crate::app::BUSY_CHECK_LOGS,
-            Some("Fetching logs…"),
+            Activity::CheckLogs,
+            "Fetching logs…",
             cx,
         );
         view.loading = view.logs.is_none();
@@ -673,7 +675,7 @@ impl CheckSheetView {
             } else {
                 // The sheet went before the answer landed: the status
                 // bar's entry still clears through the root's handle.
-                crate::app::busy(app_weak.as_ref(), crate::app::BUSY_CHECK_LOGS, None, cx);
+                activity::clear(app_weak.as_ref(), Activity::CheckLogs, cx);
             }
         })
         .detach();
@@ -701,18 +703,13 @@ impl CheckSheetView {
     /// the answer was.
     fn land_fetch(&mut self, outcome: Option<worker::Outcome>, cx: &mut Context<Self>) {
         self.loading = false;
-        crate::app::busy(
-            self.app_weak.as_ref(),
-            crate::app::BUSY_CHECK_LOGS,
-            None,
-            cx,
-        );
+        activity::clear(self.app_weak.as_ref(), Activity::CheckLogs, cx);
         match outcome {
             Some(worker::Outcome::CheckLogs(Ok(logs))) => {
                 // The fresh answer stands in the cache: the next open
                 // renders it at once, this sheet's landing replacing it.
-                check_logs_cache::store(
-                    check_logs_cache::default_dir().as_deref(),
+                cache::logs::store(
+                    cache::logs::default_dir().as_deref(),
                     &self.repo_root,
                     self.check.id,
                     &logs,
@@ -1304,7 +1301,7 @@ impl ReviewScreen {
         // list — a check the list no longer carries opens no sheet.
         let Some(check) = self
             .checks
-            .as_ref()
+            .runs()
             .and_then(|checks| checks.iter().find(|run| run.id == check_id).cloned())
         else {
             return;
@@ -1312,11 +1309,9 @@ impl ReviewScreen {
         if check_click(&check) != CheckClick::Sheet {
             return;
         }
-        close_check_sheet(window, cx);
-        // The view stands up once, here — the builder reuses it. A view
-        // built inside the builder itself lands outside the sheet's hit
-        // tree: the builder runs per paint pass, and each fresh entity
-        // draws without a hitbox of its own.
+        sheet::close_active(window, cx);
+        // The view stands up once, here — the builder reuses it: the
+        // sheet module's liveness discipline.
         let view = cx.new(|cx| {
             CheckSheetView::new(
                 &check,
@@ -1332,16 +1327,6 @@ impl ReviewScreen {
         let view_weak = view.downgrade();
         view.update(cx, |view, _| view.set_self_weak(view_weak));
         window.open_sheet_at(Placement::Right, cx, check_sheet_builder(view));
-    }
-}
-
-/// Close the standing checks sheet, if one stands — the sheet layer
-/// keeps a single top, so this clears whatever stands before the new
-/// one opens. A free function: the sheet's standing belongs to the
-/// window, not to any one screen's state.
-fn close_check_sheet(window: &mut Window, cx: &mut gpui_kit::App) {
-    if window.has_active_sheet(cx) {
-        window.close_sheet(cx);
     }
 }
 
@@ -1381,18 +1366,13 @@ fn download_log(
 fn check_sheet_builder(
     view: Entity<CheckSheetView>,
 ) -> impl Fn(Sheet, &mut Window, &mut gpui_kit::App) -> Sheet + 'static {
-    Box::new(move |sheet: Sheet, _: &mut Window, _: &mut gpui_kit::App| {
-        // The builder rides `Fn`: every paint pass hands the sheet its
-        // own handle to the one view, standing it up once.
-        sheet
-            .size(DefiniteLength::Fraction(SHEET_FRACTION))
-            .child(view.clone())
-    })
+    sheet::scaffold(SHEET_FRACTION, move |sheet, _, _| sheet.child(view.clone()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screens::review::SidebarSection;
 
     /// A job for the model tests: the fields the sheet reads, the rest
     /// standing default.
@@ -2038,6 +2018,7 @@ mod tests {
                         stack,
                         window.window_handle(),
                         worker.clone(),
+                        None,
                         std::path::PathBuf::from("/nonexistent-rediff-checks-test"),
                         ReviewTarget::PullRequest {
                             number: 12,
@@ -2057,8 +2038,8 @@ mod tests {
         });
         let screen = slot.borrow().clone().expect("the screen was built");
         screen.update(cx, |screen, cx| {
-            screen.loading = false;
-            screen.checks_open = true;
+            screen.session.finish_dispatch();
+            screen.sidebar.toggle_section(SidebarSection::Checks);
             seed(screen);
             cx.notify();
         });
@@ -2098,6 +2079,7 @@ mod tests {
                     stack.clone(),
                     window.window_handle(),
                     worker.clone(),
+                    None,
                     std::path::PathBuf::from("/nonexistent-rediff-checks-test"),
                     ReviewTarget::PullRequest {
                         number: 12,
@@ -2350,7 +2332,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_checks_section_lists_the_head_runs(cx: &mut gpui_kit::TestAppContext) {
         let (_screen, cx) = checks_over(cx, |screen| {
-            screen.checks = Some(vec![
+            screen.checks.stand_cached(vec![
                 check(
                     1,
                     "build",
@@ -2397,8 +2379,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_checks_section_stands_its_wait_while_fetching(cx: &mut gpui_kit::TestAppContext) {
         let (_screen, cx) = checks_over(cx, |screen| {
-            screen.checks = None;
-            screen.checks_fetching = true;
+            screen.checks.begin_fetch();
         });
         assert!(
             cx.debug_bounds("sidebar-checks-toggle").is_some(),
@@ -2422,7 +2403,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_completed_actions_row_opens_its_sheet(cx: &mut gpui_kit::TestAppContext) {
         let (_screen, cx) = checks_over(cx, |screen| {
-            screen.checks = Some(vec![
+            screen.checks.stand_cached(vec![
                 check(
                     1,
                     "build",

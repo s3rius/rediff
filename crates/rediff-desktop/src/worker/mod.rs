@@ -1,7 +1,7 @@
 //! The review worker: one dedicated OS thread owning the git +
 //! split pipeline, with its own tokio runtime.
 //!
-//! The [`Splitter`](rediff_core::Splitter) futures are deliberately `!Send`,
+//! The [`Splitter`] futures are deliberately `!Send`,
 //! so the session can never live on the GPUI executor's move-across-threads
 //! path — it lives here, on one thread, sequentially. The UI sends jobs
 //! over a channel; a new job supersedes queued ones (latest wins), and the
@@ -24,12 +24,18 @@
 //! shuts down both. The splitters and the worktree themselves live
 //! on until the project closes.
 //!
-//! A finished split stands in the [`split_cache`] — one file per repo
+//! A finished split stands in the [`crate::cache::splits`] — one file per repo
 //! and target — under the hash of its diff: a review of unchanged
 //! content is served the stored chunks whole — only the language
 //! servers start — while content that moved re-splits and replaces its
 //! entry. A regeneration never reads the cache: it asked for a fresh
 //! grouping.
+//!
+//! The worker's own business splits by domain: [`github`] carries every
+//! call that is GitHub's own — the reads, the writes, the publish — and
+//! the access module they ride; [`peek`] carries the peek family's
+//! bodies — the symbol queries, the file read, the hover docs. The
+//! loop, the protocol, and the review flow stay here.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -37,24 +43,22 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use futures::channel::mpsc as fmpsc;
 use futures::channel::oneshot;
 use rediff_core::{
-    Definition, HoverDocs, LSPClient, SplitChunk, Splitter,
+    HoverDocs, SplitChunk, Splitter,
     config::{ContextMode, RediffConfig},
     git,
     github::{
-        self, CheckRun, GithubUser, PendingWorkflowRun, PullRequest, PullRequestDiscussion,
-        PullRequestReview, ReviewThread, WorkflowJobLog,
+        CheckRun, GithubUser, PendingWorkflowRun, PullRequest, PullRequestDiscussion,
+        PullRequestReview, ReviewComment, ReviewEvent, ReviewThread, WorkflowJobLog,
     },
     observer::{SplitEvent, SplitObserver},
 };
-use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::{
-    autodownload::Notice,
-    github_auth::{self, GithubAuth},
-    split_cache,
-};
+use crate::{autodownload::Notice, cache};
+
+mod github;
+mod peek;
 
 /// The repo watcher's polling period: how often each visible
 /// page re-reads the git state behind it — the branch list on the project
@@ -64,7 +68,7 @@ use crate::{
 /// thread.
 pub const REPO_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The pull-request watcher's polling period: how often the root
+/// The pull-request watcher's polling period: how often the watcher
 /// re-fetches the open pull-request list to judge what moved — heads,
 /// activity, the list itself. Slower than the repo watcher's git reads:
 /// every poll is a GitHub API call against the account's rate limit,
@@ -374,9 +378,9 @@ pub enum Job {
     SubmitPullRequestReview {
         repo: PathBuf,
         number: u64,
-        event: github::ReviewEvent,
+        event: ReviewEvent,
         body: Option<String>,
-        comments: Vec<github::ReviewComment>,
+        comments: Vec<ReviewComment>,
         reply: oneshot::Sender<Outcome>,
     },
     /// The signed-in account's face for the reviewer: the login and the
@@ -663,45 +667,6 @@ pub struct PeekContext {
     pub index: usize,
 }
 
-/// The preview window's reach above and below a hit: two lines of
-/// context on either side of the location's own line — five in all.
-const PEEK_CONTEXT_RADIUS: usize = 2;
-
-/// The lines around `line` (one-based, the sheet's unit) in the
-/// checkout's copy of `path`, the hit's own line marked. An unreadable
-/// file — deleted, binary, or beyond reading — leaves the picker's row
-/// bare rather than failing the whole query.
-async fn peek_context(path: &std::path::Path, line: usize) -> Option<PeekContext> {
-    let bytes = tokio::fs::read(path).await.ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let all: Vec<&str> = text.lines().collect();
-    if all.is_empty() {
-        return None;
-    }
-    // The window: the hit's line with [`PEEK_CONTEXT_RADIUS`] above and
-    // below — clamped to the file's edges, so a hit near the top or the
-    // bottom still shows what the checkout holds around it.
-    let last_line = all.len() - 1;
-    let first = line.saturating_sub(PEEK_CONTEXT_RADIUS + 1).min(last_line);
-    let last = (first + 2 * PEEK_CONTEXT_RADIUS + 1).min(all.len());
-    Some(PeekContext {
-        lines: all[first..last]
-            .iter()
-            .map(|line| (*line).to_owned())
-            .collect(),
-        index: line.saturating_sub(1).saturating_sub(first),
-    })
-}
-
-/// Each location's preview: the checkout's lines around it, read from
-/// the root the sheet would open the file at. Best-effort — a file the
-/// root does not hold leaves its row bare rather than souring the query.
-async fn attach_peek_context(root: &std::path::Path, locations: &mut [PeekLocation]) {
-    for location in locations.iter_mut() {
-        location.context = peek_context(&root.join(&location.path), location.line).await;
-    }
-}
-
 /// A peek query's answer: what kind it was, every location it found —
 /// empty when nothing answers — and whether a definition lay outside
 /// the project. An empty answer carrying the flag is the standard-library
@@ -898,6 +863,18 @@ pub fn spawn_silent() -> WorkerHandle {
     WorkerHandle { tx }
 }
 
+/// A worker already gone at the door: the inbox's receiver is dropped,
+/// and every send fails at once. The optimistic stands have no answer
+/// to wait for — the dispatch's door business unwinds them right away,
+/// and the test reads the unwinding. The sibling of [`spawn_silent`]:
+/// that one holds the stand pending, this one takes it back down.
+#[cfg(test)]
+pub fn spawn_dead() -> WorkerHandle {
+    let (tx, rx) = mpsc::channel();
+    drop(rx);
+    WorkerHandle { tx }
+}
+
 /// Drain the inbox down to one job — but not simply the latest: the
 /// highest-priority queued job runs, the latest of its class (see
 /// [`Job::priority`]). Their oneshot replies drop with the jobs: a
@@ -1035,14 +1012,14 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
         | Job::FetchUserAvatar { .. } => {
             // GitHub's own business — the origin URL and the stored
             // sign-in carry it, the repo path alone.
-            dispatch_github_job(runtime, session.as_ref(), job);
+            github::dispatch_github_job(runtime, session.as_ref(), job);
         }
         Job::FetchChecks { .. } | Job::FetchCheckLogs { .. } | Job::ApproveWorkflowRun { .. } => {
             // The checks' business — GitHub's own as well, stood out of
             // the dispatcher's arms: the head's checks and the runs
             // awaiting approval on it, the log sheet's workflow logs,
             // and the run's approval.
-            dispatch_check_job(runtime, job);
+            github::dispatch_check_job(runtime, job);
         }
         Job::StageAll { .. }
         | Job::RepoFingerprint { .. }
@@ -1087,233 +1064,9 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
         }
         Job::StopLsp => stop_lsp(runtime, session),
         Job::Peek { .. } | Job::PeekFile { .. } | Job::Hover { .. } => {
-            run_peek_job(runtime, session, job);
+            peek::run_peek_job(runtime, session, job);
         }
     }
-}
-
-/// The GitHub reads: the pull-request list, the request's conversation,
-/// its reviews, the comment box's post, and the sign-in's face. Each
-/// rides the origin URL and the stored sign-in — the repo path alone —
-/// and answers its reply; the loop routes them here so the
-/// session-bound arms stay the loop's whole business.
-fn dispatch_github_job(
-    runtime: &tokio::runtime::Runtime,
-    session: Option<&ProjectSession>,
-    job: Job,
-) {
-    match job {
-        Job::FetchPullRequests { repo, reply } => {
-            let outcome = runtime.block_on(fetch_pull_requests(
-                session,
-                &repo,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::PullRequests(outcome));
-        }
-        Job::FetchPullRequestDiscussion {
-            repo,
-            number,
-            reply,
-        } => {
-            let outcome = runtime.block_on(fetch_pull_request_discussion(
-                &repo,
-                number,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::PullRequestDiscussion(outcome));
-        }
-        Job::FetchPullRequestReviews {
-            repo,
-            number,
-            reply,
-        } => {
-            let outcome = runtime.block_on(fetch_pull_request_reviews(
-                &repo,
-                number,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::PullRequestReviews(outcome));
-        }
-        Job::FetchReviewThreads {
-            repo,
-            number,
-            reply,
-        } => {
-            let outcome = runtime.block_on(fetch_review_threads(
-                &repo,
-                number,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::ReviewThreads(outcome));
-        }
-        Job::ResolveThread {
-            thread_id,
-            resolved,
-            reply,
-        } => {
-            resolve_thread_job(runtime, &thread_id, resolved, reply);
-        }
-        Job::ReplyReviewComment {
-            repo,
-            number,
-            database_id,
-            body,
-            reply,
-        } => {
-            reply_review_comment_job(runtime, &repo, number, database_id, &body, reply);
-        }
-        Job::DeleteReviewComment {
-            repo,
-            database_id,
-            reply,
-        } => {
-            let outcome = runtime.block_on(delete_review_comment(
-                &repo,
-                database_id,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::CommentDeleted(outcome));
-        }
-        Job::UpdateReviewComment {
-            repo,
-            database_id,
-            body,
-            reply,
-        } => {
-            let outcome = runtime.block_on(update_review_comment(
-                &repo,
-                database_id,
-                &body,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::CommentUpdated(outcome));
-        }
-        Job::FetchUserAvatar { reply } => {
-            // The face is the sign-in's own business — the store's
-            // default path, the API's answer, nothing of the repo's.
-            let outcome =
-                runtime.block_on(fetch_user_avatar(github_auth::default_path().as_deref()));
-            let _ = reply.send(Outcome::UserAvatar(outcome));
-        }
-        _ => unreachable!("only the GitHub reads arrive"),
-    }
-}
-
-/// The checks' business: the head's check runs and the log sheet's
-/// workflow logs, the runs awaiting approval, and their approval —
-/// GitHub's own business as well, stood out of the dispatcher's arms
-/// like the repo and peek jobs stand out of the session-bound ones.
-/// Each rides the origin URL and the stored sign-in — the repo path
-/// alone — and answers its reply.
-fn dispatch_check_job(runtime: &tokio::runtime::Runtime, job: Job) {
-    match job {
-        Job::FetchChecks {
-            repo,
-            number,
-            reply,
-        } => {
-            fetch_checks_job(runtime, &repo, number, reply);
-        }
-        Job::FetchCheckLogs { repo, check, reply } => {
-            fetch_check_logs_job(runtime, &repo, &check, reply);
-        }
-        Job::ApproveWorkflowRun {
-            repo,
-            run_id,
-            reply,
-        } => {
-            approve_workflow_run_job(runtime, &repo, run_id, reply);
-        }
-        _ => unreachable!("only the checks' business arrives"),
-    }
-}
-
-/// The Checks section's fetch's job body: stood out of the dispatch
-/// like the others — the head SHA resolved once, then the head's
-/// checks and the runs awaiting approval on it read beside it.
-fn fetch_checks_job(
-    runtime: &tokio::runtime::Runtime,
-    repo: &std::path::Path,
-    number: u64,
-    reply: oneshot::Sender<Outcome>,
-) {
-    let outcome = runtime.block_on(fetch_checks(
-        repo,
-        number,
-        github_auth::default_path().as_deref(),
-    ));
-    let _ = reply.send(Outcome::Checks(outcome));
-}
-
-/// The log sheet's fetch's job body: stood out of the dispatch like
-/// the others — the job behind the clicked check and its log text.
-fn fetch_check_logs_job(
-    runtime: &tokio::runtime::Runtime,
-    repo: &std::path::Path,
-    check: &CheckRun,
-    reply: oneshot::Sender<Outcome>,
-) {
-    let outcome = runtime.block_on(fetch_check_logs(
-        repo,
-        check,
-        github_auth::default_path().as_deref(),
-    ));
-    let _ = reply.send(Outcome::CheckLogs(outcome));
-}
-
-/// The approval's job body: stood out of the dispatch like the others —
-/// the run's approval posted, the run's ID riding back as the answer's
-/// key.
-fn approve_workflow_run_job(
-    runtime: &tokio::runtime::Runtime,
-    repo: &std::path::Path,
-    run_id: u64,
-    reply: oneshot::Sender<Outcome>,
-) {
-    let outcome = runtime.block_on(approve_workflow_run(
-        repo,
-        run_id,
-        github_auth::default_path().as_deref(),
-    ));
-    let _ = reply.send(Outcome::WorkflowRunApproved(outcome.map(|()| run_id)));
-}
-
-/// The thread's resolve: the mutation keys on the thread's global node
-/// ID — no repository-scoped URL: the client rides the stored sign-in
-/// alone.
-fn resolve_thread_job(
-    runtime: &tokio::runtime::Runtime,
-    thread_id: &str,
-    resolved: bool,
-    reply: oneshot::Sender<Outcome>,
-) {
-    let outcome = runtime.block_on(resolve_thread(
-        github_auth::default_path().as_deref(),
-        thread_id,
-        resolved,
-    ));
-    let _ = reply.send(Outcome::ThreadResolved(outcome));
-}
-
-/// The comment's reply: the text rides to GitHub under the review
-/// comment `comment_id` carries, on `repo`'s pull request `number`.
-fn reply_review_comment_job(
-    runtime: &tokio::runtime::Runtime,
-    repo: &std::path::Path,
-    number: u64,
-    comment_id: u64,
-    body: &str,
-    reply: oneshot::Sender<Outcome>,
-) {
-    let outcome = runtime.block_on(reply_review_comment(
-        repo,
-        number,
-        comment_id,
-        body,
-        github_auth::default_path().as_deref(),
-    ));
-    let _ = reply.send(Outcome::CommentReplied(outcome));
 }
 
 /// The session-free jobs: the repository's own business, live or not —
@@ -1354,7 +1107,7 @@ fn dispatch_repo_job(runtime: &tokio::runtime::Runtime, job: Job) {
         } => {
             // The publish is GitHub's own business — the origin URL
             // and the stored sign-in carry it, the repo path alone.
-            let _ = reply.send(publish_outcome(
+            let _ = reply.send(github::publish_outcome(
                 runtime,
                 &repo,
                 number,
@@ -1363,56 +1116,6 @@ fn dispatch_repo_job(runtime: &tokio::runtime::Runtime, job: Job) {
             ));
         }
         _ => unreachable!("only the session-free jobs arrive"),
-    }
-}
-
-/// The peek family's jobs: the symbol queries and the file read. Each
-/// asks the session — its servers or its checkout — and answers the
-/// job's reply with what came back.
-fn run_peek_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSession>, job: Job) {
-    match job {
-        Job::Peek {
-            target,
-            file,
-            line,
-            character,
-            reply,
-        } => {
-            let _ = reply.send(Outcome::Peek(runtime.block_on(peek(
-                session.as_mut(),
-                &target,
-                &file,
-                line,
-                character,
-            ))));
-        }
-        Job::PeekFile {
-            target,
-            path,
-            reply,
-        } => {
-            let _ = reply.send(Outcome::PeekFile(runtime.block_on(peek_file(
-                session.as_mut(),
-                &target,
-                &path,
-            ))));
-        }
-        Job::Hover {
-            target,
-            file,
-            line,
-            character,
-            reply,
-        } => {
-            let _ = reply.send(Outcome::Hover(runtime.block_on(hover(
-                session.as_mut(),
-                &target,
-                &file,
-                line,
-                character,
-            ))));
-        }
-        _ => unreachable!("only the peek family's jobs arrive"),
     }
 }
 
@@ -1468,7 +1171,7 @@ fn open_project(
         repo,
         worktree,
         config,
-        cache_dir: split_cache::default_dir(),
+        cache_dir: cache::splits::default_dir(),
     };
     if let Some(old) = session.take() {
         report(OpenProgress::CleaningUpPreviousSession);
@@ -1504,7 +1207,7 @@ fn reconfigure(
     // The cached splits were computed under the old config — the model
     // may group differently now. Drop them: the next review splits
     // fresh and the cache stands again.
-    split_cache::drop_for(session.cache_dir.as_deref(), &session.repo);
+    cache::splits::drop_for(session.cache_dir.as_deref(), &session.repo);
 }
 
 /// Stop every language server the session's splitters started. The
@@ -1601,417 +1304,6 @@ fn project_info(repo: &std::path::Path) -> Result<ProjectInfo, String> {
         unstaged,
         identity: git::user_identity(repo),
     })
-}
-
-/// The open pull requests of `repo`'s GitHub origin: the repository
-/// from the origin URL, the sign-in from the store at `auth_file` —
-/// refreshed ahead of its expiry when the store carries the companion.
-/// `Ok(None)` when the integration does not apply — an origin that is
-/// no GitHub repository, or no stored sign-in to read the list with —
-/// and the picker hides the section; `Err` when the fetch itself
-/// failed or the sign-in died and a new one is owed.
-async fn fetch_pull_requests(
-    session: Option<&ProjectSession>,
-    repo: &std::path::Path,
-    auth_file: Option<&std::path::Path>,
-) -> Result<Option<Vec<PullRequest>>, String> {
-    if session.is_none() {
-        return Err("no project is open".to_owned());
-    }
-    // The integration applies only with a GitHub origin and a stored
-    // sign-in; without either the section stays hidden — silence, not
-    // an error.
-    let applies = git::remote_url(repo, git::GITHUB_REMOTE)
-        .is_some_and(|url| github::parse_github_remote(&url).is_some())
-        && github_auth::load_at(auth_file).is_some();
-    if !applies {
-        return Ok(None);
-    }
-    let (client, github_repo) = github_context(repo, auth_file).await?;
-    tracing::debug!(
-        "fetching the open pull requests of {}/{}",
-        github_repo.owner,
-        github_repo.name
-    );
-    let mut pulls = client
-        .list_open_pull_requests(&github_repo)
-        .await
-        .map_err(|err| err.to_string())?;
-    // The verdicts ride best-effort: the decisions' call failing
-    // leaves the rows standing, their badges simply absent — the
-    // list itself is the news, the verdicts its garnish. One GraphQL
-    // call answers the whole list; the join keys by the request's
-    // number.
-    match client.fetch_review_decisions(&github_repo).await {
-        Ok(decisions) => {
-            for pr in &mut pulls {
-                pr.review_decision = decisions
-                    .iter()
-                    .find(|(number, _)| *number == pr.number)
-                    .map(|(_, decision)| *decision);
-            }
-        }
-        Err(err) => {
-            tracing::warn!("the review decisions could not be fetched: {err}");
-        }
-    }
-    Ok(Some(pulls))
-}
-
-/// The conversation comments of `repo`'s pull request `number`: the
-/// origin URL and the stored sign-in carry the call — the same context
-/// every GitHub read rides — the repo path alone.
-async fn fetch_pull_request_discussion(
-    repo: &std::path::Path,
-    number: u64,
-    auth_file: Option<&std::path::Path>,
-) -> Result<PullRequestDiscussion, String> {
-    let (client, github_repo) = github_context(repo, auth_file).await?;
-    client
-        .fetch_pull_request_discussion(&github_repo, number)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-/// The submitted reviews of `repo`'s pull request `number`: the origin
-/// URL and the stored sign-in carry the call — the same context every
-/// GitHub read rides — the repo path alone.
-async fn fetch_pull_request_reviews(
-    repo: &std::path::Path,
-    number: u64,
-    auth_file: Option<&std::path::Path>,
-) -> Result<Vec<PullRequestReview>, String> {
-    let (client, github_repo) = github_context(repo, auth_file).await?;
-    client
-        .fetch_pull_request_reviews(&github_repo, number)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-/// The review threads of `repo`'s pull request `number`: GitHub's own
-/// grouping of the request's feedback — resolved-able threads over
-/// their comments — the origin URL and the stored sign-in carrying the
-/// call, the repo path alone.
-async fn fetch_review_threads(
-    repo: &std::path::Path,
-    number: u64,
-    auth_file: Option<&std::path::Path>,
-) -> Result<Vec<ReviewThread>, String> {
-    let (client, github_repo) = github_context(repo, auth_file).await?;
-    client
-        .fetch_review_threads(&github_repo, number)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-/// The Checks section's fetch of `repo`'s pull request `number`: the
-/// head SHA resolved once — the worker's own read of the request —
-/// then the checks of that commit and the runs awaiting approval on
-/// it read beside it, every page of them. Each read stands or fails
-/// on its own: a fetch that fell before the reads began — no context,
-/// no head — stands the same complaint in both. The origin URL and
-/// the stored sign-in carry the calls — the same context every GitHub
-/// read rides — the repo path alone.
-async fn fetch_checks(
-    repo: &std::path::Path,
-    number: u64,
-    auth_file: Option<&std::path::Path>,
-) -> ChecksAnswer {
-    // The common footing: the context and the head the reads anchor
-    // at. A fall here stands the complaint in both reads' places.
-    let resolved = async {
-        let (client, github_repo) = github_context(repo, auth_file).await?;
-        let sha = client
-            .pull_request_head_sha(&github_repo, number)
-            .await
-            .map_err(|err| err.to_string())?;
-        Ok::<_, String>((client, github_repo, sha))
-    }
-    .await;
-    let (client, github_repo, sha) = match resolved {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            return ChecksAnswer {
-                checks: Err(err.clone()),
-                pending: Err(err),
-            };
-        }
-    };
-    // The two reads beside the one resolved head.
-    ChecksAnswer {
-        checks: client
-            .fetch_check_runs(&github_repo, &sha)
-            .await
-            .map_err(|err| err.to_string()),
-        pending: client
-            .fetch_workflow_runs_awaiting_approval(&github_repo, &sha)
-            .await
-            .map_err(|err| err.to_string()),
-    }
-}
-
-/// The log sheet's fetch: the log text of the job behind the clicked
-/// check — its own GitHub page stands the job's ID whole, the suite
-/// chain reads behind a page that stands none. The origin URL and the
-/// stored sign-in carry the call — the same context every GitHub read
-/// rides — the repo path alone.
-async fn fetch_check_logs(
-    repo: &std::path::Path,
-    check: &CheckRun,
-    auth_file: Option<&std::path::Path>,
-) -> Result<WorkflowJobLog, String> {
-    let (client, github_repo) = github_context(repo, auth_file).await?;
-    client
-        .fetch_job_logs(&github_repo, check)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-/// The run's approval: the fork and first-time-contributor gate
-/// GitHub sets before a run from a public fork starts — the run's ID
-/// keys the call, the sign-in stands behind the bearer token. GitHub's
-/// refusal (a run that stands no approval, or a reviewer without the
-/// repository's write access) answers as the error: nothing here fakes
-/// the stand.
-async fn approve_workflow_run(
-    repo: &std::path::Path,
-    run_id: u64,
-    auth_file: Option<&std::path::Path>,
-) -> Result<(), String> {
-    let (client, github_repo) = github_context(repo, auth_file).await?;
-    client
-        .approve_workflow_run(&github_repo, run_id)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-/// The thread's resolved stand: the mutation keys on the thread's
-/// global node ID, so no repository-scoped URL rides it — the client
-/// builds from the stored sign-in alone. GitHub's refusal (a reviewer
-/// without the repository's write access, most often) answers as the
-/// error: nothing here fakes the stand.
-async fn resolve_thread(
-    auth_file: Option<&std::path::Path>,
-    thread_id: &str,
-    resolved: bool,
-) -> Result<(), String> {
-    let auth = current_auth(auth_file).await?;
-    let client = github::GithubClient::try_new(auth.access_token).map_err(|err| err.to_string())?;
-    client
-        .set_review_thread_resolved(thread_id, resolved)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-/// The reply's post: the text rides to GitHub as a reply under the
-/// review comment `comment_id` carries — the same context every GitHub
-/// read rides, the sign-in standing behind the bearer token. Answers
-/// with the new comment's ID.
-async fn reply_review_comment(
-    repo: &std::path::Path,
-    number: u64,
-    comment_id: u64,
-    body: &str,
-    auth_file: Option<&std::path::Path>,
-) -> Result<u64, String> {
-    let (client, github_repo) = github_context(repo, auth_file).await?;
-    client
-        .reply_to_review_comment(&github_repo, number, comment_id, body)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-/// The comment's withdrawal: the reviewer's own review comment deleted
-/// from `repo`'s pull request — the same context every GitHub read
-/// rides, the sign-in standing behind the bearer token.
-async fn delete_review_comment(
-    repo: &std::path::Path,
-    comment_id: u64,
-    auth_file: Option<&std::path::Path>,
-) -> Result<(), String> {
-    let (client, github_repo) = github_context(repo, auth_file).await?;
-    client
-        .delete_review_comment(&github_repo, comment_id)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-/// The comment's edit: the reviewer's own review comment's body
-/// rewritten on `repo`'s pull request — the same context every GitHub
-/// read rides, the sign-in standing behind the bearer token.
-async fn update_review_comment(
-    repo: &std::path::Path,
-    comment_id: u64,
-    body: &str,
-    auth_file: Option<&std::path::Path>,
-) -> Result<(), String> {
-    let (client, github_repo) = github_context(repo, auth_file).await?;
-    client
-        .update_review_comment(&github_repo, comment_id, body)
-        .await
-        .map_err(|err| err.to_string())
-}
-
-/// The GitHub context every publish and fetch rides: the repository
-/// parsed from `repo`'s origin URL and an authenticated client built
-/// from the stored sign-in at `auth_file` — [`current_auth`] keeps its
-/// token current. The origin that is no GitHub repository, or the
-/// sign-in that died and cannot be renewed, says so in as many words.
-async fn github_context(
-    repo: &std::path::Path,
-    auth_file: Option<&std::path::Path>,
-) -> Result<(github::GithubClient, github::GithubRepo), String> {
-    // Not a GitHub origin: the integration does not apply.
-    let Some(url) = git::remote_url(repo, git::GITHUB_REMOTE) else {
-        return Err(format!(
-            "`{}` has no `{}` remote — only a GitHub repository can publish to GitHub",
-            repo.display(),
-            git::GITHUB_REMOTE
-        ));
-    };
-    let Some(github_repo) = github::parse_github_remote(&url) else {
-        return Err(format!(
-            "the `{}` remote of `{}` is no GitHub repository — comments can only be published to GitHub",
-            git::GITHUB_REMOTE,
-            repo.display()
-        ));
-    };
-    // No stored sign-in: there is nothing to publish with.
-    let auth = current_auth(auth_file).await?;
-    github::GithubClient::try_new(auth.access_token)
-        .map(|client| (client, github_repo))
-        .map_err(|err| err.to_string())
-}
-
-/// The stored sign-in at `auth_file` with its token current: loaded,
-/// refreshed ahead of its expiry when the store carries the companion,
-/// and the renewed pair stood back in the store — the next call reads
-/// the fresh one. A sign-in that cannot be renewed is owed again: say
-/// so rather than fail silently.
-async fn current_auth(auth_file: Option<&std::path::Path>) -> Result<GithubAuth, String> {
-    // No stored sign-in: there is nothing to work with.
-    let Some(mut auth) = github_auth::load_at(auth_file) else {
-        return Err("no GitHub sign-in is stored — sign in from Settings → GitHub".to_owned());
-    };
-    let now = github_auth::unix_now();
-    if !auth.needs_refresh(now) {
-        return Ok(auth);
-    }
-    let Some(refresh_token) = auth.refresh_token.as_ref().map(SecretString::expose_secret) else {
-        return Err(
-            "the GitHub sign-in has expired — sign in again from Settings → GitHub".to_owned(),
-        );
-    };
-    match github::refresh_access_token(github::DEFAULT_CLIENT_ID, refresh_token).await {
-        Ok(fresh) => {
-            auth = GithubAuth {
-                access_token: fresh.access_token,
-                // The rotation replaces the companion: the old one is
-                // dead once the new pair stands.
-                refresh_token: fresh.refresh_token,
-                expires_at: fresh
-                    .expires_in
-                    .map(|secs| now + i64::try_from(secs).unwrap_or(i64::MAX)),
-                login: auth.login.take(),
-                avatar_url: auth.avatar_url.take(),
-            };
-            github_auth::store_at(auth_file, &auth);
-            Ok(auth)
-        }
-        Err(err) => Err(format!(
-            "the GitHub sign-in could not be refreshed — sign in again from Settings → GitHub ({err})"
-        )),
-    }
-}
-
-/// The signed-in account's face, via the API: the stored sign-in's
-/// token — [`current_auth`] keeps it current — asks the API for the
-/// account, and the avatar it reports stands back in the store, so a
-/// sign-in stored before the avatar field existed asks once and never
-/// again. `Err` when no sign-in stands or the API refuses —
-/// best-effort by contract: a comment without a face still stands.
-async fn fetch_user_avatar(auth_file: Option<&std::path::Path>) -> Result<GithubUser, String> {
-    let auth = current_auth(auth_file).await?;
-    let user = github::fetch_user(&auth.access_token)
-        .await
-        .map_err(|err| err.to_string())?;
-    if auth.avatar_url.is_none() && user.avatar_url.is_some() {
-        let mut refreshed = auth;
-        refreshed.login = Some(user.login.clone());
-        refreshed.avatar_url.clone_from(&user.avatar_url);
-        github_auth::store_at(auth_file, &refreshed);
-    }
-    Ok(user)
-}
-
-/// The review publish's body: run [`publish_to_github`] on the worker's
-/// runtime and wrap its answer as the outcome the screen reads. The
-/// sign-in stands at the store's default path — the same one every
-/// GitHub call reads.
-fn publish_outcome(
-    runtime: &tokio::runtime::Runtime,
-    repo: &std::path::Path,
-    number: u64,
-    review: Option<(github::ReviewEvent, Option<String>)>,
-    comments: &[github::ReviewComment],
-) -> Outcome {
-    Outcome::Published(runtime.block_on(publish_to_github(
-        repo,
-        github_auth::default_path().as_deref(),
-        number,
-        review,
-        comments,
-    )))
-}
-
-/// The review `repo`'s pull request `number` publishes to GitHub: the
-/// head commit the publish is anchored at, the review submitted with
-/// its inline comments when one stands, or every comment posted on its
-/// own. Answers with how it landed — the screen removes the comments
-/// it carried from the store.
-async fn publish_to_github(
-    repo: &std::path::Path,
-    auth_file: Option<&std::path::Path>,
-    number: u64,
-    review: Option<(github::ReviewEvent, Option<String>)>,
-    comments: &[github::ReviewComment],
-) -> Result<(), String> {
-    let (client, github_repo) = github_context(repo, auth_file).await?;
-    // The anchor: the pull request's head commit — the commit GitHub
-    // weighs the review or the comment against.
-    let commit_id = client
-        .pull_request_head_sha(&github_repo, number)
-        .await
-        .map_err(|err| err.to_string())?;
-    if let Some((event, body)) = review {
-        client
-            .submit_review(
-                &github_repo,
-                number,
-                &commit_id,
-                event,
-                body.as_deref(),
-                comments,
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-        // A review's inline comments carry no captured IDs: GitHub
-        // names them only on their own posts — and the publish removes
-        // the landed comments from the store anyway, so there is no ID
-        // to stand beside them.
-        return Ok(());
-    }
-    // No review: every comment stands on its own — one post each, in
-    // order, so a failure names the comment that refused. Each post's
-    // answer carries the new comment's ID — nothing stands beside it
-    // any more: the publish removes the landed comments from the store.
-    for (ix, comment) in comments.iter().enumerate() {
-        client
-            .create_review_comment(&github_repo, number, &commit_id, comment)
-            .await
-            .map_err(|err| format!("comment {} of {}: {err}", ix + 1, comments.len()))?;
-    }
-    Ok(())
 }
 
 /// The current [`RepoState`] of a review target: the fingerprint the
@@ -2385,14 +1677,14 @@ async fn review(
     observer.emit(ReviewProgress::ComputingDiff);
     let diff =
         git::get_diff(diff_root, from_ref.as_deref(), &to_ref).map_err(|err| err.to_string())?;
-    let diff_hash = split_cache::diff_hash(&diff);
+    let diff_hash = cache::splits::diff_hash(&diff);
 
     // The fast path: this exact diff was split before and its chunks
     // stand. What the cached review still owes: the worktree moves to
     // the reviewed tip — the servers and the peek sheets read files
     // from it — and the language servers the diff needs start.
     if from_cache
-        && let Some(chunks) = split_cache::lookup(
+        && let Some(chunks) = cache::splits::lookup(
             session.cache_dir.as_deref(),
             &session.repo,
             target,
@@ -2442,7 +1734,7 @@ async fn review(
         .map_err(|err| err.to_string())?;
     // The fresh split stands in the cache: the next review of this
     // same diff is served it whole.
-    split_cache::store(
+    cache::splits::store(
         session.cache_dir.as_deref(),
         &session.repo,
         target,
@@ -2455,220 +1747,6 @@ async fn review(
         fingerprint,
         leftovers,
     })
-}
-
-/// The peek query a Ctrl/Cmd+click asks for: the symbol at
-/// `file`:`line`:`character` (zero-based, the LSP unit) through the
-/// target's language servers — definitions first, references when the
-/// servers answer nothing about the spot. A click standing on the
-/// definition itself answers with that spot and nothing new, so the
-/// self-locations drop out (see [`peek_locations`]) and the references
-/// fallback carries the click to the symbol's usages instead. A
-/// definition outside the project — the standard library, a vendored
-/// dependency — drops out the same way: the sheet only opens what the
-/// checkout holds, and such an answer stops the query right there.
-/// Searching every reference of a symbol defined outside the project is
-/// a slow trip that fails as often as it lands, so the fallback does not
-/// run over it. Every survivor rides a preview — the checkout's lines
-/// around it (see [`attach_peek_context`]).
-async fn peek(
-    session: Option<&mut ProjectSession>,
-    target: &ReviewTarget,
-    file: &std::path::Path,
-    line: u32,
-    character: u32,
-) -> Result<PeekOutcome, String> {
-    let Some(session) = session else {
-        return Err("no project is open".to_owned());
-    };
-    let started = std::time::Instant::now();
-    // The checkout the sheets open files at — the same root
-    // [`peek_file`] reads from, so a preview shows what the sheet will.
-    let root = if target.uses_worktree() {
-        session.worktree.clone()
-    } else {
-        session.repo.clone()
-    };
-    // The same splitter the review runs on: its servers are the ones
-    // the diff's language was ensured on.
-    let client = if target.uses_worktree() {
-        session.branch.lsp()
-    } else {
-        session.main.lsp()
-    };
-    let position = rediff_core::Position { line, character };
-    let definitions = client
-        .go_to_definition(file, position, None)
-        .await
-        .map_err(|err| err.to_string())?;
-    let (mut locations, outside_project) =
-        peek_locations(client, definitions, file, line, character);
-    // Nothing left to travel to and nothing pointing outside — the
-    // servers knew nothing about the spot, or every answer was the
-    // click's own. The references carry the click somewhere new: the
-    // declaration itself stays out of them, and any self-locations drop
-    // as above. An outside-project definition is the answer itself —
-    // the symbol lives where the review cannot travel — so the search
-    // stands down.
-    let kind = if locations.is_empty() && !outside_project {
-        let references = client
-            .find_references(file, position, None)
-            .await
-            .map_err(|err| err.to_string())?;
-        locations = peek_locations(client, references, file, line, character).0;
-        PeekKind::References
-    } else {
-        PeekKind::Definition
-    };
-    attach_peek_context(&root, &mut locations).await;
-    tracing::debug!(
-        "peek {}:{}:{} → {kind:?} — {} location(s), outside_project={outside_project} in {:.1}s",
-        file.display(),
-        line,
-        character,
-        locations.len(),
-        started.elapsed().as_secs_f64(),
-    );
-    Ok(PeekOutcome {
-        kind,
-        locations,
-        outside_project,
-    })
-}
-
-/// A server's answer as peek locations: repo-relative paths — the ones
-/// outside the project dropped, the sheet could not open them anyway —
-/// minus the locations standing on the click itself. Some servers answer
-/// the declaration when the definition is asked of a name that is one;
-/// that location says nothing new about where to travel, so it drops.
-/// The flag says whether the answer held any location the checkout does
-/// not hold: the sheet could not open those either, but their presence
-/// tells the caller the symbol is defined somewhere the review cannot
-/// travel to — an answer in its own right, not a silence to search
-/// references over.
-fn peek_locations(
-    client: &LSPClient,
-    definitions: Vec<Definition>,
-    file: &std::path::Path,
-    line: u32,
-    character: u32,
-) -> (Vec<PeekLocation>, bool) {
-    let mut found = Vec::new();
-    let mut outside = false;
-    for definition in definitions {
-        let Some(path) = client.relative_path(&definition.uri) else {
-            // Outside the project — the standard library, a vendored
-            // dependency. The sheet could not open it; the flag carries
-            // the fact onward.
-            outside = true;
-            continue;
-        };
-        if path.as_path() == file && stands_on_the_click(&definition.range, line, character) {
-            continue;
-        }
-        found.push(PeekLocation {
-            path,
-            line: definition.range.start.line as usize + 1,
-            name: definition.name.clone(),
-            range: Some((
-                definition.range.start.line as usize,
-                definition.range.start.character as usize,
-                definition.range.end.line as usize,
-                definition.range.end.character as usize,
-            )),
-            // The preview rides on afterwards — [`attach_peek_context`].
-            context: None,
-        });
-    }
-    (found, outside)
-}
-
-/// Whether `(line, character)` — zero-based, the LSP unit — stands
-/// inside `range`: the location is the spot the click landed on, not a
-/// destination away from it.
-fn stands_on_the_click(range: &rediff_core::Range, line: u32, character: u32) -> bool {
-    (line, character) >= (range.start.line, range.start.character)
-        && (line, character) <= (range.end.line, range.end.character)
-}
-
-/// A peek sheet's file content: the whole file as the checkout the
-/// target's splitter is rooted at holds it — the worktree for a branch
-/// review, the project itself for a staged one.
-async fn peek_file(
-    session: Option<&mut ProjectSession>,
-    target: &ReviewTarget,
-    path: &std::path::Path,
-) -> Result<PeekFileOutcome, String> {
-    let Some(session) = session else {
-        return Err("no project is open".to_owned());
-    };
-    let root = if target.uses_worktree() {
-        &session.worktree
-    } else {
-        &session.repo
-    };
-    let resolved = root.join(path);
-    let content = tokio::fs::read(&resolved)
-        .await
-        .map_err(|err| format!("cannot read {}: {err}", resolved.display()))?;
-    Ok(PeekFileOutcome {
-        path: path.to_path_buf(),
-        content: String::from_utf8_lossy(&content).into_owned(),
-    })
-}
-
-/// The hover answer a Ctrl/Cmd+hover asks for: the symbol at
-/// `file`:`line`:`character` (zero-based, the LSP unit) through the
-/// target's language servers. The same splitter the review runs on —
-/// its servers are the ones the diff's language was ensured on. The
-/// definition probe rides the same query — the worker runs one job at
-/// a time, and two dispatched at once would squash each other — so
-/// the flag the underline draws by lands with the docs.
-async fn hover(
-    session: Option<&mut ProjectSession>,
-    target: &ReviewTarget,
-    file: &std::path::Path,
-    line: u32,
-    character: u32,
-) -> Result<HoverOutcome, String> {
-    let Some(session) = session else {
-        return Err("no project is open".to_owned());
-    };
-    let client = if target.uses_worktree() {
-        session.branch.lsp()
-    } else {
-        session.main.lsp()
-    };
-    let started = std::time::Instant::now();
-    let position = rediff_core::Position { line, character };
-    let docs = client
-        .hover(file, position, None)
-        .await
-        .map_err(|err| err.to_string())?;
-    // The underline's signal: whether any server answers the spot with
-    // a definition. A server that fails contributes nothing — the
-    // client warns per server already — and a probe that cannot land
-    // leaves the symbol un-underlined rather than souring the docs.
-    let defined = match client.go_to_definition(file, position, None).await {
-        Ok(definitions) => !definitions.is_empty(),
-        Err(err) => {
-            tracing::warn!(
-                "cannot probe the definition at {}:{}:{}: {err}",
-                file.display(),
-                line,
-                character
-            );
-            false
-        }
-    };
-    tracing::debug!(
-        "hover {}:{}:{} — defined={defined} in {:.1}s",
-        file.display(),
-        line,
-        character,
-        started.elapsed().as_secs_f64(),
-    );
-    Ok(HoverOutcome { docs, defined })
 }
 
 /// Whether auto-download rewrote any server's `cmd` — the only part
@@ -2691,9 +1769,10 @@ mod tests {
     use crate::testutil::{head, raw_checkout, repo_with_branches, run_git};
     use rediff_core::config::{ContextMode, LLMApiType, LLMConfig, LspTimeouts, LspWarmup};
 
-    /// A current-thread runtime for the session tests — the worker's
-    /// own shape, minus the thread.
-    fn runtime() -> tokio::runtime::Runtime {
+    /// A current-thread runtime for the worker's tests — the shape the
+    /// worker itself rides, minus the thread. The [`github`] and
+    /// [`peek`] tests ride it too.
+    pub(super) fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2719,7 +1798,9 @@ mod tests {
         }
     }
 
-    fn open(dir: &std::path::Path) -> ProjectSession {
+    /// A session opened on `dir` with the test cache: the flow tests'
+    /// own, and the [`github`] and [`peek`] tests' stage too.
+    pub(super) fn open(dir: &std::path::Path) -> ProjectSession {
         let mut session: Option<ProjectSession> = None;
         let (progress_tx, _progress_rx) = fmpsc::unbounded::<OpenProgress>();
         match open_project(&runtime(), &mut session, dir, dummy_config(), &progress_tx) {
@@ -3102,7 +2183,7 @@ mod tests {
         let dir = repo_with_branches();
         let (session, _cache_dir) = open_with_cache(dir.path());
         let target = feature_target();
-        split_cache::store(
+        cache::splits::store(
             session.cache_dir.as_deref(),
             &session.repo,
             &target,
@@ -3117,7 +2198,7 @@ mod tests {
             }],
         );
         assert!(
-            split_cache::lookup(
+            cache::splits::lookup(
                 session.cache_dir.as_deref(),
                 &session.repo,
                 &target,
@@ -3134,7 +2215,7 @@ mod tests {
         let session = held.expect("the session stands through a reconfigure");
 
         assert!(
-            split_cache::lookup(
+            cache::splits::lookup(
                 session.cache_dir.as_deref(),
                 &session.repo,
                 &target,
@@ -3474,216 +2555,6 @@ mod tests {
     }
 
     #[test]
-    fn the_pull_request_list_needs_a_github_origin_and_a_sign_in() {
-        // No session: the job has nothing to read a sign-in from.
-        let dir = repo_with_branches();
-        let auth_file = dir.path().join("github_token.json");
-        let auth_file = Some(auth_file.as_path());
-        assert_eq!(
-            runtime().block_on(fetch_pull_requests(None, dir.path(), auth_file)),
-            Err("no project is open".to_owned())
-        );
-
-        // No origin at all: the section stays hidden, silently.
-        let session = open(dir.path());
-        assert_eq!(
-            runtime().block_on(fetch_pull_requests(Some(&session), dir.path(), auth_file)),
-            Ok(None)
-        );
-        teardown_session(&runtime(), session);
-
-        // An origin that is no GitHub repository: the same silence.
-        run_git(
-            dir.path(),
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://gitlab.com/owner/repo.git",
-            ],
-        );
-        let session = open(dir.path());
-        assert_eq!(
-            runtime().block_on(fetch_pull_requests(Some(&session), dir.path(), auth_file)),
-            Ok(None)
-        );
-        teardown_session(&runtime(), session);
-
-        // A GitHub origin but no stored sign-in: the same silence —
-        // the list needs one to read. (The origin URL is never dialled
-        // here: the sign-in check comes first.)
-        run_git(
-            dir.path(),
-            &[
-                "remote",
-                "set-url",
-                "origin",
-                "git@github.com:owner/repo.git",
-            ],
-        );
-        let session = open(dir.path());
-        assert_eq!(
-            runtime().block_on(fetch_pull_requests(Some(&session), dir.path(), auth_file)),
-            Ok(None)
-        );
-        teardown_session(&runtime(), session);
-    }
-
-    #[test]
-    fn an_expired_sign_in_without_a_companion_says_so() {
-        let dir = repo_with_branches();
-        run_git(
-            dir.path(),
-            &["remote", "add", "origin", "git@github.com:owner/repo.git"],
-        );
-        let auth_file = dir.path().join("github_token.json");
-        // A sign-in whose token died and carries no refresh companion:
-        // nothing can renew it, and the fetch says so rather than
-        // hiding the failure behind a silent empty list.
-        github_auth::store_at(
-            Some(auth_file.as_path()),
-            &GithubAuth {
-                access_token: SecretString::from("gho_dead"),
-                refresh_token: None,
-                expires_at: Some(github_auth::unix_now() - 10),
-                login: None,
-                avatar_url: None,
-            },
-        );
-        let session = open(dir.path());
-        let outcome = runtime().block_on(fetch_pull_requests(
-            Some(&session),
-            dir.path(),
-            Some(auth_file.as_path()),
-        ));
-        match outcome {
-            Err(message) => assert!(message.contains("sign in again"), "{message}"),
-            Ok(other) => panic!("the expired sign-in must be an error, not {other:?}"),
-        }
-        teardown_session(&runtime(), session);
-    }
-
-    /// The avatar ask's preconditions: no stored sign-in says so in as
-    /// many words, and a current sign-in comes back untouched — no
-    /// refresh, no store write. Neither path dials GitHub: the API call
-    /// itself is the network's, and the store's answers stand before it.
-    #[test]
-    fn the_avatar_ask_needs_a_sign_in_and_leaves_a_current_one_alone() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let auth_file = dir.path().join("github_token.json");
-        let auth_file = Some(auth_file.as_path());
-
-        // No stored sign-in: the ask says so.
-        let err = runtime()
-            .block_on(fetch_user_avatar(auth_file))
-            .expect_err("no sign-in stands");
-        assert!(err.contains("no GitHub sign-in is stored"), "{err}");
-
-        // A current sign-in — a non-expiring token: nothing to refresh,
-        // the store stands as it is.
-        github_auth::store_at(
-            auth_file,
-            &GithubAuth {
-                access_token: SecretString::from("gho_current"),
-                refresh_token: None,
-                expires_at: None,
-                login: Some("octocat".to_owned()),
-                avatar_url: None,
-            },
-        );
-        let auth = runtime()
-            .block_on(current_auth(auth_file))
-            .expect("the current sign-in comes back");
-        assert_eq!(auth.login.as_deref(), Some("octocat"));
-        assert_eq!(auth.avatar_url, None);
-        // The store is untouched: no refresh stood, nothing was written.
-        let stored = github_auth::load_at(auth_file).expect("the store reads");
-        assert_eq!(stored.access_token.expose_secret(), "gho_current");
-    }
-
-    /// The publish's preconditions: a GitHub origin and a stored
-    /// sign-in — every one missing says so in as many words rather
-    /// than failing at the API. None of these paths dials GitHub.
-    #[test]
-    fn the_publish_needs_a_github_origin_and_a_sign_in() {
-        let dir = repo_with_branches();
-        let repo = dir.path();
-        let auth_file = dir.path().join("github_token.json");
-        let auth_file = Some(auth_file.as_path());
-
-        // No origin at all.
-        let err = runtime()
-            .block_on(publish_to_github(repo, auth_file, 1, None, &[]))
-            .expect_err("the missing origin fails the publish");
-        assert!(err.contains("no `origin` remote"), "{err}");
-
-        // An origin that is no GitHub repository.
-        run_git(
-            repo,
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://gitlab.com/owner/repo.git",
-            ],
-        );
-        let err = runtime()
-            .block_on(publish_to_github(repo, auth_file, 1, None, &[]))
-            .expect_err("the gitlab origin fails the publish");
-        assert!(err.contains("no GitHub repository"), "{err}");
-
-        // A GitHub origin but no stored sign-in: there is nothing to
-        // publish with.
-        run_git(
-            repo,
-            &[
-                "remote",
-                "set-url",
-                "origin",
-                "git@github.com:owner/repo.git",
-            ],
-        );
-        let err = runtime()
-            .block_on(publish_to_github(repo, auth_file, 1, None, &[]))
-            .expect_err("the missing sign-in fails the publish");
-        assert!(err.contains("no GitHub sign-in is stored"), "{err}");
-    }
-
-    /// A stored sign-in that has expired and carries no companion
-    /// cannot be renewed — the publish says so rather than posting
-    /// with a dead token.
-    #[test]
-    fn the_publish_of_an_expired_sign_in_without_a_companion_says_so() {
-        let dir = repo_with_branches();
-        let repo = dir.path();
-        run_git(
-            repo,
-            &["remote", "add", "origin", "git@github.com:owner/repo.git"],
-        );
-        let auth_file = dir.path().join("github_token.json");
-        github_auth::store_at(
-            Some(auth_file.as_path()),
-            &GithubAuth {
-                access_token: SecretString::from("gho_dead"),
-                refresh_token: None,
-                expires_at: Some(github_auth::unix_now() - 10),
-                login: None,
-                avatar_url: None,
-            },
-        );
-        let err = runtime()
-            .block_on(publish_to_github(
-                repo,
-                Some(auth_file.as_path()),
-                1,
-                None,
-                &[],
-            ))
-            .expect_err("the expired sign-in fails the publish");
-        assert!(err.contains("sign in again"), "{err}");
-    }
-
-    #[test]
     fn project_info_carries_the_picker_labels() {
         let dir = repo_with_branches();
         let repo = dir.path();
@@ -3790,429 +2661,6 @@ mod tests {
         let _ = gate_tx.send(());
         let result = race.await.expect("the race finished");
         assert!(result.is_err(), "the mid-flight cancel aborts the split");
-    }
-
-    /// A peek's file read lands the checkout's content: a staged
-    /// review reads the project itself.
-    #[test]
-    fn a_peek_file_reads_the_file_from_the_checkout() {
-        let dir = repo_with_branches();
-        std::fs::write(dir.path().join("note.txt"), "hello peek").expect("write");
-        let mut session = open(dir.path());
-        let outcome = runtime()
-            .block_on(peek_file(
-                Some(&mut session),
-                &ReviewTarget::WorkingTree,
-                std::path::Path::new("note.txt"),
-            ))
-            .expect("the file reads");
-        assert_eq!(outcome.path, std::path::PathBuf::from("note.txt"));
-        assert_eq!(outcome.content, "hello peek");
-        teardown_session(&runtime(), session);
-    }
-
-    /// A branch review's peek reads the worktree — the checkout the
-    /// branch's servers stand on — not the main repo.
-    #[test]
-    fn a_branch_peek_file_reads_the_worktree_checkout() {
-        let dir = repo_with_branches();
-        let mut session = open(dir.path());
-        std::fs::write(session.worktree.join("wt.txt"), "worktree side").expect("write");
-        let outcome = runtime()
-            .block_on(peek_file(
-                Some(&mut session),
-                &ReviewTarget::Branch {
-                    branch: "feature".to_owned(),
-                },
-                std::path::Path::new("wt.txt"),
-            ))
-            .expect("the file reads");
-        assert_eq!(outcome.content, "worktree side");
-        teardown_session(&runtime(), session);
-    }
-
-    /// A missing file fails the read with its path named — the sheet
-    /// shows the message rather than an empty pane.
-    #[test]
-    fn a_peek_file_of_a_missing_file_fails_by_name() {
-        let dir = repo_with_branches();
-        let mut session = open(dir.path());
-        let err = runtime()
-            .block_on(peek_file(
-                Some(&mut session),
-                &ReviewTarget::WorkingTree,
-                std::path::Path::new("gone.txt"),
-            ))
-            .expect_err("a missing file cannot read");
-        assert!(err.contains("gone.txt"), "{err}");
-        teardown_session(&runtime(), session);
-    }
-
-    /// Without configured language servers the query answers empty —
-    /// no error: an unconfigured project simply has nothing to jump
-    /// to, and the sheet's toast carries the emptiness.
-    #[test]
-    fn a_peek_without_matching_servers_answers_empty() {
-        let dir = repo_with_branches();
-        let mut session = open(dir.path());
-        let outcome = runtime()
-            .block_on(peek(
-                Some(&mut session),
-                &ReviewTarget::WorkingTree,
-                std::path::Path::new("note.txt"),
-                0,
-                0,
-            ))
-            .expect("an unconfigured project answers");
-        assert!(
-            outcome.locations.is_empty(),
-            "no language server answers the spot"
-        );
-        teardown_session(&runtime(), session);
-    }
-
-    /// The click's own spot drops out of the answer: a server asking
-    /// for the definition of a name that is one answers with the
-    /// declaration — a location saying nothing new about where to
-    /// travel. Ranges away from the click ride, on any file.
-    #[test]
-    fn a_locations_own_spot_drops_out_of_the_answer() {
-        use std::{path::Path, str::FromStr as _};
-
-        use rediff_core::{Position, Range, Uri};
-
-        let client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("/proj"));
-        let uri = Uri::from_str("file:///proj/src/main.rs").expect("the uri");
-        let definition = |start: u32, end: u32| Definition {
-            server: "fake".to_owned(),
-            uri: uri.clone(),
-            range: Range {
-                start: Position {
-                    line: 3,
-                    character: start,
-                },
-                end: Position {
-                    line: 3,
-                    character: end,
-                },
-            },
-            name: None,
-            kind: None,
-        };
-        let file = Path::new("src/main.rs");
-
-        // The click at (3, 5) stands inside 4..8 — the spot itself,
-        // gone. The range's own ends hold the click: boundaries count.
-        assert!(
-            peek_locations(&client, vec![definition(4, 8)], file, 3, 5)
-                .0
-                .is_empty(),
-            "the click's own spot drops"
-        );
-        assert!(
-            peek_locations(&client, vec![definition(5, 8)], file, 3, 5)
-                .0
-                .is_empty(),
-            "the range's start end holds the click"
-        );
-        assert!(
-            peek_locations(&client, vec![definition(4, 5)], file, 3, 5)
-                .0
-                .is_empty(),
-            "the range's end end holds the click"
-        );
-
-        // A range holding neither end of the click: a real destination,
-        // with its one-based display line. Nothing points outside.
-        let (elsewhere, outside) = peek_locations(&client, vec![definition(20, 24)], file, 3, 5);
-        assert!(!outside, "the answer holds nothing outside the project");
-        assert_eq!(elsewhere.len(), 1);
-        assert_eq!(elsewhere[0].path, PathBuf::from("src/main.rs"));
-        assert_eq!(elsewhere[0].line, 4);
-        assert_eq!(elsewhere[0].range, Some((3, 20, 3, 24)));
-
-        // Same numbers, a different file: never the click's own spot.
-        let lib = Uri::from_str("file:///proj/src/lib.rs").expect("the uri");
-        let other = Definition {
-            uri: lib,
-            ..definition(4, 8)
-        };
-        let (rides, outside) = peek_locations(&client, vec![other], file, 3, 5);
-        assert!(!outside);
-        assert_eq!(rides.len(), 1);
-        assert_eq!(rides[0].path, PathBuf::from("src/lib.rs"));
-
-        // Another line entirely: the click's own spot is line-specific.
-        let (other_line, _) = peek_locations(&client, vec![definition(4, 8)], file, 4, 5);
-        assert_eq!(other_line.len(), 1);
-    }
-
-    /// A server answering both the click's own spot and a real
-    /// destination: the self-location drops, the destination rides —
-    /// the picker carries the traveler onward.
-    #[test]
-    fn a_self_answer_beside_a_destination_keeps_the_destination() {
-        use std::{path::Path, str::FromStr as _};
-
-        use rediff_core::{Position, Range, Uri};
-
-        let client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("/proj"));
-        let uri = Uri::from_str("file:///proj/src/main.rs").expect("the uri");
-        let self_hit = Definition {
-            server: "fake".to_owned(),
-            uri: uri.clone(),
-            range: Range {
-                start: Position {
-                    line: 3,
-                    character: 4,
-                },
-                end: Position {
-                    line: 3,
-                    character: 8,
-                },
-            },
-            name: None,
-            kind: None,
-        };
-        let destination = Definition {
-            server: "fake".to_owned(),
-            uri,
-            range: Range {
-                start: Position {
-                    line: 40,
-                    character: 0,
-                },
-                end: Position {
-                    line: 40,
-                    character: 3,
-                },
-            },
-            name: None,
-            kind: None,
-        };
-        let file = Path::new("src/main.rs");
-        let (locations, outside) = peek_locations(&client, vec![self_hit, destination], file, 3, 5);
-        assert!(!outside, "both answers stand inside the project");
-        assert_eq!(locations.len(), 1, "only the destination rides");
-        assert_eq!(locations[0].line, 41);
-    }
-
-    /// A definition the checkout does not hold — the standard library's
-    /// `UUID`, say: it drops from the locations, and the flag carries
-    /// the fact onward. The query stops there: searching every reference
-    /// of a symbol defined outside the project is the slow trip that
-    /// fails, so the fallback does not run over such an answer.
-    #[test]
-    fn a_definition_outside_the_project_flags_instead_of_riding() {
-        use std::{path::Path, str::FromStr as _};
-
-        use rediff_core::{Position, Range, Uri};
-
-        let client = LSPClient::new(HashMap::new(), LspTimeouts::default(), Path::new("/proj"));
-        let stdlib = Uri::from_str("file:///usr/lib/python3.11/uuid.py").expect("the uri");
-        let definition = Definition {
-            server: "fake".to_owned(),
-            uri: stdlib,
-            range: Range {
-                start: Position {
-                    line: 299,
-                    character: 0,
-                },
-                end: Position {
-                    line: 299,
-                    character: 4,
-                },
-            },
-            name: None,
-            kind: None,
-        };
-        let file = Path::new("app.py");
-        let (locations, outside) = peek_locations(&client, vec![definition.clone()], file, 10, 4);
-        assert!(outside, "the answer holds the project's edge");
-        assert!(locations.is_empty(), "the sheet cannot open it");
-
-        // Beside a destination inside the project: the destination
-        // rides, the flag still stands — the picker carries the
-        // traveler, and the outside answer colors nothing.
-        let inside = Uri::from_str("file:///proj/app.py").expect("the uri");
-        let destination = Definition {
-            uri: inside,
-            ..definition.clone()
-        };
-        let (locations, outside) =
-            peek_locations(&client, vec![definition, destination], file, 10, 4);
-        assert!(outside);
-        assert_eq!(locations.len(), 1);
-        assert_eq!(locations[0].path, PathBuf::from("app.py"));
-    }
-
-    /// The preview window: the hit's own line with two above and two
-    /// below — clamped to the file's edges, so a hit near the top or
-    /// the bottom still shows the lines the checkout holds around it.
-    #[test]
-    fn the_preview_window_holds_the_lines_around_a_hit() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("a.rs");
-        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n").expect("write");
-
-        // Mid-file: two above, the hit, two below — the hit marked.
-        let mid = runtime()
-            .block_on(peek_context(&file, 4))
-            .expect("the window");
-        assert_eq!(mid.lines, ["two", "three", "four", "five", "six"]);
-        assert_eq!(mid.index, 2, "the hit's own line sits mid-window");
-
-        // The first line: the window clamps to the top — nothing above,
-        // the hit still marked at its head.
-        let top = runtime()
-            .block_on(peek_context(&file, 1))
-            .expect("the window");
-        assert_eq!(top.lines, ["one", "two", "three", "four", "five"]);
-        assert_eq!(top.index, 0);
-
-        // The last line: the window clamps to the bottom.
-        let bottom = runtime()
-            .block_on(peek_context(&file, 7))
-            .expect("the window");
-        assert_eq!(bottom.lines, ["five", "six", "seven"]);
-        assert_eq!(bottom.index, 2);
-
-        // A hit past the file's end: the tail shows, but the hit itself
-        // stands in no line of it — nothing marks the window.
-        let past = runtime()
-            .block_on(peek_context(&file, 99))
-            .expect("the window");
-        assert_eq!(past.lines, ["seven"]);
-        assert!(
-            past.index >= past.lines.len(),
-            "no line of the window stands on the hit"
-        );
-    }
-
-    /// An unreadable file leaves the preview bare — the row stands
-    /// without one rather than the query failing over it.
-    #[test]
-    fn an_unreadable_file_leaves_the_preview_bare() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        assert!(
-            runtime()
-                .block_on(peek_context(&dir.path().join("gone.rs"), 3))
-                .is_none()
-        );
-
-        let empty = dir.path().join("empty.rs");
-        std::fs::write(&empty, "").expect("write");
-        assert!(runtime().block_on(peek_context(&empty, 1)).is_none());
-    }
-
-    /// Every location rides its own file's preview: the window reads
-    /// from the root the sheet opens at — repo-relative path and all —
-    /// and a file the root does not hold leaves its row bare.
-    #[test]
-    fn every_location_rides_its_own_files_preview() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(dir.path().join("src")).expect("mkdir");
-        std::fs::write(dir.path().join("src/a.rs"), "a1\na2\na3\na4\na5\na6\na7\n").expect("write");
-        std::fs::write(dir.path().join("src/b.rs"), "b1\nb2\nb3\nb4\nb5\nb6\nb7\n").expect("write");
-        let mut locations = vec![
-            PeekLocation {
-                path: PathBuf::from("src/a.rs"),
-                line: 4,
-                name: None,
-                range: None,
-                context: None,
-            },
-            PeekLocation {
-                path: PathBuf::from("src/b.rs"),
-                line: 2,
-                name: None,
-                range: None,
-                context: None,
-            },
-            PeekLocation {
-                path: PathBuf::from("src/gone.rs"),
-                line: 3,
-                name: None,
-                range: None,
-                context: None,
-            },
-        ];
-        runtime().block_on(attach_peek_context(dir.path(), &mut locations));
-
-        let a = locations[0].context.as_ref().expect("a's preview");
-        assert_eq!(a.lines, ["a2", "a3", "a4", "a5", "a6"]);
-        assert_eq!(a.index, 2);
-        // A hit near the top: the window clamps, its line still marked.
-        let b = locations[1].context.as_ref().expect("b's preview");
-        assert_eq!(b.lines, ["b1", "b2", "b3", "b4", "b5"]);
-        assert_eq!(b.index, 1);
-        // The missing file: the row stands bare.
-        assert!(locations[2].context.is_none());
-    }
-
-    /// A peek with no project open fails — the worker only peeks at
-    /// what it holds.
-    #[test]
-    fn a_peek_without_a_project_fails() {
-        let err = runtime()
-            .block_on(peek(
-                None,
-                &ReviewTarget::WorkingTree,
-                std::path::Path::new("a.rs"),
-                0,
-                0,
-            ))
-            .expect_err("no project");
-        assert_eq!(err, "no project is open");
-        let err = runtime()
-            .block_on(peek_file(
-                None,
-                &ReviewTarget::WorkingTree,
-                std::path::Path::new("a.rs"),
-            ))
-            .expect_err("no project");
-        assert_eq!(err, "no project is open");
-    }
-
-    /// A hover with no project open fails — the worker only reads the
-    /// checkout it holds.
-    #[test]
-    fn a_hover_without_a_project_fails() {
-        let err = runtime()
-            .block_on(hover(
-                None,
-                &ReviewTarget::WorkingTree,
-                std::path::Path::new("a.rs"),
-                0,
-                0,
-            ))
-            .expect_err("no project");
-        assert_eq!(err, "no project is open");
-    }
-
-    /// Without configured language servers a hover answers nothing —
-    /// no error: an unconfigured project simply has no docs to read
-    /// and no definition to know of, the hover card stays closed over
-    /// the emptiness, and no symbol underlines.
-    #[test]
-    fn a_hover_without_matching_servers_answers_nothing() {
-        let dir = repo_with_branches();
-        let mut session = open(dir.path());
-        let probe = runtime()
-            .block_on(hover(
-                Some(&mut session),
-                &ReviewTarget::WorkingTree,
-                std::path::Path::new("note.txt"),
-                0,
-                0,
-            ))
-            .expect("an unconfigured project answers");
-        assert!(probe.docs.is_none(), "no language server answers the spot");
-        assert!(
-            !probe.defined,
-            "no language server knows a definition either"
-        );
-        teardown_session(&runtime(), session);
     }
 
     /// A drain regression: a queued hover must never drop a peek. The

@@ -27,8 +27,8 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{
-    App, Context, DefiniteLength, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    Render, WeakEntity, Window,
+    App, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, Render, WeakEntity,
+    Window,
     component::{
         ActiveTheme as _, Placement, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -49,17 +49,18 @@ use rediff_core::{
     github::{PullRequestReview, ReviewCommentSide, ReviewThread, ThreadComment},
 };
 
-use crate::entity;
+use crate::{
+    entity,
+    ui::{avatar, tag},
+};
 
 use super::{
     ReviewScreen,
     comment_controls::{CommentSurface, comment_action_row, edit_composer, reply_composer},
     discussion,
-    threads::{OptimisticReply, ReplyDraft, reply_roots},
-    view::{
-        ThreadPinReason, author_name, comment_avatar, render_body_segments, review_state_tag,
-        thread_anchor_resolves,
-    },
+    feedback::{OptimisticReply, ThreadPinReason, reply_roots, thread_anchor_resolves},
+    sheet,
+    view::{author_name, render_body_segments},
 };
 
 /// The fraction of the window the sheet covers: a review's comments
@@ -333,20 +334,20 @@ struct SheetSnapshot {
 /// reviewer's replies, the composer stands, and the handles the
 /// placement judgements ride.
 fn sheet_snapshot(screen: &ReviewScreen, review_id: u64) -> SheetSnapshot {
-    let review = screen.pr_reviews.as_ref().and_then(|reviews| {
+    let review = screen.feedback.reviews().and_then(|reviews| {
         reviews
             .iter()
             .find(|review| review.id == review_id)
             .cloned()
     });
     let empty_threads: Vec<ReviewThread> = Vec::new();
-    let threads = screen.review_threads.as_deref().unwrap_or(&empty_threads);
-    let messages = review
-        .as_ref()
-        .map_or_default(|review| sheet_messages(review, threads, &screen.optimistic_replies));
+    let threads = screen.feedback.threads().unwrap_or(&empty_threads);
+    let messages = review.as_ref().map_or_default(|review| {
+        sheet_messages(review, threads, screen.feedback.optimistic_replies())
+    });
     // The anchor-resolve map: the verdict the jump and the outdated
     // mark ride — computed once per render, off the split's raw diffs.
-    let chunks: &[SplitChunk] = screen.chunks.as_deref().unwrap_or_default();
+    let chunks: &[SplitChunk] = screen.diff_view.chunks().map_or(&[], Vec::as_slice);
     let mut resolves: HashMap<u64, bool> = HashMap::new();
     for message in sheet_message_walk(&messages) {
         if let (Some(id), Some((path, side, line))) = (message.database_id, &message.anchor) {
@@ -358,24 +359,24 @@ fn sheet_snapshot(screen: &ReviewScreen, review_id: u64) -> SheetSnapshot {
     }
     SheetSnapshot {
         reply_parent: screen
-            .sheet_reply_draft
-            .as_ref()
+            .feedback
+            .sheet_reply_draft()
             .map(|draft| draft.parent_database_id),
         reply_input: screen
-            .sheet_reply_draft
-            .as_ref()
+            .feedback
+            .sheet_reply_draft()
             .map(|draft| draft.input.clone()),
         reviewer_avatar: screen.reviewer.avatar_url.clone(),
         resolves,
         details_open: screen.details_open.clone(),
         reviewer_login: screen.reviewer.login.clone(),
         edit_parent: screen
-            .sheet_edit_draft
-            .as_ref()
+            .feedback
+            .sheet_edit_draft()
             .map(|draft| draft.parent_database_id),
         edit_input: screen
-            .sheet_edit_draft
-            .as_ref()
+            .feedback
+            .sheet_edit_draft()
             .map(|draft| draft.input.clone()),
         review,
         messages,
@@ -615,9 +616,9 @@ fn sheet_author_line(
     let muted = cx.theme().muted_foreground;
     let pending = message.pending.is_some();
     let avatar = if pending {
-        comment_avatar(snapshot.reviewer_avatar.as_deref(), "you", cx)
+        avatar::comment_avatar(snapshot.reviewer_avatar.as_deref(), "you", cx)
     } else {
-        comment_avatar(message.avatar_url.as_deref(), &message.author, cx)
+        avatar::comment_avatar(message.avatar_url.as_deref(), &message.author, cx)
     };
     let name = if pending {
         div()
@@ -693,7 +694,7 @@ fn sheet_jump(
                 entity::with_weak(Some(&weak_jump), cx, move |screen, cx| {
                     // The sheet closes beneath the jump — the diff
                     // stands whole where it lands.
-                    close_review_sheet(window, cx);
+                    sheet::close_active(window, cx);
                     if let Some((path, side, line)) = anchor {
                         screen.jump_to_comment(&path, side, line as usize, line as usize, cx);
                     }
@@ -719,7 +720,7 @@ impl ReviewScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        close_review_sheet(window, cx);
+        sheet::close_active(window, cx);
         // The screen's own handle rides the sheet: the view reads the
         // screen through it. A session without one stands no sheet —
         // the root sets the handle right after construction, so a click
@@ -727,10 +728,8 @@ impl ReviewScreen {
         let Some(weak) = self.weak_self.clone() else {
             return;
         };
-        // The view stands up once, here — the builder reuses it. A view
-        // built inside the builder itself lands outside the sheet's hit
-        // tree: the builder runs per paint pass, and each fresh entity
-        // draws without a hitbox of its own.
+        // The view stands up once, here — the builder reuses it: the
+        // sheet module's liveness discipline.
         let view = cx.new(|cx| ReviewSheetView::new(weak.clone(), review_id, cx));
         window.open_sheet_at(
             Placement::Left,
@@ -752,16 +751,13 @@ impl ReviewScreen {
     ) {
         let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a reply…"));
         input.focus_handle(cx).focus(window, cx);
-        self.sheet_reply_draft = Some(ReplyDraft {
-            parent_database_id: database_id,
-            input,
-        });
+        self.feedback.open_sheet_reply_draft(database_id, input);
         cx.notify();
     }
 
     /// Discard the sheet's open reply composer without posting.
     pub(super) fn cancel_sheet_reply(&mut self, cx: &mut Context<Self>) {
-        self.sheet_reply_draft = None;
+        self.feedback.close_sheet_reply_draft();
         cx.notify();
     }
 
@@ -769,7 +765,7 @@ impl ReviewScreen {
     /// reply under the comment it stands beneath — the composer closes
     /// either way, the optimistic card standing in its place.
     pub(super) fn save_sheet_reply(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.sheet_reply_draft.take() else {
+        let Some(draft) = self.feedback.take_sheet_reply_draft() else {
             return;
         };
         let body = draft.input.read(cx).value().trim().to_owned();
@@ -797,16 +793,13 @@ impl ReviewScreen {
             input.set_value(body, window, cx);
         });
         input.focus_handle(cx).focus(window, cx);
-        self.sheet_edit_draft = Some(ReplyDraft {
-            parent_database_id: database_id,
-            input,
-        });
+        self.feedback.open_sheet_edit_draft(database_id, input);
         cx.notify();
     }
 
     /// Discard the sheet's open edit composer without saving.
     pub(super) fn cancel_sheet_edit(&mut self, cx: &mut Context<Self>) {
-        self.sheet_edit_draft = None;
+        self.feedback.close_sheet_edit_draft();
         cx.notify();
     }
 
@@ -815,7 +808,7 @@ impl ReviewScreen {
     /// new body standing over the message at once, and the refusal
     /// restoring the old, toasting the API's complaint in as many words.
     pub(super) fn save_sheet_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.sheet_edit_draft.take() else {
+        let Some(draft) = self.feedback.take_sheet_edit_draft() else {
             return;
         };
         let body = draft.input.read(cx).value().trim().to_owned();
@@ -828,16 +821,6 @@ impl ReviewScreen {
     }
 }
 
-/// Close the standing sheet, if one stands — the jump rides it: the
-/// sheet closes beneath the diff the travel lands on. A free function:
-/// the sheet's standing belongs to the window, not to any one screen's
-/// state.
-fn close_review_sheet(window: &mut Window, cx: &mut App) {
-    if window.has_active_sheet(cx) {
-        window.close_sheet(cx);
-    }
-}
-
 /// The window's sheet builder for a review sheet: the sheet's title
 /// bar carries the review's own header — the reviewer's face and name
 /// over the verdict's tag and the posting time — and its body is the
@@ -847,12 +830,12 @@ fn review_sheet_builder(
     review_id: u64,
     view: Entity<ReviewSheetView>,
 ) -> impl Fn(Sheet, &mut Window, &mut App) -> Sheet + 'static {
-    Box::new(move |sheet: Sheet, _: &mut Window, cx: &mut App| {
+    sheet::scaffold(SHEET_FRACTION, move |sheet, _, cx| {
         // The title's line: the review as the list's row reads it. A
         // review the list no longer carries stands the empty title —
         // the sheet's body carries the quiet line.
         let review = entity::read_weak(Some(&weak), cx, |screen| {
-            screen.pr_reviews.as_ref().and_then(|reviews| {
+            screen.feedback.reviews().and_then(|reviews| {
                 reviews
                     .iter()
                     .find(|review| review.id == review_id)
@@ -866,7 +849,7 @@ fn review_sheet_builder(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(comment_avatar(
+                    .child(avatar::comment_avatar(
                         review.avatar_url.as_deref(),
                         &review.author,
                         cx,
@@ -877,7 +860,7 @@ fn review_sheet_builder(
                         &review.author,
                         cx,
                     ))
-                    .child(review_state_tag(review.state, cx))
+                    .child(tag::review_state_tag(review.state, cx))
                     .when_some(review.submitted_at.as_deref(), |this, submitted_at| {
                         // The posting time reads at a glance — `3 days
                         // ago` — over the absolute stamp's tooltip.
@@ -900,18 +883,14 @@ fn review_sheet_builder(
                     .into_any_element()
             },
         );
-        sheet
-            .size(DefiniteLength::Fraction(SHEET_FRACTION))
-            .title(title)
-            // The builder rides `Fn`: every paint pass hands the sheet
-            // its own handle to the one view, standing it up once.
-            .child(view.clone())
+        sheet.title(title).child(view.clone())
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screens::review::SidebarSection;
     use rediff_core::github::{PullRequestReview, ReviewCommentSide, ReviewState, ReviewThread};
 
     /// A review for the messages tests: the ID and its comments.
@@ -1299,6 +1278,7 @@ mod tests {
                         stack,
                         window.window_handle(),
                         worker.clone(),
+                        None,
                         std::path::PathBuf::from("."),
                         ReviewTarget::PullRequest {
                             number: 12,
@@ -1318,17 +1298,19 @@ mod tests {
         });
         let screen = slot.borrow().clone().expect("the screen was built");
         screen.update(cx, |screen, cx| {
-            screen.loading = false;
-            screen.chunks = Some(vec![rediff_core::SplitChunk {
-                title: "chunk 0".to_owned(),
-                diff: chunk_patch(10, "TEN"),
-                diff_without_tests: String::new(),
-                diff_only_tests: String::new(),
-                hunk_ids: vec![0],
-                test_hunks: Vec::new(),
-            }]);
+            screen.session.finish_dispatch();
+            screen
+                .diff_view
+                .set_chunks(Some(vec![rediff_core::SplitChunk {
+                    title: "chunk 0".to_owned(),
+                    diff: chunk_patch(10, "TEN"),
+                    diff_without_tests: String::new(),
+                    diff_only_tests: String::new(),
+                    hunk_ids: vec![0],
+                    test_hunks: Vec::new(),
+                }]));
             let _ = screen.install_chunk(cx);
-            screen.reviews_open = true;
+            screen.sidebar.toggle_section(SidebarSection::Reviews);
         });
         // The review over its two comments — one anchored at a rendered
         // line, one at a line the installed view does not carry — and
@@ -1349,7 +1331,7 @@ mod tests {
                 }],
                 cx,
             );
-            screen.review_threads = Some(vec![ReviewThread {
+            screen.feedback.stand_cached_threads(vec![ReviewThread {
                 node_id: "THREAD_50".to_owned(),
                 resolved: false,
                 comments: vec![
@@ -1422,17 +1404,26 @@ mod tests {
     #[gpui_kit::test]
     fn the_review_message_folds_its_details(cx: &mut gpui_kit::TestAppContext) {
         let (screen, cx) = sheet_over(cx);
-        // The review's message carries a details block.
+        // The review's message carries a details block: the review
+        // stands up again over the body it carries — the sheet reads
+        // the landing whole.
         screen.update(cx, |screen, cx| {
-            screen
-                .pr_reviews
-                .as_mut()
-                .expect("the reviews landed")
-                .first_mut()
-                .expect("the review stands")
-                .body =
-                "<details>\n<summary>Details</summary>\n\nHidden content.\n\n</details>".to_owned();
-            cx.notify();
+            screen.note_reviews_landed(
+                vec![PullRequestReview {
+                    id: 50,
+                    author: "octo".to_owned(),
+                    avatar_url: None,
+                    state: ReviewState::Commented,
+                    body: "<details>\n<summary>Details</summary>\n\nHidden content.\n\n</details>"
+                        .to_owned(),
+                    submitted_at: Some("2026-12-24T10:00:00Z".to_owned()),
+                    comments: vec![
+                        anchored_comment(10, Some(10)),
+                        anchored_comment(100, Some(100)),
+                    ],
+                }],
+                cx,
+            );
         });
         let row = cx
             .debug_bounds("review-sidebar-row-50")
@@ -1572,9 +1563,10 @@ mod tests {
         let (draft_gone, posted) = cx.update(|_window, cx| {
             let screen = screen.read(cx);
             (
-                screen.sheet_reply_draft.is_none(),
+                screen.feedback.sheet_reply_draft().is_none(),
                 screen
-                    .optimistic_replies
+                    .feedback
+                    .optimistic_replies()
                     .iter()
                     .map(|reply| (reply.parent_database_id, reply.posted, reply.body.clone()))
                     .collect::<Vec<_>>(),

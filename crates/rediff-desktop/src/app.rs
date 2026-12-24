@@ -10,7 +10,7 @@
 //! the startup gate, the global UI settings every screen reads, the
 //! notification hub, and the hand-off to the theme policy (`theme.rs`).
 
-use std::{collections::VecDeque, path::PathBuf};
+use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, Focusable as _, Render,
@@ -23,10 +23,8 @@ use gpui_kit::{
         h_flex,
         input::{Enter, Escape, MoveDown, MoveUp},
         notification::Notification,
-        scroll::ScrollableElement as _,
         spinner::Spinner,
         status_bar::StatusBar,
-        text::TextView,
         v_flex,
     },
     deferred, div,
@@ -36,14 +34,11 @@ use gpui_kit::{
 
 use futures::StreamExt as _;
 
-use rediff_core::{
-    HoverDocs,
-    config::RediffConfig,
-    github::{PullRequest, PullRequestUpdate, diff_pull_requests},
-};
+use rediff_core::{config::RediffConfig, github::PullRequestUpdate};
 
 use crate::{
-    config, entity, pr_cache, root_guard,
+    activity::{self, Activity},
+    config, entity, hover_card, root_guard,
     screens::{
         project::{ProjectScreen, ProjectTab},
         recent::RecentScreen,
@@ -52,6 +47,7 @@ use crate::{
     },
     settings::{DiffModePref, TestsFilter, UiSettings},
     theme, ui, update,
+    watcher::{self, Watcher},
     worker::{self, Outcome, WorkerHandle},
 };
 
@@ -67,51 +63,6 @@ mod actions {
 }
 // Re-exported so `main.rs` can bind the keys.
 pub use actions::{FocusSearch, OpenCommandPalette, Quit};
-
-/// The status bar's entry keys: each ongoing activity owns one, and
-/// the bar shows every entry that stands — the entries are what makes
-/// the standing bar say something.
-pub const BUSY_PULL_REQUESTS: &str = "pull-requests";
-pub const BUSY_LSP_DOWNLOADS: &str = "lsp-downloads";
-/// A pull request's description fetch in flight: the review header
-/// rides it, from the open's fetch through the watcher's refreshes.
-pub const BUSY_DISCUSSION: &str = "discussion";
-/// A pull request's reviews fetch in flight: the review page's sidebar
-/// list and its header's verdict badge ride it, from the open's fetch
-/// through the watcher's refreshes.
-pub const BUSY_REVIEWS: &str = "reviews";
-
-/// A pull request's check-runs fetch in flight: the review sidebar's
-/// Checks section rides it, from the open's fetch — the poll's tick
-/// and the watcher's refreshes ride quiet, the section's own footing.
-pub const BUSY_CHECKS: &str = "checks";
-
-/// The checks sheet's log fetch in flight: the sheet's body rides it,
-/// from the open's fetch through the landing — the one wait the sheet
-/// carries.
-pub const BUSY_CHECK_LOGS: &str = "check-logs";
-/// A pull request's base branch on its way into the checkout: the
-/// blocked pane's fetch rides the worker from its click to its answer.
-pub const BUSY_BASE_FETCH: &str = "base-fetch";
-/// A publish on its way to GitHub: the review verdict and its comments
-/// ride the worker from the click to the answer.
-pub const BUSY_PUBLISH: &str = "publish";
-/// A review's split in flight: the dispatch's progress events stand on
-/// the bar — the stages the worker reports, app-wide — from the
-/// dispatch through the outcome.
-pub const BUSY_SPLIT: &str = "split";
-/// A project open in flight: the open's phases stand on the bar — from
-/// the dispatch through the outcome — while the opening pane stands on
-/// its own mood.
-pub const BUSY_OPEN_PROJECT: &str = "open-project";
-/// A stage-all (`git add -A`) in flight: the picker's strip rides the
-/// worker from its click to its answer.
-pub const BUSY_STAGE_ALL: &str = "stage-all";
-/// A config save's rebuild in flight: the worker reconfigures the open
-/// session's splitters from the save through the rebuild — a review
-/// dispatched behind it waits on the worker's single thread, and the
-/// bar says so.
-pub const BUSY_RECONFIGURE: &str = "reconfigure";
 
 const FUN_LINES: [&str; 11] = [
     "Rewriting your codebase in Rust ...",
@@ -144,15 +95,6 @@ pub enum Toast {
     Error,
     Info,
     Success,
-}
-
-/// The hover docs card the review page's Ctrl/Cmd+hover raises: the
-/// docs to show, and the mouse's spot — in window coordinates — where
-/// the card stands. The root renders the card offset from that spot;
-/// the root spans the whole window, so the coordinates place it true.
-pub struct HoverCard {
-    pub docs: HoverDocs,
-    pub anchor: gpui_kit::Point<gpui_kit::Pixels>,
 }
 
 /// What a command palette entry stands for: the navigation the
@@ -321,22 +263,16 @@ pub struct RediffApp {
     /// opens.
     current_project: Option<Entity<ProjectScreen>>,
 
-    /// The PR watcher's baseline: the last fetched open pull-request
-    /// list. The first fetch stands it up without toasting — what moved
-    /// before the app opened is news the watcher never saw — and every
-    /// fetch after it is judged against this. `None` until the first
-    /// fetch lands, and again whenever the project changes or the
-    /// integration falls away.
-    pr_watch_baseline: Option<Vec<PullRequest>>,
-    /// The repo of the pull-request fetch in flight: a tick with one
-    /// standing skips — the replies must not interleave, and a slow API
-    /// must not queue polls behind it. The repo rides so a reply that
-    /// lands after the project changed is no longer this project's news.
-    pr_watch_in_flight: Option<PathBuf>,
-    /// The watcher toasted its error streak's first failure: a fetch
-    /// that keeps failing stays quiet until one lands — the streak's
-    /// complaint would otherwise re-toast every tick.
-    pr_watch_error_toasted: bool,
+    /// The PR watcher: the app's own poll of GitHub for the open
+    /// project's pull-request list — cadence, baseline, in-flight
+    /// guard, and error streak ride it, and its news reaches the
+    /// screens as events. `None` until initialize stands it up.
+    watcher: Option<Entity<Watcher>>,
+    /// Kept alive for the root's lifetime — dropping a subscription
+    /// detaches the wiring: the watcher's toasts ride it. Write-only
+    /// by design: the field exists purely for the subscription's
+    /// `Drop` side effect.
+    watcher_sub: Option<Subscription>,
 
     worker: WorkerHandle,
     /// Stamps every open job; results for superseded generations are
@@ -350,25 +286,26 @@ pub struct RediffApp {
     /// Notifications queued outside a render (worker replies land in async
     /// contexts with no `Window`) — drained at the top of every render.
     notifications: VecDeque<Notification>,
-    /// The status bar's entries: `(key, text)` per ongoing activity —
-    /// pull-request fetches, language-server downloads. Each reporter
-    /// owns its key: setting replaces its own entry, clearing removes
-    /// only it, and concurrent activities stand side by side. The bar
-    /// itself renders only while an entry does. Crate-visible so the
-    /// screens' tests can assert on what the bar carries.
-    pub(crate) busy: Vec<(String, String)>,
+    /// The status bar's entries: one per ongoing activity —
+    /// pull-request fetches, language-server downloads, splits. The
+    /// [activity registry](crate::activity) owns the rule: each
+    /// activity stands its entry while its flow does, concurrent
+    /// activities stand side by side, and the bar itself renders only
+    /// while an entry does. Crate-visible so the screens' tests can
+    /// assert on what the bar carries.
+    pub(crate) busy: Vec<activity::Entry>,
     /// The hover docs card the review page's Ctrl/Cmd+hover raised —
     /// `None` while no card stands. The card rides the root rather than
     /// the page: the page's coordinate space is not the window's, and
     /// the card anchors at the mouse.
-    hover_card: Option<HoverCard>,
+    pub(crate) hover_card: Option<hover_card::HoverCard>,
     /// The card's measured size, cached per raise: the docs stand still
     /// while the card does, so one measurement serves every redraw
     /// until the next answer replaces the card.
-    hover_card_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
+    pub(crate) hover_card_size: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     /// The card's keep-open region — the reach that holds the card up
     /// while the pointer travels from the word to it and rests inside
-    /// ([`hover_card_holds`]). Set as the card renders, lowered with it.
+    /// ([`hover_card::holds`]). Set as the card renders, lowered with it.
     /// Crate-visible: the review's hover tests shape it directly.
     pub(crate) hover_card_region: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
 }
@@ -439,9 +376,8 @@ impl RediffApp {
             recent,
             settings,
             current_project: None,
-            pr_watch_baseline: None,
-            pr_watch_in_flight: None,
-            pr_watch_error_toasted: false,
+            watcher: None,
+            watcher_sub: None,
             worker,
             generation: 0,
             reconfigure_serial: 0,
@@ -485,16 +421,27 @@ impl RediffApp {
         // it from here on.
         let _guard = root_guard::RootUpdateGuard::new();
         root_guard::register_root(weak.entity_id().as_u64());
+        // The watcher's handle: cloned before `set_weak` takes the
+        // parameter — the watcher rides a handle of its own.
+        let root_weak = weak.clone();
         self.set_weak(weak, cx);
         self.watch_system_appearance(window, cx);
         self.restore_focus_on_loss(window, cx);
         self.startup(window, cx);
         // The PR watcher rides the app itself: every
         // [`PR_WATCH_INTERVAL`](worker::PR_WATCH_INTERVAL) it fetches
-        // the open project's pull-request list and toasts what moved —
-        // on whatever page shows, the news is the app's, not the
-        // page's. Inert until a project opens.
-        Self::spawn_pr_watch(cx);
+        // the open project's pull-request list and reports what moved
+        // as events — on whatever page shows, the news is the app's,
+        // not the page's. Inert until a project opens.
+        let watcher = cx.new(|_| Watcher::new(self.worker.clone(), Some(root_weak)));
+        watcher.update(cx, |_, cx| Watcher::spawn_loop(cx));
+        self.watcher_sub = Some(cx.subscribe(
+            &watcher,
+            |app, _watcher, ev: &watcher::Event, cx| {
+                app.on_watch_event(ev, cx);
+            },
+        ));
+        self.watcher = Some(watcher);
         // The check rides a thread of its own and answers over a
         // oneshot: the answer wakes the task below from that thread,
         // which the test scheduler reads as non-determinism — a late
@@ -627,21 +574,6 @@ impl RediffApp {
         });
     }
 
-    /// Set or clear the status bar's entry under `key`: `Some(text)`
-    /// shows it (replacing any entry the key already holds), `None`
-    /// removes it. Concurrent activities stand under different keys;
-    /// the bar itself renders only while an entry does.
-    pub fn set_busy(&mut self, key: &str, text: Option<&str>, cx: &mut Context<Self>) {
-        match text {
-            Some(text) => match self.busy.iter_mut().find(|(k, _)| k == key) {
-                Some((_, slot)) => text.clone_into(slot),
-                None => self.busy.push((key.to_owned(), text.to_owned())),
-            },
-            None => self.busy.retain(|(k, _)| k != key),
-        }
-        cx.notify();
-    }
-
     // ------------------------------------------------------------------
     // Navigation
     // ------------------------------------------------------------------
@@ -681,7 +613,7 @@ impl RediffApp {
     /// Sidebar → the current project: back to the open project's branch
     /// picker. A no-op while no project is open (the sidebar item is
     /// disabled then) or the picker is already on top.
-    pub fn goto_project(&mut self, cx: &mut Context<Self>) {
+    pub fn goto_project(&self, cx: &mut Context<Self>) {
         if self.current_page::<ProjectScreen>(cx).is_some() {
             return;
         }
@@ -863,6 +795,41 @@ impl RediffApp {
         self.stack.read(cx).current().cloned()?.downcast::<T>().ok()
     }
 
+    /// The hover card's close: the gesture has left its reach — the
+    /// stand-down rides the screen that raised the card while it lives,
+    /// the underline and the query in flight with it, and the card
+    /// stands alone once it does not. The root wires the callback when
+    /// it renders the card's slot; the card module itself never names
+    /// a screen.
+    fn hover_card_close(&self, cx: &Context<Self>) -> Rc<dyn Fn(&mut App)> {
+        let app = self.weak.clone();
+        if let Some(screen) = self.current_page::<ReviewScreen>(cx) {
+            let screen = screen.downgrade();
+            Rc::new(move |cx: &mut App| {
+                let stood_down =
+                    entity::with_weak(Some(&screen), cx, ReviewScreen::hover_stand_down);
+                if stood_down.is_none() {
+                    hover_card::clear(app.as_ref(), cx);
+                }
+            })
+        } else {
+            Rc::new(move |cx: &mut App| hover_card::clear(app.as_ref(), cx))
+        }
+    }
+
+    /// The repo the PR watcher fetches on its cadence: the open
+    /// project's — `None` while none stands or one is standing up. The
+    /// watcher's tick asks per wake; the open-time fetch stays the
+    /// project screen's.
+    pub(crate) fn pr_watch_target(&self, cx: &App) -> Option<PathBuf> {
+        if self.opening.is_some() {
+            return None;
+        }
+        self.current_project
+            .as_ref()
+            .map(|project| project.read(cx).repo_root().to_path_buf())
+    }
+
     /// The topbar's search input: the current page's own search state.
     /// `None` — the bar carries no search — on Settings (which has no
     /// search of its own and is where the startup gate holds the app),
@@ -886,7 +853,7 @@ impl RediffApp {
             return Some(project.read(cx).search.clone());
         }
         if let Some(review) = self.current_page::<ReviewScreen>(cx) {
-            return review.read(cx).search.clone();
+            return review.read(cx).search();
         }
         None
     }
@@ -909,6 +876,28 @@ impl RediffApp {
             return Some(SidebarPage::Settings);
         }
         None
+    }
+
+    /// The navigation rail — or nothing while a project open is in
+    /// flight, and nothing on the pages the rail hides. The rail reports
+    /// intent; the root carries it: the handler each destination's click
+    /// rides navigates the stack from here, the piece itself never
+    /// reaching back into the app.
+    fn sidebar_element(&self, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if self.opening.is_some() {
+            return None;
+        }
+        let project_open = self.current_project.is_some();
+        let weak = self.weak.clone();
+        let navigate: ui::sidebar::Navigate = Rc::new(move |page, cx| {
+            entity::with_weak(weak.as_ref(), cx, |app, cx| match page {
+                ui::sidebar::SidebarPage::Projects => app.goto_projects(cx),
+                ui::sidebar::SidebarPage::Project => app.goto_project(cx),
+                ui::sidebar::SidebarPage::Settings => app.goto_settings(cx),
+            });
+        });
+        let page = self.sidebar_page(cx)?;
+        Some(ui::sidebar::render(&navigate, page, project_open, cx))
     }
 
     // ------------------------------------------------------------------
@@ -953,8 +942,8 @@ impl RediffApp {
         self.opening_mood = fun_line();
         // The bar's first word while the open runs: the phases take
         // over from the first progress event.
-        self.set_busy(
-            BUSY_OPEN_PROJECT,
+        self.set_entry(
+            Activity::OpenProject,
             Some(&format!("Opening {}…", entity::display_name(&folder))),
             cx,
         );
@@ -968,7 +957,7 @@ impl RediffApp {
             progress: progress_tx,
         }) {
             self.opening = None;
-            self.set_busy(BUSY_OPEN_PROJECT, None, cx);
+            self.set_entry(Activity::OpenProject, None, cx);
             self.notify(
                 Toast::Error,
                 "the review worker is gone — restart the app",
@@ -1011,7 +1000,7 @@ impl RediffApp {
                     if app.generation != generation || app.opening.is_none() {
                         return false;
                     }
-                    app.set_busy(BUSY_OPEN_PROJECT, Some(open_progress_line(&phase)), cx);
+                    app.set_entry(Activity::OpenProject, Some(open_progress_line(&phase)), cx);
                     true
                 });
                 if !live {
@@ -1036,7 +1025,7 @@ impl RediffApp {
         self.opening = None;
         // The open is over: the bar's entry goes with it — the phases
         // stand no longer, whatever the answer was.
-        self.set_busy(BUSY_OPEN_PROJECT, None, cx);
+        self.set_entry(Activity::OpenProject, None, cx);
         match outcome {
             Some(Outcome::Project(Ok(info))) => self.project_opened(folder, info, cx),
             Some(Outcome::Project(Err(err))) => {
@@ -1068,6 +1057,7 @@ impl RediffApp {
         let weak = self.weak.clone();
         let window_handle = self.window_handle;
         let worker = self.worker.clone();
+        let watcher = self.watcher.clone();
         // The title reads the folder name; snapshot it before the folder
         // moves into the page-creation closure.
         let title = entity::display_name(&folder);
@@ -1081,6 +1071,7 @@ impl RediffApp {
                     &info,
                     window_handle,
                     worker,
+                    watcher,
                     window,
                     cx,
                 )
@@ -1099,7 +1090,7 @@ impl RediffApp {
         // root's own update, and the screen setting it through the
         // root's handle would nest into it.
         if project.update(cx, |project, cx| project.fetch_pull_requests(cx)) {
-            self.set_busy(BUSY_PULL_REQUESTS, Some("Fetching pull requests…"), cx);
+            self.set_entry(Activity::PullRequests, Some("Fetching pull requests…"), cx);
         }
         // The root keeps the page beyond the stack: the sidebar's
         // current-project item navigates back to it even after the
@@ -1109,9 +1100,9 @@ impl RediffApp {
         // project's baseline is no news for this one, and a fetch of
         // the old one in flight is no longer this project's business —
         // its reply is dropped by the in-flight guard when it lands.
-        self.pr_watch_baseline = None;
-        self.pr_watch_in_flight = None;
-        self.pr_watch_error_toasted = false;
+        if let Some(watcher) = &self.watcher {
+            watcher.update(cx, |watcher, _| watcher.reset());
+        }
         let stack = self.stack.clone();
         stack.update(cx, |stack, cx| {
             stack.clear(cx);
@@ -1152,7 +1143,7 @@ impl RediffApp {
             config: self.config.clone(),
             reply: tx,
         }) {
-            self.set_busy(BUSY_RECONFIGURE, Some("Applying settings…"), cx);
+            self.set_entry(Activity::Reconfigure, Some("Applying settings…"), cx);
             cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 // The rebuild's answer — or the worker's absence — both
                 // end the wait: a dropped reply means the worker went
@@ -1163,7 +1154,7 @@ impl RediffApp {
                         // A newer save stands: its entry stays up until
                         // its own rebuild lands.
                         if app.reconfigure_serial == serial {
-                            app.set_busy(BUSY_RECONFIGURE, None, cx);
+                            app.set_entry(Activity::Reconfigure, None, cx);
                         }
                     });
                 }
@@ -1196,228 +1187,38 @@ impl RediffApp {
             return;
         };
         if project.update(cx, |project, cx| project.fetch_pull_requests(cx)) {
-            self.set_busy(BUSY_PULL_REQUESTS, Some("Fetching pull requests…"), cx);
+            self.set_entry(Activity::PullRequests, Some("Fetching pull requests…"), cx);
         }
     }
 
-    // ------------------------------------------------------------------
-    // The pull-request watcher
-    // ------------------------------------------------------------------
-
-    /// The watcher's loop: every [`PR_WATCH_INTERVAL`](worker::PR_WATCH_INTERVAL)
-    /// it wakes, upgrades its handle, and lets
-    /// [`pr_watch_tick`](Self::pr_watch_tick) judge whether a project
-    /// stands to watch. The loop rides the root entity: it dies with
-    /// the app, and a tick with no project open simply sleeps again.
-    fn spawn_pr_watch(cx: &Context<Self>) {
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(worker::PR_WATCH_INTERVAL)
-                    .await;
-                let Some(app) = this.upgrade() else {
-                    return;
-                };
-                // The tick stands the re-entrancy wire up for its
-                // duration (`crate::root_guard`): the guard lives
-                // inside the update, where the root's lease does.
-                app.update(cx, |app, cx| {
-                    let _guard = root_guard::RootUpdateGuard::new();
-                    app.pr_watch_tick(cx);
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// One watcher tick: fetch the open project's pull-request list —
-    /// when a project stands and no fetch is already in flight — and
-    /// let [`on_pr_watch_outcome`](Self::on_pr_watch_outcome) judge the
-    /// answer. The fetch rides the same job the picker's open-time
-    /// fetch does; the watcher simply asks on its own cadence, and its
-    /// answer is its own — the status bar's entry stays the screen's.
-    fn pr_watch_tick(&mut self, cx: &Context<Self>) {
-        // No project open, or one standing up: nothing to watch yet.
-        if self.opening.is_some() {
-            return;
-        }
-        let Some(project) = self.current_project.clone() else {
-            return;
-        };
-        // A fetch in flight speaks for itself: the replies must not
-        // interleave, and a slow API must not queue polls behind it.
-        if self.pr_watch_in_flight.is_some() {
-            return;
-        }
-        let repo = project.read(cx).repo_root().to_path_buf();
-        self.pr_watch_in_flight = Some(repo.clone());
-        let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::FetchPullRequests {
-            repo: repo.clone(),
-            reply: tx,
-        }) {
-            self.pr_watch_in_flight = None;
-            return;
-        }
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            let Some(app) = this.upgrade() else {
-                return;
-            };
-            app.update(cx, |app, cx| {
-                // The answer stands the re-entrancy wire up for its
-                // duration (`crate::root_guard`): a synchronous reach
-                // back to the root through a screen's handle trips
-                // here with the sanctioned patterns named, instead of
-                // panicking the entity map opaquely. The page's
-                // reactions ride `cx.defer` — they run at the flush,
-                // past the guard and the lease alike.
-                let _guard = root_guard::RootUpdateGuard::new();
-                app.on_pr_watch_outcome(&repo, outcome, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// The watcher's fetch answered. The first successful fetch stands
-    /// the baseline up without toasting — what moved before the app
-    /// opened is news the watcher never saw — and every fetch after it
-    /// is judged against the baseline: the updates toast, the review
-    /// page on top reacts to the request it reviews, and the picker's
-    /// list stands fresh. A failed fetch toasts its streak's first
-    /// complaint and stays quiet until one lands; an answer that is no
-    /// list — the integration fell away, the job was dropped — leaves
-    /// the state as it stands.
-    fn on_pr_watch_outcome(
-        &mut self,
-        repo: &std::path::Path,
-        outcome: Option<Outcome>,
-        cx: &mut Context<Self>,
-    ) {
-        // The reply of a fetch the watcher has moved past — a project
-        // switch dropped its in-flight state — is no longer this
-        // project's news.
-        if self.pr_watch_in_flight.as_deref() != Some(repo) {
-            return;
-        }
-        self.pr_watch_in_flight = None;
-        match outcome {
-            Some(Outcome::PullRequests(Ok(Some(fresh)))) => {
-                self.pr_watch_error_toasted = false;
-                let previous = self.pr_watch_baseline.take();
-                self.pr_watch_baseline = Some(fresh.clone());
-                // The first fetch: the baseline stands, no news. Every
-                // fetch after it is judged against the last one.
-                if let Some(previous) = previous {
-                    let updates = diff_pull_requests(&previous, &fresh);
-                    if !updates.is_empty() {
-                        self.notify_pull_request_updates(&updates, cx);
-                    }
-                }
-                self.forward_pull_requests(&fresh, cx);
-            }
-            Some(Outcome::PullRequests(Ok(None))) => {
-                // The integration fell away — no origin, no sign-in:
-                // the baseline falls with it, and the next fetch that
-                // lands stands a fresh one without toasting its own
-                // arrival.
-                self.pr_watch_baseline = None;
-            }
-            Some(Outcome::PullRequests(Err(err))) => {
-                tracing::warn!("the pull-request watch fetch failed: {err}");
-                // The streak's first complaint toasts; the rest of the
-                // streak stays quiet — a fetch that keeps failing would
-                // otherwise re-toast every tick.
-                if !self.pr_watch_error_toasted {
-                    self.pr_watch_error_toasted = true;
-                    self.notify(Toast::Error, err, cx);
+    /// The watcher's news as the root's own: the updates toast — one
+    /// per request that moved — and the streak's first complaint. The
+    /// fresh list rides to the project screen itself; the review page
+    /// on top reacts to the request it reviews through the watcher's
+    /// events too.
+    fn on_watch_event(&mut self, ev: &watcher::Event, cx: &mut Context<Self>) {
+        match ev {
+            watcher::Event::Updates(updates) => {
+                for update in updates {
+                    let message = match update {
+                        PullRequestUpdate::HeadMoved { number } => {
+                            format!("New commits on pull request #{number}")
+                        }
+                        PullRequestUpdate::Updated { number } => {
+                            format!("Pull request #{number} was updated")
+                        }
+                        PullRequestUpdate::Opened { number } => {
+                            format!("New pull request #{number}")
+                        }
+                        PullRequestUpdate::NoLongerOpen { number } => {
+                            format!("Pull request #{number} was merged or closed")
+                        }
+                    };
+                    self.notify(Toast::Info, message, cx);
                 }
             }
-            // The job was dropped or the worker went away mid-fetch:
-            // the next tick asks again.
-            _ => {}
-        }
-    }
-
-    /// The watcher's updates as toasts — one per request that moved —
-    /// and the reactions the review page on top owes them: a head move
-    /// raises its outdated banner (the re-split fetches the fresh head
-    /// and re-runs the review on it), an update refreshes the discussion
-    /// of the request it reviews.
-    fn notify_pull_request_updates(
-        &mut self,
-        updates: &[PullRequestUpdate],
-        cx: &mut Context<Self>,
-    ) {
-        let review = self.current_page::<ReviewScreen>(cx);
-        for update in updates {
-            let (message, moved) = match update {
-                PullRequestUpdate::HeadMoved { number } => {
-                    (format!("New commits on pull request #{number}"), *number)
-                }
-                PullRequestUpdate::Updated { number } => {
-                    (format!("Pull request #{number} was updated"), *number)
-                }
-                PullRequestUpdate::Opened { number } => {
-                    (format!("New pull request #{number}"), *number)
-                }
-                PullRequestUpdate::NoLongerOpen { number } => (
-                    format!("Pull request #{number} was merged or closed"),
-                    *number,
-                ),
-            };
-            self.notify(Toast::Info, message, cx);
-            // Only the review page on top reacts — and only to the
-            // request it reviews.
-            let Some(review) = review.as_ref() else {
-                continue;
-            };
-            let theirs = matches!(
-                &review.read(cx).target,
-                worker::ReviewTarget::PullRequest { number, .. } if *number == moved
-            );
-            if !theirs {
-                continue;
-            }
-            // The reactions ride the end of the effect cycle, not
-            // this update: the watcher's answer lands inside a root
-            // update, and the page's reaction — the discussion
-            // refresh's status entry reaches the root — would panic
-            // the entity map reaching the root through a screen's
-            // handle while the root stands leased. The deferral runs
-            // them once the root's lease is over: `cx.defer` is the
-            // documented escape hatch (`crate::root_guard`).
-            let review = review.clone();
-            match update {
-                PullRequestUpdate::HeadMoved { .. } => {
-                    cx.defer(move |cx| {
-                        review.update(cx, ReviewScreen::note_pr_head_moved);
-                    });
-                }
-                PullRequestUpdate::Updated { .. } => {
-                    cx.defer(move |cx| {
-                        review.update(cx, ReviewScreen::note_pr_request_updated);
-                    });
-                }
-                PullRequestUpdate::Opened { .. } | PullRequestUpdate::NoLongerOpen { .. } => {}
-            }
-        }
-    }
-
-    /// Stand the picker's list up on the watcher's fresh fetch — and
-    /// the cache with it. The rows swap only when what they show moved:
-    /// a list differing only in the head or the activity stamp leaves
-    /// the picker — and its selection — undisturbed.
-    fn forward_pull_requests(&self, pulls: &[PullRequest], cx: &mut Context<Self>) {
-        let Some(project) = self.current_project.clone() else {
-            return;
-        };
-        let repo = project.read(cx).repo_root().to_path_buf();
-        let swapped = project.update(cx, |project, cx| project.apply_pulled_requests(pulls, cx));
-        if swapped {
-            // The fresh list stands in the cache too: the next entry
-            // stands up on it at once.
-            pr_cache::store(pr_cache::default_dir().as_deref(), &repo, pulls);
+            watcher::Event::Failed(err) => self.notify(Toast::Error, err.as_str(), cx),
+            watcher::Event::Fetched(_) => {}
         }
     }
 
@@ -1725,7 +1526,7 @@ impl RediffApp {
     /// filter rides the review's weak handle back to it — so the
     /// review's update runs unleased: the entity lifts out of a short
     /// guarded stand first, and the step runs after it ends, the shape
-    /// [`capture_search_keys`] keeps from the other side.
+    /// [`RediffApp::capture_search_keys`] keeps from the other side.
     fn review_window_actions(
         root: gpui_kit::Div,
         weak: Option<&WeakEntity<Self>>,
@@ -1770,8 +1571,8 @@ impl RediffApp {
 
     /// The diff viewer's window actions: the running split's cancel,
     /// the find bar, and the change jumps — the same plain-closure
-    /// shape [`window_actions`] keeps, grouped apart so both stay
-    /// under the line limit.
+    /// shape [`RediffApp::window_actions`] keeps, grouped apart so both
+    /// stay under the line limit.
     fn diff_window_actions(root: gpui_kit::Div, weak: Option<&WeakEntity<Self>>) -> gpui_kit::Div {
         root.on_action({
             let weak = weak.cloned();
@@ -1794,7 +1595,7 @@ impl RediffApp {
                 let loading = entity::with_weak(weak.as_ref(), cx, |this, cx| {
                     let _guard = root_guard::RootUpdateGuard::new();
                     this.current_page::<ReviewScreen>(cx)
-                        .filter(|review| review.read(cx).loading)
+                        .filter(|review| review.read(cx).loading())
                 });
                 match loading.flatten() {
                     // At depth zero: the trip home takes the normal
@@ -1973,7 +1774,7 @@ fn nav_target(
     if let Some(review) = review
         && review
             .read(cx)
-            .search
+            .search()
             .as_ref()
             .is_some_and(|search| search_focused(search, window, cx))
     {
@@ -2030,65 +1831,6 @@ pub fn toast_notification(
     });
 }
 
-/// Set or clear a status-bar entry from anywhere holding the root's
-/// weak handle — the sibling of [`toast`]: a screen reports what it is
-/// busy with, and the bar at the window's bottom shows it until the
-/// work ends.
-pub fn busy(
-    weak: Option<&WeakEntity<RediffApp>>,
-    key: &str,
-    text: Option<&str>,
-    cx: &mut impl AppContext,
-) {
-    entity::with_weak(weak, cx, |app, cx| app.set_busy(key, text, cx));
-}
-
-/// Raise the hover docs card at the mouse's spot — the review page's
-/// hover watcher rides it, replacing whatever card stood. The root
-/// renders the card; the page itself stays out of the way.
-pub fn show_hover_card(
-    weak: Option<&WeakEntity<RediffApp>>,
-    docs: HoverDocs,
-    anchor: gpui_kit::Point<gpui_kit::Pixels>,
-    cx: &mut impl AppContext,
-) {
-    entity::with_weak(weak, cx, |app, cx| {
-        app.hover_card = Some(HoverCard { docs, anchor });
-        cx.notify();
-    });
-}
-
-/// Lower the hover docs card — the pointer left the text and the card's
-/// reach, the modifier let go, or the review page went away. A card that
-/// does not stand is no news.
-pub fn clear_hover_card(weak: Option<&WeakEntity<RediffApp>>, cx: &mut impl AppContext) {
-    entity::with_weak(weak, cx, |app, cx| {
-        if app.hover_card.take().is_some() {
-            app.hover_card_size = None;
-            app.hover_card_region = None;
-            cx.notify();
-        }
-    });
-}
-
-/// Whether the standing card holds the pointer at `point`: inside the
-/// card's keep-open region — the reach from the gesture's word to the
-/// card as it stands, the travel between them included. The review's
-/// hover watcher asks before it stands anything down: a pointer resting
-/// over the card is reading, not gesturing — the card stands until the
-/// pointer leaves the reach, and the word rules take over from there.
-pub fn hover_card_holds(
-    weak: Option<&WeakEntity<RediffApp>>,
-    point: gpui_kit::Point<gpui_kit::Pixels>,
-    cx: &mut impl AppContext,
-) -> bool {
-    entity::with_weak(weak, cx, |app, _| {
-        app.hover_card_region
-            .is_some_and(|region| region.contains(&point))
-    })
-    .unwrap_or(false)
-}
-
 /// Whether the window's focus is in `search` — the only state in which
 /// the root's arrow/Enter capture may take those keys off the input.
 fn search_focused(
@@ -2137,13 +1879,7 @@ impl Render for RediffApp {
         // would filter a list nobody can see, so the bar is brand alone.
         let stack = self.stack.clone();
         let topbar = ui::topbar::render(self.topbar_search(cx).as_ref(), cx);
-        let sidebar = if self.opening.is_some() {
-            None
-        } else {
-            let project_open = self.current_project.is_some();
-            self.sidebar_page(cx)
-                .map(|page| ui::sidebar::render(self.weak.as_ref(), page, project_open, cx))
-        };
+        let sidebar = self.sidebar_element(cx);
 
         // While a project open is in flight the covered pages take no
         // list keys: the loading pane hides whatever list they hold.
@@ -2191,7 +1927,7 @@ impl Render for RediffApp {
                         // switch on the spot: no transition configured.
                         let column = v_flex().flex_1().min_w_0().h_full();
                         if self.opening.is_some() {
-                            column.child(loading_pane(&self.opening_mood, cx))
+                            column.child(ui::status::loading_pane(self.opening_mood.as_str(), cx))
                         } else {
                             column.child(
                                 NavStack::new(&stack)
@@ -2212,7 +1948,7 @@ impl Render for RediffApp {
         let busy_line = (!self.busy.is_empty()).then(|| {
             self.busy
                 .iter()
-                .map(|(_, text)| text.as_str())
+                .map(|entry| entry.text.as_str())
                 .collect::<Vec<_>>()
                 .join("  ·  ")
         });
@@ -2244,19 +1980,17 @@ impl Render for RediffApp {
         // reach that holds it while the pointer travels to it — and
         // lowers both together when no card stands.
         if let Some(card) = self.hover_card.as_ref() {
-            let (element, region) = hover_card_element(card, &mut self.hover_card_size, window, cx);
+            let (element, region) =
+                hover_card::element(card, &mut self.hover_card_size, window, cx);
             self.hover_card_region = Some(region);
-            let screen = self
-                .current_page::<ReviewScreen>(cx)
-                .map(|screen| screen.downgrade());
+            let close = self.hover_card_close(cx);
             root.child(
-                deferred(HoverCardLayer {
+                deferred(hover_card::HoverCardLayer {
                     element,
                     region,
-                    screen,
-                    app: self.weak.clone(),
+                    close,
                 })
-                .with_priority(HOVER_CARD_PRIORITY),
+                .with_priority(hover_card::PRIORITY),
             )
         } else {
             self.hover_card_size = None;
@@ -2264,293 +1998,6 @@ impl Render for RediffApp {
             root
         }
     }
-}
-
-/// The hover card's deferred priority: above everything the component
-/// does not defer — the sheet layer among them — and below the dialogs
-/// (deferred at 10 + their index) and the notifications (11 + their
-/// count): a modal stroke outranks a transient hover hint.
-const HOVER_CARD_PRIORITY: usize = 9;
-
-/// The offset the card stands at from the mouse: far enough that the
-/// pointer never rests on the card unbidden — a card under the cursor
-/// would steal the hover that raised it — close enough to read as
-/// belonging to the symbol under the pointer. The pointer may travel
-/// to the card all the same: the card's keep-open reach (see
-/// [`hover_card_holds`]) holds it once it does.
-const HOVER_CARD_OFFSET: gpui_kit::Pixels = gpui_kit::px(16.);
-/// The card's width cap: hover docs are prose and signatures; longer
-/// lines wrap rather than stretch across the window.
-const HOVER_CARD_MAX_WIDTH: gpui_kit::Pixels = gpui_kit::px(460.);
-/// The breathing room the card keeps from the window's edges.
-const HOVER_CARD_EDGE: gpui_kit::Pixels = gpui_kit::px(8.);
-/// The docs' height cap inside the card: a long answer scrolls within
-/// the card instead of stretching it — the card stays a card, and every
-/// line stays reachable by the pointer.
-const HOVER_CARD_BODY_MAX_HEIGHT: gpui_kit::Pixels = gpui_kit::px(360.);
-/// The card's worst-case stand — body cap, wash, and border — for the
-/// bottom-edge clamp: a raised card never reaches past it, whatever
-/// the docs hold.
-const HOVER_CARD_MAX_HEIGHT: f32 = 386.;
-/// The reach around the card's keep-open region: the slop that lets a
-/// pointer travel to the card and settle inside it without the edges
-/// of the reach deciding the card's fate on their own.
-const HOVER_CARD_REACH: gpui_kit::Pixels = gpui_kit::px(16.);
-
-/// The hover docs card: the docs beside the mouse, popover-washed like
-/// the copy bubble, clamped inside the window so a hover near an edge
-/// still shows the answer. The render pairs it with its keep-open
-/// region — the reach that holds the card while the pointer travels
-/// from the word to it and rests inside ([`hover_card_holds`]).
-fn hover_card_element(
-    card: &HoverCard,
-    size_cache: &mut Option<gpui_kit::Size<gpui_kit::Pixels>>,
-    window: &mut Window,
-    cx: &mut Context<RediffApp>,
-) -> (gpui_kit::AnyElement, gpui_kit::Bounds<gpui_kit::Pixels>) {
-    let bounds = window.bounds().size;
-    let max_left = (bounds.width - HOVER_CARD_MAX_WIDTH - HOVER_CARD_EDGE).max(HOVER_CARD_EDGE);
-    let max_top = (bounds.height - gpui_kit::px(HOVER_CARD_MAX_HEIGHT) - HOVER_CARD_EDGE)
-        .max(HOVER_CARD_EDGE);
-    let left = (card.anchor.x + HOVER_CARD_OFFSET).min(max_left);
-    let top = (card.anchor.y + HOVER_CARD_OFFSET).min(max_top);
-    // The card's stand as it measures, taken once per raise: the docs
-    // stand still while the card does, so the first render's
-    // measurement serves every redraw after it.
-    let size = if let Some(size) = size_cache {
-        *size
-    } else {
-        let size = measure_hover_card(&card.docs, window, cx);
-        *size_cache = Some(size);
-        size
-    };
-    let region = keep_open_region(card.anchor, gpui_kit::point(left, top), size);
-    let element = div()
-        .debug_selector(|| "hover-card".to_owned())
-        .absolute()
-        .left(left)
-        .top(top)
-        .max_w(HOVER_CARD_MAX_WIDTH)
-        // The card shields what stands behind it: the diff's scroll and
-        // hover listeners gate on their hitbox entering the hit test,
-        // and an occluding hitbox ends that walk. The wheel over the
-        // card therefore scrolls the card and never the diff beneath,
-        // and the pointer resting here reads the docs instead of
-        // gesturing at the text they cover.
-        .occlude()
-        .bg(cx.theme().popover)
-        .text_color(cx.theme().popover_foreground)
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded(cx.theme().radius)
-        .p_3()
-        .child(hover_docs_body(&card.docs))
-        .into_any_element();
-    (element, region)
-}
-
-/// The card's stand as it will measure: the docs laid out at the
-/// card's width cap, wrapped and capped to the body's height, with the
-/// wash of padding and border added around them. Two measuring passes,
-/// once per raise — so the keep-open region holds the card as it
-/// stands, not as it could.
-fn measure_hover_card(
-    docs: &HoverDocs,
-    window: &mut Window,
-    cx: &mut App,
-) -> gpui_kit::Size<gpui_kit::Pixels> {
-    // The wash the card adds around the body: its padding and border.
-    let wash = gpui_kit::px(26.);
-    let body_max_width = (HOVER_CARD_MAX_WIDTH - wash).max(gpui_kit::px(0.));
-    // The body's natural width, unwrapped: the card shrinks to short
-    // answers and wraps long ones at its cap.
-    let width = hover_docs_body(docs)
-        .layout_as_root(
-            gpui_kit::size(
-                gpui_kit::AvailableSpace::MaxContent,
-                gpui_kit::AvailableSpace::MaxContent,
-            ),
-            window,
-            cx,
-        )
-        .width
-        .ceil()
-        .max(gpui_kit::px(1.))
-        .min(body_max_width);
-    // The body's height at that width — wrapped, capped by the scroll.
-    let height = div()
-        .w(width)
-        .child(hover_docs_body(docs))
-        .into_any_element()
-        .layout_as_root(
-            gpui_kit::size(
-                gpui_kit::AvailableSpace::Definite(width),
-                gpui_kit::AvailableSpace::MaxContent,
-            ),
-            window,
-            cx,
-        )
-        .height
-        .min(HOVER_CARD_BODY_MAX_HEIGHT);
-    gpui_kit::Size::new(width + wash, height + wash)
-}
-
-/// The card's keep-open region: the reach around the travel from the
-/// gesture's word — the anchor's spot — to the card as it stands, and
-/// the card itself. The pointer anywhere inside holds the card up;
-/// outside it, the word rules take over again.
-fn keep_open_region(
-    anchor: gpui_kit::Point<gpui_kit::Pixels>,
-    origin: gpui_kit::Point<gpui_kit::Pixels>,
-    size: gpui_kit::Size<gpui_kit::Pixels>,
-) -> gpui_kit::Bounds<gpui_kit::Pixels> {
-    let travel = gpui_kit::Bounds::new(anchor, gpui_kit::Size::default());
-    let card = gpui_kit::Bounds::new(origin, size);
-    let region = travel.union(&card);
-    gpui_kit::Bounds::new(
-        gpui_kit::point(
-            region.origin.x - HOVER_CARD_REACH,
-            region.origin.y - HOVER_CARD_REACH,
-        ),
-        gpui_kit::Size::new(
-            region.size.width + HOVER_CARD_REACH * 2.,
-            region.size.height + HOVER_CARD_REACH * 2.,
-        ),
-    )
-}
-
-/// The card's paint-side companion. The card rides the root's deferred
-/// layer, but the diff's hover watcher hears only when the pointer's
-/// word or the modifiers change — a pointer that leaves the card's
-/// reach over bare text would leave the card standing on nothing. The
-/// layer registers window-level listeners for the frame it paints in:
-/// the pointer outside the reach, or out of the window altogether,
-/// stands the gesture down — the way the reach holds it while the
-/// pointer travels in.
-struct HoverCardLayer {
-    element: gpui_kit::AnyElement,
-    region: gpui_kit::Bounds<gpui_kit::Pixels>,
-    /// The screen that raised the card, while it lives — the stand-down
-    /// rides it, the underline and the query in flight with it.
-    screen: Option<WeakEntity<ReviewScreen>>,
-    /// The root, for the card-alone close once the screen is gone.
-    app: Option<WeakEntity<RediffApp>>,
-}
-
-impl Element for HoverCardLayer {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<gpui_kit::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&gpui_kit::GlobalElementId>,
-        _: Option<&gpui_kit::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (gpui_kit::LayoutId, Self::RequestLayoutState) {
-        let layout_id = self.element.request_layout(window, cx);
-        (layout_id, ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&gpui_kit::GlobalElementId>,
-        _: Option<&gpui_kit::InspectorElementId>,
-        _: gpui_kit::Bounds<gpui_kit::Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.element.prepaint(window, cx);
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&gpui_kit::GlobalElementId>,
-        _: Option<&gpui_kit::InspectorElementId>,
-        _: gpui_kit::Bounds<gpui_kit::Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.element.paint(window, cx);
-        let region = self.region;
-        // The pointer outside the reach has left the gesture: the card
-        // stands down with it. The word rules wait until it returns.
-        let screen = self.screen.clone();
-        let app = self.app.clone();
-        window.on_mouse_event(move |event: &gpui_kit::MouseMoveEvent, phase, _, cx| {
-            if phase.bubble() && !region.contains(&event.position) {
-                hover_card_close(screen.as_ref(), app.as_ref(), cx);
-            }
-        });
-        // So does the pointer leaving the window — no move inside it
-        // follows, and the card would stand on nothing.
-        let screen = self.screen.clone();
-        let app = self.app.clone();
-        window.on_mouse_event(move |_event: &gpui_kit::MouseExitEvent, _phase, _, cx| {
-            hover_card_close(screen.as_ref(), app.as_ref(), cx);
-        });
-    }
-}
-
-/// The card's close: the gesture has left its reach — the stand-down
-/// rides the screen that raised the card while it lives, the underline
-/// and the query in flight with it, and the card stands alone once it
-/// does not.
-fn hover_card_close(
-    screen: Option<&WeakEntity<ReviewScreen>>,
-    app: Option<&WeakEntity<RediffApp>>,
-    cx: &mut App,
-) {
-    let stood_down = entity::with_weak(screen, cx, ReviewScreen::hover_stand_down);
-    if stood_down.is_none() {
-        clear_hover_card(app, cx);
-    }
-}
-
-/// The docs inside the card, in a scroll that owns the wheel: a long
-/// answer scrolls within the card instead of stretching it — every
-/// line stays reachable by the pointer — and a scroll that fits stays
-/// put rather than driving the diff beneath. A markdown answer rides
-/// the rich text view: headings stand over the prose, emphasis and
-/// inline code render as written, fenced blocks take the app's syntax
-/// highlighter, and lists keep their markers — the installed component
-/// defaults wash the view in the surface's text color. A plain answer
-/// stands verbatim, line for line: its asterisks are the author's, not
-/// markup.
-fn hover_docs_body(docs: &HoverDocs) -> gpui_kit::AnyElement {
-    let body = if docs.markdown {
-        TextView::markdown("hover-docs", docs.text.as_str())
-            .selectable(false)
-            .text_sm()
-            .into_any_element()
-    } else {
-        v_flex()
-            .gap_1()
-            .children(
-                docs.text
-                    .lines()
-                    .map(|line| div().text_sm().child(line.to_owned())),
-            )
-            .into_any_element()
-    };
-    div()
-        .debug_selector(|| "hover-body-scroll".to_owned())
-        .max_h(HOVER_CARD_BODY_MAX_HEIGHT)
-        .overflow_y_scrollbar()
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .child(body)
-        .into_any_element()
 }
 
 /// An open phase as the status bar's line reads it.
@@ -2562,26 +2009,11 @@ const fn open_progress_line(phase: &worker::OpenProgress) -> &'static str {
     }
 }
 
-/// The centered loading pane: spinner + a fun line — the status bar
-/// carries what actually runs; the pane stands on the mood.
-fn loading_pane(mood: &str, cx: &Context<RediffApp>) -> impl IntoElement {
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .child(Spinner::new())
-        .child(
-            div()
-                .text_color(cx.theme().muted_foreground)
-                .child(mood.to_owned()),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::KeyBinding;
+    use rediff_core::HoverDocs;
 
     fn settle(cx: &mut gpui_kit::VisualTestContext) {
         for _ in 0..3 {
@@ -3120,12 +2552,16 @@ mod tests {
         let review = cx.update(|window, cx| {
             let worker = crate::worker::spawn();
             let stack = app.read(cx).stack.clone();
+            // The review rides the app's watcher, as production raises
+            // it: the page's subscription stands with the page.
+            let watcher = app.read(cx).watcher.clone();
             let review = cx.new(|cx| {
                 ReviewScreen::new(
                     Some(weak.clone()),
                     stack,
                     window.window_handle(),
                     worker,
+                    watcher,
                     repo.path().to_path_buf(),
                     target,
                     gpui_kit::component::diff::DiffMode::Unified,
@@ -3140,13 +2576,18 @@ mod tests {
         (app, review, repo, cx)
     }
 
-    /// Whether the status bar carries an entry under `key`.
+    /// Whether the status bar carries an entry under `activity`.
     fn busy_entry(
         app: &Entity<RediffApp>,
-        key: &str,
+        activity: Activity,
         cx: &mut gpui_kit::VisualTestContext,
     ) -> bool {
-        cx.update(|_window, cx| app.read(cx).busy.iter().any(|(entry, _)| entry == key))
+        cx.update(|_window, cx| {
+            app.read(cx)
+                .busy
+                .iter()
+                .any(|entry| entry.activity == activity)
+        })
     }
 
     /// The fetches ride the status bar: the pull-request review's open
@@ -3168,15 +2609,15 @@ mod tests {
             });
         });
         assert!(
-            busy_entry(&app, BUSY_DISCUSSION, cx),
+            busy_entry(&app, Activity::Discussion, cx),
             "the discussion fetch's start stands the status bar's entry"
         );
         assert!(
-            busy_entry(&app, BUSY_REVIEWS, cx),
+            busy_entry(&app, Activity::Reviews, cx),
             "the reviews fetch rides the open too"
         );
         assert!(
-            busy_entry(&app, BUSY_SPLIT, cx),
+            busy_entry(&app, Activity::Split, cx),
             "the open's split rides the bar too — the tabs stand down"
         );
         assert!(
@@ -3188,15 +2629,15 @@ mod tests {
         // parking stands allowed for the wakes the replies trigger.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Discussion, cx)),
             "the discussion fetch's landing carries its entry down"
         );
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_REVIEWS, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Reviews, cx)),
             "the reviews fetch's landing carries its entry down"
         );
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_SPLIT, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Split, cx)),
             "the split's outcome carries its entry down"
         );
         assert!(
@@ -3223,7 +2664,7 @@ mod tests {
             });
         });
         assert!(
-            busy_entry(&app, BUSY_SPLIT, cx),
+            busy_entry(&app, Activity::Split, cx),
             "the dispatch stands the status bar's entry"
         );
         assert!(
@@ -3236,15 +2677,15 @@ mod tests {
         // — their landings carry them down with it.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_SPLIT, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Split, cx)),
             "the outcome carries the status bar's entry down"
         );
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Discussion, cx)),
             "the discussion fetch's landing carries its entry down"
         );
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_REVIEWS, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Reviews, cx)),
             "the reviews fetch's landing carries its entry down"
         );
         assert!(
@@ -3265,14 +2706,14 @@ mod tests {
             app.update(cx, |app, cx| app.dispatch_open_project(folder, cx));
         });
         assert!(
-            busy_entry(&app, BUSY_OPEN_PROJECT, cx),
+            busy_entry(&app, Activity::OpenProject, cx),
             "the dispatch stands the status bar's entry"
         );
         // The outcome arrives from the worker's thread: parking stands
         // allowed for the wake the reply triggers.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_OPEN_PROJECT, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::OpenProject, cx)),
             "the outcome carries the entry down"
         );
     }
@@ -3289,14 +2730,14 @@ mod tests {
             app.update(cx, RediffApp::config_saved);
         });
         assert!(
-            busy_entry(&app, BUSY_RECONFIGURE, cx),
+            busy_entry(&app, Activity::Reconfigure, cx),
             "the save stands the status bar's entry"
         );
         // The rebuild's answer arrives from the worker's thread: no
         // session stands, so it lands at once.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_RECONFIGURE, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Reconfigure, cx)),
             "the rebuild's answer carries the entry down"
         );
     }
@@ -3314,7 +2755,7 @@ mod tests {
             });
         });
         assert!(
-            busy_entry(&app, BUSY_PUBLISH, cx),
+            busy_entry(&app, Activity::Publish, cx),
             "the submit stands the status bar's entry"
         );
         assert!(
@@ -3323,7 +2764,7 @@ mod tests {
         );
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_PUBLISH, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Publish, cx)),
             "the publish's landing carries the status bar's entry down"
         );
         assert!(
@@ -3343,7 +2784,7 @@ mod tests {
         // The review stands blocked on a base the checkout lacks.
         cx.update(|_window, cx| {
             review.update(cx, |review, _| {
-                review.blocked = Some(("blocked".to_owned(), "main".to_owned()));
+                review.note_blocked("blocked".to_owned(), "main".to_owned());
             });
         });
         cx.update(|_window, cx| {
@@ -3352,7 +2793,7 @@ mod tests {
             });
         });
         assert!(
-            busy_entry(&app, BUSY_BASE_FETCH, cx),
+            busy_entry(&app, Activity::BaseFetch, cx),
             "the fetch stands the status bar's entry"
         );
         assert!(
@@ -3361,7 +2802,7 @@ mod tests {
         );
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_BASE_FETCH, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::BaseFetch, cx)),
             "the fetch's landing carries the status bar's entry down"
         );
         assert!(
@@ -3370,16 +2811,17 @@ mod tests {
         );
     }
 
-    /// The watcher's page reactions ride the end of the effect cycle:
-    /// the watcher's answer lands inside a root update, and the
-    /// review page's reaction — the discussion refresh, whose status
-    /// entry reaches the root — ran synchronously before and panicked
-    /// the entity map ("cannot update `RediffApp` while it is already
-    /// being updated"). The deferral runs the reaction once the
-    /// root's lease is over: the refresh dispatches, its entry stands,
-    /// and its landing carries it down.
+    /// The watcher's news reaches the page through its subscription:
+    /// the event emits from the watcher's own update — no root lease
+    /// stands — so the review page's reaction runs directly: the
+    /// discussion refresh dispatches, its entry stands, and its
+    /// landing carries it down. The deferral this test replaced ran
+    /// the reaction past a root update's lease; the watcher's own
+    /// update needs no such escape.
     #[gpui_kit::test]
-    fn the_watcher_reactions_ride_the_end_of_the_cycle(cx: &mut gpui_kit::TestAppContext) {
+    fn the_watchers_news_reaches_the_page_through_its_subscription(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
         let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
         // The review page on top with a discussion fetched — the
         // watcher's update of the request it reviews refreshes it.
@@ -3398,25 +2840,31 @@ mod tests {
             });
         });
         settle(cx);
-        // The watcher's answer lands inside a root update — the very
-        // lease the synchronous reaction used to re-enter.
+        // The watcher reports the request's update — the emit rides
+        // the watcher's own context, the root's lease standing nowhere.
         cx.update(|_window, cx| {
-            app.update(cx, |app, cx| {
-                let _guard = root_guard::RootUpdateGuard::new();
-                app.notify_pull_request_updates(&[PullRequestUpdate::Updated { number: 12 }], cx);
+            let watcher = app
+                .read(cx)
+                .watcher
+                .clone()
+                .expect("initialize stood the watcher up");
+            watcher.update(cx, |_, cx| {
+                cx.emit(watcher::Event::Updates(vec![PullRequestUpdate::Updated {
+                    number: 12,
+                }]));
             });
         });
-        // The reaction rode the update's flush — past the root's
-        // lease — and the refresh dispatched: its status entry stands.
+        // The reaction ran outside any root lease: the refresh
+        // dispatched — its status entry stands.
         assert!(
-            busy_entry(&app, BUSY_DISCUSSION, cx),
-            "the deferred refresh dispatched its fetch"
+            busy_entry(&app, Activity::Discussion, cx),
+            "the subscribed refresh dispatched its fetch"
         );
         // The refresh's landing carries the entry down: the repository
         // with no origin fails it at the git read, before any network.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Discussion, cx)),
             "the refresh's landing carries the status bar's entry down"
         );
     }
@@ -3464,6 +2912,7 @@ mod tests {
                     stack,
                     window_handle,
                     worker,
+                    None,
                     PathBuf::from("."),
                     crate::worker::ReviewTarget::WorkingTree,
                     gpui_kit::component::diff::DiffMode::Unified,
@@ -3473,7 +2922,9 @@ mod tests {
             });
             let weak_review = review.downgrade();
             review.update(cx, |review, _| review.set_weak_self(weak_review));
-            review.update(cx, |review, _| review.loading = true);
+            review.update(cx, |review, _| {
+                review.stand_dispatch(crate::worker::CancelToken::new());
+            });
             review
         });
         cx.update(|_window, cx| {
@@ -3512,7 +2963,7 @@ mod tests {
         // The card the review's hover watcher would raise.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.hover_card = Some(HoverCard {
+                app.hover_card = Some(hover_card::HoverCard {
                     docs: HoverDocs {
                         markdown: true,
                         text: "The **symbol**.\n\n```\nfn code() {}\n```".to_owned(),
@@ -3538,7 +2989,7 @@ mod tests {
         let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.hover_card = Some(HoverCard {
+                app.hover_card = Some(hover_card::HoverCard {
                     docs: HoverDocs {
                         markdown: false,
                         text: "plain *text*\nsecond line".to_owned(),
@@ -3567,7 +3018,7 @@ mod tests {
         let anchor = gpui_kit::Point::new(gpui_kit::px(100.), gpui_kit::px(100.));
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.hover_card = Some(HoverCard {
+                app.hover_card = Some(hover_card::HoverCard {
                     docs: HoverDocs {
                         markdown: true,
                         text: "The **symbol**.\n\n```\nfn code() {}\n```".to_owned(),
@@ -3588,17 +3039,17 @@ mod tests {
         // The travel: a spot between the word and the card's corner —
         // inside the union, though no card covers it yet.
         let midway = gpui_kit::Point::new(
-            anchor.x + HOVER_CARD_OFFSET / 2.,
-            anchor.y + HOVER_CARD_OFFSET / 2.,
+            anchor.x + hover_card::OFFSET / 2.,
+            anchor.y + hover_card::OFFSET / 2.,
         );
         assert!(
             region.contains(&midway),
             "the travel to the card stands in the reach"
         );
-        let holds = cx.update(|_window, cx| crate::app::hover_card_holds(Some(&weak), midway, cx));
+        let holds = cx.update(|_window, cx| crate::hover_card::holds(Some(&weak), midway, cx));
         assert!(holds, "the pointer inside the reach holds the card");
         let far = gpui_kit::Point::new(gpui_kit::px(5000.), gpui_kit::px(5000.));
-        let holds_far = cx.update(|_window, cx| crate::app::hover_card_holds(Some(&weak), far, cx));
+        let holds_far = cx.update(|_window, cx| crate::hover_card::holds(Some(&weak), far, cx));
         assert!(!holds_far, "away from the reach, the card holds nothing");
     }
 
@@ -3615,7 +3066,7 @@ mod tests {
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
                 app.weak = Some(weak_self);
-                app.hover_card = Some(HoverCard {
+                app.hover_card = Some(hover_card::HoverCard {
                     docs: HoverDocs {
                         markdown: false,
                         text: "docs".to_owned(),
@@ -3657,7 +3108,7 @@ mod tests {
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
                 app.weak = Some(weak_self);
-                app.hover_card = Some(HoverCard {
+                app.hover_card = Some(hover_card::HoverCard {
                     docs: HoverDocs {
                         markdown: false,
                         text: "docs".to_owned(),
@@ -3692,7 +3143,7 @@ mod tests {
             .collect();
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.hover_card = Some(HoverCard {
+                app.hover_card = Some(hover_card::HoverCard {
                     docs: HoverDocs {
                         markdown: false,
                         text: tall.join("\n"),
@@ -3739,7 +3190,7 @@ mod tests {
             .collect();
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.hover_card = Some(HoverCard {
+                app.hover_card = Some(hover_card::HoverCard {
                     docs: HoverDocs {
                         markdown: true,
                         text: tall.join("\n\n"),
@@ -3798,7 +3249,7 @@ mod tests {
         // Busy: the entry's text stands on the bar.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.set_busy(BUSY_PULL_REQUESTS, Some("Fetching pull requests…"), cx);
+                app.set_entry(Activity::PullRequests, Some("Fetching pull requests…"), cx);
             });
         });
         settle(cx);
@@ -3824,7 +3275,11 @@ mod tests {
         // A second activity stands beside the first.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.set_busy(BUSY_LSP_DOWNLOADS, Some("Downloading `rust-analyzer`…"), cx);
+                app.set_entry(
+                    Activity::LspDownloads,
+                    Some("Downloading `rust-analyzer`…"),
+                    cx,
+                );
             });
         });
         settle(cx);
@@ -3835,7 +3290,7 @@ mod tests {
         // Cleared one by one: the text stands while an entry does.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.set_busy(BUSY_PULL_REQUESTS, None, cx);
+                app.set_entry(Activity::PullRequests, None, cx);
             });
         });
         settle(cx);
@@ -3845,7 +3300,7 @@ mod tests {
         );
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.set_busy(BUSY_LSP_DOWNLOADS, None, cx);
+                app.set_entry(Activity::LspDownloads, None, cx);
             });
         });
         settle(cx);
@@ -3997,6 +3452,7 @@ mod tests {
                     &info,
                     window_handle,
                     worker,
+                    None,
                     window,
                     cx,
                 )
@@ -4085,6 +3541,7 @@ mod tests {
                     &info,
                     window_handle,
                     worker,
+                    None,
                     window,
                     cx,
                 )
@@ -4209,6 +3666,7 @@ mod tests {
                     &info,
                     window_handle,
                     worker,
+                    None,
                     window,
                     cx,
                 )

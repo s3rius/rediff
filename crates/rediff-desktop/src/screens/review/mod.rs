@@ -22,10 +22,18 @@
 //!
 //! The screen is big, so it is split by concern:
 //!
-//! - [`session`] — the worker dispatch, the progress drain, the repo
-//!   watcher, regenerate/resplit, and the diff-mode policy;
-//! - [`chunks`] — chunk and file selection, the Tests filter, the
-//!   sidebar lists, reveal/copy/detail toggles;
+//! - [`session`] — the session's standing state — the dispatch's
+//!   identity and the page's working state — and the worker dispatch,
+//!   the progress drain, the repo watcher's loop, regenerate/resplit,
+//!   and the diff-mode policy;
+//! - [`repo_watch`] — the outdated banner's state: the baselines the
+//!   split ran on and the verdict the watcher's tick weighs them
+//!   against;
+//! - [`chunks`] — the diff & chunks group's standing state (the
+//!   installed diff, the chunk stack and selection, the marks, the
+//!   detail cards, the chunk query, the topbar search, the find bar),
+//!   chunk and file selection, the Tests filter, the sidebar lists,
+//!   reveal/copy/detail toggles;
 //! - [`find`] — the diff viewer's find bar: the query over the installed
 //!   diff's lines, its matches and their highlights;
 //! - [`comments`] — the reviewer's comments: the store, its persistence,
@@ -42,22 +50,30 @@
 //! - [`threads`] — the pull request's review threads: the poll that
 //!   keeps them current, the toasts their landings raise, and the
 //!   replies and resolves the threads answer with;
-//! - [`checks`] — the pull request head's check runs: the fetch and
-//!   the poll that keep the sidebar's Checks section current, the
+//! - [`checks`] — the Checks section: the head's check runs and the
+//!   fetches that keep them current, the approval in flight, the
 //!   display-state mapping the rows and badges ride, and the sorting
 //!   and time formatters they read;
 //! - [`check_sheet`] — the checks sheet: the right-side drawer a
 //!   completed Actions row opens, carrying the workflow run's jobs
 //!   and the completed ones' logs;
+//! - [`sheet`] — the sheet module: the stand the review's three sheets
+//!   ride — the single top's close, the builder scaffold, and the
+//!   view-entity liveness discipline;
 //! - [`github`] — publishing the review's comments to GitHub: the
 //!   approve/reject review carrying every comment in the store as its
 //!   inline comments;
 //! - [`peek`] — the peek sheets: Ctrl/Cmd+click on a symbol resolves it
 //!   through the language servers and slides the answer in from the
 //!   right, sheet stacking as the reviewer travels deeper;
+//! - [`peek_hover`] — the peek & hover group: the stacked sheets and
+//!   the hover gesture's stands;
 //! - [`hover`] — the hover docs card: Ctrl/Cmd+hover over a symbol asks
 //!   the language servers for its docs, and the root raises a card
 //!   beside the mouse with them;
+//! - [`sidebar`] — the sidebar's standing state: the fold, the width
+//!   the reviewer dragged it to, the sections' own toggles, the files
+//!   highlight, and the reviews list;
 //! - [`view`] — the elements: header, banner, sidebar, panes, diff
 //!   annotations, and the sidebar's row builders.
 
@@ -68,13 +84,19 @@ mod comment_controls;
 mod comments;
 mod details;
 mod discussion;
+mod feedback;
 mod find;
 mod github;
 mod hover;
+mod menu;
 mod peek;
+mod peek_hover;
+mod repo_watch;
 mod review_sheet;
 mod reviews;
 mod session;
+mod sheet;
+mod sidebar;
 mod threads;
 mod view;
 
@@ -84,22 +106,26 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, IntoElement, Pixels, Render,
+    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, IntoElement, Render,
     Subscription, WeakEntity, Window,
     base::{NavMotion, NavStackState},
     component::{
-        diff::{DiffFile, DiffMode, DiffSpanHighlight, DiffState},
+        diff::{DiffFile, DiffMode, DiffState},
         input::{InputEvent, InputState},
     },
 };
-use rediff_core::{SplitChunk, config::ContextMode};
 
 use crate::{
     app::RediffApp,
     comments::Reviewer,
     settings::DiffModePref,
-    worker::{self, CancelToken, ReviewTarget, WorkerHandle},
+    watcher::{self, Watcher},
+    worker::{self, ReviewTarget, WorkerHandle},
 };
+// The root's trip-home test stands a dispatch through the review's
+// crate-visible door: the token type rides the test build alone.
+#[cfg(test)]
+use crate::worker::CancelToken;
 
 // The page's own actions: the composer's save key, the find bar's
 // opening, the diff's change jumps, the running split's cancel, and the
@@ -126,8 +152,13 @@ pub use actions::{
     CancelSplit, FindInDiff, NextChange, PreviousChange, SaveComment, VimDown, VimUp,
 };
 
-use comments::DraftComment;
-use find::Find;
+use checks::Checks;
+use chunks::DiffView;
+use feedback::FeedbackStore;
+use peek_hover::PeekHover;
+use repo_watch::RepoWatch;
+use session::Session;
+use sidebar::Sidebar;
 use view::render;
 
 /// One collapsible section of the review screen's left sidebar: the
@@ -179,10 +210,10 @@ pub(super) struct SidebarReviewRow {
     pub counters: rediff_core::github::ReviewCounters,
 }
 
-/// The Review screen's state. `loading` and `outdated` are independent
-/// session flags; the sidebar's section toggles are independent UI
-/// state — none of them bundles into a single mode.
-#[expect(clippy::struct_excessive_bools)]
+/// The Review screen's state: the groups own their flags — the
+/// session's dispatch state, the repo watch's banner, the sidebar's
+/// toggles, the feedback store — none of them bundles into a single
+/// mode.
 pub struct ReviewScreen {
     /// Toasts reach the root through it.
     weak: Option<WeakEntity<RediffApp>>,
@@ -194,235 +225,52 @@ pub struct ReviewScreen {
     weak_self: Option<WeakEntity<Self>>,
     window_handle: AnyWindowHandle,
     worker: WorkerHandle,
-    /// Stamps the dispatched job; a superseded result is ignored.
-    generation: u64,
-    /// The running dispatch's cancel token: the CANCEL button and ESC
-    /// fire it, the worker aborts the split with it. `None` outside a
-    /// dispatch.
-    cancel: Option<CancelToken>,
-    /// The diff mode last applied to the state: the persisted style
-    /// preference resolved against the installed chunk's files, picked
-    /// up again while the page is covered.
-    diff_mode: DiffMode,
+    /// The app's PR watcher's news, subscribed at birth: the page on
+    /// top reacts to the request it reviews. Kept alive for the
+    /// screen's lifetime — dropping the subscription detaches the
+    /// wiring. `None` in a harness without a watcher.
+    ///
+    /// Write-only by design: nothing reads the handle back, the field
+    /// exists purely for the subscription's `Drop` side effect.
+    #[expect(dead_code)]
+    watch_sub: Option<Subscription>,
+    /// The session's standing state: the dispatch's identity and the
+    /// page's working state — the spinner, the failure and block panes,
+    /// the in-flight fetches and the stage. See [`Session`].
+    session: Session,
+    /// The diff & chunks group: what the diff viewer stands on — the
+    /// installed diff and its mode, the chunk stack and the selection,
+    /// the marks, the detail cards, the chunk query, the topbar search,
+    /// and the find bar. See [`DiffView`].
+    diff_view: DiffView,
 
     /// The main repo root — the watcher fingerprints against it.
     repo_root: PathBuf,
     /// What this session reviews: the staged index or a branch.
     pub target: ReviewTarget,
-    /// The loading state takes the page while a dispatch runs. Read from
-    /// outside (the Project screen's duplicate-click guard).
-    pub loading: bool,
-    /// A failed dispatch's message: the center pane renders it with a
-    /// retry instead of falling through to an empty state. Mutually
-    /// exclusive with `loading` — a dispatch in flight clears it.
-    failed: Option<String>,
-    /// A review blocked on a base branch the checkout has not fully
-    /// fetched: the message and the branch's name. The center pane
-    /// stands with the fetch button instead of a dead end — the
-    /// reviewer's decision, made in-app — and the review re-runs on
-    /// what the fetch lands. Mutually exclusive with `loading` and
-    /// `failed` — a dispatch in flight clears both. Crate-visible:
-    /// the root's status-bar test blocks with it.
-    pub(crate) blocked: Option<(String, String)>,
-    /// The blocked pane's fetch is in flight: the button stands down
-    /// until the answer lands — a second click would queue a
-    /// duplicate fetch and a duplicate re-review.
-    base_fetching: bool,
-    /// A stage-all (`git add -A`) is in flight from the outdated
-    /// banner: the button stands down until the answer lands, and a
-    /// second click cannot queue a duplicate job — a superseded job's
-    /// dropped reply would surface as a spurious complaint.
-    staging: bool,
-    /// The loading pane's fun line: picked when a dispatch starts,
-    /// stood by the pane while it runs — the status bar carries the
-    /// dispatch's phases; the bar is the source of truth of what runs,
-    /// the pane stands on the mood.
-    loading_mood: String,
-    /// The split chunks, in review order — `None` until the first
-    /// result lands.
-    chunks: Option<Vec<SplitChunk>>,
-    selected_chunk: usize,
-    /// The chunk whose content is actually on screen — equals
-    /// `selected_chunk` unless a switch failed to parse and was reverted.
-    last_installed_chunk: usize,
-    /// The repo-state fingerprint the split ran on: the branch tip SHA
-    /// or the working tree digest the worker named with its result.
-    /// `None` until the first result lands — or when the fingerprint
-    /// could not be determined, which leaves the review unwatched.
-    fingerprint: Option<String>,
-    /// The working tree's leftover count the split baselined on — the
-    /// watcher fires the leftovers' banner on the count moving away from
-    /// it, while leftovers still stand. `None` for the other targets
-    /// and when the read failed at split time; that dimension stays
-    /// quiet until the next result.
-    leftover_baseline: Option<usize>,
-    /// Whether the index moved since the split ran — the banner's
-    /// re-split escape rides on it: a re-split of an unchanged index
-    /// re-splits the same diff, so the button stands only when the
-    /// index actually moved. Stands with the banner.
-    staged_moved: bool,
-    /// The working tree's files outside the index when the banner
-    /// raised: the count the stage-all escape reads and the note names.
-    /// Stands with the banner.
-    leftovers: usize,
-    /// The repository moved under the session since the split ran —
-    /// the index moved (the diff on screen is outdated), or files
-    /// stand outside the index that the split never baselined. The
-    /// banner stays until the reviewer re-splits, stages the leftovers
-    /// and re-splits, or leaves the page.
-    outdated: bool,
-    /// The file whose whole contents currently replace the chunk diff,
-    /// unfolded; `None` while the folded diff shows.
-    revealed_file: Option<String>,
-    /// The span a same-file go-to-definition jumped to and marked —
-    /// the definition's own bytes on its line, until the next jump
-    /// replaces it or a new chunk installs. See [`peek`].
-    jump_highlight: Option<DiffSpanHighlight>,
-    /// The file whose copy control is showing the "Copied" bubble: the
-    /// control's click sets it, a timer clears it — a newer copy
-    /// supersedes it.
-    copied_file: Option<String>,
-    diff_state: Entity<DiffState>,
-    /// The review's comments: one per diff position, spanning every
-    /// chunk of the split — and every change lands on disk in the
-    /// review's comments file, so closing the app keeps them and
-    /// reopening the same review reads them back. Comments belong to
-    /// this review's target alone; they never cross reviews.
-    comments: Vec<crate::comments::DiffComment>,
-    /// The comments whose covered lines no longer read as they did when
-    /// the comment was written — the [`comment_id`](crate::comments::comment_id)s
-    /// of the outdated ones. Recomputed whenever the store or the split
-    /// changes; the cards, the sidebar rows, and the copy control all
-    /// read the verdict from here.
-    comment_outdated: HashSet<String>,
+    /// The repo watch: the baselines the split ran on and the banner's
+    /// news — the outdated banner's state and the judgement that raises
+    /// it. See [`RepoWatch`].
+    repo_watch: RepoWatch,
+    /// The feedback store: the fetched feedback (the description, the
+    /// reviews, the threads), the drafts and composers, the optimistic
+    /// stands, the baselines, and the comments cluster — the screens and
+    /// the sheets ask it, never touch its fields. See
+    /// [`FeedbackStore`].
+    feedback: FeedbackStore,
     /// The comment a jump just landed on: its card flashes for a moment
     /// so the eye catches it among the diff's lines. Cleared by a timer
     /// (a newer jump supersedes it, the comparison keeping an older one
     /// from wiping the fresh flash) — the same shape as `copied_file`.
     comment_flash: Option<String>,
-    /// The file the comments ride: derived from the repo and the target
-    /// when the review starts, written on every change. `None` while the
-    /// identity is unknown or the platform has no data directory —
-    /// comments then live in memory alone.
-    comment_path: Option<PathBuf>,
-    /// The open inline composer: at most one position being commented;
-    /// the view draws its box beneath that line.
-    draft: Option<DraftComment>,
-    /// The context mode the regenerate dialog stands at: set when the
-    /// dialog opens — prefilled with the configured mode — and switched
-    /// for one split alone; `None` while no dialog stands. The config
-    /// file never carries the switch.
-    regen_context_mode: Option<ContextMode>,
-    /// The files sidebar's highlighted row: the file the reviewer last
-    /// clicked. A new chunk's files have no row to stay on, so installing
-    /// a chunk clears it.
-    selected_file: Option<usize>,
-    /// The whole sidebar folded away: the diff takes the window's whole
-    /// width and the sidebar shrinks to a slim rail whose one button
-    /// unfolds it again. Folding hides the sidebar without touching the
-    /// sections' own open/closed state — unfolding brings them back
-    /// exactly as they were. Stands open by default.
-    pub sidebar_collapsed: bool,
-    /// The sidebar's width once the reviewer has dragged its resize edge;
-    /// `None` stands for the default `rems(20.)`. Resizing is a session
-    /// matter — it rides the screen, not the stored settings.
-    sidebar_width: Option<Pixels>,
-    /// The press point and the width at the press, recorded when a resize
-    /// drag begins: the drag's moves are measured as a delta from there,
-    /// so the width tracks the pointer instead of jumping to it.
-    resize_origin: Option<(Pixels, Pixels)>,
-    /// The sidebar's sections, each open or closed on its own toggle.
-    /// The patches list starts open — the review walks its patches
-    /// first — and the rest start closed: the checks' header carries
-    /// the head's CI standing as its per-state mini-badges, folded or
-    /// not, so the section announces itself shut. The reviews, the
-    /// files, the comments, and the view settings stay as the reviewer
-    /// left them. The checks list stands above the reviews list, which
-    /// stands above the chunk list — a pull-request review carries both
-    /// alone.
-    pub checks_open: bool,
-    pub reviews_open: bool,
-    pub patches_open: bool,
-    pub files_open: bool,
-    pub comments_open: bool,
-    pub view_open: bool,
-    /// The pull-request section's own toggle — the GitHub review
-    /// controls at the sidebar's bottom. Only a pull-request review
-    /// draws the section; the flag stands for it alone.
-    pub pr_open: bool,
-    /// The pull request's description — the request's own opening. The
-    /// session's fetch stands it up when it lands, and the PR watcher's
-    /// refresh stands a fresh one up too; `None` until one stands. The
-    /// page renders no description of it — the fetch keeps the answer
-    /// standing, the header's row is the whole of it.
-    pr_timeline: Option<rediff_core::github::PullRequestDiscussion>,
-    /// Whether a description fetch has landed since the session
-    /// started — the watcher's refresh reads whether one ever did.
-    discussion_fetched: bool,
-    /// A description fetch is in flight: a second fetch does not queue
-    /// behind it.
-    discussion_fetching: bool,
-    /// The pull request's submitted reviews — each over the verdict it
-    /// carries and the inline comments it rides. The cache stands the
-    /// last fetched answer up at the open, the session's fetch
-    /// replaces it when it lands, and the PR watcher's refresh stands
-    /// a fresh one up too; `None` until one stands. The header's
-    /// verdict badge reads them on every tab.
-    pr_reviews: Option<Vec<rediff_core::github::PullRequestReview>>,
-    /// The pull request's review threads — GitHub's own grouping of
-    /// the request's feedback into resolved-able threads. The cache
-    /// stands the last fetched answer up at the open and the poll's
-    /// fetch replaces it when it lands; the inline cards render them,
-    /// the replies and resolves answer them. `None` until one stands.
-    review_threads: Option<Vec<rediff_core::github::ReviewThread>>,
-    /// A threads fetch is in flight: the poll does not queue behind it,
-    /// and a slow API never stacks polls.
-    threads_fetching: bool,
-    /// The PR head's check runs: `None` until the first fetch lands,
-    /// `Some` (possibly empty) after — the section reads the difference
-    /// between "never fetched" and "no checks".
-    checks: Option<Vec<rediff_core::github::CheckRun>>,
-    /// The last fetch's complaint, standing inline until a fetch lands.
-    checks_error: Option<String>,
-    /// The checks' fetch — the head's check runs and the runs awaiting
-    /// approval on it — is in flight: the poll does not queue behind
-    /// it, and a slow API never stacks polls.
-    checks_fetching: bool,
-    /// The PR head's workflow runs awaiting approval — the fork and
-    /// first-time-contributor gate. `None` until the first fetch lands,
-    /// `Some` (possibly empty) after: a waiting run is a workflow run,
-    /// not a check run, so the Checks section stands its rows above the
-    /// check runs, each over its Approve button.
-    pending_runs: Option<Vec<rediff_core::github::PendingWorkflowRun>>,
-    /// The last pending-runs fetch's complaint, standing inline until a
-    /// fetch lands — the section's own, never a toast.
-    pending_runs_error: Option<String>,
-    /// The run whose approval is in flight: its row's Approve button
-    /// stands the spinner and ignores its click until the answer lands.
-    approving_run: Option<u64>,
-    /// The comment database IDs the previous threads' answer carried —
-    /// the baseline the poll's diff weighs new comments against.
-    /// `None` until the first fetch lands: the first answer stands its
-    /// baseline silently — what moved before the poll stood up is news
-    /// the poll never saw.
-    comment_baseline: Option<HashSet<u64>>,
-    /// The review IDs the previous reviews' answer carried — the
-    /// baseline the poll's diff weighs new reviews against. `None`
-    /// until the first landing stands it, silently.
-    review_baseline: Option<HashSet<u64>>,
-    /// The database IDs of the reviewer's own just-posted replies —
-    /// the poll's toasts stay silent on them: the reviewer's own
-    /// actions never toast.
-    own_comment_ids: HashSet<u64>,
-    /// The replies the reviewer posted that GitHub has not carried back
-    /// yet: each stands optimistic in its thread — a card beneath the
-    /// comment it answers — until the fetch brings the real one or the
-    /// failure reverts it. See [`OptimisticReply`](threads::OptimisticReply).
-    optimistic_replies: Vec<threads::OptimisticReply>,
-    /// The last optimistic reply's sequence number — every new reply
-    /// takes the next one, so a landing or a failure finds the reply it
-    /// answers for and no neighbour's.
-    next_reply_seq: u64,
+    /// The sidebar's standing state: the fold, the width, the sections'
+    /// toggles, the files highlight, and the reviews list. See
+    /// [`Sidebar`].
+    sidebar: Sidebar,
+    /// The Checks section's standing state: the head's check runs and
+    /// the runs awaiting approval on it, and the fetches' and the
+    /// approval's in-flight stands. See [`Checks`].
+    checks: Checks,
     /// The thread comments whose resolved strips the reviewer expanded:
     /// a resolved thread stands collapsed by nature (a strip naming the
     /// comments it carries); the set carries the ones the reviewer
@@ -438,57 +286,6 @@ pub struct ReviewScreen {
     /// comment's id and the block's path within it (`0` at the top,
     /// `0/1` for a nested one), the same footing the thread stands ride.
     details_open: HashMap<String, bool>,
-    /// The comments the reviewer's delete is in flight on: GitHub has
-    /// not carried the removal back yet — a poll landing in the window
-    /// stands the comments out until the answer lands either way. Keyed
-    /// by the comment's database ID.
-    pending_deletes: HashSet<u64>,
-    /// The comments the reviewer's edit is in flight on: the old body
-    /// and the new — a poll landing in the window stands the new body
-    /// over, and the failure restores the old. Keyed by the comment's
-    /// database ID.
-    pending_edits: HashMap<u64, (String, String)>,
-    /// The open edit composer — the thread comment being edited and
-    /// its box, standing beneath the comment it answers. One at a
-    /// time, the same footing the reply composer rides.
-    edit_draft: Option<threads::ReplyDraft>,
-    /// The review sheet's open edit composer — the sheet's own, standing
-    /// beside the inline threads', never shared with it: the sheet's
-    /// edits are written in the sheet.
-    sheet_edit_draft: Option<threads::ReplyDraft>,
-    /// The open reply composer — the thread comment being answered and
-    /// its box. One reply at a time, the same footing the draft
-    /// composer rides.
-    reply_draft: Option<threads::ReplyDraft>,
-    /// The review sheet's open reply composer — the sheet's own draft,
-    /// standing beside the inline threads' composer, never shared with
-    /// it: the sheet's replies are written in the sheet.
-    sheet_reply_draft: Option<threads::ReplyDraft>,
-    /// A publish just landed and its refetch is owed: a fetch failure
-    /// right behind it carries the publish's own word — the
-    /// just-published comments are on GitHub; they stand at the next
-    /// successful refresh.
-    just_published: bool,
-    /// The feedback poll's failure streak has toasted its complaint —
-    /// the rest of the streak stays quiet until one lands, the
-    /// pull-request watcher's own rule.
-    feedback_error_toasted: bool,
-    /// Every review the sidebar's list renders, oldest first, with its
-    /// resolved/total counter and the thread index it stands over: the
-    /// row's click lands the reviewer on the review's first unresolved
-    /// comment — or its first comment when all stand resolved. `None`
-    /// until the first reviews' answer stands.
-    sidebar_reviews: Option<Vec<SidebarReviewRow>>,
-    /// Whether a reviews fetch has landed since the session started —
-    /// the watcher's refresh reads whether one ever did.
-    reviews_fetched: bool,
-    /// A reviews fetch is in flight: a second fetch does not queue
-    /// behind it.
-    reviews_fetching: bool,
-    /// Whether the review job has been dispatched even once. Every
-    /// review dispatches at once through [`start`](Self::start) — a
-    /// pull-request review's first open splits with the rest.
-    pub(crate) split_started: bool,
     /// The reviewer behind the comments: the repository's git identity
     /// and the signed-in GitHub account's face, read once when the
     /// session starts. Every comment the screen writes is stamped with
@@ -503,57 +300,9 @@ pub struct ReviewScreen {
     /// down until the answer lands — a second click would queue a
     /// duplicate publish.
     publishing: bool,
-    /// The files whose detail card is open below their diff header. The
-    /// header's info toggle drives it; the view builds each card's
-    /// content from the parsed files at render time. Cleared when a new
-    /// chunk installs — `set_files` resets expansion for the same
-    /// reason.
-    expanded_files: HashSet<String>,
-    /// The topbar's search input, owned here so typing filters this
-    /// screen's chunk list. `None` until the deferred build lands it
-    /// (see [`spawn_window_bound`](Self::spawn_window_bound)) or the
-    /// window is gone underneath. Read by the root during its render.
-    pub(crate) search: Option<Entity<InputState>>,
-    /// The standing chunk query, lowercased and trimmed.
-    chunk_query: String,
-    /// The search input's subscription; kept alive for the screen's
-    /// lifetime — dropping it detaches the wiring. The deferred build
-    /// stands it up with the input itself.
-    search_sub: Option<Subscription>,
-    /// The open find bar over the installed diff, if any — `None` while
-    /// the bar is closed. See [`find`].
-    find: Option<Find>,
-    /// The peek sheets stacked on the window, top sheet last — the
-    /// Ctrl/Cmd+click answers the reviewer travels through. See
-    /// [`peek`].
-    peek_sheets: Vec<Entity<peek::PeekSheetView>>,
-    /// Stamps the peek dispatches; an answer lands only on the sheet
-    /// whose request it carries, and only while that sheet stands on top.
-    peek_generation: u64,
-    /// Stamps the hover dispatches; an answer lands only while its stamp
-    /// stands — a newer hover supersedes the query that raised it. See
-    /// [`hover`].
-    hover_generation: u64,
-    /// The word the standing hover query asks for — file, one-based
-    /// line, and the word itself — `None` while no query stands. The
-    /// same word again neither re-dispatches nor re-stamps.
-    hover_query: Option<(String, usize, String)>,
-    /// The mouse's spot at the last hover dispatch, in the window's
-    /// coordinates: the root's card lands beside it when the answer
-    /// arrives.
-    hover_anchor: gpui_kit::Point<gpui_kit::Pixels>,
-    /// The span the standing hover query would underline — the word
-    /// the pointer stands on, held back until the servers answer
-    /// whether the symbol has a definition. See [`hover`].
-    hover_pending_underline: Option<DiffSpanHighlight>,
-    /// The underline the diff draws for the hovered symbol — the
-    /// standing gesture's proof that the symbol is clickable. See
-    /// [`hover`].
-    hover_underline: Option<DiffSpanHighlight>,
-    /// The peek sheet the standing hover gesture stands in — `None`
-    /// while the gesture stands over the diff: the answer's underline
-    /// routes to the home the query dispatched from. See [`hover`].
-    hover_sheet: Option<Entity<peek::PeekSheetView>>,
+    /// The peek & hover group: the stacked peek sheets and the hover
+    /// gesture's stands. See [`PeekHover`].
+    peek_hover: PeekHover,
 }
 
 impl ReviewScreen {
@@ -565,6 +314,7 @@ impl ReviewScreen {
         stack: Entity<NavStackState>,
         window_handle: AnyWindowHandle,
         worker: WorkerHandle,
+        watcher: Option<Entity<Watcher>>,
         repo_root: PathBuf,
         target: ReviewTarget,
         diff_mode: DiffMode,
@@ -572,106 +322,55 @@ impl ReviewScreen {
         cx: &mut Context<Self>,
     ) -> Self {
         let diff_state = Self::birth_setup(cx, window_handle, &target, diff_mode);
+        // The watcher's news rides the page from birth: the page on
+        // top reacts to the request it reviews — the subscription
+        // stands with the page, and the reaction checks the top when
+        // it lands.
+        let watch_sub = watcher.map(|watcher| {
+            cx.subscribe(&watcher, |screen, _watcher, ev: &watcher::Event, cx| {
+                screen.on_watch_event(ev, cx);
+            })
+        });
         Self {
             weak,
             stack,
             weak_self: None,
             window_handle,
             worker,
+            watch_sub,
             repo_root,
-            generation: 0,
-            cancel: None,
-            diff_mode,
+            // The session's group: the dispatch's identity and the
+            // page's working state — the spinner takes the page from
+            // the first paint; the project screen dispatches the job
+            // behind it.
+            session: Session::default(),
+            // The diff & chunks group: the installed diff rides in from
+            // the birth setup, the mode from the constructor.
+            diff_view: DiffView::new(diff_state, diff_mode),
             target,
-            loading: true,
-            failed: None,
-            blocked: None,
-            base_fetching: false,
-            staging: false,
-            loading_mood: crate::app::fun_line(),
-            chunks: None,
-            selected_chunk: 0,
-            last_installed_chunk: 0,
-            fingerprint: None,
-            leftover_baseline: None,
-            staged_moved: false,
-            leftovers: 0,
-            outdated: false,
-            revealed_file: None,
-            jump_highlight: None,
-            copied_file: None,
-            diff_state,
-            comments: Vec::new(),
-            comment_outdated: HashSet::new(),
+            repo_watch: RepoWatch::default(),
+            feedback: FeedbackStore::default(),
             comment_flash: None,
-            comment_path: None,
-            draft: None,
-            regen_context_mode: None,
-            selected_file: None,
-            sidebar_collapsed: false,
-            sidebar_width: None,
-            resize_origin: None,
-            // Checks stand folded from the first paint: the section's
+            // The sidebar's group: the fold, the width, the sections'
+            // toggles, the files highlight, and the reviews list. The
+            // checks stand folded from the first paint: the section's
             // header carries the head's CI standing as its per-state
             // mini-badges, folded or open — the rows open under the
             // reviewer's own click.
-            checks_open: false,
-            reviews_open: false,
-            patches_open: true,
-            files_open: false,
-            comments_open: false,
-            view_open: false,
-            pr_open: false,
-            pr_timeline: None,
-            discussion_fetched: false,
-            discussion_fetching: false,
-            pr_reviews: None,
-            reviews_fetched: false,
-            reviews_fetching: false,
-            review_threads: None,
-            threads_fetching: false,
-            checks: None,
-            checks_error: None,
-            checks_fetching: false,
-            pending_runs: None,
-            pending_runs_error: None,
-            approving_run: None,
-            comment_baseline: None,
-            review_baseline: None,
-            own_comment_ids: HashSet::new(),
-            optimistic_replies: Vec::new(),
-            next_reply_seq: 0,
+            sidebar: Sidebar::default(),
+            // The checks' group: the head's runs and the fetches' stands.
+            checks: Checks::default(),
             expanded_threads: HashSet::new(),
             folded_threads: HashSet::new(),
             details_open: HashMap::new(),
-            pending_deletes: HashSet::new(),
-            pending_edits: HashMap::new(),
-            edit_draft: None,
-            sheet_edit_draft: None,
-            reply_draft: None,
-            sheet_reply_draft: None,
-            just_published: false,
-            feedback_error_toasted: false,
-            sidebar_reviews: None,
-            split_started: false,
             reviewer,
             // The window-bound pieces: the deferred build stands them
             // up once the dispatch that raised this page has landed.
             review_body: None,
             publishing: false,
-            expanded_files: HashSet::new(),
-            search: None,
-            chunk_query: String::new(),
-            search_sub: None,
-            find: None,
-            peek_sheets: Vec::new(),
-            peek_generation: 0,
-            hover_generation: 0,
-            hover_query: None,
-            hover_anchor: gpui_kit::Point::new(gpui_kit::px(0.), gpui_kit::px(0.)),
-            hover_pending_underline: None,
-            hover_underline: None,
-            hover_sheet: None,
+            // The peek & hover group: the stacked sheets and the hover
+            // gesture's stands.
+            peek_hover: PeekHover::default(),
         }
     }
 
@@ -761,8 +460,8 @@ impl ReviewScreen {
                         screen.on_search_changed(&input, cx);
                     }
                 });
-                screen.search = Some(search);
-                screen.search_sub = Some(search_sub);
+                screen.diff_view.set_search(Some(search));
+                screen.diff_view.set_search_sub(Some(search_sub));
                 screen.review_body = review_body;
                 cx.notify();
                 // The topbar's search reads off this page during the
@@ -784,10 +483,17 @@ impl ReviewScreen {
     /// chain.)
     #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(search) = self.search.clone() else {
+        let Some(search) = self.diff_view.search().cloned() else {
             return;
         };
         search.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    /// The topbar's search input, for the root's render: typing filters
+    /// this screen's chunk list. Crate-visible: the root's topbar reads
+    /// it.
+    pub(crate) fn search(&self) -> Option<Entity<InputState>> {
+        self.diff_view.search().cloned()
     }
 
     /// The screen's own weak handle, set right after construction — the
@@ -805,7 +511,7 @@ impl ReviewScreen {
         // The peek sheets are the review's — they go with the page.
         self.close_peek_sheets(cx);
         // So does the hover docs card standing over the diff.
-        crate::app::clear_hover_card(self.weak.as_ref(), cx);
+        crate::hover_card::clear(self.weak.as_ref(), cx);
         // Fire-and-forget: the worker processes it in order, after any
         // split still in flight, and the servers restart lazily on
         // the next review.
@@ -830,13 +536,38 @@ impl ReviewScreen {
     /// waits on with the future — and take the trip home: the back
     /// button's own pop, the language servers' shutdown and all.
     pub fn cancel_split(&mut self, cx: &mut Context<Self>) {
-        if !self.loading {
+        if !self.session.loading() {
             return;
         }
-        if let Some(cancel) = self.cancel.take() {
+        if let Some(cancel) = self.session.take_cancel() {
             cancel.cancel();
         }
         self.go_back(cx);
+    }
+
+    /// Whether a dispatch is on its way: the spinner takes the page.
+    /// Read from outside — the Project screen's duplicate-click guard
+    /// and the root's trip-home guard.
+    pub const fn loading(&self) -> bool {
+        self.session.loading()
+    }
+
+    /// Crate-visible: the root's trip-home test stands a dispatch in
+    /// flight — the loading state `start` leaves until the worker
+    /// answers. Test-only: production stands the dispatch through
+    /// [`stand_dispatch`](Session::stand_dispatch) inside the review.
+    #[cfg(test)]
+    pub(crate) fn stand_dispatch(&mut self, cancel: CancelToken) {
+        self.session.stand_dispatch(cancel);
+    }
+
+    /// Crate-visible: the root's status-bar test blocks with it — the
+    /// same footing the outcome's block rides. Test-only: production
+    /// stands the block through [`note_blocked`](Session::note_blocked)
+    /// inside the review.
+    #[cfg(test)]
+    pub(crate) fn note_blocked(&mut self, message: String, base: String) {
+        self.session.note_blocked(message, base);
     }
 }
 
@@ -847,8 +578,8 @@ impl Render for ReviewScreen {
         // resolves against the files standing in the state right now.
         let pref = crate::entity::read_weak(self.weak.as_ref(), cx, |root| root.ui.diff_mode);
         if let Some(pref) = pref {
-            let mode = resolve_diff_style(pref, self.diff_state.read(cx).files());
-            if self.diff_mode != mode {
+            let mode = resolve_diff_style(pref, self.diff_view.diff_state().read(cx).files());
+            if self.diff_view.diff_mode() != mode {
                 self.apply_diff_mode(mode, cx);
             }
         }
@@ -879,12 +610,16 @@ fn resolve_diff_style(pref: DiffModePref, files: &[DiffFile]) -> DiffMode {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::diff::DiffSide;
-    use rediff_core::github::{
-        PendingWorkflowRun, PullRequestDiscussion, PullRequestReview, ReviewCommentSide,
-        ReviewEvent, ReviewState, ReviewThread, ThreadComment,
+    use rediff_core::{
+        SplitChunk,
+        config::ContextMode,
+        github::{
+            PendingWorkflowRun, PullRequestDiscussion, PullRequestReview, ReviewCommentSide,
+            ReviewEvent, ReviewState, ReviewThread, ThreadComment,
+        },
     };
 
-    use crate::{chunk_display, settings::TestsFilter};
+    use crate::{chunk_display, settings::TestsFilter, worker::CancelToken};
 
     use super::*;
 
@@ -1014,6 +749,7 @@ mod tests {
                     stack.clone(),
                     window.window_handle(),
                     worker.clone(),
+                    None,
                     PathBuf::from("."),
                     target,
                     mode,
@@ -1027,8 +763,8 @@ mod tests {
         let weak_self = screen.downgrade();
         screen.update(cx, |screen, _| screen.set_weak_self(weak_self));
         screen.update(cx, |screen, cx| {
-            screen.loading = false;
-            screen.chunks = Some(
+            screen.session.finish_dispatch();
+            screen.diff_view.set_chunks(Some(
                 chunks
                     .iter()
                     .enumerate()
@@ -1041,7 +777,7 @@ mod tests {
                         test_hunks: Vec::new(),
                     })
                     .collect(),
-            );
+            ));
             let _ = display;
             screen.install_chunk(cx);
         });
@@ -1085,6 +821,7 @@ mod tests {
                             stack,
                             handle,
                             worker,
+                            None,
                             PathBuf::from("."),
                             pr_target(),
                             DiffMode::Unified,
@@ -1122,6 +859,7 @@ mod tests {
                     view_stack,
                     window.window_handle(),
                     worker,
+                    None,
                     PathBuf::from("."),
                     ReviewTarget::WorkingTree,
                     DiffMode::Unified,
@@ -1139,8 +877,7 @@ mod tests {
         });
         let cancel = CancelToken::new();
         screen.update(cx, |screen, _| {
-            screen.loading = true;
-            screen.cancel = Some(cancel.clone());
+            screen.session.stand_dispatch(cancel.clone());
         });
         (screen, cx, cancel)
     }
@@ -1174,7 +911,7 @@ mod tests {
         // everything outside this chunk's hunks — the card must be gone.
         screen.update(cx, |screen, cx| screen.select_chunk(1, cx));
         settle(cx);
-        let installed = cx.update(|_window, cx| screen.read(cx).last_installed_chunk);
+        let installed = cx.update(|_window, cx| screen.read(cx).diff_view.last_installed_chunk());
         assert_eq!(installed, 1, "the trip to chunk B installed");
         assert!(
             cx.debug_bounds("comment-card").is_none(),
@@ -1183,7 +920,7 @@ mod tests {
         // And back — the comment stands again under its line.
         screen.update(cx, |screen, cx| screen.select_chunk(0, cx));
         settle(cx);
-        let installed = cx.update(|_window, cx| screen.read(cx).last_installed_chunk);
+        let installed = cx.update(|_window, cx| screen.read(cx).diff_view.last_installed_chunk());
         assert_eq!(installed, 0, "the trip back installed chunk A");
         assert!(
             cx.debug_bounds("comment-card").is_some(),
@@ -1219,8 +956,8 @@ mod tests {
         let typed = cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .draft
-                .as_ref()
+                .feedback
+                .draft()
                 .map(|draft| draft.input.read(cx).value().to_string())
         });
         assert_eq!(
@@ -1232,7 +969,7 @@ mod tests {
         // the store.
         cx.simulate_keystrokes("ctrl-enter");
         settle(cx);
-        let stored = cx.update(|_window, cx| screen.read(cx).comments.clone());
+        let stored = cx.update(|_window, cx| screen.read(cx).feedback.comments().to_vec());
         assert_eq!(stored.len(), 1, "Ctrl+Enter saved the comment");
         assert_eq!(
             stored[0].text, "check this",
@@ -1240,7 +977,7 @@ mod tests {
         );
         assert_eq!(stored[0].start, 10);
         assert_eq!(stored[0].end, 10);
-        let draft_gone = cx.update(|_window, cx| screen.read(cx).draft.is_none());
+        let draft_gone = cx.update(|_window, cx| screen.read(cx).feedback.draft().is_none());
         assert!(draft_gone, "the composer closed after the save");
         assert!(
             cx.debug_bounds("comment-card").is_some(),
@@ -1258,13 +995,13 @@ mod tests {
         let second = chunk_display::fixtures::chunk_patch(100, "HUNDRED");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
         screen.update(cx, |screen, cx| {
-            screen.chunk_query = "chunk 1".to_owned();
+            screen.diff_view.set_chunk_query("chunk 1".to_owned());
             assert_eq!(screen.searchable_chunk_indices(cx), vec![1]);
             // Row 0 under the query is chunk 1.
             screen.select_chunk(0, cx);
         });
         settle(cx);
-        let installed = cx.update(|_window, cx| screen.read(cx).last_installed_chunk);
+        let installed = cx.update(|_window, cx| screen.read(cx).diff_view.last_installed_chunk());
         assert_eq!(installed, 1, "the query's row 0 installed chunk 1");
     }
 
@@ -1289,7 +1026,9 @@ mod tests {
             &display,
             &[first.clone(), second.clone()],
         );
-        screen.update(cx, |screen, _| screen.comment_path = Some(file.clone()));
+        screen.update(cx, |screen, _| {
+            screen.feedback.note_comment_path(file.clone());
+        });
         screen.update(cx, |screen, cx| {
             screen.save_comment(
                 "f.txt".to_owned(),
@@ -1311,9 +1050,9 @@ mod tests {
         // The second session: a fresh screen over the same file reads
         // the store back.
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
-        screen.update(cx, |screen, _| screen.comment_path = Some(file));
-        screen.update(cx, |screen, _| screen.read_stored_comments());
-        let loaded = cx.update(|_window, cx| screen.read(cx).comments.clone());
+        screen.update(cx, |screen, _| screen.feedback.note_comment_path(file));
+        screen.update(cx, |screen, _| screen.feedback.read_stored_comments());
+        let loaded = cx.update(|_window, cx| screen.read(cx).feedback.comments().to_vec());
         assert_eq!(loaded.len(), 1, "the reopened review carries the comment");
         assert_eq!(loaded[0].path, "f.txt");
         assert_eq!(loaded[0].side, DiffSide::Modified);
@@ -1375,7 +1114,10 @@ mod tests {
         let chunks = [file_chunk("a.txt", "NEW_A"), file_chunk("b.txt", "NEW_B")];
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &chunks);
         settle(cx);
-        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
+            0
+        );
         assert_eq!(chunks_highlight(&screen, cx), Some(0));
 
         // A comment on the second patch's file, jumped to from the first.
@@ -1385,7 +1127,7 @@ mod tests {
         });
         settle(cx);
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
             1,
             "the jump selected the comment's patch"
         );
@@ -1489,7 +1231,10 @@ mod tests {
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
         settle(cx);
         // The reviewer stands on the first patch.
-        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
+            0
+        );
 
         // A comment on the second patch's line, jumped to from the first.
         screen.update(cx, |screen, cx| {
@@ -1498,7 +1243,7 @@ mod tests {
         });
         settle(cx);
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
             1,
             "the jump landed on the patch owning line 100, not the first rendering f.txt"
         );
@@ -1531,7 +1276,10 @@ mod tests {
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &chunks);
         settle(cx);
         // The reviewer stands on the first patch.
-        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
+            0
+        );
 
         // A comment on the third patch's line — the one it owns.
         screen.update(cx, |screen, cx| {
@@ -1540,7 +1288,10 @@ mod tests {
         // The reviewer wanders to the second patch.
         screen.update(cx, |screen, cx| screen.select_chunk(1, cx));
         settle(cx);
-        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 1);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
+            1
+        );
         assert_eq!(chunks_highlight(&screen, cx), Some(1));
 
         // Jump back to the comment: it must land on the third patch —
@@ -1550,7 +1301,7 @@ mod tests {
         });
         settle(cx);
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
             2,
             "the jump selected the patch owning line 9, not the one the reviewer wandered to"
         );
@@ -1574,7 +1325,7 @@ mod tests {
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
         // A title far too long for one line at the sidebar's width.
         screen.update(cx, |screen, _| {
-            if let Some(chunks) = screen.chunks.as_mut() {
+            if let Some(chunks) = screen.diff_view.chunks_mut() {
                 chunks[0].title =
                     "Refactor the authentication module to support OAuth and OpenID".to_owned();
             }
@@ -1609,7 +1360,7 @@ mod tests {
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[diff]);
         // The files section starts closed; open it to draw its rows.
         screen.update(cx, |screen, cx| {
-            screen.files_open = true;
+            screen.sidebar.toggle_section(SidebarSection::Files);
             cx.notify();
         });
         settle(cx);
@@ -1647,7 +1398,8 @@ mod tests {
             cx.update(|_window, cx| {
                 screen
                     .read(cx)
-                    .comment_outdated
+                    .feedback
+                    .comment_outdated()
                     .contains("comment-f.txt-modified-10-10")
             })
         };
@@ -1659,14 +1411,14 @@ mod tests {
         // The split moves on: line 10 now reads TEN2. The content the
         // comment spoke to changed — the verdict follows.
         screen.update(cx, |screen, cx| {
-            screen.chunks = Some(vec![SplitChunk {
+            screen.diff_view.set_chunks(Some(vec![SplitChunk {
                 title: "chunk 0".to_owned(),
                 diff: chunk_display::fixtures::chunk_patch(10, "TEN2"),
                 diff_without_tests: String::new(),
                 diff_only_tests: String::new(),
                 hunk_ids: vec![0],
                 test_hunks: Vec::new(),
-            }]);
+            }]));
             screen.refresh_comment_outdated(cx);
         });
         assert!(
@@ -1677,7 +1429,7 @@ mod tests {
         // And the file leaving the split altogether: the line is gone,
         // the comment is outdated too.
         screen.update(cx, |screen, cx| {
-            screen.chunks = Some(Vec::new());
+            screen.diff_view.set_chunks(Some(Vec::new()));
             screen.refresh_comment_outdated(cx);
         });
         assert!(
@@ -1723,7 +1475,7 @@ mod tests {
 
         // The second chunk moves: its comment goes outdated.
         screen.update(cx, |screen, cx| {
-            screen.chunks = Some(vec![
+            screen.diff_view.set_chunks(Some(vec![
                 SplitChunk {
                     title: "chunk 0".to_owned(),
                     diff: chunk_display::fixtures::chunk_patch(10, "TEN"),
@@ -1740,7 +1492,7 @@ mod tests {
                     hunk_ids: vec![0],
                     test_hunks: Vec::new(),
                 },
-            ]);
+            ]));
             screen.refresh_comment_outdated(cx);
         });
         let (copyable, clipboard) = cx.update(|_window, cx| {
@@ -1773,7 +1525,12 @@ mod tests {
         let sections = |screen: &Entity<ReviewScreen>, cx: &mut gpui_kit::VisualTestContext| {
             cx.update(|_window, cx| {
                 let s = screen.read(cx);
-                (s.patches_open, s.files_open, s.comments_open, s.view_open)
+                (
+                    s.sidebar.section_open(SidebarSection::Patches),
+                    s.sidebar.section_open(SidebarSection::Files),
+                    s.sidebar.section_open(SidebarSection::Comments),
+                    s.sidebar.section_open(SidebarSection::View),
+                )
             })
         };
         let (patches, files, comments, view) = sections(&screen, cx);
@@ -1827,14 +1584,18 @@ mod tests {
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
-        let open = cx.update(|_window, cx| screen.read(cx).checks_open);
+        let open =
+            cx.update(|_window, cx| screen.read(cx).sidebar.section_open(SidebarSection::Checks));
         assert!(!open, "the section starts folded");
         screen.update(cx, |screen, cx| {
             screen.toggle_sidebar_section(SidebarSection::Checks, cx);
         });
         let (open, patches) = cx.update(|_window, cx| {
             let s = screen.read(cx);
-            (s.checks_open, s.patches_open)
+            (
+                s.sidebar.section_open(SidebarSection::Checks),
+                s.sidebar.section_open(SidebarSection::Patches),
+            )
         });
         assert!(open, "the toggle opens the checks section");
         assert!(patches, "the patches section stands as it was");
@@ -1861,7 +1622,7 @@ mod tests {
         screen.update(cx, |screen, cx| {
             screen.fetch_checks(cx);
             assert!(
-                !screen.checks_fetching,
+                !screen.checks.fetching(),
                 "a working-tree review fetches no checks"
             );
         });
@@ -1879,10 +1640,10 @@ mod tests {
         cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
             screen.fetch_checks(cx);
-            assert!(screen.checks_fetching, "the fetch went out");
+            assert!(screen.checks.fetching(), "the fetch went out");
             // …and a second call with one in flight stands down.
             screen.fetch_checks(cx);
-            assert!(screen.checks_fetching, "the in-flight fetch stands");
+            assert!(screen.checks.fetching(), "the in-flight fetch stands");
         });
     }
 
@@ -1899,16 +1660,19 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, _| {
-            screen.split_started = true;
+            screen.session.note_split_started();
         });
         // The runs stand: the header's badge names them while the
         // section stays folded by default.
         screen.update(cx, |screen, _| {
-            screen.pending_runs = Some(vec![PendingWorkflowRun {
-                id: 7,
-                name: "CI".to_owned(),
-                html_url: None,
-            }]);
+            screen.checks.land(
+                Ok(vec![]),
+                Ok(vec![PendingWorkflowRun {
+                    id: 7,
+                    name: "CI".to_owned(),
+                    html_url: None,
+                }]),
+            );
         });
         settle(cx);
         assert!(
@@ -1931,7 +1695,7 @@ mod tests {
             "the row stands its Approve button"
         );
         screen.update(cx, |screen, _| {
-            screen.approving_run = Some(7);
+            screen.checks.begin_approval(7);
         });
         settle(cx);
         assert!(
@@ -1959,11 +1723,15 @@ mod tests {
         cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
             screen.approve_workflow_run(7, cx);
-            assert_eq!(screen.approving_run, Some(7), "the approval went out");
+            assert_eq!(
+                screen.checks.approving_run(),
+                Some(7),
+                "the approval went out"
+            );
             // …and a second call with one in flight stands down.
             screen.approve_workflow_run(8, cx);
             assert_eq!(
-                screen.approving_run,
+                screen.checks.approving_run(),
                 Some(7),
                 "the in-flight approval stands, the second never rides"
             );
@@ -1980,7 +1748,7 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         // Stands open by default, patches section open.
-        let folded = cx.update(|_window, cx| screen.read(cx).sidebar_collapsed);
+        let folded = cx.update(|_window, cx| screen.read(cx).sidebar.collapsed());
         assert!(!folded, "the sidebar starts unfolded");
 
         // Open the files section, then fold: the section state stands.
@@ -1992,7 +1760,11 @@ mod tests {
         });
         let state = cx.update(|_window, cx| {
             let s = screen.read(cx);
-            (s.sidebar_collapsed, s.patches_open, s.files_open)
+            (
+                s.sidebar.collapsed(),
+                s.sidebar.section_open(SidebarSection::Patches),
+                s.sidebar.section_open(SidebarSection::Files),
+            )
         });
         assert!(state.0, "the fold flag stands after folding");
         assert!(
@@ -2006,7 +1778,11 @@ mod tests {
         });
         let state = cx.update(|_window, cx| {
             let s = screen.read(cx);
-            (s.sidebar_collapsed, s.patches_open, s.files_open)
+            (
+                s.sidebar.collapsed(),
+                s.sidebar.section_open(SidebarSection::Patches),
+                s.sidebar.section_open(SidebarSection::Files),
+            )
         });
         assert!(!state.0, "unfolding clears the fold");
         assert!(state.1 && state.2, "the sections stand as they were");
@@ -2086,10 +1862,20 @@ mod tests {
             .expect("the sidebar draws")
             .size
             .width;
-        // The drag's landing: a width held on the screen, as the band's
-        // drag-move leaves it.
+        // The drag's landing: the band's press and drag-move, as they
+        // leave a width on the screen.
         screen.update(cx, |screen, cx| {
-            screen.sidebar_width = Some(gpui_kit::px(500.));
+            screen
+                .sidebar
+                .begin_resize(gpui_kit::px(0.), gpui_kit::px(200.));
+            assert!(
+                screen.sidebar.resize_to(
+                    gpui_kit::px(500.),
+                    gpui_kit::px(120.),
+                    gpui_kit::px(800.),
+                ),
+                "the drag landed a width"
+            );
             cx.notify();
         });
         settle(cx);
@@ -2154,7 +1940,7 @@ mod tests {
                 "check this",
                 cx,
             );
-            screen.comments_open = true;
+            screen.sidebar.toggle_section(SidebarSection::Comments);
             cx.notify();
         });
         settle(cx);
@@ -2209,6 +1995,7 @@ mod tests {
                     stack.clone(),
                     window.window_handle(),
                     worker.clone(),
+                    None,
                     PathBuf::from("."),
                     ReviewTarget::WorkingTree,
                     DiffMode::Unified,
@@ -2222,8 +2009,8 @@ mod tests {
         });
         let chunks = [file_chunk("a.txt", "NEW_A"), file_chunk("b.txt", "NEW_B")];
         screen.update(cx, |screen, cx| {
-            screen.loading = false;
-            screen.chunks = Some(
+            screen.session.finish_dispatch();
+            screen.diff_view.set_chunks(Some(
                 chunks
                     .iter()
                     .enumerate()
@@ -2236,12 +2023,12 @@ mod tests {
                         test_hunks: Vec::new(),
                     })
                     .collect(),
-            );
+            ));
             screen.install_chunk(cx);
             // The comment sits on the second patch's line; the reviewer
             // stands on the first — the click must travel across.
             screen.save_comment("b.txt".to_owned(), DiffSide::Modified, 2, 2, "look", cx);
-            screen.comments_open = true;
+            screen.sidebar.toggle_section(SidebarSection::Comments);
             cx.notify();
         });
         stack.update(cx, |stack, cx| {
@@ -2285,7 +2072,7 @@ mod tests {
         );
 
         screen.update(cx, |screen, cx| {
-            screen.view_open = true;
+            screen.sidebar.toggle_section(SidebarSection::View);
             cx.notify();
         });
         settle(cx);
@@ -2336,7 +2123,7 @@ mod tests {
             "the dialog carries the context-mode selector"
         );
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).regen_context_mode),
+            cx.update(|_window, cx| screen.read(cx).session.regen_context_mode()),
             Some(ContextMode::Full),
             "the selector prefills with the configured mode"
         );
@@ -2381,7 +2168,7 @@ mod tests {
         settle(cx);
 
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).regen_context_mode),
+            cx.update(|_window, cx| screen.read(cx).session.regen_context_mode()),
             Some(ContextMode::Full),
             "the menu's pick lands the switch"
         );
@@ -2436,6 +2223,7 @@ mod tests {
                     stack.clone(),
                     window.window_handle(),
                     worker.clone(),
+                    None,
                     PathBuf::from("."),
                     ReviewTarget::WorkingTree,
                     DiffMode::Unified,
@@ -2448,8 +2236,8 @@ mod tests {
             review
         });
         screen.update(cx, |screen, cx| {
-            screen.loading = false;
-            screen.chunks = Some(chunks.to_vec());
+            screen.session.finish_dispatch();
+            screen.diff_view.set_chunks(Some(chunks.to_vec()));
             screen.install_chunk(cx);
         });
         // The page stands on the stack the way the project screen puts
@@ -2471,7 +2259,8 @@ mod tests {
         cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .diff_state
+                .diff_view
+                .diff_state()
                 .read(cx)
                 .files()
                 .iter()
@@ -2557,7 +2346,10 @@ mod tests {
         let (app, screen, cx) = review_under_root(cx, &[test_chunk, prod_chunk]);
         // With: the reviewer stands on chunk 0 — the test chunk — and
         // both chunks count as visible.
-        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
+            0
+        );
         assert_eq!(
             cx.update(|_window, cx| screen.read(cx).chunk_counts(cx)),
             (2, 2)
@@ -2568,7 +2360,7 @@ mod tests {
         app.update(cx, |app, _| app.ui.tests_filter = TestsFilter::Without);
         screen.update(cx, ReviewScreen::apply_tests_filter);
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
             1,
             "the selection moved off the hidden chunk"
         );
@@ -2583,7 +2375,10 @@ mod tests {
         // to the test chunk.
         app.update(cx, |app, _| app.ui.tests_filter = TestsFilter::Only);
         screen.update(cx, ReviewScreen::apply_tests_filter);
-        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
+            0
+        );
         assert_eq!(installed_paths(&screen, cx), vec!["t.txt"]);
     }
 
@@ -2661,14 +2456,14 @@ mod tests {
 
         // The split moves the line: the verdict lands, the tag follows.
         screen.update(cx, |screen, cx| {
-            screen.chunks = Some(vec![SplitChunk {
+            screen.diff_view.set_chunks(Some(vec![SplitChunk {
                 title: "chunk 0".to_owned(),
                 diff: chunk_display::fixtures::chunk_patch(10, "TEN2"),
                 diff_without_tests: String::new(),
                 diff_only_tests: String::new(),
                 hunk_ids: vec![0],
                 test_hunks: Vec::new(),
-            }]);
+            }]));
             screen.refresh_comment_outdated(cx);
         });
         settle(cx);
@@ -2684,8 +2479,8 @@ mod tests {
         cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .find
-                .as_ref()
+                .diff_view
+                .find()
                 .map_or(usize::MAX, |find| find.current)
         })
     }
@@ -2698,8 +2493,8 @@ mod tests {
         cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .find
-                .as_ref()
+                .diff_view
+                .find()
                 .map_or(0, |find| find.matches.len())
         })
     }
@@ -2770,7 +2565,7 @@ mod tests {
         screen.update(cx, |screen, cx| screen.select_chunk(1, cx));
         settle(cx);
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).last_installed_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.last_installed_chunk()),
             1,
             "the trip installed the second chunk"
         );
@@ -2790,25 +2585,31 @@ mod tests {
 
         screen.update(cx, |screen, cx| screen.navigate_chunks(true, cx));
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
             1,
             "the step lands on the next chunk"
         );
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).last_installed_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.last_installed_chunk()),
             1,
             "the stepped chunk installs"
         );
 
         // Clamped at the last row: it stays put.
         screen.update(cx, |screen, cx| screen.navigate_chunks(true, cx));
-        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 1);
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
+            1
+        );
 
         // And back down.
         screen.update(cx, |screen, cx| screen.navigate_chunks(false, cx));
-        assert_eq!(cx.update(|_window, cx| screen.read(cx).selected_chunk), 0);
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).last_installed_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
+            0
+        );
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).diff_view.last_installed_chunk()),
             0,
             "the trip back installs the first chunk"
         );
@@ -2825,14 +2626,14 @@ mod tests {
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first, second]);
         screen.update(cx, |screen, cx| {
             // Content, case-folded.
-            screen.chunk_query = "ten".to_owned();
+            screen.diff_view.set_chunk_query("ten".to_owned());
             assert_eq!(screen.searchable_chunk_indices(cx), vec![0]);
-            screen.chunk_query = "hundred".to_owned();
+            screen.diff_view.set_chunk_query("hundred".to_owned());
             assert_eq!(screen.searchable_chunk_indices(cx), vec![1]);
             // Paths: both chunks' diffs carry f.txt.
-            screen.chunk_query = "f.txt".to_owned();
+            screen.diff_view.set_chunk_query("f.txt".to_owned());
             assert_eq!(screen.searchable_chunk_indices(cx), vec![0, 1]);
-            screen.chunk_query = String::new();
+            screen.diff_view.set_chunk_query(String::new());
             assert_eq!(screen.searchable_chunk_indices(cx), vec![0, 1]);
         });
     }
@@ -2877,7 +2678,7 @@ mod tests {
     fn a_finished_review_cancels_nothing(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let (screen, cx, cancel) = loading_over(cx);
-        screen.update(cx, |screen, _| screen.loading = false);
+        screen.update(cx, |screen, _| screen.session.finish_dispatch());
         screen.update(cx, ReviewScreen::cancel_split);
         assert!(!cancel.is_cancelled(), "the token stands un-fired");
         let stack = cx.update(|_window, cx| screen.read(cx).stack.clone());
@@ -2909,13 +2710,13 @@ mod tests {
         );
         // The block lands: the pane stands with the button.
         screen.update(cx, |screen, cx| {
-            screen.blocked = Some((
+            screen.session.note_blocked(
                 "pull request #1 cannot be reviewed yet — the base branch `main` \
                  has changes that have not been fetched from `origin`; \
                  `git fetch origin main` lands them"
                     .to_owned(),
                 "main".to_owned(),
-            ));
+            );
             cx.notify();
         });
         settle(cx);
@@ -2960,7 +2761,7 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, _| {
-            screen.split_started = true;
+            screen.session.note_split_started();
         });
         settle(cx);
         assert!(
@@ -2968,7 +2769,12 @@ mod tests {
             "a pull-request review carries the section"
         );
         // It starts closed like the other secondary sections.
-        let open = cx.update(|_window, cx| screen.read(cx).pr_open);
+        let open = cx.update(|_window, cx| {
+            screen
+                .read(cx)
+                .sidebar
+                .section_open(SidebarSection::PullRequest)
+        });
         assert!(!open, "the pull-request section starts closed");
     }
 
@@ -2991,12 +2797,12 @@ mod tests {
         screen.update(cx, |screen, cx| {
             screen.fetch_discussion(cx);
             assert!(
-                !screen.discussion_fetching,
+                !screen.feedback.discussion_fetching(),
                 "a working-tree review fetches no discussion"
             );
             screen.fetch_reviews(cx);
             assert!(
-                !screen.reviews_fetching,
+                !screen.feedback.reviews_fetching(),
                 "a working-tree review fetches no reviews"
             );
         });
@@ -3020,17 +2826,23 @@ mod tests {
         cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
             screen.fetch_discussion(cx);
-            assert!(screen.discussion_fetching, "the fetch went out");
+            assert!(screen.feedback.discussion_fetching(), "the fetch went out");
             // …and a second call with one in flight stands down.
             screen.fetch_discussion(cx);
-            assert!(screen.discussion_fetching, "the in-flight fetch stands");
+            assert!(
+                screen.feedback.discussion_fetching(),
+                "the in-flight fetch stands"
+            );
             // The reviews ride the open the same way: the fetch goes
             // out, and a second call with one in flight stands down.
             screen.fetch_reviews(cx);
-            assert!(screen.reviews_fetching, "the reviews fetch went out");
+            assert!(
+                screen.feedback.reviews_fetching(),
+                "the reviews fetch went out"
+            );
             screen.fetch_reviews(cx);
             assert!(
-                screen.reviews_fetching,
+                screen.feedback.reviews_fetching(),
                 "the in-flight reviews fetch stands"
             );
         });
@@ -3074,10 +2886,10 @@ mod tests {
         let (started, loading, fetching, reviews_fetching) = screen.update(cx, |screen, cx| {
             assert!(screen.start(cx), "the open stands");
             (
-                screen.split_started,
-                screen.loading,
-                screen.discussion_fetching,
-                screen.reviews_fetching,
+                screen.session.split_started(),
+                screen.session.loading(),
+                screen.feedback.discussion_fetching(),
+                screen.feedback.reviews_fetching(),
             )
         });
         assert!(started, "the split dispatches at the open");
@@ -3097,7 +2909,7 @@ mod tests {
         );
         screen.update(cx, |screen, cx| {
             assert!(screen.start(cx), "the open stands");
-            assert!(screen.loading, "every review splits at once");
+            assert!(screen.session.loading(), "every review splits at once");
         });
     }
 
@@ -3166,36 +2978,47 @@ mod tests {
             // Never fetched: the root's update has nothing to refresh.
             screen.note_pr_request_updated(cx);
             assert!(
-                !screen.discussion_fetching,
+                !screen.feedback.discussion_fetching(),
                 "an unfetched section is not refreshed"
             );
-            assert!(!screen.reviews_fetching, "neither is an unfetched one");
+            assert!(
+                !screen.feedback.reviews_fetching(),
+                "neither is an unfetched one"
+            );
             // Fetched: the update dispatches a refresh…
-            screen.discussion_fetched = true;
+            screen.note_discussion_landed(rediff_core::github::PullRequestDiscussion {
+                body: String::new(),
+                author: "octo".to_owned(),
+                author_avatar: None,
+                created_at: "2026-12-24T10:00:00Z".to_owned(),
+            });
             screen.note_pr_request_updated(cx);
             assert!(
-                screen.discussion_fetching,
+                screen.feedback.discussion_fetching(),
                 "the update refreshed the fetched section"
             );
             assert!(
-                !screen.reviews_fetching,
+                !screen.feedback.reviews_fetching(),
                 "the unfetched reviews stand until their fetch lands"
             );
             // …and a refresh in flight is not queued behind: a second
             // update stands down.
             screen.note_pr_request_updated(cx);
-            assert!(screen.discussion_fetching, "the in-flight refresh stands");
+            assert!(
+                screen.feedback.discussion_fetching(),
+                "the in-flight refresh stands"
+            );
             // The reviews ride their own footing: once fetched, the
             // same update refreshes them while the description's
             // refresh stands in flight.
-            screen.reviews_fetched = true;
+            screen.note_reviews_landed(vec![], cx);
             screen.note_pr_request_updated(cx);
             assert!(
-                screen.reviews_fetching,
+                screen.feedback.reviews_fetching(),
                 "the update refreshed the fetched reviews"
             );
             assert!(
-                screen.discussion_fetching,
+                screen.feedback.discussion_fetching(),
                 "the description's refresh stands"
             );
         });
@@ -3218,10 +3041,13 @@ mod tests {
         );
         screen.update(cx, |screen, cx| {
             screen.note_pr_head_moved(cx);
-            assert!(screen.outdated, "the head move raised the banner");
+            assert!(
+                screen.repo_watch.outdated(),
+                "the head move raised the banner"
+            );
             // A banner already standing needs no second raise.
             screen.note_pr_head_moved(cx);
-            assert!(screen.outdated, "the standing banner stands");
+            assert!(screen.repo_watch.outdated(), "the standing banner stands");
         });
         // A working-tree review has no head to move.
         let (screen, cx) = review_over(
@@ -3232,7 +3058,10 @@ mod tests {
         );
         screen.update(cx, |screen, cx| {
             screen.note_pr_head_moved(cx);
-            assert!(!screen.outdated, "a non-pull-request review stands");
+            assert!(
+                !screen.repo_watch.outdated(),
+                "a non-pull-request review stands"
+            );
         });
     }
 
@@ -3256,9 +3085,7 @@ mod tests {
         );
         // The index moved and files stand outside it: both escapes.
         screen.update(cx, |screen, cx| {
-            screen.outdated = true;
-            screen.staged_moved = true;
-            screen.leftovers = 2;
+            screen.repo_watch.raise_banner(true, 2);
             cx.notify();
         });
         settle(cx);
@@ -3273,7 +3100,7 @@ mod tests {
         // The index moved, nothing outside it: the re-split alone — a
         // stage-all would stage nothing.
         screen.update(cx, |screen, cx| {
-            screen.leftovers = 0;
+            screen.repo_watch.raise_banner(true, 0);
             cx.notify();
         });
         settle(cx);
@@ -3288,8 +3115,7 @@ mod tests {
         // Files outside the index, the index standing: the stage-all
         // alone — a pure re-split would re-split the same diff.
         screen.update(cx, |screen, cx| {
-            screen.staged_moved = false;
-            screen.leftovers = 1;
+            screen.repo_watch.raise_banner(false, 1);
             cx.notify();
         });
         settle(cx);
@@ -3311,7 +3137,7 @@ mod tests {
             std::slice::from_ref(&first),
         );
         screen.update(cx, |screen, cx| {
-            screen.outdated = true;
+            screen.repo_watch.raise();
             cx.notify();
         });
         settle(cx);
@@ -3323,61 +3149,6 @@ mod tests {
             cx.debug_bounds("stage-all-resplit").is_none(),
             "…and no stage-all beside it: the index is no review source there"
         );
-    }
-
-    /// The watcher's verdict over the baselines: the banner stands when
-    /// the index moved — the re-split's news — or when files stand
-    /// outside the index that the split never baselined, while some
-    /// still stand — the stage-all's news. The two news are judged
-    /// apart: a leftovers-only move carries no re-split (the index
-    /// never moved; a pure re-split would re-split the same diff), and
-    /// an index-only move carries no leftovers. Leftovers that emptied
-    /// away are no news, and a failed baseline or read keeps its
-    /// dimension quiet.
-    #[test]
-    fn the_watch_verdict_judges_the_two_news_apart() {
-        use super::session::watch_verdict;
-
-        // Nothing moved: no banner.
-        assert_eq!(watch_verdict(Some("a"), Some("a"), Some(0), Some(0)), None);
-        // The index moved: the banner stands, the re-split's news — and
-        // the leftovers ride whatever count stands.
-        assert_eq!(
-            watch_verdict(Some("a"), Some("b"), Some(0), Some(0)),
-            Some((true, 0))
-        );
-        assert_eq!(
-            watch_verdict(Some("a"), Some("b"), Some(0), Some(2)),
-            Some((true, 2))
-        );
-        // Files appeared outside the index, the index standing: the
-        // banner stands, the stage-all's news alone.
-        assert_eq!(
-            watch_verdict(Some("a"), Some("a"), Some(0), Some(1)),
-            Some((false, 1))
-        );
-        // The leftovers moved while some still stand: the stage-all's
-        // news alone.
-        assert_eq!(
-            watch_verdict(Some("a"), Some("a"), Some(2), Some(1)),
-            Some((false, 1))
-        );
-        // The leftovers emptied away, the index standing: no news —
-        // nothing stands outside the index to fold in.
-        assert_eq!(watch_verdict(Some("a"), Some("a"), Some(2), Some(0)), None);
-        // Both news at once: the banner carries both.
-        assert_eq!(
-            watch_verdict(Some("a"), Some("b"), Some(0), Some(1)),
-            Some((true, 1))
-        );
-        // A failed baseline or read keeps its dimension quiet — the
-        // index's move still stands on its own.
-        assert_eq!(
-            watch_verdict(Some("a"), None, Some(0), Some(1)),
-            Some((true, 1))
-        );
-        assert_eq!(watch_verdict(Some("a"), Some("a"), None, Some(1)), None);
-        assert_eq!(watch_verdict(Some("a"), Some("a"), Some(0), None), None);
     }
 
     /// The banner's stage-all escape runs the whole workflow: `git
@@ -3406,9 +3177,7 @@ mod tests {
         // index, the index itself never having moved.
         screen.update(cx, |screen, _| {
             screen.repo_root = repo.path().to_path_buf();
-            screen.outdated = true;
-            screen.staged_moved = false;
-            screen.leftovers = 1;
+            screen.repo_watch.raise_banner(false, 1);
         });
         // The worker is a real thread: parking stands allowed for the
         // wakes its replies trigger.
@@ -3418,7 +3187,7 @@ mod tests {
         cx.update(|_window, cx| {
             screen.update(cx, ReviewScreen::stage_all_and_resplit);
         });
-        let staging = cx.update(|_window, cx| screen.read(cx).staging);
+        let staging = cx.update(|_window, cx| screen.read(cx).session.staging());
         assert!(staging, "the screen's stage flag stands with the click");
 
         // A second click while one runs stands down — no duplicate job
@@ -3426,7 +3195,7 @@ mod tests {
         cx.update(|_window, cx| {
             screen.update(cx, ReviewScreen::stage_all_and_resplit);
         });
-        let staging = cx.update(|_window, cx| screen.read(cx).staging);
+        let staging = cx.update(|_window, cx| screen.read(cx).session.staging());
         assert!(
             staging,
             "the guarded second click leaves the stage standing"
@@ -3441,7 +3210,7 @@ mod tests {
             cx.update(|window, cx| {
                 _ = window.draw(cx);
             });
-            staging = cx.update(|_window, cx| screen.read(cx).staging);
+            staging = cx.update(|_window, cx| screen.read(cx).session.staging());
             if !staging {
                 break;
             }
@@ -3469,7 +3238,7 @@ mod tests {
         // dispatched again — the loading state stands. (The screen sits
         // off the test stack, so the session-less worker's reply drops;
         // the dispatch having run is what the stage carried along.)
-        let loading = cx.update(|_window, cx| screen.read(cx).loading);
+        let loading = cx.update(|_window, cx| screen.read(cx).session.loading());
         assert!(
             loading,
             "the stage's success carried the re-split along: the review dispatched again"
@@ -3554,7 +3323,7 @@ mod tests {
             screen.repo_root = repo.path().to_path_buf();
         });
         // The stored answer: the request's last fetched reviews.
-        crate::reviews_cache::store(
+        crate::cache::reviews::store(
             Some(dir.path()),
             repo.path(),
             12,
@@ -3567,9 +3336,9 @@ mod tests {
         let verdict = cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .pr_reviews
-                .as_ref()
-                .and_then(|reviews| rediff_core::github::review_verdict(reviews))
+                .feedback
+                .reviews()
+                .and_then(rediff_core::github::review_verdict)
         });
         assert_eq!(
             verdict,
@@ -3588,9 +3357,9 @@ mod tests {
         let verdict = cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .pr_reviews
-                .as_ref()
-                .and_then(|reviews| rediff_core::github::review_verdict(reviews))
+                .feedback
+                .reviews()
+                .and_then(rediff_core::github::review_verdict)
         });
         assert_eq!(
             verdict,
@@ -3616,21 +3385,21 @@ mod tests {
             &[first, second],
         );
         // The split stands as run; the page stands on the first chunk.
-        screen.update(cx, |screen, _| screen.split_started = true);
+        screen.update(cx, |screen, _| screen.session.note_split_started());
         settle(cx);
-        let before = cx.update(|_window, cx| screen.read(cx).selected_chunk);
+        let before = cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk());
         assert_eq!(before, 0, "the page stands on the first chunk");
         // The step walks down…
         screen.update(cx, |screen, cx| screen.navigate(true, cx));
         assert_ne!(
-            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
             before,
             "the step walks the chunks down"
         );
         // …and back up.
         screen.update(cx, |screen, cx| screen.navigate(false, cx));
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
             before,
             "the step walks back up"
         );
@@ -3652,7 +3421,7 @@ mod tests {
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         // The page stands over the diff — the split has run.
         screen.update(cx, |screen, _| {
-            screen.split_started = true;
+            screen.session.note_split_started();
         });
         cx.update(|window, cx| {
             screen.update(cx, |screen, cx| {
@@ -3669,7 +3438,7 @@ mod tests {
             "the verdict controls wait behind the closed section"
         );
         screen.update(cx, |screen, cx| {
-            screen.pr_open = true;
+            screen.sidebar.toggle_section(SidebarSection::PullRequest);
             cx.notify();
         });
         settle(cx);
@@ -3772,8 +3541,8 @@ mod tests {
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
             // The page stands over the diff — the split has run.
-            screen.split_started = true;
-            screen.comments_open = true;
+            screen.session.note_split_started();
+            screen.sidebar.toggle_section(SidebarSection::Comments);
             cx.notify();
         });
         settle(cx);
@@ -3805,7 +3574,7 @@ mod tests {
                 "check this",
                 cx,
             );
-            screen.comments_open = true;
+            screen.sidebar.toggle_section(SidebarSection::Comments);
             cx.notify();
         });
         settle(cx);
@@ -3833,12 +3602,12 @@ mod tests {
             // The comment sits on the second patch's line; the reviewer
             // stands on the first — a row click would travel across.
             screen.save_comment("b.txt".to_owned(), DiffSide::Modified, 2, 2, "look", cx);
-            screen.comments_open = true;
+            screen.sidebar.toggle_section(SidebarSection::Comments);
             cx.notify();
         });
         settle(cx);
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
             0,
             "the reviewer stands on the first chunk"
         );
@@ -3861,7 +3630,7 @@ mod tests {
         );
         // The row did not jump: the selection stands, no card flashed.
         assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).selected_chunk),
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
             0,
             "the row's jump never saw the copy button's press"
         );
@@ -3899,7 +3668,7 @@ mod tests {
                 cx,
             );
         });
-        let comment = cx.update(|_window, cx| screen.read(cx).comments[0].clone());
+        let comment = cx.update(|_window, cx| screen.read(cx).feedback.comments()[0].clone());
         assert_eq!(comment.author, "Serhiy S.", "the git name leads");
         assert_eq!(
             comment.avatar_url.as_deref(),
@@ -3996,7 +3765,8 @@ mod tests {
         let paths = cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .comments
+                .feedback
+                .comments()
                 .iter()
                 .map(|c| c.path.clone())
                 .collect::<Vec<_>>()
@@ -4042,7 +3812,7 @@ mod tests {
             screen.save_comment("f.txt".to_owned(), DiffSide::Modified, 10, 10, "", cx);
             screen.save_comment("g.txt".to_owned(), DiffSide::Original, 3, 3, "", cx);
         });
-        let comments = cx.update(|_window, cx| screen.read(cx).comments.len());
+        let comments = cx.update(|_window, cx| screen.read(cx).feedback.comments().len());
         assert_eq!(comments, 0, "both drafts left the store");
     }
 
@@ -4088,7 +3858,7 @@ mod tests {
         wait_for(cx, |cx| {
             !cx.update(|_window, cx| screen.read(cx).publishing)
         });
-        let drafts = cx.update(|_window, cx| screen.read(cx).comments.len());
+        let drafts = cx.update(|_window, cx| screen.read(cx).feedback.comments().len());
         assert_eq!(
             drafts, 1,
             "the failure left the draft standing for the next try"
@@ -4134,7 +3904,7 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
@@ -4161,7 +3931,7 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![
                     thread_comment_fixture(10, Some(10)),
                     thread_comment_fixture(11, Some(10)),
@@ -4205,7 +3975,7 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![
                     thread_comment_fixture(10, Some(10)),
                     thread_comment_fixture(11, Some(10)),
@@ -4259,7 +4029,9 @@ mod tests {
             "<details>\n<summary>Click to expand</summary>\n\nHidden content.\n\n</details>"
                 .to_owned();
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(vec![comment], false)]);
+            screen
+                .feedback
+                .stand_cached_threads(vec![thread_fixture(vec![comment], false)]);
             cx.notify();
         });
         settle(cx);
@@ -4308,7 +4080,9 @@ mod tests {
         comment.body =
             "<details open>\n<summary>Shown</summary>\n\nVisible content.\n\n</details>".to_owned();
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(vec![comment], false)]);
+            screen
+                .feedback
+                .stand_cached_threads(vec![thread_fixture(vec![comment], false)]);
             cx.notify();
         });
         settle(cx);
@@ -4351,7 +4125,7 @@ mod tests {
             // Line 50 stands beyond the chunk's hunk — no chunk of the
             // split carries it: the pin's reason is the re-split that
             // moved it.
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(50, Some(50))],
                 false,
             )]);
@@ -4377,7 +4151,7 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, None)],
                 false,
             )]);
@@ -4403,19 +4177,13 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
-            screen
-                .optimistic_replies
-                .push(super::threads::OptimisticReply {
-                    seq: 1,
-                    parent_database_id: 10,
-                    body: "Looks good to me.".to_owned(),
-                    posted: false,
-                    comment_id: None,
-                });
+            // The optimistic card stands up through the store's own
+            // hand: the fresh store's first reply takes seq 1.
+            screen.feedback.begin_reply(10, "Looks good to me.");
             cx.notify();
         });
         settle(cx);
@@ -4443,7 +4211,7 @@ mod tests {
         // but never answered.
         screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
@@ -4467,9 +4235,10 @@ mod tests {
         let (draft_gone, posted) = cx.update(|_window, cx| {
             let screen = screen.read(cx);
             (
-                screen.reply_draft.is_none(),
+                screen.feedback.reply_draft().is_none(),
                 screen
-                    .optimistic_replies
+                    .feedback
+                    .optimistic_replies()
                     .iter()
                     .map(|reply| (reply.parent_database_id, reply.posted, reply.body.clone()))
                     .collect::<Vec<_>>(),
@@ -4480,6 +4249,60 @@ mod tests {
             posted,
             vec![(10, false, "Looks good to me.".to_owned())],
             "the reply stands optimistic beneath the comment it answers"
+        );
+    }
+
+    /// The reply's post with the worker gone at the door: the composer
+    /// closes either way, but the optimistic card never stands — the
+    /// send's failure takes the stand back down at once, the toast
+    /// carrying the trouble. [`worker::spawn_silent`]'s test reads the
+    /// stand held pending; this reads the failure path's unwinding.
+    #[gpui_kit::test]
+    fn the_reply_post_with_a_gone_worker_takes_the_stand_back_down(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // The worker is gone before the job rides: every send fails
+        // at the door.
+        screen.update(cx, |screen, _| screen.worker = worker::spawn_dead());
+        screen.update(cx, |screen, cx| {
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
+                vec![thread_comment_fixture(10, Some(10))],
+                false,
+            )]);
+            cx.notify();
+        });
+        settle(cx);
+        // The Reply control opens the composer beneath the comment.
+        let reply_button = cx
+            .debug_bounds("thread-reply-10")
+            .expect("the reply control draws");
+        cx.simulate_click(reply_button.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        // The post key stands the reply up — and the gone worker's door
+        // takes it back down before the test reads.
+        cx.simulate_input("Looks good to me.");
+        cx.simulate_keystrokes("ctrl-enter");
+        let (draft_gone, stands) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            (
+                screen.feedback.reply_draft().is_none(),
+                screen
+                    .feedback
+                    .optimistic_replies()
+                    .iter()
+                    .map(|reply| reply.parent_database_id)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert!(draft_gone, "the composer closed after the post");
+        assert!(
+            stands.is_empty(),
+            "the gone worker's door takes the optimistic stand back down: {stands:?}"
         );
     }
 
@@ -4494,7 +4317,7 @@ mod tests {
         let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
         screen.update(cx, |screen, cx| {
             screen.reviewer.login = Some("reviewer_10".to_owned());
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![
                     thread_comment_fixture(10, Some(10)),
                     thread_comment_fixture(11, Some(10)),
@@ -4545,7 +4368,7 @@ mod tests {
         screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
             screen.reviewer.login = Some("reviewer_10".to_owned());
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
@@ -4559,7 +4382,7 @@ mod tests {
         let (gone, pending) = cx.update(|_window, cx| {
             let screen = screen.read(cx);
             (
-                screen.review_threads.as_ref().is_none_or(|threads| {
+                screen.feedback.threads().is_none_or(|threads| {
                     threads.iter().all(|thread| {
                         thread
                             .comments
@@ -4567,7 +4390,7 @@ mod tests {
                             .all(|comment| comment.database_id != 10)
                     })
                 }),
-                screen.pending_deletes.contains(&10),
+                screen.feedback.pending_deletes().contains(&10),
             )
         });
         assert!(gone, "the comment leaves the threads at once");
@@ -4601,7 +4424,7 @@ mod tests {
         screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
             screen.reviewer.login = Some("reviewer_10".to_owned());
-            screen.review_threads = Some(vec![thread_fixture(
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
                 false,
             )]);
@@ -4622,8 +4445,8 @@ mod tests {
         let prefill = cx.update(|_window, cx| {
             screen
                 .read(cx)
-                .edit_draft
-                .as_ref()
+                .feedback
+                .edit_draft()
                 .map(|draft| draft.input.read(cx).value().to_string())
         });
         assert_eq!(
@@ -4637,8 +4460,8 @@ mod tests {
             .update(|_window, cx| {
                 screen
                     .read(cx)
-                    .edit_draft
-                    .as_ref()
+                    .feedback
+                    .edit_draft()
                     .map(|draft| draft.input.clone())
             })
             .expect("the composer stands");
@@ -4654,8 +4477,8 @@ mod tests {
         let (draft_gone, body) = cx.update(|_window, cx| {
             let screen = screen.read(cx);
             (
-                screen.edit_draft.is_none(),
-                screen.review_threads.as_ref().and_then(|threads| {
+                screen.feedback.edit_draft().is_none(),
+                screen.feedback.threads().and_then(|threads| {
                     threads.first().and_then(|thread| {
                         thread.comments.first().map(|comment| comment.body.clone())
                     })
