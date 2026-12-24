@@ -8,7 +8,7 @@
 //!
 //! The fetch stands up on the session's start, beside the description's:
 //! the cached answer — the last fetched reviews,
-//! [`crate::reviews_cache`]'s — stands at the open and the fetch
+//! [`crate::cache::reviews`]'s — stands at the open and the fetch
 //! replaces it when it lands. The header's verdict badge reads the
 //! same answer. The root's PR watcher raises
 //! [`ReviewScreen::note_pr_request_updated`] when the request the page
@@ -25,7 +25,7 @@
 
 use gpui_kit::{Context, WeakEntity};
 
-use crate::{app::Toast, reviews_cache, worker};
+use crate::{app::Toast, cache, worker};
 
 use super::{ReviewScreen, SidebarReviewRow};
 
@@ -93,8 +93,8 @@ impl ReviewScreen {
                         // The answer stands in the cache: the next
                         // open renders it at once, this session's fetch
                         // replacing it as it lands.
-                        reviews_cache::store(
-                            reviews_cache::default_dir().as_deref(),
+                        cache::reviews::store(
+                            cache::reviews::default_dir().as_deref(),
                             &screen.repo_root,
                             number,
                             &reviews,
@@ -135,7 +135,7 @@ impl ReviewScreen {
         if self.pr_reviews.is_some() {
             return;
         }
-        if let Some(reviews) = reviews_cache::lookup(dir, &self.repo_root, number) {
+        if let Some(reviews) = cache::reviews::lookup(dir, &self.repo_root, number) {
             self.pr_reviews = Some(reviews);
             self.rebuild_sidebar_rows(cx);
         }

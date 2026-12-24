@@ -40,8 +40,9 @@ use rediff_core::{
 
 use crate::{
     app::{self, RediffApp, Toast},
+    cache,
     comments::Reviewer,
-    entity, pr_cache,
+    entity,
     screens::review::ReviewScreen,
     settings::DiffModePref,
     ui,
@@ -148,7 +149,8 @@ impl ProjectScreen {
         // the last fetched pull requests while the fresh fetch runs in
         // the background — the cache is a floor under the list, never
         // the list itself.
-        if let Some(cached) = pr_cache::lookup(pr_cache::default_dir().as_deref(), &info.repo_root)
+        if let Some(cached) =
+            cache::pr::lookup(cache::pr::default_dir().as_deref(), &info.repo_root)
         {
             delegate.update_pull_requests(&cached, true);
         }
@@ -733,8 +735,8 @@ fn apply_pull_outcome(
             screen.apply_pull_requests(&pulls, true, cx);
             // The fresh list replaces the stored one: the next entry
             // stands up on it at once.
-            pr_cache::store(
-                pr_cache::default_dir().as_deref(),
+            cache::pr::store(
+                cache::pr::default_dir().as_deref(),
                 &screen.repo_root,
                 &pulls,
             );

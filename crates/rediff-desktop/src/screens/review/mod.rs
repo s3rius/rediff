@@ -71,6 +71,7 @@ mod discussion;
 mod find;
 mod github;
 mod hover;
+mod menu;
 mod peek;
 mod review_sheet;
 mod reviews;
@@ -3554,7 +3555,7 @@ mod tests {
             screen.repo_root = repo.path().to_path_buf();
         });
         // The stored answer: the request's last fetched reviews.
-        crate::reviews_cache::store(
+        crate::cache::reviews::store(
             Some(dir.path()),
             repo.path(),
             12,

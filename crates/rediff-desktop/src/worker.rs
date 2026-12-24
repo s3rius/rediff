@@ -24,7 +24,7 @@
 //! shuts down both. The splitters and the worktree themselves live
 //! on until the project closes.
 //!
-//! A finished split stands in the [`split_cache`] — one file per repo
+//! A finished split stands in the [`crate::cache::splits`] — one file per repo
 //! and target — under the hash of its diff: a review of unchanged
 //! content is served the stored chunks whole — only the language
 //! servers start — while content that moved re-splits and replaces its
@@ -52,8 +52,8 @@ use tokio::sync::watch;
 
 use crate::{
     autodownload::Notice,
+    cache,
     github_auth::{self, GithubAuth},
-    split_cache,
 };
 
 /// The repo watcher's polling period: how often each visible
@@ -1468,7 +1468,7 @@ fn open_project(
         repo,
         worktree,
         config,
-        cache_dir: split_cache::default_dir(),
+        cache_dir: cache::splits::default_dir(),
     };
     if let Some(old) = session.take() {
         report(OpenProgress::CleaningUpPreviousSession);
@@ -1504,7 +1504,7 @@ fn reconfigure(
     // The cached splits were computed under the old config — the model
     // may group differently now. Drop them: the next review splits
     // fresh and the cache stands again.
-    split_cache::drop_for(session.cache_dir.as_deref(), &session.repo);
+    cache::splits::drop_for(session.cache_dir.as_deref(), &session.repo);
 }
 
 /// Stop every language server the session's splitters started. The
@@ -2385,14 +2385,14 @@ async fn review(
     observer.emit(ReviewProgress::ComputingDiff);
     let diff =
         git::get_diff(diff_root, from_ref.as_deref(), &to_ref).map_err(|err| err.to_string())?;
-    let diff_hash = split_cache::diff_hash(&diff);
+    let diff_hash = cache::splits::diff_hash(&diff);
 
     // The fast path: this exact diff was split before and its chunks
     // stand. What the cached review still owes: the worktree moves to
     // the reviewed tip — the servers and the peek sheets read files
     // from it — and the language servers the diff needs start.
     if from_cache
-        && let Some(chunks) = split_cache::lookup(
+        && let Some(chunks) = cache::splits::lookup(
             session.cache_dir.as_deref(),
             &session.repo,
             target,
@@ -2442,7 +2442,7 @@ async fn review(
         .map_err(|err| err.to_string())?;
     // The fresh split stands in the cache: the next review of this
     // same diff is served it whole.
-    split_cache::store(
+    cache::splits::store(
         session.cache_dir.as_deref(),
         &session.repo,
         target,
@@ -3102,7 +3102,7 @@ mod tests {
         let dir = repo_with_branches();
         let (session, _cache_dir) = open_with_cache(dir.path());
         let target = feature_target();
-        split_cache::store(
+        cache::splits::store(
             session.cache_dir.as_deref(),
             &session.repo,
             &target,
@@ -3117,7 +3117,7 @@ mod tests {
             }],
         );
         assert!(
-            split_cache::lookup(
+            cache::splits::lookup(
                 session.cache_dir.as_deref(),
                 &session.repo,
                 &target,
@@ -3134,7 +3134,7 @@ mod tests {
         let session = held.expect("the session stands through a reconfigure");
 
         assert!(
-            split_cache::lookup(
+            cache::splits::lookup(
                 session.cache_dir.as_deref(),
                 &session.repo,
                 &target,

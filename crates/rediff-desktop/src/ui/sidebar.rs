@@ -1,9 +1,16 @@
 //! The navigation sidebar: a slim icon rail down the window's left edge —
 //! projects list, current project, Settings. The root (`app.rs`) renders
 //! it on every page but the diff viewer, which takes the whole window.
+//!
+//! The rail reports navigation intent and knows nothing of the root: the
+//! caller hands it the handler each destination's click rides. The
+//! components library's discipline — a piece never reaches into an app
+//! entity or a screen.
+
+use std::rc::Rc;
 
 use gpui_kit::{
-    App, ClickEvent, WeakEntity, Window,
+    AnyElement, App, ClickEvent, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Size,
@@ -14,8 +21,6 @@ use gpui_kit::{
     px,
 };
 
-use crate::{app::RediffApp, entity};
-
 /// The page the sidebar highlights: whichever of its three destinations
 /// the navigation stack currently shows on top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,22 +30,28 @@ pub enum SidebarPage {
     Settings,
 }
 
+/// The navigation handler: the destination a rail item's click names,
+/// and wherever the caller sends it.
+pub type Navigate = Rc<dyn Fn(SidebarPage, &mut App)>;
+
 /// The rail. `active` marks the destination on top of the stack;
 /// `project_open` enables the current-project item — with no project open
-/// it has nowhere to go.
+/// it has nowhere to go. `on_navigate` carries each item's click — every
+/// item gets a clone of the handle of its own, the same footing the
+/// caller's own handles ride.
 pub fn render(
-    weak: Option<&WeakEntity<RediffApp>>,
+    on_navigate: &Navigate,
     active: SidebarPage,
     project_open: bool,
     cx: &App,
-) -> impl IntoElement {
+) -> AnyElement {
     let border = cx.theme().border;
 
     // Each item's click handler outlives the builder call on its own —
     // every one gets a handle of its own.
-    let weak_projects = weak.cloned();
-    let weak_project = weak.cloned();
-    let weak_settings = weak.cloned();
+    let projects = on_navigate.clone();
+    let project = on_navigate.clone();
+    let settings = on_navigate.clone();
 
     v_flex()
         .h_full()
@@ -59,9 +70,7 @@ pub fn render(
             "Projects",
             active == SidebarPage::Projects,
             true,
-            move |_, _, cx| {
-                entity::with_weak(weak_projects.as_ref(), cx, RediffApp::goto_projects);
-            },
+            move |_, _, cx| projects(SidebarPage::Projects, cx),
         ))
         .child(nav_item(
             "sidebar-project",
@@ -69,9 +78,7 @@ pub fn render(
             "Current project",
             active == SidebarPage::Project,
             project_open,
-            move |_, _, cx| {
-                entity::with_weak(weak_project.as_ref(), cx, RediffApp::goto_project);
-            },
+            move |_, _, cx| project(SidebarPage::Project, cx),
         ))
         .child(nav_item(
             "sidebar-settings",
@@ -79,10 +86,9 @@ pub fn render(
             "Settings",
             active == SidebarPage::Settings,
             true,
-            move |_, _, cx| {
-                entity::with_weak(weak_settings.as_ref(), cx, RediffApp::goto_settings);
-            },
+            move |_, _, cx| settings(SidebarPage::Settings, cx),
         ))
+        .into_any_element()
 }
 
 /// One rail item: an icon button, marked selected while its destination

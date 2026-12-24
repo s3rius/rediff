@@ -10,9 +10,8 @@ use rediff_core::observer::SplitEvent;
 use crate::{
     app::{self, RediffApp, Toast},
     autodownload::Notice,
-    checks_cache, reviews_cache,
+    cache,
     settings::DiffModePref,
-    thread_cache,
     worker::{self, CancelToken, Outcome, ReviewProgress},
 };
 
@@ -43,13 +42,13 @@ impl ReviewScreen {
             // keeps the threads current from its next tick on, and the
             // watcher's refreshes keep them fresh after.
             self.fetch_discussion(cx);
-            self.load_cached_reviews(reviews_cache::default_dir().as_deref(), cx);
+            self.load_cached_reviews(cache::reviews::default_dir().as_deref(), cx);
             self.fetch_reviews(cx);
             // The review threads ride the open the same way: the cache
             // stands the last fetched answer up, the first fetch rides
             // behind it — and the poll keeps both current from its next
             // tick on.
-            self.load_cached_threads(thread_cache::default_dir().as_deref(), cx);
+            self.load_cached_threads(cache::threads::default_dir().as_deref(), cx);
             self.fetch_threads(cx);
             // The checks ride the open the same way: the cache stands
             // the last fetched answer up at once and the fetch replaces
@@ -57,7 +56,7 @@ impl ReviewScreen {
             // them from the first answer on. The runs awaiting approval
             // ride the same fetch: no cache — a waiting run is
             // fleeting — the section's own footing covers the wait.
-            self.load_cached_checks(checks_cache::default_dir().as_deref(), cx);
+            self.load_cached_checks(cache::checks::default_dir().as_deref(), cx);
             self.fetch_checks(cx);
             self.split_started = true;
         }

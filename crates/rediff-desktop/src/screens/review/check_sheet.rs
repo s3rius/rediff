@@ -50,7 +50,7 @@ use rediff_core::github::{CheckRun, WorkflowJobLog, WorkflowJobStep};
 
 use crate::{
     app::{self, RediffApp},
-    check_logs_cache, entity,
+    cache, entity,
     worker::{self, WorkerHandle},
 };
 
@@ -616,8 +616,8 @@ impl CheckSheetView {
         // this check renders while the fresh fetch replaces it when it
         // lands — a cache remembers, it does not police. A miss stands
         // nothing: the fetch's spinner covers the wait.
-        if let Some(cached) = check_logs_cache::lookup(
-            check_logs_cache::default_dir().as_deref(),
+        if let Some(cached) = cache::logs::lookup(
+            cache::logs::default_dir().as_deref(),
             &view.repo_root,
             check.id,
         ) {
@@ -711,8 +711,8 @@ impl CheckSheetView {
             Some(worker::Outcome::CheckLogs(Ok(logs))) => {
                 // The fresh answer stands in the cache: the next open
                 // renders it at once, this sheet's landing replacing it.
-                check_logs_cache::store(
-                    check_logs_cache::default_dir().as_deref(),
+                cache::logs::store(
+                    cache::logs::default_dir().as_deref(),
                     &self.repo_root,
                     self.check.id,
                     &logs,

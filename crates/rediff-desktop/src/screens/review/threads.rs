@@ -34,7 +34,7 @@ use gpui_kit::{
 };
 use rediff_core::github::{PullRequestReview, ReviewCommentSide, ReviewThread, ThreadComment};
 
-use crate::{app::Toast, entity, reviews_cache, thread_cache, worker};
+use crate::{app::Toast, cache, entity, worker};
 
 use super::ReviewScreen;
 
@@ -100,7 +100,7 @@ impl ReviewScreen {
         if self.review_threads.is_some() {
             return;
         }
-        if let Some(threads) = thread_cache::lookup(dir, &self.repo_root, number) {
+        if let Some(threads) = cache::threads::lookup(dir, &self.repo_root, number) {
             self.review_threads = Some(threads);
             self.rebuild_sidebar_rows(cx);
         }
@@ -215,8 +215,8 @@ impl ReviewScreen {
         // carry them.
         let threads = apply_pending_stands(threads, &self.pending_deletes, &self.pending_edits);
         if let Some(number) = self.pr_number() {
-            thread_cache::store(
-                thread_cache::default_dir().as_deref(),
+            cache::threads::store(
+                cache::threads::default_dir().as_deref(),
                 &self.repo_root,
                 number,
                 &threads,
@@ -305,8 +305,8 @@ impl ReviewScreen {
     /// author and verdict.
     fn on_reviews_polled(&mut self, reviews: Vec<PullRequestReview>, cx: &mut Context<Self>) {
         if let Some(number) = self.pr_number() {
-            reviews_cache::store(
-                reviews_cache::default_dir().as_deref(),
+            cache::reviews::store(
+                cache::reviews::default_dir().as_deref(),
                 &self.repo_root,
                 number,
                 &reviews,

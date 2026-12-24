@@ -10,7 +10,7 @@
 //! the startup gate, the global UI settings every screen reads, the
 //! notification hub, and the hand-off to the theme policy (`theme.rs`).
 
-use std::{collections::VecDeque, path::PathBuf};
+use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, Focusable as _, Render,
@@ -43,7 +43,7 @@ use rediff_core::{
 };
 
 use crate::{
-    config, entity, pr_cache, root_guard,
+    cache, config, entity, root_guard,
     screens::{
         project::{ProjectScreen, ProjectTab},
         recent::RecentScreen,
@@ -681,7 +681,7 @@ impl RediffApp {
     /// Sidebar → the current project: back to the open project's branch
     /// picker. A no-op while no project is open (the sidebar item is
     /// disabled then) or the picker is already on top.
-    pub fn goto_project(&mut self, cx: &mut Context<Self>) {
+    pub fn goto_project(&self, cx: &mut Context<Self>) {
         if self.current_page::<ProjectScreen>(cx).is_some() {
             return;
         }
@@ -909,6 +909,28 @@ impl RediffApp {
             return Some(SidebarPage::Settings);
         }
         None
+    }
+
+    /// The navigation rail — or nothing while a project open is in
+    /// flight, and nothing on the pages the rail hides. The rail reports
+    /// intent; the root carries it: the handler each destination's click
+    /// rides navigates the stack from here, the piece itself never
+    /// reaching back into the app.
+    fn sidebar_element(&self, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if self.opening.is_some() {
+            return None;
+        }
+        let project_open = self.current_project.is_some();
+        let weak = self.weak.clone();
+        let navigate: ui::sidebar::Navigate = Rc::new(move |page, cx| {
+            entity::with_weak(weak.as_ref(), cx, |app, cx| match page {
+                ui::sidebar::SidebarPage::Projects => app.goto_projects(cx),
+                ui::sidebar::SidebarPage::Project => app.goto_project(cx),
+                ui::sidebar::SidebarPage::Settings => app.goto_settings(cx),
+            });
+        });
+        let page = self.sidebar_page(cx)?;
+        Some(ui::sidebar::render(&navigate, page, project_open, cx))
     }
 
     // ------------------------------------------------------------------
@@ -1417,7 +1439,7 @@ impl RediffApp {
         if swapped {
             // The fresh list stands in the cache too: the next entry
             // stands up on it at once.
-            pr_cache::store(pr_cache::default_dir().as_deref(), &repo, pulls);
+            cache::pr::store(cache::pr::default_dir().as_deref(), &repo, pulls);
         }
     }
 
@@ -2137,13 +2159,7 @@ impl Render for RediffApp {
         // would filter a list nobody can see, so the bar is brand alone.
         let stack = self.stack.clone();
         let topbar = ui::topbar::render(self.topbar_search(cx).as_ref(), cx);
-        let sidebar = if self.opening.is_some() {
-            None
-        } else {
-            let project_open = self.current_project.is_some();
-            self.sidebar_page(cx)
-                .map(|page| ui::sidebar::render(self.weak.as_ref(), page, project_open, cx))
-        };
+        let sidebar = self.sidebar_element(cx);
 
         // While a project open is in flight the covered pages take no
         // list keys: the loading pane hides whatever list they hold.

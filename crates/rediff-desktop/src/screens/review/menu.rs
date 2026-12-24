@@ -1,8 +1,12 @@
-//! The diff viewer's settings controls for the review sidebar's View
-//! section: the Tests-filter and layout dropdowns and the wrap switch.
-//! The dropdowns ride gpui-component's menu anchored to their button;
-//! every choice writes the global UI settings on the root, so all diff
-//! views use it — this one included, and every one opened afterwards.
+//! The review sidebar's View-section controls: the Tests-filter and
+//! layout dropdowns and the wrap switch of the diff viewer. The
+//! dropdowns ride gpui-component's menu anchored to their button; every
+//! choice writes the global UI settings on the root, so all diff views
+//! use it — this one included, and every one opened afterwards.
+//!
+//! Review-local, not a components-library piece: the controls drive both
+//! the root and the review screen, so they live with the domain that
+//! owns them.
 
 use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, WeakEntity,
@@ -18,9 +22,10 @@ use gpui_kit::{
 use crate::{
     app::RediffApp,
     entity,
-    screens::review::ReviewScreen,
     settings::{DiffModePref, TestsFilter},
 };
+
+use super::ReviewScreen;
 
 /// The Tests-filter dropdown: **With / Without / Only** over the review
 /// stack — which hunks the diff shows. The button carries the current

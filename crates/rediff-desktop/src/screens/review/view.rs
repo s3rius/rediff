@@ -49,10 +49,7 @@ use crate::{
     comments::{DiffComment, comment_id, comments_clipboard, side_name},
     entity,
     settings::{DiffModePref, TestsFilter, UiSettings},
-    ui::{
-        self,
-        menu::{layout_dropdown, tests_dropdown, wrap_switch},
-    },
+    ui,
     worker::{ReviewProgress, ReviewTarget},
 };
 
@@ -61,7 +58,9 @@ use super::{
     comment_controls::{
         CommentSurface, comment_action_row, draft_composer, edit_composer, reply_composer,
     },
-    details, discussion, hover, peek,
+    details, discussion, hover,
+    menu::{layout_dropdown, tests_dropdown, wrap_switch},
+    peek,
     threads::OptimisticReply,
 };
 

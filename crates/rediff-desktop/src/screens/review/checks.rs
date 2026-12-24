@@ -21,7 +21,7 @@
 //! waiting run is fleeting.
 //!
 //! The open's fetch stands the cached answer up at once
-//! ([`crate::checks_cache`]) and replaces it when the fresh one lands;
+//! ([`crate::cache::checks`]) and replaces it when the fresh one lands;
 //! the drain drops same-class jobs behind a newer one, so a dropped
 //! fetch re-rides once. The open's fetch and the retry's click carry
 //! the status bar's entry from their start to their end; the poll and
@@ -48,7 +48,7 @@ use gpui_kit::{
 };
 use rediff_core::github::{CheckRun, PendingWorkflowRun};
 
-use crate::{checks_cache, entity, ui, worker};
+use crate::{cache, entity, ui, worker};
 
 use super::ReviewScreen;
 
@@ -164,8 +164,8 @@ impl ReviewScreen {
                         // without one — a waiting run is
                         // fleeting.
                         if let Ok(checks) = &answer.checks {
-                            checks_cache::store(
-                                checks_cache::default_dir().as_deref(),
+                            cache::checks::store(
+                                cache::checks::default_dir().as_deref(),
                                 &screen.repo_root,
                                 number,
                                 checks,
@@ -220,7 +220,7 @@ impl ReviewScreen {
         if self.checks.is_some() {
             return;
         }
-        if let Some(checks) = checks_cache::lookup(dir, &self.repo_root, number) {
+        if let Some(checks) = cache::checks::lookup(dir, &self.repo_root, number) {
             self.checks = Some(checks);
             cx.notify();
         }
