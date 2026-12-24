@@ -12,16 +12,24 @@ decisions land here so future reviews share the vocabulary.
   declaring key shape, payload type, and eviction policy. Replaces
   `pr_cache.rs`, `checks_cache.rs`, `split_cache.rs`, `thread_cache.rs`,
   `reviews_cache.rs`, `check_logs_cache.rs`.
-- **the dispatch module** — the UI-side crossing of the worker seam: owns
-  awaiting the oneshot, the generation guard, the progress/notice drain, the
-  status-bar entry, the toast on failure or lost job, and the optimistic
-  revert. Screens declare the job plus its land/revert/lost behaviors. The
-  `Job`/`Outcome` protocol stays frozen behind it.
-- **the activity registry** — the owner of status-bar entries: an entry
-  stands while its token lives and is taken down when the token drops.
-  Replaces the twelve `BUSY_*` string keys and the "screen died mid-job"
-  fallback handles. Flow-owned tokens live with the async task that owns the
-  flow; root-owned flows hold theirs in the root.
+- **the dispatch module** — the UI-side crossing of the worker seam:
+  `cross` owns standing the bar entry, sending the job, awaiting the
+  reply, delivering the outcome or its loss, and settling the entry on
+  every ending path — answered, lost, or the screen gone. Screens declare
+  the crossing: the job, the bar entry to stand (if any), the door's
+  unwind when the worker is gone, and the landing — its own match reads
+  the outcome: land, revert, toast. Sites that re-ride a dropped job, or
+  whose entry lifecycle rides a generation guard, keep their own task.
+  The `Job`/`Outcome` protocol stays frozen behind it.
+- **the activity registry** — the owner of status-bar entries: one entry
+  per **activity** — the domain's own vocabulary of ongoing work —
+  standing while its flow does. Flows of one activity share the entry,
+  the latest writer's word ruling its text; clearing is idempotent, so no
+  flow takes down another's entry by accident. Replaces the twelve
+  `BUSY_*` string keys; the dispatch module holds the activity for every
+  crossing it owns, so the crossing's end settles the entry and the
+  "screen died mid-job" fallback handles have nothing left to fall back
+  to. Root-owned flows stand their entries directly on the root.
 - **the feedback store** — the deep module (`screens/review/feedback.rs`)
   owning drafts, optimistic concurrency, baselines, and the news diff for
   review comments and threads — plus the fetched feedback state (discussion,

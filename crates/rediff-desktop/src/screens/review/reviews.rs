@@ -23,9 +23,11 @@
 //! stands the rows up from the standing answers; every landing of the
 //! reviews' or the threads' fetch rebuilds them.
 
-use gpui_kit::{Context, WeakEntity};
+use std::rc::Rc;
 
-use crate::{app::Toast, cache, worker};
+use gpui_kit::Context;
+
+use crate::{activity::Activity, app::Toast, cache, dispatch, worker};
 
 use super::{ReviewScreen, SidebarReviewRow};
 
@@ -48,75 +50,66 @@ impl ReviewScreen {
             return;
         }
         self.reviews_fetching = true;
-        crate::app::busy(
-            self.weak.as_ref(),
-            crate::app::BUSY_REVIEWS,
-            Some("Fetching reviews…"),
-            cx,
-        );
         cx.notify();
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::FetchPullRequestReviews {
-            repo,
-            number,
-            reply: tx,
-        }) {
-            self.reviews_fetching = false;
-            crate::app::busy(self.weak.as_ref(), crate::app::BUSY_REVIEWS, None, cx);
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-            return;
-        }
-        // The root's handle rides the fetch: should the page go before
-        // the answer lands, the status bar's entry still clears.
-        let root = self.weak.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            let Some(screen) = this.upgrade() else {
-                // The page is gone: the fetch's business ends anyway —
-                // the status bar's entry clears through the root.
-                crate::app::busy(root.as_ref(), crate::app::BUSY_REVIEWS, None, cx);
-                return;
-            };
-            screen.update(cx, |screen, cx| {
-                screen.reviews_fetching = false;
-                // The fetch's business ends with the answer, whatever
-                // the answer was.
-                crate::app::busy(screen.weak.as_ref(), crate::app::BUSY_REVIEWS, None, cx);
-                match outcome {
-                    Some(worker::Outcome::PullRequestReviews(Ok(reviews))) => {
-                        // The answer stands in the cache: the next
-                        // open renders it at once, this session's fetch
-                        // replacing it as it lands.
-                        cache::reviews::store(
-                            cache::reviews::default_dir().as_deref(),
-                            &screen.repo_root,
-                            number,
-                            &reviews,
-                        );
-                        screen.note_reviews_landed(reviews, cx);
+        let weak_root = self.weak.clone();
+        let handle = self.worker.clone();
+        dispatch::cross(
+            cx,
+            self,
+            weak_root.as_ref(),
+            &handle,
+            worker::Job::FetchPullRequestReviews {
+                repo,
+                number,
+                reply: tx,
+            },
+            rx,
+            dispatch::Crossing {
+                bar: Some((Activity::Reviews, "Fetching reviews…".to_owned())),
+                on_gone: Some(Rc::new(|screen: &mut Self, cx| {
+                    screen.reviews_fetching = false;
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Error,
+                        "the review worker is gone — restart the app",
+                        cx,
+                    );
+                })),
+                on_outcome: Rc::new(move |screen: &mut Self, outcome, cx| {
+                    screen.reviews_fetching = false;
+                    // The fetch's business ends with the answer, whatever
+                    // the answer was.
+                    match outcome {
+                        Some(worker::Outcome::PullRequestReviews(Ok(reviews))) => {
+                            // The answer stands in the cache: the next
+                            // open renders it at once, this session's fetch
+                            // replacing it as it lands.
+                            cache::reviews::store(
+                                cache::reviews::default_dir().as_deref(),
+                                &screen.repo_root,
+                                number,
+                                &reviews,
+                            );
+                            screen.note_reviews_landed(reviews, cx);
+                        }
+                        Some(worker::Outcome::PullRequestReviews(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("could not load the pull request's reviews: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped or the worker went away
+                        // mid-fetch: the answer standing keeps rendering.
+                        _ => {}
                     }
-                    Some(worker::Outcome::PullRequestReviews(Err(err))) => {
-                        crate::app::toast(
-                            screen.weak.as_ref(),
-                            Toast::Error,
-                            format!("could not load the pull request's reviews: {err}"),
-                            cx,
-                        );
-                    }
-                    // The job was dropped or the worker went away
-                    // mid-fetch: the answer standing keeps rendering.
-                    _ => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                }),
+            },
+        );
     }
 
     /// Stand the cached reviews up at the open: the last fetched

@@ -43,6 +43,7 @@ use rediff_core::{
 };
 
 use crate::{
+    activity::{self, Activity},
     cache, config, entity, root_guard,
     screens::{
         project::{ProjectScreen, ProjectTab},
@@ -67,51 +68,6 @@ mod actions {
 }
 // Re-exported so `main.rs` can bind the keys.
 pub use actions::{FocusSearch, OpenCommandPalette, Quit};
-
-/// The status bar's entry keys: each ongoing activity owns one, and
-/// the bar shows every entry that stands — the entries are what makes
-/// the standing bar say something.
-pub const BUSY_PULL_REQUESTS: &str = "pull-requests";
-pub const BUSY_LSP_DOWNLOADS: &str = "lsp-downloads";
-/// A pull request's description fetch in flight: the review header
-/// rides it, from the open's fetch through the watcher's refreshes.
-pub const BUSY_DISCUSSION: &str = "discussion";
-/// A pull request's reviews fetch in flight: the review page's sidebar
-/// list and its header's verdict badge ride it, from the open's fetch
-/// through the watcher's refreshes.
-pub const BUSY_REVIEWS: &str = "reviews";
-
-/// A pull request's check-runs fetch in flight: the review sidebar's
-/// Checks section rides it, from the open's fetch — the poll's tick
-/// and the watcher's refreshes ride quiet, the section's own footing.
-pub const BUSY_CHECKS: &str = "checks";
-
-/// The checks sheet's log fetch in flight: the sheet's body rides it,
-/// from the open's fetch through the landing — the one wait the sheet
-/// carries.
-pub const BUSY_CHECK_LOGS: &str = "check-logs";
-/// A pull request's base branch on its way into the checkout: the
-/// blocked pane's fetch rides the worker from its click to its answer.
-pub const BUSY_BASE_FETCH: &str = "base-fetch";
-/// A publish on its way to GitHub: the review verdict and its comments
-/// ride the worker from the click to the answer.
-pub const BUSY_PUBLISH: &str = "publish";
-/// A review's split in flight: the dispatch's progress events stand on
-/// the bar — the stages the worker reports, app-wide — from the
-/// dispatch through the outcome.
-pub const BUSY_SPLIT: &str = "split";
-/// A project open in flight: the open's phases stand on the bar — from
-/// the dispatch through the outcome — while the opening pane stands on
-/// its own mood.
-pub const BUSY_OPEN_PROJECT: &str = "open-project";
-/// A stage-all (`git add -A`) in flight: the picker's strip rides the
-/// worker from its click to its answer.
-pub const BUSY_STAGE_ALL: &str = "stage-all";
-/// A config save's rebuild in flight: the worker reconfigures the open
-/// session's splitters from the save through the rebuild — a review
-/// dispatched behind it waits on the worker's single thread, and the
-/// bar says so.
-pub const BUSY_RECONFIGURE: &str = "reconfigure";
 
 const FUN_LINES: [&str; 11] = [
     "Rewriting your codebase in Rust ...",
@@ -350,13 +306,14 @@ pub struct RediffApp {
     /// Notifications queued outside a render (worker replies land in async
     /// contexts with no `Window`) — drained at the top of every render.
     notifications: VecDeque<Notification>,
-    /// The status bar's entries: `(key, text)` per ongoing activity —
-    /// pull-request fetches, language-server downloads. Each reporter
-    /// owns its key: setting replaces its own entry, clearing removes
-    /// only it, and concurrent activities stand side by side. The bar
-    /// itself renders only while an entry does. Crate-visible so the
-    /// screens' tests can assert on what the bar carries.
-    pub(crate) busy: Vec<(String, String)>,
+    /// The status bar's entries: one per ongoing activity —
+    /// pull-request fetches, language-server downloads, splits. The
+    /// [activity registry](crate::activity) owns the rule: each
+    /// activity stands its entry while its flow does, concurrent
+    /// activities stand side by side, and the bar itself renders only
+    /// while an entry does. Crate-visible so the screens' tests can
+    /// assert on what the bar carries.
+    pub(crate) busy: Vec<activity::Entry>,
     /// The hover docs card the review page's Ctrl/Cmd+hover raised —
     /// `None` while no card stands. The card rides the root rather than
     /// the page: the page's coordinate space is not the window's, and
@@ -625,21 +582,6 @@ impl RediffApp {
             Toast::Info => ui::notify::info(message),
             Toast::Success => ui::notify::success(message),
         });
-    }
-
-    /// Set or clear the status bar's entry under `key`: `Some(text)`
-    /// shows it (replacing any entry the key already holds), `None`
-    /// removes it. Concurrent activities stand under different keys;
-    /// the bar itself renders only while an entry does.
-    pub fn set_busy(&mut self, key: &str, text: Option<&str>, cx: &mut Context<Self>) {
-        match text {
-            Some(text) => match self.busy.iter_mut().find(|(k, _)| k == key) {
-                Some((_, slot)) => text.clone_into(slot),
-                None => self.busy.push((key.to_owned(), text.to_owned())),
-            },
-            None => self.busy.retain(|(k, _)| k != key),
-        }
-        cx.notify();
     }
 
     // ------------------------------------------------------------------
@@ -975,8 +917,8 @@ impl RediffApp {
         self.opening_mood = fun_line();
         // The bar's first word while the open runs: the phases take
         // over from the first progress event.
-        self.set_busy(
-            BUSY_OPEN_PROJECT,
+        self.set_entry(
+            Activity::OpenProject,
             Some(&format!("Opening {}…", entity::display_name(&folder))),
             cx,
         );
@@ -990,7 +932,7 @@ impl RediffApp {
             progress: progress_tx,
         }) {
             self.opening = None;
-            self.set_busy(BUSY_OPEN_PROJECT, None, cx);
+            self.set_entry(Activity::OpenProject, None, cx);
             self.notify(
                 Toast::Error,
                 "the review worker is gone — restart the app",
@@ -1033,7 +975,7 @@ impl RediffApp {
                     if app.generation != generation || app.opening.is_none() {
                         return false;
                     }
-                    app.set_busy(BUSY_OPEN_PROJECT, Some(open_progress_line(&phase)), cx);
+                    app.set_entry(Activity::OpenProject, Some(open_progress_line(&phase)), cx);
                     true
                 });
                 if !live {
@@ -1058,7 +1000,7 @@ impl RediffApp {
         self.opening = None;
         // The open is over: the bar's entry goes with it — the phases
         // stand no longer, whatever the answer was.
-        self.set_busy(BUSY_OPEN_PROJECT, None, cx);
+        self.set_entry(Activity::OpenProject, None, cx);
         match outcome {
             Some(Outcome::Project(Ok(info))) => self.project_opened(folder, info, cx),
             Some(Outcome::Project(Err(err))) => {
@@ -1121,7 +1063,7 @@ impl RediffApp {
         // root's own update, and the screen setting it through the
         // root's handle would nest into it.
         if project.update(cx, |project, cx| project.fetch_pull_requests(cx)) {
-            self.set_busy(BUSY_PULL_REQUESTS, Some("Fetching pull requests…"), cx);
+            self.set_entry(Activity::PullRequests, Some("Fetching pull requests…"), cx);
         }
         // The root keeps the page beyond the stack: the sidebar's
         // current-project item navigates back to it even after the
@@ -1174,7 +1116,7 @@ impl RediffApp {
             config: self.config.clone(),
             reply: tx,
         }) {
-            self.set_busy(BUSY_RECONFIGURE, Some("Applying settings…"), cx);
+            self.set_entry(Activity::Reconfigure, Some("Applying settings…"), cx);
             cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 // The rebuild's answer — or the worker's absence — both
                 // end the wait: a dropped reply means the worker went
@@ -1185,7 +1127,7 @@ impl RediffApp {
                         // A newer save stands: its entry stays up until
                         // its own rebuild lands.
                         if app.reconfigure_serial == serial {
-                            app.set_busy(BUSY_RECONFIGURE, None, cx);
+                            app.set_entry(Activity::Reconfigure, None, cx);
                         }
                     });
                 }
@@ -1218,7 +1160,7 @@ impl RediffApp {
             return;
         };
         if project.update(cx, |project, cx| project.fetch_pull_requests(cx)) {
-            self.set_busy(BUSY_PULL_REQUESTS, Some("Fetching pull requests…"), cx);
+            self.set_entry(Activity::PullRequests, Some("Fetching pull requests…"), cx);
         }
     }
 
@@ -2052,19 +1994,6 @@ pub fn toast_notification(
     });
 }
 
-/// Set or clear a status-bar entry from anywhere holding the root's
-/// weak handle — the sibling of [`toast`]: a screen reports what it is
-/// busy with, and the bar at the window's bottom shows it until the
-/// work ends.
-pub fn busy(
-    weak: Option<&WeakEntity<RediffApp>>,
-    key: &str,
-    text: Option<&str>,
-    cx: &mut impl AppContext,
-) {
-    entity::with_weak(weak, cx, |app, cx| app.set_busy(key, text, cx));
-}
-
 /// Raise the hover docs card at the mouse's spot — the review page's
 /// hover watcher rides it, replacing whatever card stood. The root
 /// renders the card; the page itself stays out of the way.
@@ -2228,7 +2157,7 @@ impl Render for RediffApp {
         let busy_line = (!self.busy.is_empty()).then(|| {
             self.busy
                 .iter()
-                .map(|(_, text)| text.as_str())
+                .map(|entry| entry.text.as_str())
                 .collect::<Vec<_>>()
                 .join("  ·  ")
         });
@@ -3140,13 +3069,18 @@ mod tests {
         (app, review, repo, cx)
     }
 
-    /// Whether the status bar carries an entry under `key`.
+    /// Whether the status bar carries an entry under `activity`.
     fn busy_entry(
         app: &Entity<RediffApp>,
-        key: &str,
+        activity: Activity,
         cx: &mut gpui_kit::VisualTestContext,
     ) -> bool {
-        cx.update(|_window, cx| app.read(cx).busy.iter().any(|(entry, _)| entry == key))
+        cx.update(|_window, cx| {
+            app.read(cx)
+                .busy
+                .iter()
+                .any(|entry| entry.activity == activity)
+        })
     }
 
     /// The fetches ride the status bar: the pull-request review's open
@@ -3168,15 +3102,15 @@ mod tests {
             });
         });
         assert!(
-            busy_entry(&app, BUSY_DISCUSSION, cx),
+            busy_entry(&app, Activity::Discussion, cx),
             "the discussion fetch's start stands the status bar's entry"
         );
         assert!(
-            busy_entry(&app, BUSY_REVIEWS, cx),
+            busy_entry(&app, Activity::Reviews, cx),
             "the reviews fetch rides the open too"
         );
         assert!(
-            busy_entry(&app, BUSY_SPLIT, cx),
+            busy_entry(&app, Activity::Split, cx),
             "the open's split rides the bar too — the tabs stand down"
         );
         assert!(
@@ -3188,15 +3122,15 @@ mod tests {
         // parking stands allowed for the wakes the replies trigger.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Discussion, cx)),
             "the discussion fetch's landing carries its entry down"
         );
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_REVIEWS, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Reviews, cx)),
             "the reviews fetch's landing carries its entry down"
         );
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_SPLIT, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Split, cx)),
             "the split's outcome carries its entry down"
         );
         assert!(
@@ -3223,7 +3157,7 @@ mod tests {
             });
         });
         assert!(
-            busy_entry(&app, BUSY_SPLIT, cx),
+            busy_entry(&app, Activity::Split, cx),
             "the dispatch stands the status bar's entry"
         );
         assert!(
@@ -3236,15 +3170,15 @@ mod tests {
         // — their landings carry them down with it.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_SPLIT, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Split, cx)),
             "the outcome carries the status bar's entry down"
         );
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Discussion, cx)),
             "the discussion fetch's landing carries its entry down"
         );
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_REVIEWS, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Reviews, cx)),
             "the reviews fetch's landing carries its entry down"
         );
         assert!(
@@ -3265,14 +3199,14 @@ mod tests {
             app.update(cx, |app, cx| app.dispatch_open_project(folder, cx));
         });
         assert!(
-            busy_entry(&app, BUSY_OPEN_PROJECT, cx),
+            busy_entry(&app, Activity::OpenProject, cx),
             "the dispatch stands the status bar's entry"
         );
         // The outcome arrives from the worker's thread: parking stands
         // allowed for the wake the reply triggers.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_OPEN_PROJECT, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::OpenProject, cx)),
             "the outcome carries the entry down"
         );
     }
@@ -3289,14 +3223,14 @@ mod tests {
             app.update(cx, RediffApp::config_saved);
         });
         assert!(
-            busy_entry(&app, BUSY_RECONFIGURE, cx),
+            busy_entry(&app, Activity::Reconfigure, cx),
             "the save stands the status bar's entry"
         );
         // The rebuild's answer arrives from the worker's thread: no
         // session stands, so it lands at once.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_RECONFIGURE, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Reconfigure, cx)),
             "the rebuild's answer carries the entry down"
         );
     }
@@ -3314,7 +3248,7 @@ mod tests {
             });
         });
         assert!(
-            busy_entry(&app, BUSY_PUBLISH, cx),
+            busy_entry(&app, Activity::Publish, cx),
             "the submit stands the status bar's entry"
         );
         assert!(
@@ -3323,7 +3257,7 @@ mod tests {
         );
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_PUBLISH, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Publish, cx)),
             "the publish's landing carries the status bar's entry down"
         );
         assert!(
@@ -3352,7 +3286,7 @@ mod tests {
             });
         });
         assert!(
-            busy_entry(&app, BUSY_BASE_FETCH, cx),
+            busy_entry(&app, Activity::BaseFetch, cx),
             "the fetch stands the status bar's entry"
         );
         assert!(
@@ -3361,7 +3295,7 @@ mod tests {
         );
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_BASE_FETCH, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::BaseFetch, cx)),
             "the fetch's landing carries the status bar's entry down"
         );
         assert!(
@@ -3409,14 +3343,14 @@ mod tests {
         // The reaction rode the update's flush — past the root's
         // lease — and the refresh dispatched: its status entry stands.
         assert!(
-            busy_entry(&app, BUSY_DISCUSSION, cx),
+            busy_entry(&app, Activity::Discussion, cx),
             "the deferred refresh dispatched its fetch"
         );
         // The refresh's landing carries the entry down: the repository
         // with no origin fails it at the git read, before any network.
         cx.cx.dispatcher.allow_parking();
         assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_DISCUSSION, cx)),
+            wait_for(cx, |cx| !busy_entry(&app, Activity::Discussion, cx)),
             "the refresh's landing carries the status bar's entry down"
         );
     }
@@ -3798,7 +3732,7 @@ mod tests {
         // Busy: the entry's text stands on the bar.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.set_busy(BUSY_PULL_REQUESTS, Some("Fetching pull requests…"), cx);
+                app.set_entry(Activity::PullRequests, Some("Fetching pull requests…"), cx);
             });
         });
         settle(cx);
@@ -3824,7 +3758,11 @@ mod tests {
         // A second activity stands beside the first.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.set_busy(BUSY_LSP_DOWNLOADS, Some("Downloading `rust-analyzer`…"), cx);
+                app.set_entry(
+                    Activity::LspDownloads,
+                    Some("Downloading `rust-analyzer`…"),
+                    cx,
+                );
             });
         });
         settle(cx);
@@ -3835,7 +3773,7 @@ mod tests {
         // Cleared one by one: the text stands while an entry does.
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.set_busy(BUSY_PULL_REQUESTS, None, cx);
+                app.set_entry(Activity::PullRequests, None, cx);
             });
         });
         settle(cx);
@@ -3845,7 +3783,7 @@ mod tests {
         );
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
-                app.set_busy(BUSY_LSP_DOWNLOADS, None, cx);
+                app.set_entry(Activity::LspDownloads, None, cx);
             });
         });
         settle(cx);

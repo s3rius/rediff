@@ -49,6 +49,7 @@ use gpui_kit::{
 use rediff_core::github::{CheckRun, WorkflowJobLog, WorkflowJobStep};
 
 use crate::{
+    activity::{self, Activity},
     app::{self, RediffApp},
     cache, entity,
     worker::{self, WorkerHandle},
@@ -649,10 +650,10 @@ impl CheckSheetView {
         // The status bar carries the fetch from its start to its end —
         // the one wait the sheet carries. A stored answer already
         // stands: the list renders it, the bar carries the refresh.
-        crate::app::busy(
+        activity::acquire(
             view.app_weak.as_ref(),
-            crate::app::BUSY_CHECK_LOGS,
-            Some("Fetching logs…"),
+            Activity::CheckLogs,
+            "Fetching logs…",
             cx,
         );
         view.loading = view.logs.is_none();
@@ -673,7 +674,7 @@ impl CheckSheetView {
             } else {
                 // The sheet went before the answer landed: the status
                 // bar's entry still clears through the root's handle.
-                crate::app::busy(app_weak.as_ref(), crate::app::BUSY_CHECK_LOGS, None, cx);
+                activity::clear(app_weak.as_ref(), Activity::CheckLogs, cx);
             }
         })
         .detach();
@@ -701,12 +702,7 @@ impl CheckSheetView {
     /// the answer was.
     fn land_fetch(&mut self, outcome: Option<worker::Outcome>, cx: &mut Context<Self>) {
         self.loading = false;
-        crate::app::busy(
-            self.app_weak.as_ref(),
-            crate::app::BUSY_CHECK_LOGS,
-            None,
-            cx,
-        );
+        activity::clear(self.app_weak.as_ref(), Activity::CheckLogs, cx);
         match outcome {
             Some(worker::Outcome::CheckLogs(Ok(logs))) => {
                 // The fresh answer stands in the cache: the next open

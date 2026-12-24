@@ -12,6 +12,7 @@
 //! active tab's rows and follows the reviewer across tabs.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, FontWeight, IntoElement,
@@ -39,10 +40,11 @@ use rediff_core::{
 };
 
 use crate::{
-    app::{self, RediffApp, Toast},
+    activity::{self, Activity},
+    app::{RediffApp, Toast},
     cache,
     comments::Reviewer,
-    entity,
+    dispatch, entity,
     screens::review::ReviewScreen,
     settings::DiffModePref,
     ui,
@@ -375,84 +377,67 @@ impl ProjectScreen {
         self.staging = true;
         let repo = self.repo_root.clone();
         let count = self.info.unstaged.unwrap_or_default();
-        crate::app::busy(
-            self.weak.as_ref(),
-            crate::app::BUSY_STAGE_ALL,
-            Some("Staging changes…"),
-            cx,
-        );
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::StageAll { repo, reply: tx }) {
-            self.staging = false;
-            crate::app::busy(self.weak.as_ref(), crate::app::BUSY_STAGE_ALL, None, cx);
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-            return;
-        }
-        // The root's handle rides along: should the screen go
-        // mid-stage, the bar's entry still owes its ending word.
         let weak_root = self.weak.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            match this.upgrade() {
-                Some(screen) => {
-                    screen.update(cx, |screen, cx| {
-                        screen.staging = false;
-                        crate::app::busy(
-                            screen.weak.as_ref(),
-                            crate::app::BUSY_STAGE_ALL,
-                            None,
-                            cx,
-                        );
-                        match outcome {
-                            Some(Outcome::Staged(Ok(()))) => {
-                                crate::app::toast(
-                                    screen.weak.as_ref(),
-                                    Toast::Success,
-                                    format!(
-                                        "Staged {count} file{} into the index",
-                                        if count == 1 { "" } else { "s" },
-                                    ),
-                                    cx,
-                                );
-                                screen.refresh_branches(cx);
-                                if then_open_review {
-                                    screen.open_review(ReviewTarget::WorkingTree, cx);
-                                }
-                            }
-                            Some(Outcome::Staged(Err(err))) => {
-                                crate::app::toast(
-                                    screen.weak.as_ref(),
-                                    Toast::Error,
-                                    format!("cannot stage the changes: {err}"),
-                                    cx,
-                                );
-                            }
-                            // The job was dropped (a newer one took over) or
-                            // the worker went away mid-job: nothing landed.
-                            _ => {
-                                crate::app::toast(
-                                    screen.weak.as_ref(),
-                                    Toast::Error,
-                                    "the stage-all job was lost — try again",
-                                    cx,
-                                );
+        let handle = self.worker.clone();
+        dispatch::cross(
+            cx,
+            self,
+            weak_root.as_ref(),
+            &handle,
+            worker::Job::StageAll { repo, reply: tx },
+            rx,
+            dispatch::Crossing {
+                bar: Some((Activity::StageAll, "Staging changes…".to_owned())),
+                on_gone: Some(Rc::new(|screen: &mut Self, cx| {
+                    screen.staging = false;
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Error,
+                        "the review worker is gone — restart the app",
+                        cx,
+                    );
+                })),
+                on_outcome: Rc::new(move |screen: &mut Self, outcome, cx| {
+                    screen.staging = false;
+                    match outcome {
+                        Some(Outcome::Staged(Ok(()))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Success,
+                                format!(
+                                    "Staged {count} file{} into the index",
+                                    if count == 1 { "" } else { "s" },
+                                ),
+                                cx,
+                            );
+                            screen.refresh_branches(cx);
+                            if then_open_review {
+                                screen.open_review(ReviewTarget::WorkingTree, cx);
                             }
                         }
-                    });
-                }
-                None => {
-                    // The screen is gone: the bar's entry still owes its
-                    // ending word.
-                    crate::app::busy(weak_root.as_ref(), crate::app::BUSY_STAGE_ALL, None, cx);
-                }
-            }
-        })
-        .detach();
+                        Some(Outcome::Staged(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("cannot stage the changes: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped (a newer one took over) or
+                        // the worker went away mid-job: nothing landed.
+                        _ => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                "the stage-all job was lost — try again",
+                                cx,
+                            );
+                        }
+                    }
+                }),
+            },
+        );
     }
 
     /// The repo watcher: while this page is the one on top of the stack,
@@ -729,7 +714,7 @@ fn apply_pull_outcome(
     outcome: Option<Outcome>,
     cx: &mut Context<ProjectScreen>,
 ) {
-    app::busy(screen.weak.as_ref(), app::BUSY_PULL_REQUESTS, None, cx);
+    activity::clear(screen.weak.as_ref(), Activity::PullRequests, cx);
     match outcome {
         Some(Outcome::PullRequests(Ok(Some(pulls)))) => {
             screen.apply_pull_requests(&pulls, true, cx);
@@ -2428,7 +2413,8 @@ mod tests {
         let busy = cx.update(|_window, cx| app.read(cx).busy.clone());
         assert!(staging, "the screen's stage flag stands");
         assert!(
-            busy.iter().any(|(key, _)| key == app::BUSY_STAGE_ALL),
+            busy.iter()
+                .any(|entry| entry.activity == Activity::StageAll),
             "the bar's entry stands with it: {busy:?}"
         );
 
@@ -2460,7 +2446,9 @@ mod tests {
         assert!(!staging, "the stage's landing carries the flag down");
         let busy = cx.update(|_window, cx| app.read(cx).busy.clone());
         assert!(
-            !busy.iter().any(|(key, _)| key == app::BUSY_STAGE_ALL),
+            !busy
+                .iter()
+                .any(|entry| entry.activity == Activity::StageAll),
             "the landing carries the bar's entry down: {busy:?}"
         );
     }

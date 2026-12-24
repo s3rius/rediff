@@ -3,14 +3,17 @@
 //! watcher that raises the outdated banner, regenerate/resplit, the
 //! banner's stage-all re-split, and the diff-mode policy.
 
+use std::rc::Rc;
+
 use futures::StreamExt as _;
 use gpui_kit::{Context, WeakEntity};
 use rediff_core::observer::SplitEvent;
 
 use crate::{
-    app::{self, RediffApp, Toast},
+    activity::{self, Activity},
+    app::{RediffApp, Toast},
     autodownload::Notice,
-    cache,
+    cache, dispatch,
     settings::DiffModePref,
     worker::{self, CancelToken, Outcome, ReviewProgress},
 };
@@ -174,76 +177,64 @@ impl ReviewScreen {
         }
         self.staging = true;
         let repo = self.repo_root.clone();
-        crate::app::busy(
-            self.weak.as_ref(),
-            app::BUSY_STAGE_ALL,
-            Some("Staging changes…"),
-            cx,
-        );
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::StageAll { repo, reply: tx }) {
-            self.staging = false;
-            crate::app::busy(self.weak.as_ref(), app::BUSY_STAGE_ALL, None, cx);
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-            return;
-        }
-        // The root's handle rides along: should the screen go
-        // mid-stage, the bar's entry still owes its ending word.
         let weak_root = self.weak.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            match this.upgrade() {
-                Some(screen) => {
-                    screen.update(cx, |screen, cx| {
-                        screen.staging = false;
-                        crate::app::busy(screen.weak.as_ref(), app::BUSY_STAGE_ALL, None, cx);
-                        match outcome {
-                            Some(Outcome::Staged(Ok(()))) => {
-                                crate::app::toast(
-                                    screen.weak.as_ref(),
-                                    Toast::Success,
-                                    "Staged the changes into the index",
-                                    cx,
-                                );
-                                // The leftovers stand in the index: the
-                                // re-split reads them.
-                                screen.resplit(cx);
-                            }
-                            Some(Outcome::Staged(Err(err))) => {
-                                crate::app::toast(
-                                    screen.weak.as_ref(),
-                                    Toast::Error,
-                                    format!("cannot stage the changes: {err}"),
-                                    cx,
-                                );
-                            }
-                            // The job was dropped (a newer one took over)
-                            // or the worker went away mid-job: nothing
-                            // landed.
-                            _ => {
-                                crate::app::toast(
-                                    screen.weak.as_ref(),
-                                    Toast::Error,
-                                    "the stage-all job was lost — try again",
-                                    cx,
-                                );
-                            }
+        let handle = self.worker.clone();
+        dispatch::cross(
+            cx,
+            self,
+            weak_root.as_ref(),
+            &handle,
+            worker::Job::StageAll { repo, reply: tx },
+            rx,
+            dispatch::Crossing {
+                bar: Some((Activity::StageAll, "Staging changes…".to_owned())),
+                on_gone: Some(Rc::new(|screen: &mut Self, cx| {
+                    screen.staging = false;
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Error,
+                        "the review worker is gone — restart the app",
+                        cx,
+                    );
+                })),
+                on_outcome: Rc::new(|screen: &mut Self, outcome, cx| {
+                    screen.staging = false;
+                    match outcome {
+                        Some(Outcome::Staged(Ok(()))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Success,
+                                "Staged the changes into the index",
+                                cx,
+                            );
+                            // The leftovers stand in the index: the
+                            // re-split reads them.
+                            screen.resplit(cx);
                         }
-                    });
-                }
-                None => {
-                    // The screen is gone: the bar's entry still owes its
-                    // ending word.
-                    crate::app::busy(weak_root.as_ref(), app::BUSY_STAGE_ALL, None, cx);
-                }
-            }
-        })
-        .detach();
+                        Some(Outcome::Staged(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("cannot stage the changes: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped (a newer one took over)
+                        // or the worker went away mid-job: nothing
+                        // landed.
+                        _ => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                "the stage-all job was lost — try again",
+                                cx,
+                            );
+                        }
+                    }
+                }),
+            },
+        );
     }
 
     /// The error pane's retry: re-run the review flow over the same
@@ -275,85 +266,73 @@ impl ReviewScreen {
             return;
         };
         self.base_fetching = true;
-        crate::app::busy(
-            self.weak.as_ref(),
-            app::BUSY_BASE_FETCH,
-            Some("Fetching the base branch…"),
-            cx,
-        );
         cx.notify();
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::FetchPrBase {
-            repo,
-            base,
-            reply: tx,
-        }) {
-            self.base_fetching = false;
-            crate::app::busy(self.weak.as_ref(), app::BUSY_BASE_FETCH, None, cx);
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-            return;
-        }
-        // The root's handle rides the fetch: should the page go before
-        // the answer lands, the status bar's entry still clears.
-        let root = self.weak.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            match this.upgrade() {
-                Some(screen) => {
-                    screen.update(cx, |screen, cx| {
-                        // The fetch's business ends with the answer,
-                        // whatever the answer was.
-                        crate::app::busy(screen.weak.as_ref(), app::BUSY_BASE_FETCH, None, cx);
-                        screen.base_fetching = false;
-                        match outcome {
-                            // The base landed: the review re-runs on it —
-                            // the pane goes with the dispatch. A worker
-                            // gone in between leaves the pane standing.
-                            Some(Outcome::Fetched(Ok(()))) => {
-                                if !screen.start(cx) {
-                                    crate::app::toast(
-                                        screen.weak.as_ref(),
-                                        Toast::Error,
-                                        "the review worker is gone — restart the app",
-                                        cx,
-                                    );
-                                }
-                            }
-                            Some(Outcome::Fetched(Err(err))) => {
+        let weak_root = self.weak.clone();
+        let handle = self.worker.clone();
+        dispatch::cross(
+            cx,
+            self,
+            weak_root.as_ref(),
+            &handle,
+            worker::Job::FetchPrBase {
+                repo,
+                base,
+                reply: tx,
+            },
+            rx,
+            dispatch::Crossing {
+                bar: Some((Activity::BaseFetch, "Fetching the base branch…".to_owned())),
+                on_gone: Some(Rc::new(|screen: &mut Self, cx| {
+                    screen.base_fetching = false;
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Error,
+                        "the review worker is gone — restart the app",
+                        cx,
+                    );
+                })),
+                on_outcome: Rc::new(|screen: &mut Self, outcome, cx| {
+                    // The fetch's business ends with the answer,
+                    // whatever the answer was.
+                    screen.base_fetching = false;
+                    match outcome {
+                        // The base landed: the review re-runs on it —
+                        // the pane goes with the dispatch. A worker
+                        // gone in between leaves the pane standing.
+                        Some(Outcome::Fetched(Ok(()))) => {
+                            if !screen.start(cx) {
                                 crate::app::toast(
                                     screen.weak.as_ref(),
                                     Toast::Error,
-                                    format!("cannot fetch the base branch: {err}"),
-                                    cx,
-                                );
-                            }
-                            // The job was dropped or the worker went away
-                            // mid-fetch: nothing landed.
-                            _ => {
-                                crate::app::toast(
-                                    screen.weak.as_ref(),
-                                    Toast::Error,
-                                    "the base-branch fetch was lost — try again",
+                                    "the review worker is gone — restart the app",
                                     cx,
                                 );
                             }
                         }
-                    });
-                }
-                None => {
-                    // The page is gone: the bar's entry clears
-                    // through the root.
-                    crate::app::busy(root.as_ref(), app::BUSY_BASE_FETCH, None, cx);
-                }
-            }
-        })
-        .detach();
+                        Some(Outcome::Fetched(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("cannot fetch the base branch: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped or the worker went away
+                        // mid-fetch: nothing landed.
+                        _ => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                "the base-branch fetch was lost — try again",
+                                cx,
+                            );
+                        }
+                    }
+                }),
+            },
+        );
     }
 
     /// A dispatch is on its way: the spinner takes the page on its fun
@@ -383,8 +362,8 @@ impl ReviewScreen {
         // clean: this dispatch's downloads set their own. The split
         // entry starts clean the same way: this dispatch's events set
         // their own, the first word standing until they do.
-        crate::app::busy(self.weak.as_ref(), app::BUSY_LSP_DOWNLOADS, None, cx);
-        crate::app::busy(self.weak.as_ref(), app::BUSY_SPLIT, Some("Reviewing…"), cx);
+        activity::clear(self.weak.as_ref(), Activity::LspDownloads, cx);
+        activity::acquire(self.weak.as_ref(), Activity::Split, "Reviewing…", cx);
         cx.notify();
         Self::drain_progress(progress, generation, self.weak.clone(), cx);
         Self::drain_notices(notices, self.weak.clone(), cx);
@@ -403,7 +382,7 @@ impl ReviewScreen {
                     // The page is gone: the dispatch's business ends
                     // anyway — the bar's split entry clears through
                     // the root.
-                    crate::app::busy(root.as_ref(), app::BUSY_SPLIT, None, cx);
+                    activity::clear(root.as_ref(), Activity::Split, cx);
                 }
             }
         })
@@ -429,7 +408,7 @@ impl ReviewScreen {
                 let Some(screen) = this.upgrade() else {
                     // The page is gone: the bar's split entry is
                     // still this drain's to manage — it clears.
-                    crate::app::busy(weak_root.as_ref(), app::BUSY_SPLIT, None, cx);
+                    activity::clear(weak_root.as_ref(), Activity::Split, cx);
                     break;
                 };
                 let live = screen.update(cx, |screen, cx| {
@@ -440,9 +419,9 @@ impl ReviewScreen {
                     // outcome lands right behind it. Until then, the
                     // bar carries the dispatch's stages.
                     if matches!(event, ReviewProgress::Split(SplitEvent::Completed)) {
-                        crate::app::busy(screen.weak.as_ref(), app::BUSY_SPLIT, None, cx);
+                        activity::clear(screen.weak.as_ref(), Activity::Split, cx);
                     } else if let Some(line) = super::view::progress_status_line(Some(&event)) {
-                        crate::app::busy(screen.weak.as_ref(), app::BUSY_SPLIT, Some(&line), cx);
+                        activity::acquire(screen.weak.as_ref(), Activity::Split, &line, cx);
                     }
                     cx.notify();
                     true
@@ -478,22 +457,17 @@ impl ReviewScreen {
                             // Activity under way: the bar carries it —
                             // no toast, the bar says it.
                             Notice::Busy(text) => {
-                                crate::app::busy(
+                                activity::acquire(
                                     screen.weak.as_ref(),
-                                    app::BUSY_LSP_DOWNLOADS,
-                                    Some(&text),
+                                    Activity::LspDownloads,
+                                    &text,
                                     cx,
                                 );
                             }
                             // The install ended: the bar's entry goes,
                             // and the ending toasts.
                             notice => {
-                                crate::app::busy(
-                                    screen.weak.as_ref(),
-                                    app::BUSY_LSP_DOWNLOADS,
-                                    None,
-                                    cx,
-                                );
+                                activity::clear(screen.weak.as_ref(), Activity::LspDownloads, cx);
                                 let (toast, message) = if notice.is_error() {
                                     (Toast::Error, notice.message())
                                 } else {
@@ -508,14 +482,9 @@ impl ReviewScreen {
                         // this notice's to manage — Busy stands it up,
                         // the ending takes it down.
                         if let Notice::Busy(text) = &notice {
-                            crate::app::busy(
-                                weak_root.as_ref(),
-                                app::BUSY_LSP_DOWNLOADS,
-                                Some(text.as_str()),
-                                cx,
-                            );
+                            activity::acquire(weak_root.as_ref(), Activity::LspDownloads, text, cx);
                         } else {
-                            crate::app::busy(weak_root.as_ref(), app::BUSY_LSP_DOWNLOADS, None, cx);
+                            activity::clear(weak_root.as_ref(), Activity::LspDownloads, cx);
                         }
                     }
                 }
@@ -538,7 +507,7 @@ impl ReviewScreen {
         }
         // The dispatch is over: the bar's split entry goes, whatever
         // the answer was — and wherever the page stands.
-        crate::app::busy(self.weak.as_ref(), app::BUSY_SPLIT, None, cx);
+        activity::clear(self.weak.as_ref(), Activity::Split, cx);
         // The reviewer left the page mid-flight — a newer review took the
         // stack, or this one was abandoned. Its reply was either dropped
         // by the worker's latest-wins drain or belongs to a screen nobody

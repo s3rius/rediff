@@ -898,6 +898,18 @@ pub fn spawn_silent() -> WorkerHandle {
     WorkerHandle { tx }
 }
 
+/// A worker already gone at the door: the inbox's receiver is dropped,
+/// and every send fails at once. The optimistic stands have no answer
+/// to wait for — the dispatch's door business unwinds them right away,
+/// and the test reads the unwinding. The sibling of [`spawn_silent`]:
+/// that one holds the stand pending, this one takes it back down.
+#[cfg(test)]
+pub fn spawn_dead() -> WorkerHandle {
+    let (tx, rx) = mpsc::channel();
+    drop(rx);
+    WorkerHandle { tx }
+}
+
 /// Drain the inbox down to one job — but not simply the latest: the
 /// highest-priority queued job runs, the latest of its class (see
 /// [`Job::priority`]). Their oneshot replies drop with the jobs: a

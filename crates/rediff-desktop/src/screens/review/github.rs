@@ -10,14 +10,12 @@
 //! up as threads — so a comment written mid-flight is never swept
 //! along, and the store keeps only what is new after the publish.
 
+use std::rc::Rc;
+
 use gpui_kit::{Context, WeakEntity};
 use rediff_core::github::{ReviewComment, ReviewCommentSide, ReviewEvent};
 
-use crate::{
-    app::{RediffApp, Toast},
-    comments::DiffComment,
-    worker,
-};
+use crate::{activity::Activity, app::Toast, comments::DiffComment, dispatch, worker};
 
 use super::ReviewScreen;
 
@@ -127,89 +125,50 @@ impl ReviewScreen {
         self.begin_publish(cx);
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::SubmitPullRequestReview {
-            repo,
-            number,
-            event,
-            body,
-            comments,
-            reply: tx,
-        }) {
-            self.end_publish(cx);
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-            return;
-        }
-        Self::await_publish(ids, rx, true, self.weak.clone(), cx);
-    }
-
-    /// The publish is under way: the buttons stand down until the
-    /// answer lands, and the status bar carries it.
-    fn begin_publish(&mut self, cx: &mut Context<Self>) {
-        self.publishing = true;
-        crate::app::busy(
-            self.weak.as_ref(),
-            crate::app::BUSY_PUBLISH,
-            Some("Publishing to GitHub…"),
+        let weak_root = self.weak.clone();
+        let handle = self.worker.clone();
+        dispatch::cross(
             cx,
-        );
-        cx.notify();
-    }
-
-    /// The publish is over: the buttons stand up again, and the status
-    /// bar's entry goes with them.
-    fn end_publish(&mut self, cx: &mut Context<Self>) {
-        self.publishing = false;
-        crate::app::busy(self.weak.as_ref(), crate::app::BUSY_PUBLISH, None, cx);
-        cx.notify();
-    }
-
-    /// Wait for the publish's answer off the worker: the success
-    /// removes the comments it carried from the store — by the
-    /// identities dispatched with it — stands the threads' and the
-    /// reviews' re-fetch up at once, and toasts what landed; the
-    /// review's success also clears the review comment box, the form
-    /// reset after the submission landed. The failure toasts the API's
-    /// complaint and leaves the comments standing — and the box
-    /// standing — so the next publish retries them.
-    fn await_publish(
-        ids: Vec<String>,
-        rx: futures::channel::oneshot::Receiver<worker::Outcome>,
-        review: bool,
-        weak_root: Option<WeakEntity<RediffApp>>,
-        cx: &Context<Self>,
-    ) {
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            let Some(screen) = this.upgrade() else {
-                // The page is gone: the publish's business ends
-                // anyway — the status bar's entry clears through the
-                // root's handle, which rides along.
-                crate::app::busy(weak_root.as_ref(), crate::app::BUSY_PUBLISH, None, cx);
-                return;
-            };
-            screen.update(cx, |screen, cx| {
-                screen.end_publish(cx);
-                match outcome {
-                    Some(worker::Outcome::Published(Ok(()))) => {
-                        // The landed comments leave the store: GitHub
-                        // carries them now, and the refetch that follows
-                        // stands them up as threads with ~zero gap —
-                        // only the identities the publish confirmed
-                        // land go (a failure keeps every draft for the
-                        // retry).
-                        screen.remove_published(&ids, cx);
-                        // The refetch rides at once: the threads and
-                        // the reviews both re-read, and a failure right
-                        // behind the publish carries the publish's own
-                        // word.
-                        screen.just_published = true;
-                        screen.refetch_after_publish(cx);
-                        if review {
+            self,
+            weak_root.as_ref(),
+            &handle,
+            worker::Job::SubmitPullRequestReview {
+                repo,
+                number,
+                event,
+                body,
+                comments,
+                reply: tx,
+            },
+            rx,
+            dispatch::Crossing {
+                bar: Some((Activity::Publish, "Publishing to GitHub…".to_owned())),
+                on_gone: Some(Rc::new(|screen: &mut Self, cx| {
+                    screen.end_publish(cx);
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Error,
+                        "the review worker is gone — restart the app",
+                        cx,
+                    );
+                })),
+                on_outcome: Rc::new(move |screen: &mut Self, outcome, cx| {
+                    screen.end_publish(cx);
+                    match outcome {
+                        Some(worker::Outcome::Published(Ok(()))) => {
+                            // The landed comments leave the store: GitHub
+                            // carries them now, and the refetch that follows
+                            // stands them up as threads with ~zero gap —
+                            // only the identities the publish confirmed
+                            // land go (a failure keeps every draft for the
+                            // retry).
+                            screen.remove_published(&ids, cx);
+                            // The refetch rides at once: the threads and
+                            // the reviews both re-read, and a failure right
+                            // behind the publish carries the publish's own
+                            // word.
+                            screen.just_published = true;
+                            screen.refetch_after_publish(cx);
                             // The review landed: the box resets — the
                             // submission stands, not a draft to repeat.
                             // A window gone underneath leaves the box
@@ -222,36 +181,50 @@ impl ReviewScreen {
                                     });
                                 });
                             }
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Success,
+                                publish_message(ids.len()),
+                                cx,
+                            );
                         }
-                        crate::app::toast(
-                            screen.weak.as_ref(),
-                            Toast::Success,
-                            publish_message(ids.len()),
-                            cx,
-                        );
+                        Some(worker::Outcome::Published(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("could not publish to GitHub: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped or the worker went away
+                        // mid-publish: nothing landed.
+                        _ => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                "the GitHub publish was lost — try again",
+                                cx,
+                            );
+                        }
                     }
-                    Some(worker::Outcome::Published(Err(err))) => {
-                        crate::app::toast(
-                            screen.weak.as_ref(),
-                            Toast::Error,
-                            format!("could not publish to GitHub: {err}"),
-                            cx,
-                        );
-                    }
-                    // The job was dropped or the worker went away
-                    // mid-publish: nothing landed.
-                    _ => {
-                        crate::app::toast(
-                            screen.weak.as_ref(),
-                            Toast::Error,
-                            "the GitHub publish was lost — try again",
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
+                }),
+            },
+        );
+    }
+
+    /// The publish is under way: the buttons stand down until the
+    /// answer lands — the status bar's entry rides the dispatch's
+    /// crossing.
+    fn begin_publish(&mut self, cx: &mut Context<Self>) {
+        self.publishing = true;
+        cx.notify();
+    }
+
+    /// The publish is over: the buttons stand up again, and the status
+    /// bar's entry goes with the crossing's ending.
+    fn end_publish(&mut self, cx: &mut Context<Self>) {
+        self.publishing = false;
+        cx.notify();
     }
 
     /// Remove the comments whose identities stand in `ids` from the

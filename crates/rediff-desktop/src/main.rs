@@ -6,6 +6,7 @@
 //! config is incomplete, in which case the startup gate holds it in
 //! Settings until it validates.
 
+mod activity;
 mod app;
 mod autodownload;
 mod cache;
@@ -13,6 +14,7 @@ mod cache;
 mod chunk_display;
 mod comments;
 mod config;
+mod dispatch;
 mod entity;
 mod github_auth;
 mod highlight;

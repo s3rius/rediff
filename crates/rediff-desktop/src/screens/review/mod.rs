@@ -4484,6 +4484,59 @@ mod tests {
         );
     }
 
+    /// The reply's post with the worker gone at the door: the composer
+    /// closes either way, but the optimistic card never stands — the
+    /// send's failure takes the stand back down at once, the toast
+    /// carrying the trouble. [`worker::spawn_silent`]'s test reads the
+    /// stand held pending; this reads the failure path's unwinding.
+    #[gpui_kit::test]
+    fn the_reply_post_with_a_gone_worker_takes_the_stand_back_down(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // The worker is gone before the job rides: every send fails
+        // at the door.
+        screen.update(cx, |screen, _| screen.worker = worker::spawn_dead());
+        screen.update(cx, |screen, cx| {
+            screen.review_threads = Some(vec![thread_fixture(
+                vec![thread_comment_fixture(10, Some(10))],
+                false,
+            )]);
+            cx.notify();
+        });
+        settle(cx);
+        // The Reply control opens the composer beneath the comment.
+        let reply_button = cx
+            .debug_bounds("thread-reply-10")
+            .expect("the reply control draws");
+        cx.simulate_click(reply_button.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        // The post key stands the reply up — and the gone worker's door
+        // takes it back down before the test reads.
+        cx.simulate_input("Looks good to me.");
+        cx.simulate_keystrokes("ctrl-enter");
+        let (draft_gone, stands) = cx.update(|_window, cx| {
+            let screen = screen.read(cx);
+            (
+                screen.reply_draft.is_none(),
+                screen
+                    .optimistic_replies
+                    .iter()
+                    .map(|reply| reply.parent_database_id)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert!(draft_gone, "the composer closed after the post");
+        assert!(
+            stands.is_empty(),
+            "the gone worker's door takes the optimistic stand back down: {stands:?}"
+        );
+    }
+
     /// The reviewer's own comment carries the edit and the withdrawal —
     /// GitHub's controls on their own words — while another's carries
     /// neither; the reply stands on every comment alike.

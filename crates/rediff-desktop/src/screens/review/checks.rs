@@ -48,7 +48,10 @@ use gpui_kit::{
 };
 use rediff_core::github::{CheckRun, PendingWorkflowRun};
 
-use crate::{cache, entity, ui, worker};
+use crate::{
+    activity::{self, Activity},
+    cache, entity, ui, worker,
+};
 
 use super::ReviewScreen;
 
@@ -96,12 +99,7 @@ impl ReviewScreen {
         }
         self.checks_fetching = true;
         if !quiet {
-            crate::app::busy(
-                self.weak.as_ref(),
-                crate::app::BUSY_CHECKS,
-                Some("Fetching checks…"),
-                cx,
-            );
+            activity::acquire(self.weak.as_ref(), Activity::Checks, "Fetching checks…", cx);
         }
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -112,7 +110,7 @@ impl ReviewScreen {
         }) {
             self.checks_fetching = false;
             if !quiet {
-                crate::app::busy(self.weak.as_ref(), crate::app::BUSY_CHECKS, None, cx);
+                activity::clear(self.weak.as_ref(), Activity::Checks, cx);
             }
             return;
         }
@@ -146,7 +144,7 @@ impl ReviewScreen {
                 screen.update(cx, |screen, cx| {
                     screen.checks_fetching = false;
                     if !quiet {
-                        crate::app::busy(screen.weak.as_ref(), crate::app::BUSY_CHECKS, None, cx);
+                        activity::clear(screen.weak.as_ref(), Activity::Checks, cx);
                     }
                     // The staleness guard: the answer stands only for
                     // the pull request it was fetched for — a screen
@@ -198,7 +196,7 @@ impl ReviewScreen {
             } else if !quiet {
                 // The page is gone: the fetch's business ends anyway —
                 // the status bar's entry clears through the root.
-                crate::app::busy(root.as_ref(), crate::app::BUSY_CHECKS, None, cx);
+                activity::clear(root.as_ref(), Activity::Checks, cx);
             }
         })
         .detach();

@@ -14,10 +14,11 @@
 //! refreshes, keeping the answer current.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
-use gpui_kit::{Context, WeakEntity};
+use gpui_kit::Context;
 
-use crate::{app::Toast, worker};
+use crate::{activity::Activity, app::Toast, dispatch, worker};
 
 use super::ReviewScreen;
 
@@ -37,67 +38,61 @@ impl ReviewScreen {
             return;
         }
         self.discussion_fetching = true;
-        crate::app::busy(
-            self.weak.as_ref(),
-            crate::app::BUSY_DISCUSSION,
-            Some("Fetching the pull request…"),
-            cx,
-        );
         cx.notify();
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::FetchPullRequestDiscussion {
-            repo,
-            number,
-            reply: tx,
-        }) {
-            self.discussion_fetching = false;
-            crate::app::busy(self.weak.as_ref(), crate::app::BUSY_DISCUSSION, None, cx);
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-            return;
-        }
-        // The root's handle rides the fetch: should the page go before
-        // the answer lands, the status bar's entry still clears.
-        let root = self.weak.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            let Some(screen) = this.upgrade() else {
-                // The page is gone: the fetch's business ends anyway —
-                // the status bar's entry clears through the root.
-                crate::app::busy(root.as_ref(), crate::app::BUSY_DISCUSSION, None, cx);
-                return;
-            };
-            screen.update(cx, |screen, cx| {
-                screen.discussion_fetching = false;
-                // The fetch's business ends with the answer, whatever
-                // the answer was.
-                crate::app::busy(screen.weak.as_ref(), crate::app::BUSY_DISCUSSION, None, cx);
-                match outcome {
-                    Some(worker::Outcome::PullRequestDiscussion(Ok(discussion))) => {
-                        screen.note_discussion_landed(discussion);
+        let weak_root = self.weak.clone();
+        let handle = self.worker.clone();
+        dispatch::cross(
+            cx,
+            self,
+            weak_root.as_ref(),
+            &handle,
+            worker::Job::FetchPullRequestDiscussion {
+                repo,
+                number,
+                reply: tx,
+            },
+            rx,
+            dispatch::Crossing {
+                bar: Some((
+                    Activity::Discussion,
+                    "Fetching the pull request…".to_owned(),
+                )),
+                on_gone: Some(Rc::new(|screen: &mut Self, cx| {
+                    screen.discussion_fetching = false;
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Error,
+                        "the review worker is gone — restart the app",
+                        cx,
+                    );
+                })),
+                on_outcome: Rc::new(move |screen: &mut Self, outcome, cx| {
+                    screen.discussion_fetching = false;
+                    // The fetch's business ends with the answer, whatever
+                    // the answer was.
+                    match outcome {
+                        Some(worker::Outcome::PullRequestDiscussion(Ok(discussion))) => {
+                            screen.note_discussion_landed(discussion);
+                        }
+                        Some(worker::Outcome::PullRequestDiscussion(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("could not load the pull request's description: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped or the worker went away
+                        // mid-fetch: the header stands without its item
+                        // until an answer lands.
+                        _ => {}
                     }
-                    Some(worker::Outcome::PullRequestDiscussion(Err(err))) => {
-                        crate::app::toast(
-                            screen.weak.as_ref(),
-                            Toast::Error,
-                            format!("could not load the pull request's description: {err}"),
-                            cx,
-                        );
-                    }
-                    // The job was dropped or the worker went away
-                    // mid-fetch: the header stands without its item
-                    // until an answer lands.
-                    _ => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                }),
+            },
+        );
     }
 
     /// A description fetch landed with an answer: the session's state
