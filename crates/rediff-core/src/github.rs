@@ -41,7 +41,7 @@
 use std::time::Duration;
 
 use octocrab::Octocrab;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::{RediffError, error::RediffResult};
 
@@ -588,6 +588,96 @@ pub fn review_counters(
         .collect()
 }
 
+/// One check run on a commit, as the review sidebar reads it.
+///
+/// Lenient: every field GitHub may omit or misspell degrades silently —
+/// the raw strings stand as the API sent them, and the UI folds them
+/// into the display states its icons name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckRun {
+    /// The check run's ID — the row's identity.
+    pub id: u64,
+    /// The check's name — for Actions jobs, the job name ("build").
+    pub name: String,
+    /// GitHub's raw `status`: `queued` | `waiting` | `requested` |
+    /// `pending` | `in_progress` | `completed`. Kept raw; the UI maps
+    /// it.
+    pub status: String,
+    /// GitHub's raw `conclusion` when completed: `success` |
+    /// `failure` | `neutral` | `cancelled` | `skipped` | `timed_out` |
+    /// `action_required` | `stale`. `None` while the check runs.
+    pub conclusion: Option<String>,
+    /// The check page on GitHub — the URL routing opens.
+    pub html_url: Option<String>,
+    /// `app.slug` — "github-actions" routes to the log sheet,
+    /// anything else (or absent) to the URL alone.
+    pub app_slug: Option<String>,
+    /// The check suite the run belongs to — the log chain's anchor.
+    pub check_suite_id: Option<u64>,
+    /// When the check started — ISO 8601; `None` while it waits.
+    pub started_at: Option<String>,
+    /// When the check completed — ISO 8601; `None` while it runs.
+    pub completed_at: Option<String>,
+}
+
+/// One check's job logs: the job GitHub carries behind the clicked
+/// check run, over its log text when it could be had — the checks
+/// sheet's whole content.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkflowJobLog {
+    /// The workflow's name ("CI") — the sheet's title prefix.
+    pub workflow_name: Option<String>,
+    /// The job's own name — Actions spells the check's name after it.
+    pub name: String,
+    /// Raw job status: `queued` | `in_progress` | `completed` |
+    /// `waiting` | …
+    pub status: String,
+    /// GitHub's raw `conclusion` when the job completed.
+    pub conclusion: Option<String>,
+    /// When the job started — ISO 8601; `None` while it waits. The
+    /// sheet header's duration reads it.
+    pub started_at: Option<String>,
+    /// When the job completed — ISO 8601; `None` while it runs.
+    pub completed_at: Option<String>,
+    /// The job's log text — `None` when the job has not completed or
+    /// GitHub would not serve it; `error` says which.
+    pub text: Option<String>,
+    /// The complaint when the job's logs could not be had.
+    pub error: Option<String>,
+    /// The job's steps — GitHub's own sections over the log's lines.
+    /// The sheet stands the log's text as itself — groups and lines,
+    /// nothing over them — so the steps ride as data alone: an old
+    /// cache standing no steps reads as none.
+    #[serde(default)]
+    pub steps: Vec<WorkflowJobStep>,
+}
+
+/// One step of a workflow job: GitHub's own section over the job's
+/// log — the step's name, its raw state, and its stamps.
+///
+/// The sheet does not read them: the log's text carries its own
+/// structure, and the rendering stands exactly it. The steps ride as
+/// data — fetched, cached, faithful to what GitHub served.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkflowJobStep {
+    /// The step's name ("Set up job", "Run pytest check", …).
+    #[serde(default)]
+    pub name: String,
+    /// GitHub's raw `status`: `in_progress` | `completed` | …
+    #[serde(default)]
+    pub status: String,
+    /// GitHub's raw `conclusion` when the step completed; `None` while
+    /// it runs or stands skipped.
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    /// When the step started — ISO 8601.
+    #[serde(default)]
+    pub started_at: Option<String>,
+    /// When the step completed — ISO 8601; `None` while it runs.
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
 /// The JSON the review-submission API carries: the commit the review
 /// weighs, the event, the optional review body, and the inline comments.
 /// Pure construction — the shape a test can pin without a network.
@@ -736,15 +826,53 @@ fn api_client(token: SecretString) -> RediffResult<Octocrab> {
 /// module's own shapes, the API's leniency standing in every read.
 pub struct GithubClient {
     octo: Octocrab,
+    /// The raw transport for the endpoints octocrab's JSON pipeline
+    /// cannot read — the job-log endpoints answer plain text behind a
+    /// redirect to a signed URL. Built by the same [`http_client`].
+    http: reqwest::Client,
+    /// The bearer token the raw calls carry — the same token the
+    /// octocrab client was built with.
+    token: SecretString,
 }
 
 impl GithubClient {
     /// The client for `token` — the access token the device flow
-    /// issued (or [`refresh_access_token`] renewed).
+    /// issued (or [`refresh_access_token`] renewed). Both transports
+    /// are built from the one token: the octocrab client for the
+    /// API's JSON calls, the raw client for the text ones.
     pub fn try_new(token: SecretString) -> RediffResult<Self> {
         Ok(Self {
-            octo: api_client(token)?,
+            http: http_client()?,
+            octo: api_client(token.clone())?,
+            token,
         })
+    }
+
+    /// GET `url` with the bearer token and rediff's user agent, reading
+    /// the body as text — the log endpoints' shape: plain text behind a
+    /// redirect to a signed URL, which octocrab's JSON pipeline cannot
+    /// read. Redirects are followed (reqwest's default); the signed
+    /// blob host is cross-domain and reqwest strips auth headers on
+    /// cross-host redirects — the URL is pre-signed, so no auth stands
+    /// there anyway. A failure names itself: a rejected sign-in in as
+    /// many words, any other status with the body's first line, and a
+    /// transport failure says it could not reach.
+    async fn fetch_text(&self, url: &str) -> RediffResult<String> {
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(self.token.expose_secret())
+            .send()
+            .await
+            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
+        let status = response.status();
+        let body = response.text().await.map_err(|err| {
+            RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
+        })?;
+        if status.is_success() {
+            return Ok(body);
+        }
+        Err(github_status_error(status, &body))
     }
 
     /// The open pull requests of `repo`, newest first. A failure —
@@ -1127,6 +1255,192 @@ impl GithubClient {
             after = Some(cursor);
         }
         Ok(threads)
+    }
+
+    /// Every check run on commit `head_sha`, latest per check name
+    /// (`filter=latest`), every page of them — the review sidebar's
+    /// Checks section reads them. Either read failing fails the walk —
+    /// the caller standing with whatever it held before.
+    pub async fn fetch_check_runs(
+        &self,
+        repo: &GithubRepo,
+        head_sha: &str,
+    ) -> RediffResult<Vec<CheckRun>> {
+        let mut runs = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let url = format!(
+                "{API_BASE}/repos/{}/{}/commits/{head_sha}/check-runs?filter=latest&per_page={PAGE_SIZE}&page={page}",
+                urlencoding::encode(&repo.owner),
+                urlencoding::encode(&repo.name),
+            );
+            let page_runs: ApiCheckRuns = self
+                .octo
+                .get(&url, None::<&()>)
+                .await
+                .map_err(|err| github_error(&err, "is not a check-run list"))?;
+            let last =
+                page_runs.check_runs.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
+            runs.extend(page_runs.check_runs.iter().map(to_check_run));
+            if last {
+                break;
+            }
+            page += 1;
+        }
+        Ok(runs)
+    }
+
+    /// The log text of the job behind a check run — the checks sheet's
+    /// fetch. The check's own GitHub page stands the job's ID whole —
+    /// the Actions URL `…/actions/runs/{run}/job/{job}` — and the job
+    /// rides direct: its own details and its logs, no chain between. A
+    /// page that stands no job ID (defensive — the Actions check's page
+    /// always carries one) falls back to the suite chain: the run
+    /// behind the suite, the job among the run's jobs keyed by the
+    /// check-run ID the job's `check_run_url` carries, the check's name
+    /// behind it. One job's log failing stands alone — its `error`
+    /// names the complaint.
+    pub async fn fetch_job_logs(
+        &self,
+        repo: &GithubRepo,
+        check: &CheckRun,
+    ) -> RediffResult<WorkflowJobLog> {
+        // The direct ride: the job's ID stands on the check's own page.
+        if let Some(job_id) = job_id_of(check.html_url.as_deref()) {
+            let url = format!(
+                "{API_BASE}/repos/{}/{}/actions/jobs/{job_id}",
+                urlencoding::encode(&repo.owner),
+                urlencoding::encode(&repo.name),
+            );
+            let job: ApiWorkflowJob = self
+                .octo
+                .get(&url, None::<&()>)
+                .await
+                .map_err(|err| github_error(&err, "is not a workflow job"))?;
+            return self.job_logs(repo, &job, None).await;
+        }
+        // The suite chain behind a page that stands no job.
+        let Some(check_suite_id) = check.check_suite_id else {
+            return Err(RediffError::GitHub(format!(
+                "check run {} carries no check suite to read the logs of",
+                check.id
+            )));
+        };
+        // The run behind the suite — the latest one carries it.
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/actions/runs?check_suite_id={check_suite_id}&per_page={PAGE_SIZE}",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let runs: ApiWorkflowRuns = self
+            .octo
+            .get(&url, None::<&()>)
+            .await
+            .map_err(|err| github_error(&err, "is not a workflow-run list"))?;
+        let run = runs.workflow_runs.first().ok_or_else(|| {
+            RediffError::GitHub(format!(
+                "no workflow run carries check suite {check_suite_id}"
+            ))
+        })?;
+        // The run's jobs, every page of them — the clicked check's job
+        // rides among them.
+        let mut jobs: Vec<ApiWorkflowJob> = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let url = format!(
+                "{API_BASE}/repos/{}/{}/actions/runs/{}/jobs?per_page={PAGE_SIZE}&page={page}",
+                urlencoding::encode(&repo.owner),
+                urlencoding::encode(&repo.name),
+                run.id,
+            );
+            let page_jobs: ApiWorkflowJobs = self
+                .octo
+                .get(&url, None::<&()>)
+                .await
+                .map_err(|err| github_error(&err, "is not a job list"))?;
+            let last = page_jobs.jobs.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
+            jobs.extend(page_jobs.jobs);
+            if last {
+                break;
+            }
+            page += 1;
+        }
+        // The clicked check's job: the check-run ID the job's own URL
+        // carries — GitHub's exact key — and the name behind it, the
+        // defensive fallback.
+        let job = jobs
+            .iter()
+            .find(|job| {
+                job.check_run_url
+                    .as_deref()
+                    .and_then(check_run_id_of)
+                    .is_some_and(|id| id == check.id)
+            })
+            .or_else(|| jobs.iter().find(|job| job.name.trim() == check.name.trim()))
+            .ok_or_else(|| {
+                RediffError::GitHub(format!(
+                    "no job of the workflow run carries check run {}",
+                    check.id
+                ))
+            })?;
+        self.job_logs(repo, job, Some(run.name.as_str())).await
+    }
+
+    /// The matched job's logs: the job's own fields over its log text
+    /// when it completed and GitHub served it. A refusal stands in the
+    /// text's place — GitHub is finicky about logs mid-run. The
+    /// workflow's name rides the job's own when it carries one, the
+    /// run's behind it.
+    async fn job_logs(
+        &self,
+        repo: &GithubRepo,
+        job: &ApiWorkflowJob,
+        workflow_fallback: Option<&str>,
+    ) -> RediffResult<WorkflowJobLog> {
+        let (text, error) = if job.status == "completed" {
+            match self.fetch_job_log(repo, job.id).await {
+                Ok(text) => (Some(text), None),
+                Err(err) => (None, Some(err.to_string())),
+            }
+        } else {
+            (None, None)
+        };
+        let workflow_name = trim_opt(job.workflow_name.as_deref())
+            .or_else(|| workflow_fallback.and_then(|name| trim_opt(Some(name))));
+        Ok(WorkflowJobLog {
+            workflow_name,
+            name: job.name.trim().to_owned(),
+            status: job.status.trim().to_owned(),
+            conclusion: trim_opt(job.conclusion.as_deref()),
+            started_at: trim_opt(job.started_at.as_deref()),
+            completed_at: trim_opt(job.completed_at.as_deref()),
+            text,
+            error,
+            steps: job
+                .steps
+                .iter()
+                .map(|step| WorkflowJobStep {
+                    name: step.name.trim().to_owned(),
+                    status: step.status.trim().to_owned(),
+                    conclusion: trim_opt(step.conclusion.as_deref()),
+                    started_at: trim_opt(step.started_at.as_deref()),
+                    completed_at: trim_opt(step.completed_at.as_deref()),
+                })
+                .collect(),
+        })
+    }
+
+    /// One job's log text: the endpoint answers a redirect to a signed
+    /// plain-text URL — [`fetch_text`] rides it. GitHub is finicky
+    /// about logs mid-run: a 404 (or any other refusal) answers as the
+    /// error, and the caller stands it in the job's place.
+    async fn fetch_job_log(&self, repo: &GithubRepo, job_id: u64) -> RediffResult<String> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/actions/jobs/{job_id}/logs",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        self.fetch_text(&url).await
     }
 
     /// Set the thread `thread_id` carries resolved or unresolved — the
@@ -1844,6 +2158,183 @@ struct ApiReviewThreadComment {
     pull_request_review_id: Option<u64>,
 }
 
+/// One page of a commit's check runs, exactly as the API's list
+/// carries it: the runs and nothing else — every field of every run
+/// defaults, so one check GitHub spells oddly never rejects the page.
+#[derive(serde::Deserialize)]
+struct ApiCheckRuns {
+    #[serde(default)]
+    check_runs: Vec<ApiCheckRun>,
+}
+
+/// One check run as the API's list carries it: the ID and the name,
+/// the raw status and conclusion, and the optional anchors — the
+/// check's page, its app (the slug routes the click), the suite the
+/// log chain anchors on, and the two stamps. Every optional field
+/// defaults: a check GitHub lists without one stands with the default
+/// in it, never rejected whole.
+#[derive(serde::Deserialize)]
+struct ApiCheckRun {
+    id: u64,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    name: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    app: Option<ApiCheckRunApp>,
+    #[serde(default)]
+    check_suite: Option<ApiCheckSuiteRef>,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+}
+
+/// The check run's app — the slug is the whole of what the read needs.
+#[derive(serde::Deserialize)]
+struct ApiCheckRunApp {
+    #[serde(default, deserialize_with = "null_as_empty")]
+    slug: String,
+}
+
+/// The check suite the run belongs to — its ID is the log chain's
+/// anchor.
+#[derive(serde::Deserialize)]
+struct ApiCheckSuiteRef {
+    #[serde(default)]
+    id: Option<u64>,
+}
+
+/// One API check run as a [`CheckRun`]: the strings stand trimmed and
+/// blank-as-absent, the raw status and conclusion kept as the API
+/// spelled them — the UI folds them into its display states.
+fn to_check_run(api: &ApiCheckRun) -> CheckRun {
+    CheckRun {
+        id: api.id,
+        name: api.name.trim().to_owned(),
+        status: api.status.trim().to_owned(),
+        conclusion: trim_opt(api.conclusion.as_deref()),
+        html_url: trim_opt(api.html_url.as_deref()),
+        app_slug: api
+            .app
+            .as_ref()
+            .map(|app| app.slug.trim().to_owned())
+            .filter(|slug| !slug.is_empty()),
+        check_suite_id: api.check_suite.as_ref().and_then(|suite| suite.id),
+        started_at: trim_opt(api.started_at.as_deref()),
+        completed_at: trim_opt(api.completed_at.as_deref()),
+    }
+}
+
+/// An optional API string as the reads carry it: trimmed, and blank —
+/// or absent — standing `None`.
+fn trim_opt(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// The check-run ID a job's `check_run_url` carries — the URL's last
+/// path segment, GitHub's own exact key from job to check. A URL that
+/// stands no ID stands nothing: the name's fallback reads behind it.
+fn check_run_id_of(url: &str) -> Option<u64> {
+    url.rsplit('/').next()?.parse().ok()
+}
+
+/// The job's ID a check's GitHub page carries: the Actions URL's
+/// `/job/{id}` segment — `…/actions/runs/{run}/job/{job}`. A page that
+/// stands no job ID stands nothing: the suite chain reads behind it.
+fn job_id_of(html_url: Option<&str>) -> Option<u64> {
+    let url = html_url?;
+    let (_, rest) = url.rsplit_once("/job/")?;
+    let digits = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or_default();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// A page of a repository's workflow runs, exactly as the API's list
+/// carries it — the run behind a check suite read off its head.
+#[derive(serde::Deserialize)]
+struct ApiWorkflowRuns {
+    #[serde(default)]
+    workflow_runs: Vec<ApiWorkflowRun>,
+}
+
+/// One workflow run as the API's list carries it: the ID the job list
+/// keys on and the workflow's name — the sheet's title prefix.
+#[derive(serde::Deserialize)]
+struct ApiWorkflowRun {
+    id: u64,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    name: String,
+}
+
+/// One page of a workflow run's jobs, exactly as the API's list
+/// carries it.
+#[derive(serde::Deserialize)]
+struct ApiWorkflowJobs {
+    #[serde(default)]
+    jobs: Vec<ApiWorkflowJob>,
+}
+
+/// One job as the run's list carries it: the ID the log endpoint keys
+/// on, the name, the check-run URL the job's own key rides, and the raw
+/// status and conclusion — the sheet folds them into its display states
+/// exactly like a check run's.
+#[derive(serde::Deserialize)]
+struct ApiWorkflowJob {
+    id: u64,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    name: String,
+    /// The job's check-run URL — `…/check-runs/{id}`, GitHub's exact
+    /// key from job to check. Absent shapes stand nothing: the name's
+    /// fallback reads behind it.
+    #[serde(default)]
+    check_run_url: Option<String>,
+    /// The workflow's name — the sheet's title prefix; the run behind
+    /// the suite stands behind it when absent.
+    #[serde(default)]
+    workflow_name: Option<String>,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+    /// The job's steps — GitHub's own sections over the log's lines,
+    /// each one's stamps assigning the log's lines to it.
+    #[serde(default)]
+    steps: Vec<ApiWorkflowJobStep>,
+}
+
+/// One step of a workflow job, exactly as the API carries it: the
+/// step's name, its raw state, and its stamps.
+#[derive(serde::Deserialize)]
+struct ApiWorkflowJobStep {
+    #[serde(default, deserialize_with = "null_as_empty")]
+    name: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+}
+
 /// The GraphQL answer's envelope: `data` stands when the query ran
 /// and `errors` names what failed — GitHub answers both with 200, so
 /// the envelope decides.
@@ -2263,8 +2754,52 @@ fn attach_review_comments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    // The device-flow tests read the token back out of its secrecy.
-    use secrecy::ExposeSecret as _;
+
+    /// The job's `check_run_url` yields the check-run ID its last path
+    /// segment carries — GitHub's exact key from job to check. A URL
+    /// that stands no ID stands nothing: the name's fallback reads
+    /// behind it.
+    #[test]
+    fn the_check_run_url_yields_its_id() {
+        assert_eq!(
+            check_run_id_of("https://api.github.com/repos/o/r/check-runs/1843425718"),
+            Some(1_843_425_718),
+            "the URL's last segment stands the ID"
+        );
+        assert_eq!(
+            check_run_id_of("https://api.github.com/x/123/"),
+            None,
+            "a trailing slash stands no ID"
+        );
+        assert_eq!(check_run_id_of("not a url"), None, "a name stands no ID");
+        assert_eq!(check_run_id_of(""), None, "nothing stands no ID");
+    }
+
+    /// The job's ID rides the check's own GitHub page: the Actions
+    /// URL's `/job/{id}` segment stands it whole. A page that stands no
+    /// job segment — a third-party check's, a bare URL — stands
+    /// nothing: the suite chain reads behind it.
+    #[test]
+    fn the_check_page_yields_its_job_id() {
+        assert_eq!(
+            job_id_of(Some(
+                "https://github.com/Treetscom/backend/actions/runs/51024366167/job/157532097404"
+            )),
+            Some(157_532_097_404),
+            "the Actions page stands the job's ID"
+        );
+        assert_eq!(
+            job_id_of(Some("https://github.com/o/r/checks/runs/123")),
+            None,
+            "a checks page stands no job segment"
+        );
+        assert_eq!(
+            job_id_of(Some("https://github.com/o/r")),
+            None,
+            "a bare repo stands nothing"
+        );
+        assert_eq!(job_id_of(None), None, "no page stands nothing");
+    }
 
     /// The details API's JSON reads into the fields the discussion
     /// carries: the description, the opening time, the author's login
@@ -3671,6 +4206,176 @@ mod tests {
         }
     }
 
+    /// The check-run list's JSON reads into the rows the sidebar
+    /// carries: an Actions check (the app's slug and the suite's ID
+    /// ride it), a third-party check carrying nulls for every optional
+    /// field, a bare run with none of them, and runs spelled in ways
+    /// GitHub has not yet — the raw strings stand as they are and
+    /// nothing is rejected whole. An empty list stands empty.
+    #[test]
+    fn the_check_runs_json_reads_into_its_fields() {
+        let page: ApiCheckRuns = serde_json::from_str(
+            r#"{
+                "check_runs": [
+                    {
+                        "id": 1,
+                        "name": "build",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "html_url": "https://github.com/o/r/actions/runs/1/job/2",
+                        "app": { "slug": "github-actions" },
+                        "check_suite": { "id": 42 },
+                        "started_at": "2026-12-24T10:00:00Z",
+                        "completed_at": "2026-12-24T10:04:32Z"
+                    },
+                    {
+                        "id": 2,
+                        "name": "codecov/patch",
+                        "status": "in_progress",
+                        "html_url": null,
+                        "app": null,
+                        "check_suite": null,
+                        "started_at": null,
+                        "completed_at": null
+                    },
+                    { "id": 3, "name": "bare" },
+                    {
+                        "id": 4,
+                        "name": "spelled-new",
+                        "status": "brand_new_status",
+                        "conclusion": "brand_new_conclusion"
+                    }
+                ]
+            }"#,
+        )
+        .expect("the list parses");
+        let runs: Vec<CheckRun> = page.check_runs.iter().map(to_check_run).collect();
+        assert_eq!(runs.len(), 4);
+        // The Actions check: everything rides, trimmed as it stands.
+        assert_eq!(runs[0].name, "build");
+        assert_eq!(runs[0].status, "completed");
+        assert_eq!(runs[0].conclusion.as_deref(), Some("success"));
+        assert_eq!(
+            runs[0].html_url.as_deref(),
+            Some("https://github.com/o/r/actions/runs/1/job/2")
+        );
+        assert_eq!(runs[0].app_slug.as_deref(), Some("github-actions"));
+        assert_eq!(runs[0].check_suite_id, Some(42));
+        assert_eq!(runs[0].started_at.as_deref(), Some("2026-12-24T10:00:00Z"));
+        assert_eq!(
+            runs[0].completed_at.as_deref(),
+            Some("2026-12-24T10:04:32Z")
+        );
+        // The third-party check: the nulls stand absent.
+        assert_eq!(runs[1].status, "in_progress");
+        assert_eq!(runs[1].html_url, None);
+        assert_eq!(runs[1].app_slug, None);
+        assert_eq!(runs[1].check_suite_id, None);
+        assert_eq!(runs[1].conclusion, None);
+        assert_eq!(runs[1].started_at, None);
+        // The bare run: every optional field defaults, never rejected.
+        assert_eq!(runs[2].status, "");
+        assert_eq!(runs[2].conclusion, None);
+        assert_eq!(runs[2].app_slug, None);
+        assert_eq!(runs[2].check_suite_id, None);
+        // The unspelled run: the raw strings stand as the API sent
+        // them — the UI folds them into its display states.
+        assert_eq!(runs[3].status, "brand_new_status");
+        assert_eq!(runs[3].conclusion.as_deref(), Some("brand_new_conclusion"));
+
+        // An empty list stands empty — and a page carrying no field at
+        // all stands empty too.
+        let empty: ApiCheckRuns =
+            serde_json::from_str(r#"{"check_runs": []}"#).expect("the empty list parses");
+        assert!(empty.check_runs.is_empty());
+        let bare: ApiCheckRuns = serde_json::from_str("{}").expect("the bare page parses");
+        assert!(bare.check_runs.is_empty());
+    }
+
+    /// The log chain's JSON shapes read: the run list behind a check
+    /// suite (the latest run first, its ID and the workflow's name),
+    /// the run's jobs over their raw statuses, and the empty list the
+    /// chain's "no run carries this suite" case stands on. The
+    /// chain's own assembly — the job lookups, the log fetches — rides
+    /// the fetch; these pin the shapes it reads.
+    #[test]
+    fn the_workflow_chain_json_reads_into_its_fields() {
+        let runs: ApiWorkflowRuns = serde_json::from_str(
+            r#"{
+                "workflow_runs": [
+                    { "id": 7, "name": "CI" },
+                    { "id": 6, "name": null }
+                ]
+            }"#,
+        )
+        .expect("the run list parses");
+        assert_eq!(runs.workflow_runs.len(), 2);
+        assert_eq!(runs.workflow_runs[0].id, 7);
+        assert_eq!(runs.workflow_runs[0].name, "CI");
+        assert_eq!(runs.workflow_runs[1].name, "", "a null name stands empty");
+
+        let jobs: ApiWorkflowJobs = serde_json::from_str(
+            r#"{
+                "jobs": [
+                    {
+                        "id": 11,
+                        "name": "build",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-12-24T10:00:00Z",
+                        "completed_at": "2026-12-24T10:04:32Z",
+                        "steps": [
+                            {
+                                "name": "Set up job",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "number": 1,
+                                "started_at": "2026-12-24T10:00:00Z",
+                                "completed_at": "2026-12-24T10:00:02Z"
+                            },
+                            { "name": "Run tests", "status": "completed", "conclusion": null }
+                        ]
+                    },
+                    { "id": 12, "name": "test", "status": "in_progress", "conclusion": null },
+                    { "id": 13 }
+                ]
+            }"#,
+        )
+        .expect("the job list parses");
+        assert_eq!(jobs.jobs.len(), 3);
+        assert_eq!(jobs.jobs[0].id, 11);
+        assert_eq!(jobs.jobs[0].status, "completed");
+        assert_eq!(jobs.jobs[0].conclusion.as_deref(), Some("success"));
+        assert_eq!(
+            jobs.jobs[0].started_at.as_deref(),
+            Some("2026-12-24T10:00:00Z")
+        );
+        assert_eq!(
+            jobs.jobs[0].completed_at.as_deref(),
+            Some("2026-12-24T10:04:32Z")
+        );
+        assert_eq!(
+            jobs.jobs[0].steps.len(),
+            2,
+            "the job's steps ride it — the shape's own extras standing aside"
+        );
+        assert_eq!(jobs.jobs[0].steps[0].name, "Set up job");
+        assert_eq!(jobs.jobs[0].steps[0].conclusion.as_deref(), Some("success"));
+        assert_eq!(jobs.jobs[1].conclusion, None);
+        assert_eq!(jobs.jobs[1].started_at, None);
+        assert!(jobs.jobs[1].steps.is_empty());
+        assert_eq!(jobs.jobs[2].status, "", "a bare job stands empty");
+        assert!(
+            jobs.jobs[2].steps.is_empty(),
+            "a job standing no steps reads as none"
+        );
+
+        // The empty list: the chain's no-run case stands on it.
+        let none: ApiWorkflowRuns =
+            serde_json::from_str(r#"{"workflow_runs": []}"#).expect("the empty list parses");
+        assert!(none.workflow_runs.is_empty());
+    }
+
     /// The live API: the real GitHub, a real token, a repository with
     /// open pull requests. Run it by hand — `cargo nextest run
     /// --run-ignored` — with `REDIFF_GITHUB_TOKEN` set; it stays out of
@@ -3698,6 +4403,92 @@ mod tests {
         assert!(!pulls.is_empty(), "taskiq carries open pull requests");
         for pr in &pulls {
             println!("{} — fork: {}", pr.label(), pr.fork);
+        }
+    }
+
+    /// The live API's check side: the head SHA of an open pull request,
+    /// its check runs, and — behind the first completed Actions check
+    /// carrying a suite — that check's own job logs (the redirect
+    /// fetch the fixture tests cannot ride). Run it by hand —
+    /// `cargo nextest run --run-ignored` — with `REDIFF_GITHUB_TOKEN`
+    /// set; it stays out of every ordinary suite run.
+    #[test]
+    #[ignore = "needs network and a GitHub token"]
+    fn the_live_api_reads_check_runs_and_logs() {
+        let token = std::env::var("REDIFF_GITHUB_TOKEN")
+            .expect("REDIFF_GITHUB_TOKEN")
+            .trim()
+            .to_owned();
+        assert!(!token.is_empty(), "REDIFF_GITHUB_TOKEN must not be blank");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let client = GithubClient::try_new(SecretString::from(token)).expect("client");
+        let repo = GithubRepo {
+            owner: "taskiq-python".to_owned(),
+            name: "taskiq".to_owned(),
+        };
+        let pulls = runtime
+            .block_on(client.list_open_pull_requests(&repo))
+            .expect("the list");
+        let Some(pr) = pulls.first() else {
+            panic!("taskiq carries no open pull requests to read checks of");
+        };
+        let sha = runtime
+            .block_on(client.pull_request_head_sha(&repo, pr.number))
+            .expect("the head SHA");
+        let runs = runtime
+            .block_on(client.fetch_check_runs(&repo, &sha))
+            .expect("the check runs");
+        println!("#{} @ {sha} — {} check runs", pr.number, runs.len());
+        for run in &runs {
+            println!(
+                "  {} — {} {:?} (suite {:?})",
+                run.name, run.status, run.conclusion, run.check_suite_id
+            );
+        }
+        // Behind the first completed Actions check carrying a suite,
+        // the log chain: the run behind the suite and the clicked
+        // check's own job's text.
+        if let Some(run) = runs.iter().find(|run| {
+            run.app_slug.as_deref() == Some("github-actions")
+                && run.status == "completed"
+                && run.check_suite_id.is_some()
+        }) {
+            let logs = runtime
+                .block_on(client.fetch_job_logs(&repo, run))
+                .expect("the job logs");
+            println!(
+                "workflow {:?} — {} ({}):",
+                logs.workflow_name, logs.name, logs.status
+            );
+            println!(
+                "  {} lines of text{}",
+                logs.text.as_deref().map_or(0, |text| text.lines().count()),
+                logs.error
+                    .as_deref()
+                    .map_or_else(String::new, |error| format!(" — not available: {error}")),
+            );
+            // The job's steps ride it — GitHub's own sections over the
+            // log's lines, each one's stamps assigning them.
+            println!("  {} steps:", logs.steps.len());
+            for step in &logs.steps {
+                println!(
+                    "    {} — {} {:?} ({} -> {})",
+                    step.name,
+                    step.status,
+                    step.conclusion,
+                    step.started_at.as_deref().unwrap_or("-"),
+                    step.completed_at.as_deref().unwrap_or("-"),
+                );
+            }
+            assert!(
+                !logs.steps.is_empty(),
+                "a completed job's steps ride the fetch"
+            );
+        } else {
+            println!("no completed Actions check carrying a suite to read logs of");
         }
     }
 }

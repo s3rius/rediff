@@ -8,6 +8,8 @@
 
 mod app;
 mod autodownload;
+mod check_logs_cache;
+mod checks_cache;
 #[cfg(test)]
 mod chunk_display;
 mod comments;
@@ -43,10 +45,13 @@ use gpui_kit::{
 // The default component bundle carries every icon the components reach
 // for; the app reaches beyond it: the sidebar's projects-list item
 // wants the catalog's List, the command palette the PackagePlus,
-// FolderPlus, and Git's trio, and the review sheet's jump arrow the
-// ArrowUpRight — none of them in the bundle, and each left out of this
-// list drawing blank. `with_assets` takes a single source, so the two
-// compose here: the bundle answers first, the extra second.
+// FolderPlus, and Git's trio, the review sheet's jump arrow the
+// ArrowUpRight, the checks sheet's download button the Download, and
+// the sidebar's Checks section the status icons — Clock, X, Circle,
+// CircleDot, and CircleMinus — none of them in the bundle, and each
+// left out of this list drawing blank. `with_assets` takes a single
+// source, so the two compose here: the bundle answers first, the extra
+// second.
 gpui_kit::assets::icon_assets!(
     CatalogIcons,
     [
@@ -56,7 +61,13 @@ gpui_kit::assets::icon_assets!(
         FolderPlus,
         GitPullRequest,
         GitBranch,
-        GitFork
+        GitFork,
+        Clock,
+        X,
+        Circle,
+        CircleDot,
+        CircleMinus,
+        Download
     ]
 );
 
@@ -154,6 +165,13 @@ fn main() {
                 gpui_kit::KeyBinding::new("n", screens::review::NextChange, None),
                 gpui_kit::KeyBinding::new("p", screens::review::PreviousChange, None),
                 gpui_kit::KeyBinding::new("escape", screens::review::CancelSplit, None),
+                // Ctrl/Cmd+C carries the window's text selection — the
+                // check sheet's log lines stand as selectable text over
+                // the window's selection layer. The root's handler does
+                // the carrying; an empty selection propagates, the same
+                // stay-out-of-the-way discipline as the bare characters.
+                gpui_kit::KeyBinding::new("ctrl-c", gpui_kit::base::input::Copy, None),
+                gpui_kit::KeyBinding::new("cmd-c", gpui_kit::base::input::Copy, None),
             ]);
 
             gpui_kit::open_window(
@@ -220,6 +238,12 @@ mod tests {
             "icons/git-pull-request.svg",
             "icons/git-branch.svg",
             "icons/git-fork.svg",
+            "icons/clock.svg",
+            "icons/x.svg",
+            "icons/circle.svg",
+            "icons/circle-dot.svg",
+            "icons/circle-minus.svg",
+            "icons/download.svg",
         ] {
             let loaded = AppAssets.load(path).expect("the asset source answers");
             assert!(loaded.is_some(), "{path} stands in the asset source");

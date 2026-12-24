@@ -41,7 +41,8 @@ use rediff_core::{
     config::{ContextMode, RediffConfig},
     git,
     github::{
-        self, GithubUser, PullRequest, PullRequestDiscussion, PullRequestReview, ReviewThread,
+        self, CheckRun, GithubUser, PullRequest, PullRequestDiscussion, PullRequestReview,
+        ReviewThread, WorkflowJobLog,
     },
     observer::{SplitEvent, SplitObserver},
 };
@@ -266,6 +267,25 @@ pub enum Job {
         number: u64,
         reply: oneshot::Sender<Outcome>,
     },
+    /// The check runs of a repository's pull request `number` at its
+    /// current head: the review sidebar's Checks section reads them.
+    /// Best-effort like every GitHub read — the screen stands the
+    /// complaint inline instead of toasting it.
+    FetchCheckRuns {
+        repo: PathBuf,
+        number: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// The log sheet's fetch: the log text of the job behind the
+    /// clicked check — its own GitHub page stands the job's ID whole,
+    /// the suite chain reads behind a page that stands none.
+    /// Best-effort like every GitHub read — the sheet stands the
+    /// complaint in its place.
+    FetchCheckLogs {
+        repo: PathBuf,
+        check: CheckRun,
+        reply: oneshot::Sender<Outcome>,
+    },
     /// Set the review thread `thread_id` carries resolved or
     /// unresolved — the whole thread stands or falls together. The
     /// thread's node ID is global: no repository-scoped URL, the client
@@ -464,6 +484,8 @@ impl Job {
             | Self::FetchPullRequestDiscussion { .. }
             | Self::FetchPullRequestReviews { .. }
             | Self::FetchReviewThreads { .. }
+            | Self::FetchCheckRuns { .. }
+            | Self::FetchCheckLogs { .. }
             | Self::ResolveThread { .. }
             | Self::ReplyReviewComment { .. }
             | Self::DeleteReviewComment { .. }
@@ -487,6 +509,8 @@ impl Job {
             Self::FetchPullRequestDiscussion { .. } => "fetch-pr-discussion",
             Self::FetchPullRequestReviews { .. } => "fetch-pr-reviews",
             Self::FetchReviewThreads { .. } => "fetch-review-threads",
+            Self::FetchCheckRuns { .. } => "fetch-check-runs",
+            Self::FetchCheckLogs { .. } => "fetch-check-logs",
             Self::ResolveThread { .. } => "resolve-thread",
             Self::ReplyReviewComment { .. } => "reply-review-comment",
             Self::DeleteReviewComment { .. } => "delete-review-comment",
@@ -733,6 +757,15 @@ pub enum Outcome {
     /// list when the request carries none — `Err` when the fetch itself
     /// failed. The review screen renders them inline and answers them.
     ReviewThreads(Result<Vec<ReviewThread>, String>),
+    /// The check runs of the pull request's head: `Ok` with every check
+    /// GitHub carries — an empty list when the head carries none —
+    /// `Err` when the fetch itself failed. The review sidebar's Checks
+    /// section reads them; the screen stands the complaint inline.
+    CheckRuns(Result<Vec<CheckRun>, String>),
+    /// One check's job logs: `Ok` with the job behind the clicked check
+    /// run over its log text — a log failure stands in the job's place —
+    /// `Err` when the chain itself failed. The log sheet reads them.
+    CheckLogs(Result<WorkflowJobLog, String>),
     /// The thread's resolved stand: `Ok` when GitHub stands the thread
     /// resolved or unresolved as asked — `Err` with the API's refusal
     /// when it will not (a reviewer without the repository's write
@@ -939,6 +972,12 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
             // sign-in carry it, the repo path alone.
             dispatch_github_job(runtime, session.as_ref(), job);
         }
+        Job::FetchCheckRuns { .. } | Job::FetchCheckLogs { .. } => {
+            // The checks' reads — GitHub's own business as well, stood
+            // out of the dispatcher's arms: the head's check runs and
+            // the log sheet's workflow logs.
+            dispatch_check_job(runtime, job);
+        }
         Job::StageAll { .. }
         | Job::RepoFingerprint { .. }
         | Job::FetchPrBase { .. }
@@ -1093,6 +1132,60 @@ fn dispatch_github_job(
         }
         _ => unreachable!("only the GitHub reads arrive"),
     }
+}
+
+/// The checks' reads: the head's check runs and the log sheet's
+/// workflow logs — GitHub's own business as well, stood out of the
+/// dispatcher's arms like the repo and peek jobs stand out of the
+/// session-bound ones. Each rides the origin URL and the stored
+/// sign-in — the repo path alone — and answers its reply.
+fn dispatch_check_job(runtime: &tokio::runtime::Runtime, job: Job) {
+    match job {
+        Job::FetchCheckRuns {
+            repo,
+            number,
+            reply,
+        } => {
+            fetch_check_runs_job(runtime, &repo, number, reply);
+        }
+        Job::FetchCheckLogs { repo, check, reply } => {
+            fetch_check_logs_job(runtime, &repo, &check, reply);
+        }
+        _ => unreachable!("only the checks' reads arrive"),
+    }
+}
+
+/// The checks' fetch's job body: stood out of the dispatch like the
+/// resolve and reply jobs' — the head SHA resolved first, then the
+/// checks of that commit.
+fn fetch_check_runs_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    number: u64,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(fetch_check_runs(
+        repo,
+        number,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::CheckRuns(outcome));
+}
+
+/// The log sheet's fetch's job body: stood out of the dispatch like
+/// the others — the job behind the clicked check and its log text.
+fn fetch_check_logs_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    check: &CheckRun,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(fetch_check_logs(
+        repo,
+        check,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::CheckLogs(outcome));
 }
 
 /// The thread's resolve: the mutation keys on the thread's global node
@@ -1516,6 +1609,44 @@ async fn fetch_review_threads(
     let (client, github_repo) = github_context(repo, auth_file).await?;
     client
         .fetch_review_threads(&github_repo, number)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The check runs of `repo`'s pull request `number` at its current
+/// head: the head SHA resolved first — the worker's own read of the
+/// request — then the checks of that commit, every page of them. The
+/// origin URL and the stored sign-in carry the calls — the same
+/// context every GitHub read rides — the repo path alone.
+async fn fetch_check_runs(
+    repo: &std::path::Path,
+    number: u64,
+    auth_file: Option<&std::path::Path>,
+) -> Result<Vec<CheckRun>, String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    let sha = client
+        .pull_request_head_sha(&github_repo, number)
+        .await
+        .map_err(|err| err.to_string())?;
+    client
+        .fetch_check_runs(&github_repo, &sha)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The log sheet's fetch: the log text of the job behind the clicked
+/// check — its own GitHub page stands the job's ID whole, the suite
+/// chain reads behind a page that stands none. The origin URL and the
+/// stored sign-in carry the call — the same context every GitHub read
+/// rides — the repo path alone.
+async fn fetch_check_logs(
+    repo: &std::path::Path,
+    check: &CheckRun,
+    auth_file: Option<&std::path::Path>,
+) -> Result<WorkflowJobLog, String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .fetch_job_logs(&github_repo, check)
         .await
         .map_err(|err| err.to_string())
 }

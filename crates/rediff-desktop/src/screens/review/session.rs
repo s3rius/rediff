@@ -10,7 +10,7 @@ use rediff_core::observer::SplitEvent;
 use crate::{
     app::{self, RediffApp, Toast},
     autodownload::Notice,
-    reviews_cache,
+    checks_cache, reviews_cache,
     settings::DiffModePref,
     thread_cache,
     worker::{self, CancelToken, Outcome, ReviewProgress},
@@ -51,6 +51,12 @@ impl ReviewScreen {
             // tick on.
             self.load_cached_threads(thread_cache::default_dir().as_deref(), cx);
             self.fetch_threads(cx);
+            // The checks ride the open the same way: the cache stands
+            // the last fetched answer up at once and the fetch replaces
+            // it when it lands — the sidebar's Checks section renders
+            // them from the first answer on.
+            self.load_cached_checks(checks_cache::default_dir().as_deref(), cx);
+            self.fetch_check_runs(cx);
             self.split_started = true;
         }
         self.dispatch_review(cx)
@@ -673,6 +679,13 @@ impl ReviewScreen {
     /// the review on it. A banner already standing needs no second; a
     /// target that is no pull request has no head to move.
     pub fn note_pr_head_moved(&mut self, cx: &mut Context<Self>) {
+        // The head moved: the Checks section re-reads the fresh
+        // commit's checks — the worker resolves the fresh head SHA
+        // itself, so the new commit's checks replace the old ones. A
+        // background read rides quiet — the section's own footing
+        // stands its progress. A target that is no pull request has no
+        // head to move (the fetch guards it itself).
+        self.fetch_check_runs_quiet(cx);
         if self.pr_number().is_none() || self.outdated {
             return;
         }

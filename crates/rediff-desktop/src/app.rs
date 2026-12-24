@@ -80,6 +80,16 @@ pub const BUSY_DISCUSSION: &str = "discussion";
 /// list and its header's verdict badge ride it, from the open's fetch
 /// through the watcher's refreshes.
 pub const BUSY_REVIEWS: &str = "reviews";
+
+/// A pull request's check-runs fetch in flight: the review sidebar's
+/// Checks section rides it, from the open's fetch — the poll's tick
+/// and the watcher's refreshes ride quiet, the section's own footing.
+pub const BUSY_CHECKS: &str = "checks";
+
+/// The checks sheet's log fetch in flight: the sheet's body rides it,
+/// from the open's fetch through the landing — the one wait the sheet
+/// carries.
+pub const BUSY_CHECK_LOGS: &str = "check-logs";
 /// A pull request's base branch on its way into the checkout: the
 /// blocked pane's fetch rides the worker from its click to its answer.
 pub const BUSY_BASE_FETCH: &str = "base-fetch";
@@ -361,6 +371,28 @@ pub struct RediffApp {
     /// ([`hover_card_holds`]). Set as the card renders, lowered with it.
     /// Crate-visible: the review's hover tests shape it directly.
     pub(crate) hover_card_region: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+}
+
+/// Ctrl/Cmd+C carries the window's text selection to the clipboard: the
+/// check sheet's log lines stand as selectable text over the window's
+/// selection layer, and the copy reads the window's selection whole —
+/// every run's selected range joined in document order, the lines' own
+/// wrapping left out of it. An empty selection propagates: the stroke
+/// stays available to whatever else claims it, the discipline the bare
+/// characters keep. The sheet's render tests wire it over their root as
+/// production wires it here. (`pub` inside the private `app` module —
+/// the module's own privacy is the crate's bound.)
+pub fn copy_text_selection(
+    _: &gpui_kit::base::input::Copy,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    let text = gpui_kit::base::TextSelection::selected_text(window, cx);
+    if text.trim().is_empty() {
+        cx.propagate();
+        return;
+    }
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
 }
 
 impl RediffApp {
@@ -1587,11 +1619,11 @@ impl RediffApp {
     /// The window's actions on the root element: quit, the topbar
     /// search's `/`, the command palette's Ctrl/Cmd+P and ESC, the
     /// conversation's vim walk and the tab cycle, the diff viewer's
-    /// find bar and change jumps, and the running split's cancel — the
-    /// root only knows which page is on top. The bare-character
-    /// bindings (`/`, `n`, `p`, `j`, `k`, `g`, `G`) let a character
-    /// through while a text input holds the caret — see
-    /// [`text_input_focused`].
+    /// find bar and change jumps, the running split's cancel, and
+    /// Ctrl/Cmd+C for the window's text selection — the root only knows
+    /// which page is on top. The bare-character bindings (`/`, `n`, `p`,
+    /// `j`, `k`, `g`, `G`) let a character through while a text input
+    /// holds the caret — see [`text_input_focused`].
     ///
     /// Plain closures, not `cx.listener`: a listener dispatches against
     /// the root entity and leases it for the whole body — and a screen
@@ -1675,7 +1707,11 @@ impl RediffApp {
                         }
                     });
                 }
-            });
+            })
+            // Ctrl/Cmd+C carries the window's text selection — the root
+            // stands where every action bubbles through, whatever holds
+            // the focus.
+            .on_action(copy_text_selection);
         let root = Self::review_window_actions(root, weak);
         Self::diff_window_actions(root, weak)
     }
@@ -2134,29 +2170,38 @@ impl Render for RediffApp {
             &self.focus_handle,
         );
         let root = Self::window_actions(root, self.weak.as_ref());
-        let root = root.child(topbar).child(
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .when_some(sidebar, gpui_kit::ParentElement::child)
-                .child({
-                    // The content column fills the row beside the
-                    // sidebar — `h_flex` centers its children on the
-                    // cross axis, so the height is explicit. Pages
-                    // switch on the spot: no transition configured.
-                    let column = v_flex().flex_1().min_w_0().h_full();
-                    if self.opening.is_some() {
-                        column.child(loading_pane(&self.opening_mood, cx))
-                    } else {
-                        column.child(
-                            NavStack::new(&stack)
-                                .size_full()
-                                .overflow_hidden()
-                                .item(|page, _, _| page.into_any_element()),
-                        )
-                    }
-                }),
-        );
+        // The window's text-selection layer stands as the root's first
+        // child: the zero-sized layer that lets registered runs — the
+        // checks sheet's log lines — take a selection and carry it with
+        // Ctrl+C. Its stable element identity retains the window-local
+        // selection entity across frames; first among the children, so
+        // the identity never shifts.
+        let root = root
+            .child(gpui_kit::base::TextSelectionLayer)
+            .child(topbar)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .when_some(sidebar, gpui_kit::ParentElement::child)
+                    .child({
+                        // The content column fills the row beside the
+                        // sidebar — `h_flex` centers its children on the
+                        // cross axis, so the height is explicit. Pages
+                        // switch on the spot: no transition configured.
+                        let column = v_flex().flex_1().min_w_0().h_full();
+                        if self.opening.is_some() {
+                            column.child(loading_pane(&self.opening_mood, cx))
+                        } else {
+                            column.child(
+                                NavStack::new(&stack)
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .item(|page, _, _| page.into_any_element()),
+                            )
+                        }
+                    }),
+            );
         // The status bar: the app's footer at the window's bottom,
         // standing on every screen whether work runs or not. While
         // something is busy the bar carries it — a GitHub request, a

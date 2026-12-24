@@ -42,6 +42,13 @@
 //! - [`threads`] — the pull request's review threads: the poll that
 //!   keeps them current, the toasts their landings raise, and the
 //!   replies and resolves the threads answer with;
+//! - [`checks`] — the pull request head's check runs: the fetch and
+//!   the poll that keep the sidebar's Checks section current, the
+//!   display-state mapping the rows and badges ride, and the sorting
+//!   and time formatters they read;
+//! - [`check_sheet`] — the checks sheet: the right-side drawer a
+//!   completed Actions row opens, carrying the workflow run's jobs
+//!   and the completed ones' logs;
 //! - [`github`] — publishing the review's comments to GitHub: the
 //!   approve/reject review carrying every comment in the store as its
 //!   inline comments;
@@ -54,6 +61,8 @@
 //! - [`view`] — the elements: header, banner, sidebar, panes, diff
 //!   annotations, and the sidebar's row builders.
 
+mod check_sheet;
+mod checks;
 mod chunks;
 mod comment_controls;
 mod comments;
@@ -128,6 +137,12 @@ use view::render;
 /// never closes another, and none of them overlays the diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarSection {
+    /// The head commit's check runs — every check GitHub carries on
+    /// it, each row over its live status. Only a pull-request review
+    /// carries it, and it stands above the reviews list. A completed
+    /// Actions row opens its workflow run's log sheet; every other
+    /// row opens its check's GitHub page.
+    Checks,
     /// The pull request's submitted reviews — the compact list every
     /// row of which opens its review's sheet. Only a pull-request
     /// review carries it, and it stands above the chunk list.
@@ -318,10 +333,14 @@ pub struct ReviewScreen {
     resize_origin: Option<(Pixels, Pixels)>,
     /// The sidebar's sections, each open or closed on its own toggle.
     /// The patches list starts open — the review walks its patches
-    /// first; the reviews, files, comments, and the view settings start
-    /// closed and stay as the reviewer left them.
-    /// The reviews list stands above the chunk list — a pull-request
-    /// review carries it alone.
+    /// first — and the rest start closed: the checks' header carries
+    /// the head's CI standing as its per-state mini-badges, folded or
+    /// not, so the section announces itself shut. The reviews, the
+    /// files, the comments, and the view settings stay as the reviewer
+    /// left them. The checks list stands above the reviews list, which
+    /// stands above the chunk list — a pull-request review carries both
+    /// alone.
+    pub checks_open: bool,
     pub reviews_open: bool,
     pub patches_open: bool,
     pub files_open: bool,
@@ -359,6 +378,15 @@ pub struct ReviewScreen {
     /// A threads fetch is in flight: the poll does not queue behind it,
     /// and a slow API never stacks polls.
     threads_fetching: bool,
+    /// The PR head's check runs: `None` until the first fetch lands,
+    /// `Some` (possibly empty) after — the section reads the difference
+    /// between "never fetched" and "no checks".
+    checks: Option<Vec<rediff_core::github::CheckRun>>,
+    /// The last fetch's complaint, standing inline until a fetch lands.
+    checks_error: Option<String>,
+    /// A checks fetch is in flight: the poll does not queue behind it,
+    /// and a slow API never stacks polls.
+    checks_fetching: bool,
     /// The comment database IDs the previous threads' answer carried —
     /// the baseline the poll's diff weighs new comments against.
     /// `None` until the first fetch lands: the first answer stands its
@@ -570,6 +598,11 @@ impl ReviewScreen {
             sidebar_collapsed: false,
             sidebar_width: None,
             resize_origin: None,
+            // Checks stand folded from the first paint: the section's
+            // header carries the head's CI standing as its per-state
+            // mini-badges, folded or open — the rows open under the
+            // reviewer's own click.
+            checks_open: false,
             reviews_open: false,
             patches_open: true,
             files_open: false,
@@ -584,6 +617,9 @@ impl ReviewScreen {
             reviews_fetching: false,
             review_threads: None,
             threads_fetching: false,
+            checks: None,
+            checks_error: None,
+            checks_fetching: false,
             comment_baseline: None,
             review_baseline: None,
             own_comment_ids: HashSet::new(),
@@ -1762,6 +1798,30 @@ mod tests {
             !patches && files && comments && view,
             "the view settings open on their own"
         );
+    }
+
+    /// The checks section starts folded like the rest: its header
+    /// carries the head's CI standing as the per-state mini-badges,
+    /// folded or open, and the rows open under the reviewer's own
+    /// click — the toggle moves checks alone, patches standing as
+    /// they were.
+    #[gpui_kit::test]
+    fn the_checks_section_starts_folded(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        let open = cx.update(|_window, cx| screen.read(cx).checks_open);
+        assert!(!open, "the section starts folded");
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_section(SidebarSection::Checks, cx);
+        });
+        let (open, patches) = cx.update(|_window, cx| {
+            let s = screen.read(cx);
+            (s.checks_open, s.patches_open)
+        });
+        assert!(open, "the toggle opens the checks section");
+        assert!(patches, "the patches section stands as it was");
     }
 
     /// The whole sidebar folds and unfolds: folded by default stands
