@@ -38,9 +38,9 @@
 //! row stands inert.
 
 use gpui_kit::{
-    Context, Hsla, InteractiveElement as _, StatefulInteractiveElement as _, WeakEntity,
+    Context, Hsla, InteractiveElement as _, WeakEntity,
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Sizable as _, Size, button::Button, h_flex,
+        ActiveTheme as _, Disableable as _, IconName, Sizable as _, button::Button, h_flex,
         scroll::ScrollableElement as _, spinner::Spinner, v_flex,
     },
     div,
@@ -48,7 +48,7 @@ use gpui_kit::{
 };
 use rediff_core::github::{CheckRun, PendingWorkflowRun};
 
-use crate::{checks_cache, entity, worker};
+use crate::{checks_cache, entity, ui, worker};
 
 use super::ReviewScreen;
 
@@ -803,33 +803,15 @@ fn checks_body(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElemen
 /// The Checks section's wait: the fetch's spinner over its words — the
 /// section stands its own progress while no answer stands up.
 fn checks_loading_row(cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    let muted = cx.theme().muted_foreground;
-    h_flex()
-        .gap_2()
-        .items_center()
-        .px_3()
-        .py_2()
+    ui::status::loading_line("Fetching checks…", cx)
         .debug_selector(|| "checks-loading-row".to_owned())
-        .child(Spinner::new().with_size(Size::Small))
-        .child(div().text_sm().text_color(muted).child("Fetching checks…"))
         .into_any_element()
 }
 
 /// The Checks section's quiet line: no checks standing — an answer
 /// that carries none, or none fetched yet and none fetching.
 fn no_checks_row(cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    div()
-        .flex_1()
-        .min_h_0()
-        .px_3()
-        .py_2()
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("No checks yet"),
-        )
-        .into_any_element()
+    ui::status::quiet_line("No checks yet", cx).into_any_element()
 }
 
 /// The Checks section's error row (D2): the fetch's complaint standing
@@ -842,25 +824,12 @@ fn checks_error_row(
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let hover = cx.theme().list_hover;
     // The row's handler outlives the render — own the handle it rides.
     let weak = screen.weak_self.clone();
-    // The tooltip in its literal words — the Div's tooltip rides the
-    // view-builder form the sidebar's counters ride.
-    let tooltip = "Click to retry".to_owned();
-    v_flex()
-        .id("checks-error-row")
-        .debug_selector(|| "checks-error-row".to_owned())
-        .min_w_0()
-        .px_2()
-        .py_1()
-        .rounded(cx.theme().radius)
-        .cursor_pointer()
-        .hover(move |this| this.bg(hover))
-        .tooltip(move |_, cx| {
-            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()))
-                .into()
-        })
+    ui::row::Row::new("checks-error-row")
+        .debug_selector("checks-error-row")
+        // The tooltip in its literal words — the row's click retries.
+        .tooltip("Click to retry")
         .on_click(move |_, _, cx| {
             let weak = weak.clone();
             entity::with_weak(weak.as_ref(), cx, |screen, cx| {
@@ -892,11 +861,8 @@ fn checks_error_row(
 /// is background business, and the runs' rows need no hand to stand.
 fn pending_error_row(error: &str, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    div()
-        .debug_selector(|| "pending-runs-error-row".to_owned())
-        .min_w_0()
-        .px_2()
-        .py_1()
+    ui::row::Row::new("pending-runs-error-row")
+        .debug_selector("pending-runs-error-row")
         .child(
             h_flex()
                 .gap_2()
@@ -925,40 +891,28 @@ fn pending_error_row(error: &str, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
 /// name (truncated), and the time — the row's click routes per D6.
 fn check_row(screen: &ReviewScreen, run: &CheckRun, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let hover = cx.theme().list_hover;
     let display = check_display(run);
     let time = check_time_text(run);
     // The row's handler outlives the render — own the handle it rides.
     let weak = screen.weak_self.clone();
     let check_id = run.id;
-    let mut row = v_flex()
-        .id(format!("check-sidebar-row-{check_id}"))
-        .debug_selector(move || format!("check-sidebar-row-{check_id}"))
-        .min_w_0()
-        .px_2()
-        .py_1()
-        .rounded(cx.theme().radius);
+    let row_id = format!("check-sidebar-row-{check_id}");
+    let mut row = ui::row::Row::new(row_id.clone()).debug_selector(row_id);
     // The clickable rows light up on hover and carry their click; the
     // inert ones stand still.
     match check_click(run) {
         CheckClick::Sheet => {
-            row = row
-                .cursor_pointer()
-                .hover(move |this| this.bg(hover))
-                .on_click(move |_, window, cx| {
-                    let weak = weak.clone();
-                    entity::with_weak(weak.as_ref(), cx, move |screen, cx| {
-                        screen.open_check_sheet(check_id, window, cx);
-                    });
+            row = row.on_click(move |_, window, cx| {
+                let weak = weak.clone();
+                entity::with_weak(weak.as_ref(), cx, move |screen, cx| {
+                    screen.open_check_sheet(check_id, window, cx);
                 });
+            });
         }
         CheckClick::Url(url) => {
-            row = row
-                .cursor_pointer()
-                .hover(move |this| this.bg(hover))
-                .on_click(move |_, _, cx| {
-                    cx.open_url(&url);
-                });
+            row = row.on_click(move |_, _, cx| {
+                cx.open_url(&url);
+            });
         }
         CheckClick::Inert => {}
     }
@@ -1001,23 +955,14 @@ fn pending_run_row(
     run: &PendingWorkflowRun,
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
-    let hover = cx.theme().list_hover;
     let run_id = run.id;
-    let mut row = v_flex()
-        .id(format!("pending-run-row-{run_id}"))
-        .debug_selector(move || format!("pending-run-row-{run_id}"))
-        .min_w_0()
-        .px_2()
-        .py_1()
-        .rounded(cx.theme().radius);
+    let row_id = format!("pending-run-row-{run_id}");
+    let mut row = ui::row::Row::new(row_id.clone()).debug_selector(row_id);
     // The row carries the run's page when it has one.
     if let Some(url) = run.html_url.clone() {
-        row = row
-            .cursor_pointer()
-            .hover(move |this| this.bg(hover))
-            .on_click(move |_, _, cx| {
-                cx.open_url(&url);
-            });
+        row = row.on_click(move |_, _, cx| {
+            cx.open_url(&url);
+        });
     }
     let approving = screen.approving_run == Some(run_id);
     // The button's handler outlives the render — own the handle it rides.
@@ -1102,32 +1047,45 @@ pub(super) fn checks_header_badge(
     )
 }
 
-/// The pending runs' header badge: the action-required icon and the
-/// count, tinted the warning tint the rows tint them.
-fn pending_runs_badge(count: usize, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+/// One mini-badge: the state's icon and count, tinted together — the
+/// header's at-a-glance stand, whatever the state.
+fn count_badge(
+    status: gpui_kit::AnyElement,
+    count: usize,
+    color: Hsla,
+    debug_selector: String,
+) -> gpui_kit::AnyElement {
     h_flex()
         .gap_1()
         .items_center()
         .text_xs()
-        .text_color(cx.theme().colors.warning)
-        .debug_selector(|| "checks-badge-pending".to_owned())
-        .child(check_status_element(CheckDisplay::ActionRequired, cx))
+        .text_color(color)
+        .debug_selector(move || debug_selector)
+        .child(status)
         .child(count.to_string())
         .into_any_element()
+}
+
+/// The pending runs' header badge: the action-required icon and the
+/// count, tinted the warning tint the rows tint them.
+fn pending_runs_badge(count: usize, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    count_badge(
+        check_status_element(CheckDisplay::ActionRequired, cx),
+        count,
+        cx.theme().colors.warning,
+        "checks-badge-pending".to_owned(),
+    )
 }
 
 /// One mini-badge: the state's icon and count, tinted together.
 fn check_badge(badge: CheckBadge, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let display = badge.display;
-    h_flex()
-        .gap_1()
-        .items_center()
-        .text_xs()
-        .text_color(check_status_color(display, cx))
-        .debug_selector(move || format!("checks-badge-{display:?}"))
-        .child(check_status_element(display, cx))
-        .child(badge.count.to_string())
-        .into_any_element()
+    count_badge(
+        check_status_element(display, cx),
+        badge.count,
+        check_status_color(display, cx),
+        format!("checks-badge-{display:?}"),
+    )
 }
 
 /// The display state's icon element, tinted the way the rows tint it

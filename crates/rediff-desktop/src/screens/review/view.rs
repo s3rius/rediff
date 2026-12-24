@@ -24,7 +24,6 @@ use gpui_kit::{
             Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffLinePosition,
             DiffLineRange, DiffSide, DiffSpanHighlight, DiffTextPosition,
         },
-        empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
         h_flex,
         input::{Enter, Input, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -50,13 +49,18 @@ use crate::{
     comments::{DiffComment, comment_id, comments_clipboard, side_name},
     entity,
     settings::{DiffModePref, TestsFilter, UiSettings},
-    ui::menu::{layout_dropdown, tests_dropdown, wrap_switch},
+    ui::{
+        self,
+        menu::{layout_dropdown, tests_dropdown, wrap_switch},
+    },
     worker::{ReviewProgress, ReviewTarget},
 };
 
 use super::{
-    ReviewScreen, SaveComment, SidebarSection, checks,
-    comment_controls::{CommentSurface, comment_action_row, edit_composer, reply_composer},
+    ReviewScreen, SidebarSection, checks,
+    comment_controls::{
+        CommentSurface, comment_action_row, draft_composer, edit_composer, reply_composer,
+    },
     details, discussion, hover, peek,
     threads::OptimisticReply,
 };
@@ -183,19 +187,11 @@ impl ReviewScreen {
                     // The request's verdict at a glance: the approval or
                     // the request for changes the reviews stand — the
                     // blocking one winning, GitHub's merge box doing the
-                    // same.
-                    let (tag, label) = match verdict {
-                        rediff_core::github::PullRequestVerdict::Approved => {
-                            (Tag::success().outline().small(), "Approved")
-                        }
-                        rediff_core::github::PullRequestVerdict::ChangesRequested => {
-                            (Tag::danger().outline().small(), "Changes requested")
-                        }
-                    };
+                    // same. The tag's shape rides the shared verdict tag.
                     this.child(
                         div()
                             .debug_selector(|| "pr-verdict-tag".to_owned())
-                            .child(tag.child(label)),
+                            .child(ui::tag::pull_request_verdict_tag(verdict)),
                     )
                 },
             )
@@ -263,23 +259,7 @@ impl ReviewScreen {
         // The handler outlives the render — own the handle.
         let weak = self.weak_self.clone();
         let weak_stage = weak.clone();
-        h_flex()
-            .flex_none()
-            .gap_2()
-            .items_center()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            // A faint wash of the warning color: the strip reads as an
-            // alert in both themes without shouting over the diff.
-            .bg(cx.theme().colors.warning.alpha(0.12))
-            .child(
-                Icon::new(IconName::TriangleAlert)
-                    .size_4()
-                    .text_color(cx.theme().warning),
-            )
-            .child(div().flex_1().text_sm().child(note))
+        ui::banner::warning(note, cx)
             .when(resplit_stands, |this| {
                 this.child(
                     Button::new("resplit-outdated")
@@ -591,8 +571,6 @@ impl FileRow {
 /// an arrow step, or a comment jump all carry it along.
 fn patch_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let hover = cx.theme().list_hover;
-    let active = cx.theme().list_active;
     let highlighted = screen.highlighted_chunk_row(cx);
 
     let rows = screen
@@ -608,24 +586,15 @@ fn patch_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement
             let selected = highlighted == Some(row);
             // The row's handler outlives the render — own the handle.
             let weak_row = screen.weak_self.clone();
-            v_flex()
-                .id(("chunk-row", row))
-                .debug_selector(|| format!("chunk-row-{row}"))
-                .cursor_pointer()
-                .rounded(cx.theme().radius)
-                // `min_w_0` keeps the row from being floored by its
-                // content's width, so the title wraps inside the sidebar
-                // instead of stretching past it.
-                .min_w_0()
-                .px_2()
-                .py_1()
-                .when(selected, |this| this.bg(active))
-                .hover(move |this| this.bg(if selected { active } else { hover }))
+            ui::row::Row::new(("chunk-row", row))
+                .debug_selector(format!("chunk-row-{row}"))
+                .selected(selected)
                 .on_click(move |_, _, cx| {
                     entity::with_weak(weak_row.as_ref(), cx, move |screen, cx| {
                         screen.select_chunk(row, cx);
                     });
                 })
+                // No ellipsis: the title wraps to whole lines.
                 .child(
                     h_flex()
                         .gap_2()
@@ -640,7 +609,6 @@ fn patch_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement
                                 .text_color(muted)
                                 .child(format!("{}.", row + 1)),
                         )
-                        // No ellipsis: the title wraps to whole lines.
                         .child(div().flex_1().min_w_0().text_sm().child(title)),
                 )
                 .into_any_element()
@@ -662,8 +630,6 @@ fn patch_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement
 /// clicked lights up. A click scrolls the diff to the file's header.
 fn file_sidebar_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let hover = cx.theme().list_hover;
-    let active = cx.theme().list_active;
     let selected = screen.selected_file;
     // The installed diff's files, read once: the rows borrow the guard,
     // which stands until the pane below is built.
@@ -681,16 +647,9 @@ fn file_sidebar_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::Any
             // path it scrolls to.
             let weak_row = screen.weak_self.clone();
             let path = file.path.clone();
-            v_flex()
-                .id(("file-row", row))
-                .debug_selector(|| format!("file-row-{row}"))
-                .cursor_pointer()
-                .rounded(cx.theme().radius)
-                .min_w_0()
-                .px_2()
-                .py_1()
-                .when(is_selected, |this| this.bg(active))
-                .hover(move |this| this.bg(if is_selected { active } else { hover }))
+            ui::row::Row::new(("file-row", row))
+                .debug_selector(format!("file-row-{row}"))
+                .selected(is_selected)
                 // The path shows in the row first (a clone of it); the click
                 // handler takes the owned path last.
                 .child(
@@ -744,31 +703,13 @@ fn file_sidebar_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::Any
 /// review's contents stand readable, the comment-only ones among them.
 /// The reviewer's own rows carry a subtle "you" marker.
 fn review_sidebar_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    let muted = cx.theme().muted_foreground;
-
     let Some(rows) = screen.sidebar_reviews.as_ref() else {
         // No reviews' answer has stood up yet — the open's fetch is in
         // flight or the cache missed: the quiet line stands the wait.
-        return div()
-            .flex_1()
-            .min_h_0()
-            .px_3()
-            .py_2()
-            .child(div().text_sm().text_color(muted).child("No reviews yet."))
-            .into_any_element();
+        return ui::status::quiet_line("No reviews yet.", cx).into_any_element();
     };
     if rows.is_empty() {
-        return div()
-            .flex_1()
-            .min_h_0()
-            .px_3()
-            .py_2()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("No reviews on this pull request yet."),
-            )
+        return ui::status::quiet_line("No reviews on this pull request yet.", cx)
             .into_any_element();
     }
 
@@ -792,7 +733,6 @@ fn review_sidebar_row(
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let hover = cx.theme().list_hover;
     // The reviewer's own rows carry the subtle marker.
     let mine = screen
         .reviewer
@@ -817,25 +757,9 @@ fn review_sidebar_row(
     // The row's handler outlives the render — own the handle it rides.
     let weak_row = screen.weak_self.clone();
     let review_id = row.id;
-    v_flex()
-        .id(format!("review-sidebar-row-{}", row.id))
-        .debug_selector(move || format!("review-sidebar-row-{}", row.id))
-        .min_w_0()
-        .px_2()
-        .py_1()
-        .rounded(cx.theme().radius)
-        .cursor_pointer()
-        .hover(move |this| this.bg(hover))
-        .on_click(move |_, window, cx| {
-            // The outer closure is `Fn`: the inner one owns its own copy
-            // of the handle per click.
-            let weak_row = weak_row.clone();
-            entity::with_weak(weak_row.as_ref(), cx, move |screen, cx| {
-                // The click opens the review's sheet — its message and
-                // every comment it carries.
-                screen.open_review_sheet(review_id, window, cx);
-            });
-        })
+    let row_id = format!("review-sidebar-row-{}", row.id);
+    ui::row::Row::new(row_id.clone())
+        .debug_selector(row_id)
         // The author's line: the face, the name, the "you" marker, and
         // the verdict's tag at the right.
         .child(
@@ -843,7 +767,11 @@ fn review_sidebar_row(
                 .gap_1()
                 .items_center()
                 .min_w_0()
-                .child(comment_avatar(row.avatar_url.as_deref(), &row.author, cx))
+                .child(ui::avatar::comment_avatar(
+                    row.avatar_url.as_deref(),
+                    &row.author,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -855,7 +783,7 @@ fn review_sidebar_row(
                 .when(mine, |this| {
                     this.child(div().text_xs().text_color(muted).child("you"))
                 })
-                .child(review_state_tag(row.state, cx)),
+                .child(ui::tag::review_state_tag(row.state, cx)),
         )
         // The counters' line: the resolved/total stand, then the
         // posting time — indented to stand with the name's start.
@@ -894,25 +822,22 @@ fn review_sidebar_row(
                     )
                 }),
         )
+        .on_click(move |_, window, cx| {
+            // The outer closure is `Fn`: the inner one owns its own copy
+            // of the handle per click.
+            let weak_row = weak_row.clone();
+            entity::with_weak(weak_row.as_ref(), cx, move |screen, cx| {
+                // The click opens the review's sheet — its message and
+                // every comment it carries.
+                screen.open_review_sheet(review_id, window, cx);
+            });
+        })
         .into_any_element()
 }
 
 fn comment_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    let muted = cx.theme().muted_foreground;
-
     if screen.comments.is_empty() {
-        return div()
-            .flex_1()
-            .min_h_0()
-            .px_3()
-            .py_2()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("No comments on this review yet."),
-            )
-            .into_any_element();
+        return ui::status::quiet_line("No comments on this review yet.", cx).into_any_element();
     }
 
     v_flex()
@@ -942,7 +867,6 @@ fn comment_row(
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let hover = cx.theme().list_hover;
     let id = comment_id(&comment.path, comment.side, comment.start, comment.end);
     let outdated = screen.comment_outdated.contains(&id);
     let position = if comment.start == comment.end {
@@ -971,18 +895,10 @@ fn comment_row(
     // worth, position and text alike.
     let weak_copy = screen.weak_self.clone();
     let copied = comments_clipboard(std::iter::once(comment));
-    v_flex()
-        .id(id.clone())
-        .debug_selector(|| format!("comment-row-{id}"))
-        .cursor_pointer()
-        .rounded(cx.theme().radius)
-        // `min_w_0` keeps the row from being floored by its content's
-        // width, so the position and text wrap inside the sidebar
-        // instead of stretching past it.
-        .min_w_0()
-        .px_2()
-        .py_1()
-        .hover(move |this| this.bg(hover))
+    ui::row::Row::new(id.clone())
+        .debug_selector(format!("comment-row-{id}"))
+        // The click drives the screen's open flow: the selection
+        // clears the filter, then the root's handle carries the open.
         .on_click(move |_, _, cx| {
             // The outer closure is `Fn`: the inner one gets its own
             // copy of the path per click.
@@ -991,14 +907,18 @@ fn comment_row(
                 screen.jump_to_comment(&path, side, start, end, cx);
             });
         })
+        // The author's line: the face, the name, and — at the
+        // right — the outdated tag and the copy control.
         .child(
-            // The author's line: the face, the name, and — at the
-            // right — the outdated tag and the copy control.
             h_flex()
                 .gap_1()
                 .items_center()
                 .min_w_0()
-                .child(comment_avatar(avatar_url.as_deref(), &author, cx))
+                .child(ui::avatar::comment_avatar(
+                    avatar_url.as_deref(),
+                    &author,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -1010,74 +930,19 @@ fn comment_row(
                 .when(outdated, |this| this.child(outdated_tag()))
                 .child(copy_comment_button(weak_copy, &id, copied)),
         )
+        // The position — filename, lines, side — recedes as muted
+        // grey; no ellipsis, so a long one wraps to whole lines.
         .child(
-            // The position — filename, lines, side — recedes as muted
-            // grey; no ellipsis, so a long one wraps to whole lines.
             div()
                 .min_w_0()
                 .text_sm()
                 .text_color(muted)
                 .child(format!("{position} ({})", side_name(side))),
         )
-        .child(
-            // The comment itself reads in full-strength foreground;
-            // no ellipsis, so it wraps to whole lines.
-            div().min_w_0().text_sm().child(text),
-        )
+        // The comment itself reads in full-strength foreground;
+        // no ellipsis, so it wraps to whole lines.
+        .child(div().min_w_0().text_sm().child(text))
         .into_any_element()
-}
-
-/// The author's face at comment scale: the avatar image when there is
-/// one — the image cache loads it off the render, the author's initial
-/// standing in while it loads and if it fails — or the initial alone in
-/// a muted disc.
-pub(super) fn comment_avatar(
-    avatar_url: Option<&str>,
-    author: &str,
-    cx: &gpui_kit::App,
-) -> gpui_kit::AnyElement {
-    let size = gpui_kit::px(16.);
-    let muted = cx.theme().muted_foreground;
-    // The initial: the author's first character, upper-cased — a `?`
-    // stands in for a name that carries none.
-    let initial = author
-        .chars()
-        .next()
-        .map_or('?', |c| c.to_uppercase().next().unwrap_or(c))
-        .to_string();
-    let disc = move || {
-        // The closure stands as `Fn` — the fallback may be drawn more
-        // than once — so the initial is cloned per draw, never moved.
-        let initial = initial.clone();
-        div()
-            .w(size)
-            .h(size)
-            .rounded_full()
-            .bg(muted.alpha(0.25))
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_none()
-            .child(div().text_xs().text_color(muted).child(initial))
-            .into_any_element()
-    };
-    match avatar_url {
-        Some(url) => div()
-            .w(size)
-            .h(size)
-            .rounded_full()
-            .overflow_hidden()
-            .flex_none()
-            .child(
-                gpui_kit::img(url)
-                    .w_full()
-                    .h_full()
-                    .object_fit(gpui_kit::ObjectFit::Cover)
-                    .with_fallback(disc),
-            )
-            .into_any_element(),
-        None => disc(),
-    }
 }
 
 /// One comment row's copy control: the comment — its position and its
@@ -1125,44 +990,6 @@ fn outdated_tag() -> gpui_kit::Div {
         .child(Tag::warning().outline().small().child("outdated"))
 }
 
-/// The review's state as the sidebar's tag reads it: the verdict the
-/// approval or the request for changes carries — the same colors the
-/// header's badge rides — a comment standing as one, a dismissal as
-/// another, and a pending review as quiet text: nothing has landed to
-/// tag.
-pub(super) fn review_state_tag(
-    state: rediff_core::github::ReviewState,
-    cx: &gpui_kit::App,
-) -> gpui_kit::AnyElement {
-    match state {
-        rediff_core::github::ReviewState::Approved => Tag::success()
-            .outline()
-            .small()
-            .child("Approved")
-            .into_any_element(),
-        rediff_core::github::ReviewState::ChangesRequested => Tag::danger()
-            .outline()
-            .small()
-            .child("Changes requested")
-            .into_any_element(),
-        rediff_core::github::ReviewState::Commented => Tag::info()
-            .outline()
-            .small()
-            .child("Commented")
-            .into_any_element(),
-        rediff_core::github::ReviewState::Dismissed => Tag::warning()
-            .outline()
-            .small()
-            .child("Dismissed")
-            .into_any_element(),
-        rediff_core::github::ReviewState::Pending => div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child("Pending")
-            .into_any_element(),
-    }
-}
-
 /// The author's name as the page draws it: a link to their GitHub
 /// profile — the click opens it in the browser. A name GitHub reports
 /// none for (a deleted account) stands as plain text: there is no
@@ -1201,16 +1028,8 @@ pub(super) fn discussion_markdown(id: impl Into<gpui_kit::ElementId>, text: &str
         .markdown_extensions(discussion_markdown_extensions())
         .code_block_actions(|code_block, _, _| {
             let code = code_block.code().to_string();
-            Button::new("copy-code")
+            ui::copy::copy_button("copy-code", code, "Copy code")
                 .debug_selector(|| "copy-code-button".to_owned())
-                .ghost()
-                .xsmall()
-                .icon(gpui_kit::assets::IconName::Copy)
-                .tooltip("Copy code")
-                .accessibility_label("Copy code")
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                })
         })
 }
 
@@ -2054,11 +1873,11 @@ impl ReviewScreen {
                     "This pull request has no diff against its branching point."
                 }
             };
-            return Some(empty_state("No changes to review", description));
+            return Some(ui::status::empty_state("No changes to review", description));
         }
         // The Tests filter hides every chunk — nothing of the diff to show.
         (visible_count == 0).then(|| {
-            empty_state(
+            ui::status::empty_state(
                 "No chunks to review",
                 "Every chunk is hidden by the current Tests filter.",
             )
@@ -2079,7 +1898,7 @@ impl ReviewScreen {
             .min_w_0()
             .h_full()
             .child(
-                centered()
+                ui::status::centered()
                     .child(Spinner::new())
                     .child(div().text_color(cx.theme().muted_foreground).child(mood))
                     .child(
@@ -2114,7 +1933,7 @@ impl ReviewScreen {
     /// dispatch must never read as "no changes to review".
     fn failed_pane(&self, error: &str, cx: &Context<Self>) -> impl IntoElement {
         let weak_retry = self.weak_self.clone();
-        centered()
+        ui::status::centered()
             .child(
                 Icon::new(IconName::TriangleAlert)
                     .size_4()
@@ -2143,7 +1962,7 @@ impl ReviewScreen {
     fn blocked_pane(&self, message: &str, base: &str, cx: &Context<Self>) -> impl IntoElement {
         let weak_fetch = self.weak_self.clone();
         let tooltip = format!("Run git fetch origin {base} — the review re-runs on what it lands");
-        centered()
+        ui::status::centered()
             .child(
                 Icon::new(IconName::TriangleAlert)
                     .size_4()
@@ -2170,20 +1989,6 @@ impl ReviewScreen {
                     }),
             )
     }
-}
-
-/// The centered column the loading and failure states ride in.
-fn centered() -> gpui_kit::Div {
-    v_flex().size_full().items_center().justify_center().gap_3()
-}
-
-/// A centered empty state: a title over a description.
-fn empty_state(title: &'static str, description: &'static str) -> impl IntoElement {
-    Empty::new().header(
-        EmptyHeader::new()
-            .title(EmptyTitle::new().child(title))
-            .description(EmptyDescription::new().child(description)),
-    )
 }
 
 /// The find bar above the diff: the query input, the match count, and
@@ -2794,52 +2599,10 @@ fn render_annotation_content(
             });
             draft_input.as_ref().filter(|_| draft_here).map_or_else(
                 || render_comment_card(&id, comments, outdated, flash, weak, reviewer_avatar, cx),
-                |input| render_comment_composer(input, weak),
+                |input| draft_composer(input, weak),
             )
         },
     )
-}
-
-/// The inline composer beneath the line being commented: the rich box
-/// plus its controls — a comment is written where it sits, never in a
-/// popup. Save writes the store, Cancel discards the draft.
-fn render_comment_composer(
-    input: &Entity<TextareaState>,
-    weak: Option<&WeakEntity<ReviewScreen>>,
-) -> gpui_kit::AnyElement {
-    let weak_save = weak.cloned();
-    let weak_cancel = weak.cloned();
-    let weak_action = weak.cloned();
-    let cancel = Button::new("comment-cancel")
-        .ghost()
-        .small()
-        .label("Cancel")
-        .on_click(move |_, _, cx| {
-            entity::with_weak(weak_cancel.as_ref(), cx, ReviewScreen::cancel_draft);
-        });
-    let save = Button::new("comment-save")
-        .small()
-        .label("Save")
-        .on_click(move |_, _, cx| {
-            entity::with_weak(weak_save.as_ref(), cx, ReviewScreen::save_draft);
-        });
-    v_flex()
-        .debug_selector(|| "comment-composer".to_owned())
-        .gap_1()
-        .py_1()
-        // The box's context carries the Ctrl+Enter save binding, and the
-        // binding's handler lives here — local to the comment, not at the
-        // app's root.
-        .key_context("CommentComposer")
-        .on_action(move |_: &SaveComment, _window, cx| {
-            entity::with_weak(weak_action.as_ref(), cx, ReviewScreen::save_draft);
-        })
-        // A press inside the box must not start a line selection — the
-        // controls own their presses.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(Textarea::new(input).w_full().h(rems(4.)))
-        .child(h_flex().gap_1().justify_end().child(cancel).child(save))
-        .into_any_element()
 }
 
 /// The comment card beneath an annotated line: the comment's text with
@@ -2932,7 +2695,7 @@ fn render_comment_card(
                 .min_w_0()
                 // The card's face: the comment's own stamp, the
                 // reviewer's avatar standing in until one is stamped.
-                .child(comment_avatar(
+                .child(ui::avatar::comment_avatar(
                     avatar_url.as_deref().or(reviewer_avatar),
                     &author,
                     cx,
@@ -3562,7 +3325,7 @@ fn render_thread_comment(
                 .gap_2()
                 .items_center()
                 .min_w_0()
-                .child(comment_avatar(
+                .child(ui::avatar::comment_avatar(
                     comment.avatar_url.as_deref().or(reviewer_avatar),
                     &comment.author,
                     cx,
@@ -3666,7 +3429,7 @@ fn render_optimistic_reply(
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(comment_avatar(reviewer_avatar, "you", cx))
+                .child(ui::avatar::comment_avatar(reviewer_avatar, "you", cx))
                 .child(div().text_sm().text_color(muted).child("you"))
                 .when(pending, |this| {
                     this.child(div().text_xs().text_color(muted).child("posting…"))

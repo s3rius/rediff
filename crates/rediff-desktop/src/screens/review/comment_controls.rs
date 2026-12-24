@@ -1,19 +1,22 @@
-//! The comment controls and composers the review screen's two surfaces
-//! share: the diff's thread cards and the review sheet's messages.
+//! The comment controls and composers the review screen's surfaces
+//! share: the diff's thread cards, the review sheet's messages, and
+//! the inline draft beneath a commented line.
 //!
-//! One implementation rides both. The Reply/Edit/Delete row and the
-//! reply and edit composers were written twice — once per surface — and
-//! the two copies drifted: the sheet's control row stood gated on its
-//! Reply button, so a message without one carried no Edit or Delete at
-//! all, while the thread's cards carried the row whole. This module is
-//! the single writing: [`comment_action_row`], [`reply_composer`], and
-//! [`edit_composer`], parameterised only by [`CommentSurface`], which
-//! names the handlers the controls dispatch and the ids they carry. The
-//! shape, the gating, and the labels live here once — a fix lands for
-//! every surface at once.
+//! One implementation rides every surface. The Reply/Edit/Delete row
+//! and the composers were written once per surface — and the copies
+//! drifted: the sheet's control row stood gated on its Reply button,
+//! so a message without one carried no Edit or Delete at all, while
+//! the thread's cards carried the row whole. This module is the single
+//! writing: [`comment_action_row`], [`draft_composer`],
+//! [`reply_composer`], and [`edit_composer`], parameterised only by
+//! [`CommentSurface`], which names the handlers the controls dispatch
+//! and the ids they carry. The shape, the gating, and the labels live
+//! here once — a fix lands for every surface at once.
+
+use std::rc::Rc;
 
 use gpui_kit::{
-    Entity, InteractiveElement as _, MouseButton, WeakEntity,
+    App, Entity, InteractiveElement as _, MouseButton, WeakEntity,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -135,7 +138,7 @@ pub(super) fn comment_action_row(
                 .label("Delete")
                 .tooltip("Delete this comment on GitHub")
                 .on_click(move |_, _, cx| {
-                    entity::with_weak(weak_delete.as_ref(), cx, move |screen, cx| {
+                    entity::with_weak(weak_delete.as_ref(), cx, |screen, cx| {
                         screen.delete_thread_comment(id, cx);
                     });
                 });
@@ -156,6 +159,84 @@ pub(super) fn comment_action_row(
     )
 }
 
+/// The composer box: the rich textarea over its Cancel and primary
+/// buttons — the shape every composer rides, written once. The box's
+/// context carries the Ctrl+Enter save binding, and the binding's
+/// handler lives here — local to the composer, not at the app's root.
+/// A press inside the box must not start a line selection — the
+/// controls own their presses.
+///
+/// `id_base` names the composer's ids and selector (`comment`,
+/// `reply`, `sheet-reply`, `edit`, …); `save_label` is the primary
+/// button's word. `cancel` and `save` dispatch the handlers through
+/// the handles the caller owns — they ride the button and the binding
+/// alike, one handler per door.
+fn composer_box(
+    id_base: &str,
+    input: &Entity<TextareaState>,
+    save_label: &'static str,
+    cancel: impl Fn(&mut App) + 'static,
+    save: impl Fn(&mut App) + 'static,
+) -> gpui_kit::AnyElement {
+    let cancel_id = format!("{id_base}-cancel");
+    let save_id = format!("{id_base}-save");
+    let selector = format!("{id_base}-composer");
+    let cancel_button = Button::new(cancel_id.clone())
+        .debug_selector(move || cancel_id)
+        .ghost()
+        .small()
+        .label("Cancel")
+        .on_click(move |_, _, cx| cancel(cx));
+    // The save handler rides the button and the Ctrl+Enter binding
+    // alike: one handler, two doors in — it stands shared between them.
+    let save = Rc::new(save);
+    let button_save = Rc::clone(&save);
+    let action_save = Rc::clone(&save);
+    let save_button = Button::new(save_id.clone())
+        .debug_selector(move || save_id)
+        .small()
+        .label(save_label)
+        .on_click(move |_, _, cx| button_save(cx));
+    v_flex()
+        .debug_selector(move || selector)
+        .gap_1()
+        .py_1()
+        .key_context("CommentComposer")
+        .on_action(move |_: &SaveComment, _window, cx| action_save(cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(Textarea::new(input).w_full().h(rems(4.)))
+        .child(
+            h_flex()
+                .gap_1()
+                .justify_end()
+                .child(cancel_button)
+                .child(save_button),
+        )
+        .into_any_element()
+}
+
+/// The inline draft composer beneath the line being commented: the
+/// rich box plus its controls — a comment is written where it sits,
+/// never in a popup. Save writes the store, Cancel discards the draft.
+pub(super) fn draft_composer(
+    input: &Entity<TextareaState>,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+) -> gpui_kit::AnyElement {
+    let weak_cancel = weak.cloned();
+    let weak_save = weak.cloned();
+    composer_box(
+        "comment",
+        input,
+        "Save",
+        move |cx| {
+            entity::with_weak(weak_cancel.as_ref(), cx, ReviewScreen::cancel_draft);
+        },
+        move |cx| {
+            entity::with_weak(weak_save.as_ref(), cx, ReviewScreen::save_draft);
+        },
+    )
+}
+
 /// The reply composer beneath the comment it answers: the rich box plus
 /// its controls — Save posts the reply immediately (the optimistic card
 /// standing in its place), Cancel discards it. One composer, both
@@ -169,51 +250,26 @@ pub(super) fn reply_composer(
     let Some(input) = input else {
         return div().into_any_element();
     };
-    let prefix = surface.composer_prefix();
+    let id_base = format!("{}reply", surface.composer_prefix());
     let weak_cancel = weak.cloned();
     let weak_save = weak.cloned();
-    let weak_action = weak.cloned();
-    let cancel = Button::new(format!("{prefix}reply-cancel"))
-        .debug_selector(move || format!("{prefix}reply-cancel"))
-        .ghost()
-        .small()
-        .label("Cancel")
-        .on_click(move |_, _, cx| {
-            entity::with_weak(weak_cancel.as_ref(), cx, move |screen, cx| match surface {
+    composer_box(
+        &id_base,
+        input,
+        "Reply",
+        move |cx| {
+            entity::with_weak(weak_cancel.as_ref(), cx, |screen, cx| match surface {
                 CommentSurface::Thread => screen.cancel_reply(cx),
                 CommentSurface::Sheet => screen.cancel_sheet_reply(cx),
             });
-        });
-    let save = Button::new(format!("{prefix}reply-save"))
-        .debug_selector(move || format!("{prefix}reply-save"))
-        .small()
-        .label("Reply")
-        .on_click(move |_, _, cx| {
-            entity::with_weak(weak_save.as_ref(), cx, move |screen, cx| match surface {
+        },
+        move |cx| {
+            entity::with_weak(weak_save.as_ref(), cx, |screen, cx| match surface {
                 CommentSurface::Thread => screen.save_reply(cx),
                 CommentSurface::Sheet => screen.save_sheet_reply(cx),
             });
-        });
-    v_flex()
-        .debug_selector(move || format!("{prefix}reply-composer"))
-        .gap_1()
-        .py_1()
-        // The box's context carries the Ctrl+Enter save binding, and the
-        // binding's handler lives here — local to the reply, not at the
-        // app's root.
-        .key_context("CommentComposer")
-        .on_action(move |_: &SaveComment, _window, cx| {
-            entity::with_weak(weak_action.as_ref(), cx, move |screen, cx| match surface {
-                CommentSurface::Thread => screen.save_reply(cx),
-                CommentSurface::Sheet => screen.save_sheet_reply(cx),
-            });
-        })
-        // A press inside the box must not start a line selection — the
-        // controls own their presses.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(Textarea::new(input).w_full().h(rems(4.)))
-        .child(h_flex().gap_1().justify_end().child(cancel).child(save))
-        .into_any_element()
+        },
+    )
 }
 
 /// The edit composer beneath the comment it rewrites: the rich box over
@@ -229,49 +285,24 @@ pub(super) fn edit_composer(
     let Some(input) = input else {
         return div().into_any_element();
     };
-    let prefix = surface.composer_prefix();
+    let id_base = format!("{}edit", surface.composer_prefix());
     let weak_cancel = weak.cloned();
     let weak_save = weak.cloned();
-    let weak_action = weak.cloned();
-    let cancel = Button::new(format!("{prefix}edit-cancel"))
-        .debug_selector(move || format!("{prefix}edit-cancel"))
-        .ghost()
-        .small()
-        .label("Cancel")
-        .on_click(move |_, _, cx| {
-            entity::with_weak(weak_cancel.as_ref(), cx, move |screen, cx| match surface {
+    composer_box(
+        &id_base,
+        input,
+        "Save",
+        move |cx| {
+            entity::with_weak(weak_cancel.as_ref(), cx, |screen, cx| match surface {
                 CommentSurface::Thread => screen.cancel_edit(cx),
                 CommentSurface::Sheet => screen.cancel_sheet_edit(cx),
             });
-        });
-    let save = Button::new(format!("{prefix}edit-save"))
-        .debug_selector(move || format!("{prefix}edit-save"))
-        .small()
-        .label("Save")
-        .on_click(move |_, _, cx| {
-            entity::with_weak(weak_save.as_ref(), cx, move |screen, cx| match surface {
+        },
+        move |cx| {
+            entity::with_weak(weak_save.as_ref(), cx, |screen, cx| match surface {
                 CommentSurface::Thread => screen.save_edit(cx),
                 CommentSurface::Sheet => screen.save_sheet_edit(cx),
             });
-        });
-    v_flex()
-        .debug_selector(move || format!("{prefix}edit-composer"))
-        .gap_1()
-        .py_1()
-        // The box's context carries the Ctrl+Enter save binding, and the
-        // binding's handler lives here — local to the edit, not at the
-        // app's root.
-        .key_context("CommentComposer")
-        .on_action(move |_: &SaveComment, _window, cx| {
-            entity::with_weak(weak_action.as_ref(), cx, move |screen, cx| match surface {
-                CommentSurface::Thread => screen.save_edit(cx),
-                CommentSurface::Sheet => screen.save_sheet_edit(cx),
-            });
-        })
-        // A press inside the box must not start a line selection — the
-        // controls own their presses.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(Textarea::new(input).w_full().h(rems(4.)))
-        .child(h_flex().gap_1().justify_end().child(cancel).child(save))
-        .into_any_element()
+        },
+    )
 }

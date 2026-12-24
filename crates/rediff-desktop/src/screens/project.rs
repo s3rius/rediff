@@ -44,6 +44,7 @@ use crate::{
     entity, pr_cache,
     screens::review::ReviewScreen,
     settings::DiffModePref,
+    ui,
     worker::{self, Outcome, ProjectInfo, ReviewTarget, WorkerHandle},
 };
 
@@ -762,42 +763,27 @@ impl ProjectScreen {
         let count = self.info.unstaged.unwrap_or_default();
         // The handler outlives the render — own the handle.
         let weak = self.weak_self.clone();
-        h_flex()
-            .flex_none()
-            .gap_2()
-            .items_center()
-            .px_3()
-            .py_2()
-            .debug_selector(|| "stage-all-strip".to_owned())
-            .border_b_1()
-            .border_color(cx.theme().border)
-            // A faint wash of the warning color: the strip reads as an
-            // alert in both themes — the same language the review's
-            // outdated banner speaks. The leftovers are real: the
-            // staged review would never read them.
-            .bg(cx.theme().colors.warning.alpha(0.12))
-            .child(
-                Icon::new(IconName::TriangleAlert)
-                    .size_4()
-                    .text_color(cx.theme().warning),
-            )
-            .child(div().flex_1().text_sm().child(format!(
+        ui::banner::warning(
+            format!(
                 "{count} file{} not in the index — untracked and unstaged changes stay out of the staged review.",
                 if count == 1 { "" } else { "s" },
-            )))
-            .child(
-                Button::new("stage-all")
-                    .warning()
-                    .small()
-                    .icon(IconName::Plus)
-                    .label(if self.staging { "Staging…" } else { "Stage all" })
-                    .disabled(self.staging)
-                    .tooltip("Run git add -A: stage every uncommitted change so the staged review reads it")
-                    .on_click(move |_, _, cx| {
-                        entity::with_weak(weak.as_ref(), cx, Self::stage_all);
-                    }),
-            )
-            .into_any_element()
+            ),
+            cx,
+        )
+        .debug_selector(|| "stage-all-strip".to_owned())
+        .child(
+            Button::new("stage-all")
+                .warning()
+                .small()
+                .icon(IconName::Plus)
+                .label(if self.staging { "Staging…" } else { "Stage all" })
+                .disabled(self.staging)
+                .tooltip("Run git add -A: stage every uncommitted change so the staged review reads it")
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak.as_ref(), cx, Self::stage_all);
+                }),
+        )
+        .into_any_element()
     }
 
     /// The pinned staged row: the picker's own row language — the label
@@ -1421,24 +1407,14 @@ impl PickerDelegate {
                     // answer the request carries is what the row is
                     // read for — approved, or changes requested. A
                     // request carrying no verdict stands no badge.
-                    // The app's labels stand outlined, every one — the
-                    // verdict rides the same rule the review page's
-                    // header badge does, the list and the page reading
-                    // alike.
+                    // The tag rides the app's one verdict shape — the
+                    // list and the review page reading alike.
                     .when_some(pr.review_decision, |this, decision| {
-                        let (tag, verdict) = match decision {
-                            ReviewDecision::Approved => {
-                                (Tag::success().outline().small(), "approved")
-                            }
-                            ReviewDecision::ChangesRequested => {
-                                (Tag::danger().outline().small(), "changes requested")
-                            }
-                        };
                         this.child(
                             div()
                                 .debug_selector(|| "pr-row-verdict".to_owned())
                                 .flex_none()
-                                .child(tag.child(verdict)),
+                                .child(ui::tag::review_decision_tag(decision)),
                         )
                     })
                     .when(pr.fork, |this| {

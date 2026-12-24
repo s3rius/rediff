@@ -2191,7 +2191,7 @@ impl Render for RediffApp {
                         // switch on the spot: no transition configured.
                         let column = v_flex().flex_1().min_w_0().h_full();
                         if self.opening.is_some() {
-                            column.child(loading_pane(&self.opening_mood, cx))
+                            column.child(ui::status::loading_pane(self.opening_mood.as_str(), cx))
                         } else {
                             column.child(
                                 NavStack::new(&stack)
@@ -2560,22 +2560,6 @@ const fn open_progress_line(phase: &worker::OpenProgress) -> &'static str {
         worker::OpenProgress::MaterializingWorktree => "Creating the review worktree…",
         worker::OpenProgress::CleaningUpPreviousSession => "Cleaning up the previous session…",
     }
-}
-
-/// The centered loading pane: spinner + a fun line — the status bar
-/// carries what actually runs; the pane stands on the mood.
-fn loading_pane(mood: &str, cx: &Context<RediffApp>) -> impl IntoElement {
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .child(Spinner::new())
-        .child(
-            div()
-                .text_color(cx.theme().muted_foreground)
-                .child(mood.to_owned()),
-        )
 }
 
 #[cfg(test)]

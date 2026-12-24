@@ -46,6 +46,7 @@ use crate::{
     app::Toast,
     entity,
     settings::UiSettings,
+    ui,
     worker::{self, PeekContext, PeekKind, PeekLocation},
 };
 
@@ -437,21 +438,7 @@ impl Render for PeekSheetView {
 /// The pane while the query is in flight: the spinner and the word
 /// being looked up.
 fn loading_pane(word: &str, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .child(Spinner::new())
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("Looking up `{word}`…")),
-        )
-        .into_any_element()
+    ui::status::loading_pane(format!("Looking up `{word}`…"), cx)
 }
 
 /// The picker's list: one row per location — `path:line`, the name when
@@ -606,12 +593,7 @@ fn file_pane(
     match (&file.error, &file.content) {
         (Some(error), _) => centered_text_pane(error.clone(), cx),
         // The read is still in flight.
-        (None, None) => div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
+        (None, None) => ui::status::centered()
             .child(Spinner::new())
             .into_any_element(),
         // An empty file carries no code to read.
@@ -671,13 +653,7 @@ fn file_pane(
 
 /// A centered muted-text pane: the peek sheets' errors and emptiness.
 fn centered_text_pane(text: String, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_2()
+    ui::status::centered()
         .px_4()
         .child(
             div()

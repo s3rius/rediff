@@ -49,17 +49,17 @@ use rediff_core::{
     github::{PullRequestReview, ReviewCommentSide, ReviewThread, ThreadComment},
 };
 
-use crate::entity;
+use crate::{
+    entity,
+    ui::{avatar, tag},
+};
 
 use super::{
     ReviewScreen,
     comment_controls::{CommentSurface, comment_action_row, edit_composer, reply_composer},
     discussion,
     threads::{OptimisticReply, ReplyDraft, reply_roots},
-    view::{
-        ThreadPinReason, author_name, comment_avatar, render_body_segments, review_state_tag,
-        thread_anchor_resolves,
-    },
+    view::{ThreadPinReason, author_name, render_body_segments, thread_anchor_resolves},
 };
 
 /// The fraction of the window the sheet covers: a review's comments
@@ -615,9 +615,9 @@ fn sheet_author_line(
     let muted = cx.theme().muted_foreground;
     let pending = message.pending.is_some();
     let avatar = if pending {
-        comment_avatar(snapshot.reviewer_avatar.as_deref(), "you", cx)
+        avatar::comment_avatar(snapshot.reviewer_avatar.as_deref(), "you", cx)
     } else {
-        comment_avatar(message.avatar_url.as_deref(), &message.author, cx)
+        avatar::comment_avatar(message.avatar_url.as_deref(), &message.author, cx)
     };
     let name = if pending {
         div()
@@ -866,7 +866,7 @@ fn review_sheet_builder(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(comment_avatar(
+                    .child(avatar::comment_avatar(
                         review.avatar_url.as_deref(),
                         &review.author,
                         cx,
@@ -877,7 +877,7 @@ fn review_sheet_builder(
                         &review.author,
                         cx,
                     ))
-                    .child(review_state_tag(review.state, cx))
+                    .child(tag::review_state_tag(review.state, cx))
                     .when_some(review.submitted_at.as_deref(), |this, submitted_at| {
                         // The posting time reads at a glance — `3 days
                         // ago` — over the absolute stamp's tooltip.

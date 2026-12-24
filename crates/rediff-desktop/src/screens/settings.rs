@@ -10,8 +10,7 @@ use std::collections::HashMap;
 
 use futures::{StreamExt as _, channel::oneshot};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, IntoElement, Render, SharedString, WeakEntity,
-    Window,
+    AppContext as _, Context, Entity, IntoElement, Render, SharedString, WeakEntity, Window,
     component::{
         ActiveTheme as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -37,6 +36,7 @@ use crate::{
     config::{self, LspServerDraft},
     entity, github_auth,
     settings::{DiffModePref, TestsFilter},
+    ui,
     update::{self, CheckOutcome, InstallTarget, UpdateView},
 };
 
@@ -1109,10 +1109,10 @@ fn github_account_group(
                     .gap_2()
                     .child(status_line(
                         &format!("Visit {verification_uri} and enter the code"),
-                        Some(copy_button(
+                        Some(ui::copy::copy_button(
+                            "copy-github-uri",
                             verification_uri,
                             "Copy the verification URL",
-                            "copy-github-uri",
                         )),
                         muted,
                     ))
@@ -1126,10 +1126,10 @@ fn github_account_group(
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .child(user_code.clone()),
                             )
-                            .child(copy_button(
+                            .child(ui::copy::copy_button(
+                                "copy-github-user-code",
                                 user_code,
                                 "Copy the code",
-                                "copy-github-user-code",
                             )),
                     )
                     .child(
@@ -1195,20 +1195,6 @@ fn sign_out_button(weak: Option<WeakEntity<SettingsScreen>>) -> Button {
             entity::with_weak(weak.as_ref(), cx, |screen, cx| {
                 screen.sign_out_github(cx);
             });
-        })
-}
-
-/// A copy control: `text` onto the clipboard at one click. The
-/// device flow's code and verification URL are labels gpui does not
-/// select — the button is how they reach the reviewer's paste.
-fn copy_button(text: String, tooltip: &'static str, id: &'static str) -> Button {
-    Button::new(id)
-        .ghost()
-        .xsmall()
-        .icon(IconName::Copy)
-        .tooltip(tooltip)
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         })
 }
 
