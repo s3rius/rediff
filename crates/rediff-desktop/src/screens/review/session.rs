@@ -55,11 +55,10 @@ impl ReviewScreen {
             // the last fetched answer up at once and the fetch replaces
             // it when it lands — the sidebar's Checks section renders
             // them from the first answer on. The runs awaiting approval
-            // ride quiet beside them: no cache — a waiting run is
+            // ride the same fetch: no cache — a waiting run is
             // fleeting — the section's own footing covers the wait.
             self.load_cached_checks(checks_cache::default_dir().as_deref(), cx);
-            self.fetch_check_runs(cx);
-            self.fetch_pending_runs(cx);
+            self.fetch_checks(cx);
             self.split_started = true;
         }
         self.dispatch_review(cx)
@@ -683,13 +682,12 @@ impl ReviewScreen {
     /// target that is no pull request has no head to move.
     pub fn note_pr_head_moved(&mut self, cx: &mut Context<Self>) {
         // The head moved: the Checks section re-reads the fresh
-        // commit's checks — the worker resolves the fresh head SHA
-        // itself, so the new commit's checks replace the old ones — and
-        // the runs awaiting approval on the fresh head ride quiet
-        // beside them. A target that is no pull request has no head to
-        // move (the fetch guards it itself).
-        self.fetch_check_runs_quiet(cx);
-        self.fetch_pending_runs(cx);
+        // commit's checks and the runs awaiting approval on it — the
+        // worker resolves the fresh head SHA once for both, so the new
+        // commit's answers replace the old ones. A target that is no
+        // pull request has no head to move (the fetch guards it
+        // itself).
+        self.fetch_checks_quiet(cx);
         if self.pr_number().is_none() || self.outdated {
             return;
         }

@@ -384,8 +384,9 @@ pub struct ReviewScreen {
     checks: Option<Vec<rediff_core::github::CheckRun>>,
     /// The last fetch's complaint, standing inline until a fetch lands.
     checks_error: Option<String>,
-    /// A checks fetch is in flight: the poll does not queue behind it,
-    /// and a slow API never stacks polls.
+    /// The checks' fetch — the head's check runs and the runs awaiting
+    /// approval on it — is in flight: the poll does not queue behind
+    /// it, and a slow API never stacks polls.
     checks_fetching: bool,
     /// The PR head's workflow runs awaiting approval — the fork and
     /// first-time-contributor gate. `None` until the first fetch lands,
@@ -396,9 +397,6 @@ pub struct ReviewScreen {
     /// The last pending-runs fetch's complaint, standing inline until a
     /// fetch lands — the section's own, never a toast.
     pending_runs_error: Option<String>,
-    /// A pending-runs fetch is in flight: the poll does not queue behind
-    /// it, and a slow API never stacks polls.
-    pending_runs_fetching: bool,
     /// The run whose approval is in flight: its row's Approve button
     /// stands the spinner and ignores its click until the answer lands.
     approving_run: Option<u64>,
@@ -637,7 +635,6 @@ impl ReviewScreen {
             checks_fetching: false,
             pending_runs: None,
             pending_runs_error: None,
-            pending_runs_fetching: false,
             approving_run: None,
             comment_baseline: None,
             review_baseline: None,
@@ -1843,13 +1840,13 @@ mod tests {
         assert!(patches, "the patches section stands as it was");
     }
 
-    /// The pending-runs fetch rides the pull-request review's open and
+    /// The checks' fetch rides the pull-request review's open and
     /// the guards stand: a working-tree review has no pull request to
     /// read, and a fetch in flight is not queued behind. The repo
     /// stands nowhere near the machine's own — a repository with no
     /// origin fails the fetch before any network.
     #[gpui_kit::test]
-    fn the_pending_runs_fetch_rides_the_pull_request_open(cx: &mut gpui_kit::TestAppContext) {
+    fn the_checks_fetch_rides_the_pull_request_open(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
@@ -1862,10 +1859,10 @@ mod tests {
         );
         settle(cx);
         screen.update(cx, |screen, cx| {
-            screen.fetch_pending_runs(cx);
+            screen.fetch_checks(cx);
             assert!(
-                !screen.pending_runs_fetching,
-                "a working-tree review fetches no pending runs"
+                !screen.checks_fetching,
+                "a working-tree review fetches no checks"
             );
         });
         // The pull-request review: the fetch goes out…
@@ -1881,11 +1878,11 @@ mod tests {
         // races the landing.
         cx.cx.dispatcher.allow_parking();
         screen.update(cx, |screen, cx| {
-            screen.fetch_pending_runs(cx);
-            assert!(screen.pending_runs_fetching, "the fetch went out");
+            screen.fetch_checks(cx);
+            assert!(screen.checks_fetching, "the fetch went out");
             // …and a second call with one in flight stands down.
-            screen.fetch_pending_runs(cx);
-            assert!(screen.pending_runs_fetching, "the in-flight fetch stands");
+            screen.fetch_checks(cx);
+            assert!(screen.checks_fetching, "the in-flight fetch stands");
         });
     }
 

@@ -8,9 +8,9 @@
 //! `filter=latest`: the latest attempt per check) — read off the base
 //! repository. The fetch stands on the session's open, the feedback
 //! poll's cadence, and the head-move alike; the worker resolves the
-//! head SHA itself, so a moved head simply re-reads. A failure stands
-//! the complaint inline — the section's own, never a toast — and
-//! whatever the list held stands.
+//! head SHA once for both reads, so a moved head simply re-reads. A
+//! failure stands the complaint inline — the section's own, never a
+//! toast — and whatever the list held stands.
 //!
 //! The runs awaiting approval — the fork and first-time-contributor
 //! gate — ride a second answer: a waiting run is a workflow run, not a
@@ -56,33 +56,38 @@ impl ReviewScreen {
     /// The checks' fetch, riding the status bar: the open's fetch and
     /// the retry's click carry the bar's entry from their start to
     /// their end. The poll's tick and the watcher's refreshes ride the
-    /// quiet stand — [`fetch_check_runs_quiet`](Self::fetch_check_runs_quiet).
-    pub(super) fn fetch_check_runs(&mut self, cx: &mut Context<Self>) {
-        self.dispatch_check_runs(false, cx);
+    /// quiet stand — [`fetch_checks_quiet`](Self::fetch_checks_quiet).
+    pub(super) fn fetch_checks(&mut self, cx: &mut Context<Self>) {
+        self.dispatch_checks(false, cx);
     }
 
     /// The checks' fetch, quiet: a background read carries no status-bar
     /// entry — the poll's tick and the head-move's refresh ride it. The
     /// section's own footing stands its progress.
-    pub(super) fn fetch_check_runs_quiet(&mut self, cx: &mut Context<Self>) {
-        self.dispatch_check_runs(true, cx);
+    pub(super) fn fetch_checks_quiet(&mut self, cx: &mut Context<Self>) {
+        self.dispatch_checks(true, cx);
     }
 
     /// The checks' fetch's body: the worker reads the pull request's
-    /// head's check runs and the answer stands up in the sidebar's
-    /// Checks section. Guarded — a read already in flight is not queued
-    /// behind, and a target that is no pull request has no checks to
-    /// read. The landing drops when the screen's pull request changed
-    /// meanwhile; a failure stands the complaint inline — the section's
-    /// own, never a toast — and whatever the list held stands. The
-    /// answer lands in the cache: the next open stands it up at once.
+    /// head's check runs and the runs awaiting approval on it — the
+    /// head SHA resolved once for both — and the answer stands up in
+    /// the sidebar's Checks section. Guarded — a read already in
+    /// flight is not queued behind, and a target that is no pull
+    /// request has no checks to read. The landing drops when the
+    /// screen's pull request changed meanwhile; each read's failure
+    /// stands its own complaint inline — the section's, never a
+    /// toast — and whatever the list held stands. The checks' answer
+    /// lands in the cache: the next open stands it up at once. The
+    /// runs awaiting approval stand without one — a waiting run is
+    /// fleeting, approved or settled within the hour, and a cached
+    /// stand would outlive it.
     ///
     /// The drain drops same-class jobs behind a newer one — the open's
     /// fetch rides behind the review's dispatch, the sheet's logs behind
     /// the poll's tick — so a dropped job re-rides once: the retry
     /// lands when the worker frees, and the reviewer's wait ends with
     /// the answer rather than the drop.
-    fn dispatch_check_runs(&mut self, quiet: bool, cx: &mut Context<Self>) {
+    fn dispatch_checks(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(number) = self.pr_number() else {
             return;
         };
@@ -100,7 +105,7 @@ impl ReviewScreen {
         }
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::FetchCheckRuns {
+        if !self.worker.send(worker::Job::FetchChecks {
             repo,
             number,
             reply: tx,
@@ -125,7 +130,7 @@ impl ReviewScreen {
                 let retry = this.upgrade().and_then(|screen| {
                     screen.update(cx, |screen, _cx| {
                         let (tx, rx) = futures::channel::oneshot::channel();
-                        let sent = screen.worker.send(worker::Job::FetchCheckRuns {
+                        let sent = screen.worker.send(worker::Job::FetchChecks {
                             repo: screen.repo_root.clone(),
                             number,
                             reply: tx,
@@ -146,31 +151,46 @@ impl ReviewScreen {
                     // The staleness guard: the answer stands only for
                     // the pull request it was fetched for — a screen
                     // that moved to another request in the window drops
-                    // it whole.
-                    if screen.pr_number() == Some(number) {
-                        match outcome {
-                            Some(worker::Outcome::CheckRuns(Ok(checks))) => {
-                                // The answer stands in the cache: the
-                                // next open renders it at once, this
-                                // session's fetch replacing it as it
-                                // lands.
-                                checks_cache::store(
-                                    checks_cache::default_dir().as_deref(),
-                                    &screen.repo_root,
-                                    number,
-                                    &checks,
-                                );
+                    // it whole. No answer at all — the job dropped
+                    // twice or the worker went away — stands nothing:
+                    // the next tick asks again.
+                    if screen.pr_number() == Some(number)
+                        && let Some(worker::Outcome::Checks(answer)) = outcome
+                    {
+                        // The checks' answer stands in the cache:
+                        // the next open renders it at once, this
+                        // session's fetch replacing it as it
+                        // lands. The runs awaiting approval stand
+                        // without one — a waiting run is
+                        // fleeting.
+                        if let Ok(checks) = &answer.checks {
+                            checks_cache::store(
+                                checks_cache::default_dir().as_deref(),
+                                &screen.repo_root,
+                                number,
+                                checks,
+                            );
+                        }
+                        match answer.checks {
+                            Ok(checks) => {
                                 screen.checks = Some(checks);
                                 screen.checks_error = None;
                             }
-                            Some(worker::Outcome::CheckRuns(Err(err))) => {
-                                // The complaint stands inline until a
-                                // fetch lands; the list stands as it was.
+                            Err(err) => {
+                                // The complaint stands inline until
+                                // a fetch lands; the list stands as
+                                // it was.
                                 screen.checks_error = Some(err);
                             }
-                            // The job was dropped twice or the worker
-                            // went away: the next tick asks again.
-                            _ => {}
+                        }
+                        match answer.pending {
+                            Ok(runs) => {
+                                screen.pending_runs = Some(runs);
+                                screen.pending_runs_error = None;
+                            }
+                            Err(err) => {
+                                screen.pending_runs_error = Some(err);
+                            }
                         }
                     }
                     cx.notify();
@@ -204,70 +224,6 @@ impl ReviewScreen {
             self.checks = Some(checks);
             cx.notify();
         }
-    }
-
-    /// The pending-runs fetch: the worker reads the pull request's
-    /// head's workflow runs off the Actions API and the waiting ones —
-    /// the fork and first-time-contributor gate — stand up in the
-    /// sidebar's Checks section above the check runs. Quiet by design:
-    /// a background read carries no status-bar entry, and the section's
-    /// own footing stands its progress. Guarded — a read already in
-    /// flight is not queued behind, and a target that is no pull
-    /// request has no runs to read. The landing drops when the screen's
-    /// pull request changed meanwhile; a failure stands the complaint
-    /// inline — the section's own, never a toast — and whatever the
-    /// list held stands. No cache: a waiting run is fleeting — approved
-    /// or settled within the hour — and a cached stand would outlive it.
-    pub(super) fn fetch_pending_runs(&mut self, cx: &mut Context<Self>) {
-        let Some(number) = self.pr_number() else {
-            return;
-        };
-        if self.pending_runs_fetching {
-            return;
-        }
-        self.pending_runs_fetching = true;
-        let repo = self.repo_root.clone();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::FetchPendingWorkflowRuns {
-            repo,
-            number,
-            reply: tx,
-        }) {
-            self.pending_runs_fetching = false;
-            return;
-        }
-        // The fetch stands under way: the section renders with it.
-        cx.notify();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            if let Some(screen) = this.upgrade() {
-                screen.update(cx, |screen, cx| {
-                    screen.pending_runs_fetching = false;
-                    // The staleness guard: the answer stands only for
-                    // the pull request it was fetched for — a screen
-                    // that moved to another request in the window drops
-                    // it whole.
-                    if screen.pr_number() == Some(number) {
-                        match outcome {
-                            Some(worker::Outcome::PendingWorkflowRuns(Ok(runs))) => {
-                                screen.pending_runs = Some(runs);
-                                screen.pending_runs_error = None;
-                            }
-                            Some(worker::Outcome::PendingWorkflowRuns(Err(err))) => {
-                                // The complaint stands inline until a
-                                // fetch lands; the list stands as it was.
-                                screen.pending_runs_error = Some(err);
-                            }
-                            // The job was dropped or the worker went
-                            // away: the next tick asks again.
-                            _ => {}
-                        }
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
     }
 
     /// The run's approval: the row's Approve button fires it — the fork
@@ -321,8 +277,7 @@ impl ReviewScreen {
                                 format!("Approved workflow run {id}"),
                                 cx,
                             );
-                            screen.fetch_pending_runs(cx);
-                            screen.fetch_check_runs_quiet(cx);
+                            screen.fetch_checks_quiet(cx);
                         }
                         Some(worker::Outcome::WorkflowRunApproved(Err(err))) => {
                             crate::app::toast(
@@ -909,7 +864,7 @@ fn checks_error_row(
         .on_click(move |_, _, cx| {
             let weak = weak.clone();
             entity::with_weak(weak.as_ref(), cx, |screen, cx| {
-                screen.fetch_check_runs(cx);
+                screen.fetch_checks(cx);
             });
         })
         .child(

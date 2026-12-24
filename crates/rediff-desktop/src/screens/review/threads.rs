@@ -131,12 +131,12 @@ impl ReviewScreen {
     }
 
     /// One poll tick: re-read the pull request's feedback — the
-    /// threads, the reviews beside them, the head's check runs, and the
-    /// runs awaiting approval on the head — when a pull-request review
-    /// stands. A fetch in flight speaks for itself — every read guards
-    /// its own footing: the replies must not interleave, and a slow API
-    /// must not queue polls behind it. The tick rides quiet: a
-    /// background read carries no status-bar entry.
+    /// threads, the reviews beside them, and the head's checks and
+    /// runs awaiting approval — when a pull-request review stands. A
+    /// fetch in flight speaks for itself — every read guards its own
+    /// footing: the replies must not interleave, and a slow API must
+    /// not queue polls behind it. The tick rides quiet: a background
+    /// read carries no status-bar entry.
     pub(super) fn feedback_tick(&mut self, cx: &mut Context<Self>) {
         // A target that is no pull request has no feedback to read.
         if !self.is_pr_review() {
@@ -144,8 +144,7 @@ impl ReviewScreen {
         }
         self.fetch_threads(cx);
         self.fetch_reviews_quiet(cx);
-        self.fetch_check_runs_quiet(cx);
-        self.fetch_pending_runs(cx);
+        self.fetch_checks_quiet(cx);
     }
 
     /// The threads' fetch: the worker reads the pull request's review

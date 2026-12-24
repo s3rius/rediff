@@ -8,7 +8,11 @@
 //!   their discussions, reviews, and review threads, and publishes the
 //!   review — every call riding octocrab's request pipeline (the
 //!   bearer header, the retries, the redirects, the error mapping) over
-//!   the workspace's reqwest transport. The answers are read by this
+//!   the workspace's reqwest transport. The poll's reads ride
+//!   conditional requests: the last answer's `ETag` stands as
+//!   `If-None-Match`, GitHub's 304 for an unchanged resource costs no
+//!   rate limit, and the answer's body stands in the process's answer
+//!   cache until the resource moves. The answers are read by this
 //!   module's own shapes: the API's leniency — a null it may send, an
 //!   account GitHub has lost, a state it has not spelled yet — stands
 //!   in every read, and one unspelled field never rejects a whole
@@ -38,6 +42,8 @@
 //! repository — the fork's commit included — which [`crate::git`]
 //! fetches into rediff's own ref namespace.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use octocrab::Octocrab;
@@ -836,6 +842,95 @@ fn api_client(token: SecretString) -> RediffResult<Octocrab> {
         .map_err(|err| RediffError::GitHub(format!("cannot build the GitHub client: {err}")))
 }
 
+// ----------------------------------------------------------------------
+// The conditional reads' answer cache
+// ----------------------------------------------------------------------
+
+/// One stored answer: the `ETag` GitHub's own answer carried and the
+/// body it carried. The cache keys on the request URL — the same URL
+/// reads the same resource, and the stored pair stands the next read's
+/// conditional ask.
+#[derive(Clone)]
+struct CachedAnswer {
+    /// The `ETag` header exactly as GitHub sent it — quotes and all —
+    /// sent back verbatim as the next read's `If-None-Match`.
+    etag: String,
+    /// The body the `ETag` identified: the parse's raw material when
+    /// GitHub answers 304 and carries none of its own.
+    body: String,
+}
+
+/// The most answers the cache stands at once. The poll's URLs are a
+/// handful per repository and pull request; the cap stands the
+/// process's memory bounded — the cache clears whole when an answer
+/// would stand over the full mark, and the next round of reads simply
+/// refills it with one full pass.
+const ANSWER_CACHE_MAX: usize = 64;
+
+/// The process's stored answers, keyed by request URL. Every read
+/// rides the one review worker — the jobs run one at a time — and the
+/// mutex stands the rare concurrent reach anyway. A poisoned lock
+/// stands its contents over: the cache holds nothing but answers and
+/// their stamps, and a panic anywhere else in the process has already
+/// said whatever it had to say.
+static ANSWER_CACHE: OnceLock<Mutex<HashMap<String, CachedAnswer>>> = OnceLock::new();
+
+/// The cache as it stands — built on the first reach.
+fn answer_cache() -> &'static Mutex<HashMap<String, CachedAnswer>> {
+    ANSWER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The lock over the cache, its contents stood over a poisoned lock.
+fn answer_cache_lock() -> std::sync::MutexGuard<'static, HashMap<String, CachedAnswer>> {
+    answer_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The `ETag` GitHub's last answer for `url` carried, when one stands —
+/// the next read's `If-None-Match`.
+fn cached_etag(url: &str) -> Option<String> {
+    answer_cache_lock()
+        .get(url)
+        .map(|answer| answer.etag.clone())
+}
+
+/// The body the cache stands for `url`, when one stands — the 304's
+/// parse's raw material.
+fn cached_body(url: &str) -> Option<String> {
+    answer_cache_lock()
+        .get(url)
+        .map(|answer| answer.body.clone())
+}
+
+/// Stand `etag` and `body` as the stored answer for `url`, through
+/// [`insert_answer`].
+fn store_answer(url: &str, etag: &str, body: &str) {
+    insert_answer(&mut answer_cache_lock(), url, etag, body);
+}
+
+/// Stand the answer for `url` in `cache`, the cache clearing whole
+/// when it stands full ([`ANSWER_CACHE_MAX`]). The bound's own shape,
+/// stood pure so a test can pin it without riding the process's cache.
+fn insert_answer(cache: &mut HashMap<String, CachedAnswer>, url: &str, etag: &str, body: &str) {
+    if cache.len() >= ANSWER_CACHE_MAX {
+        cache.clear();
+    }
+    cache.insert(
+        url.to_owned(),
+        CachedAnswer {
+            etag: etag.to_owned(),
+            body: body.to_owned(),
+        },
+    );
+}
+
+/// Forget `url`'s stored answer — a fresh answer carrying no `ETag`
+/// stands nothing to condition on, and the old one must not ride.
+fn forget_answer(url: &str) {
+    answer_cache_lock().remove(url);
+}
+
 /// The GitHub API client: one token, one octocrab client, every call
 /// authenticated with it.
 ///
@@ -894,6 +989,78 @@ impl GithubClient {
         Err(github_status_error(status, &body))
     }
 
+    /// GET `url` conditionally, reading the answer as JSON into `T` —
+    /// the poll's reads ride it. The last answer's `ETag` rides as
+    /// `If-None-Match` when one stands: GitHub answers an unchanged
+    /// resource with 304 and carries no body of its own, and a 304
+    /// costs no rate limit — the poll's steady state stands free
+    /// until the resource moves. The fresh answer's `ETag` and body
+    /// stand in the cache for the next read; an answer carrying no
+    /// `ETag` stands nothing to condition on, and the old one is
+    /// forgotten. A failure names itself the way every read's does:
+    /// a rejected sign-in in as many words, any other status through
+    /// the error map, and an answer that will not read named by its
+    /// own `complaint`.
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        complaint: &str,
+    ) -> RediffResult<T> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(etag) = cached_etag(url) {
+            // The ETag rode a header of its own: it stands a valid
+            // header value — the ask stands down rather than fail the
+            // read over an unreachable spelling.
+            if let Ok(value) = etag.parse() {
+                headers.insert("If-None-Match", value);
+            }
+        }
+        let response = self
+            .octo
+            ._get_with_headers(url, Some(headers))
+            .await
+            .map_err(|err| github_error(&err, complaint))?;
+        let status = response.status();
+        // The unchanged answer: GitHub says the stored body stands —
+        // the parse reads it, no body of its own riding. A 304 the
+        // cache stands no body for cannot stand: the ask carried an
+        // ETag the cache issued, and the entry fell out from under
+        // it — the read fails rather than guess.
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            let body = cached_body(url).ok_or_else(|| {
+                github_status_error(status, "the cache stands no body for the ETag it was sent")
+            })?;
+            return parse_json(&body, complaint);
+        }
+        if !status.is_success() {
+            // The refusal rides the error map: a rejected sign-in in
+            // as many words, any other status naming itself and the
+            // complaint.
+            octocrab::map_github_error(response)
+                .await
+                .map_err(|err| github_error(&err, complaint))?;
+            // The map answers `Err` on every failure — a status that
+            // failed and yet answered clean stands the complaint
+            // rather than a body.
+            return Err(github_status_error(status, ""));
+        }
+        // The fresh answer: its ETag stands for the next read's ask
+        // when it carries one, its body rides into the parse.
+        let etag = response
+            .headers()
+            .get("ETag")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = self.octo.body_to_string(response).await.map_err(|err| {
+            RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
+        })?;
+        match etag {
+            Some(etag) => store_answer(url, &etag, &body),
+            None => forget_answer(url),
+        }
+        parse_json(&body, complaint)
+    }
+
     /// The open pull requests of `repo`, newest first. A failure —
     /// network, status, or a shape GitHub did not send — names itself;
     /// a rate-limited or rejected token says so in as many words.
@@ -906,11 +1073,7 @@ impl GithubClient {
             urlencoding::encode(&repo.owner),
             urlencoding::encode(&repo.name),
         );
-        let pulls: Vec<ApiPullRequest> = self
-            .octo
-            .get(&url, None::<&()>)
-            .await
-            .map_err(|err| github_error(&err, "is not a pull-request list"))?;
+        let pulls: Vec<ApiPullRequest> = self.get_json(&url, "is not a pull-request list").await?;
         Ok(pulls.iter().map(to_pull_request).collect())
     }
 
@@ -954,11 +1117,7 @@ impl GithubClient {
             urlencoding::encode(&repo.owner),
             urlencoding::encode(&repo.name),
         );
-        let pull: ApiPullRequest = self
-            .octo
-            .get(&url, None::<&()>)
-            .await
-            .map_err(|err| github_error(&err, "is not a pull request"))?;
+        let pull: ApiPullRequest = self.get_json(&url, "is not a pull request").await?;
         pull.head
             .and_then(|head| head.sha)
             .filter(|sha| !sha.trim().is_empty())
@@ -1098,11 +1257,8 @@ impl GithubClient {
                 urlencoding::encode(&repo.owner),
                 urlencoding::encode(&repo.name),
             );
-            let page_listed: Vec<ListedReviewComment> = self
-                .octo
-                .get(&url, None::<&()>)
-                .await
-                .map_err(|err| github_error(&err, "is not a comment list"))?;
+            let page_listed: Vec<ListedReviewComment> =
+                self.get_json(&url, "is not a comment list").await?;
             let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
             listed.extend(page_listed);
             if last {
@@ -1128,11 +1284,8 @@ impl GithubClient {
             urlencoding::encode(&repo.owner),
             urlencoding::encode(&repo.name),
         );
-        let details: ApiPullRequestDetails = self
-            .octo
-            .get(&url, None::<&()>)
-            .await
-            .map_err(|err| github_error(&err, "is not a pull-request page"))?;
+        let details: ApiPullRequestDetails =
+            self.get_json(&url, "is not a pull-request page").await?;
         Ok(PullRequestDiscussion {
             body: details.body,
             author: details
@@ -1167,11 +1320,8 @@ impl GithubClient {
                 urlencoding::encode(&repo.owner),
                 urlencoding::encode(&repo.name),
             );
-            let page_listed: Vec<ApiPullRequestReview> = self
-                .octo
-                .get(&url, None::<&()>)
-                .await
-                .map_err(|err| github_error(&err, "is not a review list"))?;
+            let page_listed: Vec<ApiPullRequestReview> =
+                self.get_json(&url, "is not a review list").await?;
             let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
             listed.extend(page_listed.into_iter().map(to_pull_request_review));
             if last {
@@ -1210,10 +1360,7 @@ impl GithubClient {
                 urlencoding::encode(&repo.name),
             );
             let page_listed: Vec<ApiReviewThreadComment> =
-                self.octo
-                    .get(&url, None::<&()>)
-                    .await
-                    .map_err(|err| github_error(&err, "is not a review-comment list"))?;
+                self.get_json(&url, "is not a review-comment list").await?;
             let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
             listed.extend(page_listed);
             if last {
@@ -1293,11 +1440,7 @@ impl GithubClient {
                 urlencoding::encode(&repo.owner),
                 urlencoding::encode(&repo.name),
             );
-            let page_runs: ApiCheckRuns = self
-                .octo
-                .get(&url, None::<&()>)
-                .await
-                .map_err(|err| github_error(&err, "is not a check-run list"))?;
+            let page_runs: ApiCheckRuns = self.get_json(&url, "is not a check-run list").await?;
             let last =
                 page_runs.check_runs.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
             runs.extend(page_runs.check_runs.iter().map(to_check_run));
@@ -1328,11 +1471,7 @@ impl GithubClient {
             urlencoding::encode(&repo.name),
             urlencoding::encode(head_sha),
         );
-        let page: ApiWorkflowRuns = self
-            .octo
-            .get(&url, None::<&()>)
-            .await
-            .map_err(|err| github_error(&err, "is not a workflow-run list"))?;
+        let page: ApiWorkflowRuns = self.get_json(&url, "is not a workflow-run list").await?;
         Ok(awaiting_approval(&page.workflow_runs))
     }
 
@@ -1669,6 +1808,14 @@ fn github_status_error(status: reqwest::StatusCode, message: &str) -> RediffErro
         "the GitHub API returned {status}: {}",
         excerpt(message)
     ))
+}
+
+/// The body as JSON into `T`, the complaint naming what the answer
+/// was expected to carry when it would not read — the error map's own
+/// spelling for an answer that will not parse.
+fn parse_json<T: serde::de::DeserializeOwned>(body: &str, complaint: &str) -> RediffResult<T> {
+    serde_json::from_str(body)
+        .map_err(|err| RediffError::GitHub(format!("the GitHub API's answer {complaint}: {err}")))
 }
 
 // ----------------------------------------------------------------------
@@ -4579,6 +4726,77 @@ mod tests {
             awaiting_approval(&bare.workflow_runs)[0].name,
             "Workflow run",
             "a run standing no name stands the bare fallback"
+        );
+    }
+
+    /// The answer cache stands, replaces, and forgets: a stored
+    /// answer reads back by its URL, a second store over one URL
+    /// replaces the first, and URLs stand apart — the poll's reads
+    /// key on the request URL alone.
+    #[test]
+    fn the_answer_cache_stands_replaces_and_forgets() {
+        let url = "https://cache.test/repos/o/r/pulls?state=open";
+        let other = "https://cache.test/repos/o/r/pulls/123";
+        // Nothing stands before the first answer.
+        assert!(cached_etag(url).is_none());
+        assert!(cached_body(url).is_none());
+        // The fresh answer stands: its ETag and body read back.
+        store_answer(url, "\"etag-one\"", r#"[{"number": 123}]"#);
+        assert_eq!(cached_etag(url).as_deref(), Some("\"etag-one\""));
+        assert_eq!(cached_body(url).as_deref(), Some(r#"[{"number": 123}]"#));
+        // A second answer over the same URL replaces the first — the
+        // resource moved, and the new ETag stands the next ask.
+        store_answer(url, "\"etag-two\"", r#"[{"number": 123}, {"number": 124}]"#);
+        assert_eq!(cached_etag(url).as_deref(), Some("\"etag-two\""));
+        assert_eq!(
+            cached_body(url).as_deref(),
+            Some(r#"[{"number": 123}, {"number": 124}]"#)
+        );
+        // URLs stand apart: the pull-request page's answer leaves the
+        // list's alone.
+        store_answer(other, "\"page-etag\"", r#"{"number": 123}"#);
+        assert_eq!(cached_etag(url).as_deref(), Some("\"etag-two\""));
+        assert_eq!(cached_etag(other).as_deref(), Some("\"page-etag\""));
+        // The forget clears the URL's answer — an answer carrying no
+        // ETag stands nothing to condition on.
+        forget_answer(url);
+        assert!(cached_etag(url).is_none());
+        assert!(cached_body(url).is_none());
+        assert_eq!(cached_etag(other).as_deref(), Some("\"page-etag\""));
+        forget_answer(other);
+    }
+
+    /// The cache clears whole when an answer would stand over the
+    /// full mark — the bound's own shape, pinned on a cache of its
+    /// own so the test never rides the process's.
+    #[test]
+    fn the_answer_cache_clears_when_it_stands_full() {
+        let mut cache = HashMap::new();
+        for ix in 0..ANSWER_CACHE_MAX {
+            insert_answer(&mut cache, &format!("url-{ix}"), "\"etag\"", "body");
+        }
+        assert_eq!(cache.len(), ANSWER_CACHE_MAX, "the cache stands full");
+        // The next answer would stand over the mark: the cache
+        // clears whole and the new answer stands alone.
+        insert_answer(&mut cache, "url-over", "\"etag\"", "body");
+        assert_eq!(cache.len(), 1, "the full cache cleared for the new answer");
+        assert!(cache.contains_key("url-over"));
+        // A store under the mark stands beside what stands.
+        insert_answer(&mut cache, "url-under", "\"etag\"", "body");
+        assert_eq!(cache.len(), 2);
+    }
+
+    /// An answer that will not parse names its complaint — the error
+    /// map's own spelling for the JSON failure, the poll's reads
+    /// riding it whole.
+    #[test]
+    fn the_unparsed_answer_names_its_complaint() {
+        let err = parse_json::<serde_json::Value>("not json", "is not a pull-request list")
+            .expect_err("the body will not parse");
+        assert!(
+            err.to_string()
+                .contains("the GitHub API's answer is not a pull-request list"),
+            "{err}"
         );
     }
 
