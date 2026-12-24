@@ -223,6 +223,11 @@ pub struct ReviewScreen {
     /// until the answer lands — a second click would queue a
     /// duplicate fetch and a duplicate re-review.
     base_fetching: bool,
+    /// A stage-all (`git add -A`) is in flight from the outdated
+    /// banner: the button stands down until the answer lands, and a
+    /// second click cannot queue a duplicate job — a superseded job's
+    /// dropped reply would surface as a spurious complaint.
+    staging: bool,
     /// The loading pane's fun line: picked when a dispatch starts,
     /// stood by the pane while it runs — the status bar carries the
     /// dispatch's phases; the bar is the source of truth of what runs,
@@ -240,9 +245,26 @@ pub struct ReviewScreen {
     /// `None` until the first result lands — or when the fingerprint
     /// could not be determined, which leaves the review unwatched.
     fingerprint: Option<String>,
-    /// The repository moved under the session since the split ran: the
-    /// diff on screen is outdated. The banner stays until the reviewer
-    /// re-splits or leaves the page.
+    /// The working tree's leftover count the split baselined on — the
+    /// watcher fires the leftovers' banner on the count moving away from
+    /// it, while leftovers still stand. `None` for the other targets
+    /// and when the read failed at split time; that dimension stays
+    /// quiet until the next result.
+    leftover_baseline: Option<usize>,
+    /// Whether the index moved since the split ran — the banner's
+    /// re-split escape rides on it: a re-split of an unchanged index
+    /// re-splits the same diff, so the button stands only when the
+    /// index actually moved. Stands with the banner.
+    staged_moved: bool,
+    /// The working tree's files outside the index when the banner
+    /// raised: the count the stage-all escape reads and the note names.
+    /// Stands with the banner.
+    leftovers: usize,
+    /// The repository moved under the session since the split ran —
+    /// the index moved (the diff on screen is outdated), or files
+    /// stand outside the index that the split never baselined. The
+    /// banner stays until the reviewer re-splits, stages the leftovers
+    /// and re-splits, or leaves the page.
     outdated: bool,
     /// The file whose whole contents currently replace the chunk diff,
     /// unfolded; `None` while the folded diff shows.
@@ -546,11 +568,15 @@ impl ReviewScreen {
             failed: None,
             blocked: None,
             base_fetching: false,
+            staging: false,
             loading_mood: crate::app::fun_line(),
             chunks: None,
             selected_chunk: 0,
             last_installed_chunk: 0,
             fingerprint: None,
+            leftover_baseline: None,
+            staged_moved: false,
+            leftovers: 0,
             outdated: false,
             revealed_file: None,
             jump_highlight: None,
@@ -3201,6 +3227,246 @@ mod tests {
             screen.note_pr_head_moved(cx);
             assert!(!screen.outdated, "a non-pull-request review stands");
         });
+    }
+
+    /// The outdated banner's escapes stand only while they have
+    /// something to do: the staged review's re-split rides on the
+    /// index's move — a re-split of an unchanged index re-splits the
+    /// same diff — and its stage-all on files standing outside the
+    /// index. The pull-request review carries the re-split alone: its
+    /// review reads fetched commits, so the checkout's index is no
+    /// review source there.
+    #[gpui_kit::test]
+    fn the_outdated_banner_carries_its_escapes(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            std::slice::from_ref(&first),
+        );
+        // The index moved and files stand outside it: both escapes.
+        screen.update(cx, |screen, cx| {
+            screen.outdated = true;
+            screen.staged_moved = true;
+            screen.leftovers = 2;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("resplit-outdated").is_some(),
+            "the index moved: the re-split stands"
+        );
+        assert!(
+            cx.debug_bounds("stage-all-resplit").is_some(),
+            "files stand outside the index: the stage-all stands beside it"
+        );
+        // The index moved, nothing outside it: the re-split alone — a
+        // stage-all would stage nothing.
+        screen.update(cx, |screen, cx| {
+            screen.leftovers = 0;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("resplit-outdated").is_some(),
+            "the index moved: the re-split stands"
+        );
+        assert!(
+            cx.debug_bounds("stage-all-resplit").is_none(),
+            "nothing outside the index: the stage-all stands down"
+        );
+        // Files outside the index, the index standing: the stage-all
+        // alone — a pure re-split would re-split the same diff.
+        screen.update(cx, |screen, cx| {
+            screen.staged_moved = false;
+            screen.leftovers = 1;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("resplit-outdated").is_none(),
+            "the index never moved: the pure re-split stands down"
+        );
+        assert!(
+            cx.debug_bounds("stage-all-resplit").is_some(),
+            "files stand outside the index: the stage-all stands alone"
+        );
+        // The pull-request review: the re-split alone — its news is the
+        // head's move, and the checkout's index is no review source.
+        let (screen, cx) = review_over_target(
+            cx,
+            DiffMode::Unified,
+            pr_target(),
+            &display,
+            std::slice::from_ref(&first),
+        );
+        screen.update(cx, |screen, cx| {
+            screen.outdated = true;
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("resplit-outdated").is_some(),
+            "the pull request's banner carries the re-split"
+        );
+        assert!(
+            cx.debug_bounds("stage-all-resplit").is_none(),
+            "…and no stage-all beside it: the index is no review source there"
+        );
+    }
+
+    /// The watcher's verdict over the baselines: the banner stands when
+    /// the index moved — the re-split's news — or when files stand
+    /// outside the index that the split never baselined, while some
+    /// still stand — the stage-all's news. The two news are judged
+    /// apart: a leftovers-only move carries no re-split (the index
+    /// never moved; a pure re-split would re-split the same diff), and
+    /// an index-only move carries no leftovers. Leftovers that emptied
+    /// away are no news, and a failed baseline or read keeps its
+    /// dimension quiet.
+    #[test]
+    fn the_watch_verdict_judges_the_two_news_apart() {
+        use super::session::watch_verdict;
+
+        // Nothing moved: no banner.
+        assert_eq!(watch_verdict(Some("a"), Some("a"), Some(0), Some(0)), None);
+        // The index moved: the banner stands, the re-split's news — and
+        // the leftovers ride whatever count stands.
+        assert_eq!(
+            watch_verdict(Some("a"), Some("b"), Some(0), Some(0)),
+            Some((true, 0))
+        );
+        assert_eq!(
+            watch_verdict(Some("a"), Some("b"), Some(0), Some(2)),
+            Some((true, 2))
+        );
+        // Files appeared outside the index, the index standing: the
+        // banner stands, the stage-all's news alone.
+        assert_eq!(
+            watch_verdict(Some("a"), Some("a"), Some(0), Some(1)),
+            Some((false, 1))
+        );
+        // The leftovers moved while some still stand: the stage-all's
+        // news alone.
+        assert_eq!(
+            watch_verdict(Some("a"), Some("a"), Some(2), Some(1)),
+            Some((false, 1))
+        );
+        // The leftovers emptied away, the index standing: no news —
+        // nothing stands outside the index to fold in.
+        assert_eq!(watch_verdict(Some("a"), Some("a"), Some(2), Some(0)), None);
+        // Both news at once: the banner carries both.
+        assert_eq!(
+            watch_verdict(Some("a"), Some("b"), Some(0), Some(1)),
+            Some((true, 1))
+        );
+        // A failed baseline or read keeps its dimension quiet — the
+        // index's move still stands on its own.
+        assert_eq!(
+            watch_verdict(Some("a"), None, Some(0), Some(1)),
+            Some((true, 1))
+        );
+        assert_eq!(watch_verdict(Some("a"), Some("a"), None, Some(1)), None);
+        assert_eq!(watch_verdict(Some("a"), Some("a"), Some(0), None), None);
+    }
+
+    /// The banner's stage-all escape runs the whole workflow: `git
+    /// add -A` through the worker — the leftover file lands in the
+    /// index — and the re-split rides with the stage's success. The
+    /// screen's worker holds no session, so the fresh dispatch answers
+    /// "no project is open" and the reply drops off the page — the
+    /// dispatch having run (the loading state standing) is the proof
+    /// the stage carried the review along.
+    #[gpui_kit::test]
+    fn the_banner_stage_all_stages_and_resplits(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        // The leftover: an untracked file `git add -A` picks up.
+        std::fs::write(repo.path().join("leftover.txt"), "content\n").expect("writes the leftover");
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(
+            cx,
+            DiffMode::Unified,
+            &display,
+            std::slice::from_ref(&first),
+        );
+        // The stage rides the real repository, not the test's `.` — and
+        // the banner stands over the leftover's news: files outside the
+        // index, the index itself never having moved.
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+            screen.outdated = true;
+            screen.staged_moved = false;
+            screen.leftovers = 1;
+        });
+        // The worker is a real thread: parking stands allowed for the
+        // wakes its replies trigger.
+        cx.cx.dispatcher.allow_parking();
+
+        // The click: the flag stands with the job out.
+        cx.update(|_window, cx| {
+            screen.update(cx, ReviewScreen::stage_all_and_resplit);
+        });
+        let staging = cx.update(|_window, cx| screen.read(cx).staging);
+        assert!(staging, "the screen's stage flag stands with the click");
+
+        // A second click while one runs stands down — no duplicate job
+        // queued.
+        cx.update(|_window, cx| {
+            screen.update(cx, ReviewScreen::stage_all_and_resplit);
+        });
+        let staging = cx.update(|_window, cx| screen.read(cx).staging);
+        assert!(
+            staging,
+            "the guarded second click leaves the stage standing"
+        );
+
+        // The landing carries the flag down. Each turn parks and draws —
+        // the draws give the worker's real git process its wall-clock
+        // time to run, the same mix the picker's stage test rides.
+        let mut staging = true;
+        for _ in 0..200 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+            staging = cx.update(|_window, cx| screen.read(cx).staging);
+            if !staging {
+                break;
+            }
+        }
+        assert!(!staging, "the stage's landing carries the flag down");
+
+        // The leftover stands in the index: `git add -A` landed.
+        let out = std::process::Command::new("git")
+            .args([
+                "-C",
+                repo.path().to_str().expect("utf8 path"),
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--name-only",
+            ])
+            .output()
+            .expect("git runs");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("leftover.txt"),
+            "the stage-all landed the leftover file into the index"
+        );
+
+        // And the re-split rode the stage's success: the review
+        // dispatched again — the loading state stands. (The screen sits
+        // off the test stack, so the session-less worker's reply drops;
+        // the dispatch having run is what the stage carried along.)
+        let loading = cx.update(|_window, cx| screen.read(cx).loading);
+        assert!(
+            loading,
+            "the stage's success carried the re-split along: the review dispatched again"
+        );
     }
 
     /// The tabs stand down on every review — the bar rides no page,

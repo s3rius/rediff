@@ -482,7 +482,8 @@ pub fn rev_parse_commit(repo: &Path, reference: &str) -> RediffResult<Option<Str
 }
 
 /// A digest over HEAD and the staged numstat — the watcher's signal that
-/// the repository moved.
+/// the index moved. The leftovers outside it ride the watcher's count,
+/// not this digest: they are news of a different kind.
 pub fn working_tree_fingerprint(repo: &Path) -> RediffResult<String> {
     let head = git(repo, &["rev-parse", "HEAD"])?;
     let numstat = staged_numstat(repo)?;
@@ -1185,7 +1186,9 @@ mod tests {
         let stable = working_tree_fingerprint(repo).expect("fingerprint");
         // The same state hashes the same.
         assert_eq!(working_tree_fingerprint(repo).expect("fingerprint"), stable);
-        // An unstaged untracked file does not move it.
+        // An unstaged untracked file does not move it — the digest reads
+        // the index, and the leftovers outside it are the watcher's
+        // count's news, not this digest's.
         std::fs::write(repo.join("loose.txt"), "wip\n").expect("write");
         assert_eq!(working_tree_fingerprint(repo).expect("fingerprint"), stable);
         // Staging it does…

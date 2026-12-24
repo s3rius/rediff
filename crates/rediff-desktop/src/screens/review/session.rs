@@ -1,7 +1,7 @@
 //! The session side of the review screen: the worker dispatch and its
 //! outcome, the progress drain that feeds the status bar, the repo
-//! watcher that raises the outdated banner, regenerate/resplit, and the
-//! diff-mode policy.
+//! watcher that raises the outdated banner, regenerate/resplit, the
+//! banner's stage-all re-split, and the diff-mode policy.
 
 use futures::StreamExt as _;
 use gpui_kit::{Context, WeakEntity};
@@ -177,6 +177,92 @@ impl ReviewScreen {
             );
         }
         cx.notify();
+    }
+
+    /// The outdated banner's stage-all button — the staged review alone
+    /// carries it: `git add -A` through the worker, then the re-split —
+    /// the leftovers outside the index land in the index, and the fresh
+    /// split reads them. The status bar's entry stands from the click
+    /// through the answer; a failed stage leaves the banner standing and
+    /// toasts the trouble.
+    pub(super) fn stage_all_and_resplit(&mut self, cx: &mut Context<Self>) {
+        // One stage at a time: a second click while one runs stands
+        // down with the button — see [`staging`](Self::staging).
+        if self.staging {
+            return;
+        }
+        self.staging = true;
+        let repo = self.repo_root.clone();
+        crate::app::busy(
+            self.weak.as_ref(),
+            app::BUSY_STAGE_ALL,
+            Some("Staging changes…"),
+            cx,
+        );
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::StageAll { repo, reply: tx }) {
+            self.staging = false;
+            crate::app::busy(self.weak.as_ref(), app::BUSY_STAGE_ALL, None, cx);
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the review worker is gone — restart the app",
+                cx,
+            );
+            return;
+        }
+        // The root's handle rides along: should the screen go
+        // mid-stage, the bar's entry still owes its ending word.
+        let weak_root = self.weak.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            match this.upgrade() {
+                Some(screen) => {
+                    screen.update(cx, |screen, cx| {
+                        screen.staging = false;
+                        crate::app::busy(screen.weak.as_ref(), app::BUSY_STAGE_ALL, None, cx);
+                        match outcome {
+                            Some(Outcome::Staged(Ok(()))) => {
+                                crate::app::toast(
+                                    screen.weak.as_ref(),
+                                    Toast::Success,
+                                    "Staged the changes into the index",
+                                    cx,
+                                );
+                                // The leftovers stand in the index: the
+                                // re-split reads them.
+                                screen.resplit(cx);
+                            }
+                            Some(Outcome::Staged(Err(err))) => {
+                                crate::app::toast(
+                                    screen.weak.as_ref(),
+                                    Toast::Error,
+                                    format!("cannot stage the changes: {err}"),
+                                    cx,
+                                );
+                            }
+                            // The job was dropped (a newer one took over)
+                            // or the worker went away mid-job: nothing
+                            // landed.
+                            _ => {
+                                crate::app::toast(
+                                    screen.weak.as_ref(),
+                                    Toast::Error,
+                                    "the stage-all job was lost — try again",
+                                    cx,
+                                );
+                            }
+                        }
+                    });
+                }
+                None => {
+                    // The screen is gone: the bar's entry still owes its
+                    // ending word.
+                    crate::app::busy(weak_root.as_ref(), app::BUSY_STAGE_ALL, None, cx);
+                }
+            }
+        })
+        .detach();
     }
 
     /// The error pane's retry: re-run the review flow over the same
@@ -491,6 +577,7 @@ impl ReviewScreen {
                 // fetched from; a previous banner — raised for the split
                 // this one replaces — goes with it.
                 self.fingerprint = result.fingerprint;
+                self.leftover_baseline = result.leftovers;
                 self.outdated = false;
                 // The selection lands on the first chunk the Tests filter
                 // shows — chunk 0 may be filtered out.
@@ -549,11 +636,12 @@ impl ReviewScreen {
         });
     }
 
-    /// One watcher tick: ask for the target's current fingerprint when
+    /// One watcher tick: ask for the target's current repo state when
     /// there is something to compare — no dispatch running, no banner
-    /// already up, a baseline to compare against — and raise the banner
-    /// when the answer disagrees with it. A git failure keeps quiet: the
-    /// next tick asks again.
+    /// already up, a baseline to compare against — and let
+    /// [`watch_verdict`] judge the answer: the index moved, or files
+    /// stand outside the index that the split never baselined. A git
+    /// failure keeps quiet: the next tick asks again.
     fn watch_tick(&self, cx: &Context<Self>) {
         // A running dispatch speaks for itself, and a raised banner
         // stands until the reviewer acts on it.
@@ -579,15 +667,22 @@ impl ReviewScreen {
                     if generation != screen.generation {
                         return;
                     }
-                    let Some(Outcome::Fingerprint(Ok(current))) = outcome else {
+                    let Some(Outcome::Fingerprint(Ok(state))) = outcome else {
                         // A git failure or a lost reply keeps quiet —
                         // the next tick asks again.
                         return;
                     };
-                    // Compare against the baseline as it stands when the
-                    // answer lands: a result that re-baselined meanwhile
-                    // has already spoken for itself.
-                    if screen.fingerprint.as_deref() != current.as_deref() {
+                    // Compare against the baselines as they stand when
+                    // the answer lands: a result that re-baselined
+                    // meanwhile has already spoken for itself.
+                    if let Some((staged_moved, leftovers)) = watch_verdict(
+                        screen.fingerprint.as_deref(),
+                        state.fingerprint.as_deref(),
+                        screen.leftover_baseline,
+                        state.leftovers,
+                    ) {
+                        screen.staged_moved = staged_moved;
+                        screen.leftovers = leftovers;
                         screen.outdated = true;
                         cx.notify();
                     }
@@ -641,5 +736,40 @@ impl ReviewScreen {
     /// styles never need it.
     pub fn dynamic_diff_mode(&self, cx: &gpui_kit::App) -> gpui_kit::component::diff::DiffMode {
         super::resolve_diff_style(DiffModePref::Dynamic, self.diff_state.read(cx).files())
+    }
+}
+
+/// Judge a watcher tick's answer against the baselines the split ran
+/// on: `Some` when the banner stands, carrying what it carries —
+/// whether the index moved and how many files stand outside it.
+///
+/// The banner stands on two kinds of news, and the escapes ride on
+/// them: the index moved — the split is outdated, the re-split reads
+/// the fresh index — or files stand outside the index that the split
+/// never baselined: leftovers appeared or changed since it ran, while
+/// some still stand, so there is something for the stage-all escape to
+/// fold in. Leftovers that emptied away are no news — nothing stands
+/// outside the index to fold in — and a baseline or a read that failed
+/// keeps its dimension quiet.
+pub(super) fn watch_verdict(
+    staged_baseline: Option<&str>,
+    staged_now: Option<&str>,
+    leftover_baseline: Option<usize>,
+    leftover_now: Option<usize>,
+) -> Option<(bool, usize)> {
+    // The index moved: the digest disagrees with the baseline — a read
+    // that answers `None` against a standing baseline counts as the
+    // move it is.
+    let staged_moved = staged_baseline != staged_now;
+    // Files stand outside the index that the split did not baseline:
+    // the count moved away from the baseline while some still stand.
+    let leftovers_stood = match (leftover_baseline, leftover_now) {
+        (Some(baseline), Some(now)) => now > 0 && now != baseline,
+        _ => false,
+    };
+    if staged_moved || leftovers_stood {
+        Some((staged_moved, leftover_now.unwrap_or(0)))
+    } else {
+        None
     }
 }
