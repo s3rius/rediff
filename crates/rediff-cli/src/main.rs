@@ -148,6 +148,9 @@ struct ProgressObserver;
 impl SplitObserver for ProgressObserver {
     fn on_event(&self, event: &SplitEvent) {
         match event {
+            SplitEvent::UpdatingWorktree => {
+                tracing::info!("moving the review tree to the reviewed tip...");
+            }
             SplitEvent::GettingDiff => tracing::info!("fetching the diff..."),
             SplitEvent::ParsingDiff => tracing::info!("parsing the diff..."),
             SplitEvent::LSPServerStarted { server, .. } => {

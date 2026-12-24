@@ -47,7 +47,7 @@ use crate::{
     entity,
     settings::{DiffModePref, TestsFilter, UiSettings},
     ui::menu::{layout_dropdown, tests_dropdown, wrap_switch},
-    worker::ReviewTarget,
+    worker::{ReviewProgress, ReviewTarget},
 };
 
 use super::{
@@ -57,12 +57,12 @@ use super::{
 
 /// The entry: the whole review page.
 pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::AnyElement {
-    // A pull-request review stands on the conversation from its open —
-    // the tabs stand regardless of what the discussion carries, a
-    // cached answer or an empty pane or the fetch's complaint — and
-    // the split waits. The reviewer's Diff tab calls for it; the
-    // Discussion tab, once stood up, takes the window's whole width
-    // over the diff.
+    // The tabs stand down for now: every review — pull request
+    // included — stands on the diff from its open, the split having
+    // dispatched at the open. With the tabs stood up a pull-request
+    // review would stand on the conversation instead, the split
+    // waiting for the Diff tab's click; the Discussion tab, once stood
+    // up, takes the window's whole width over the diff.
     let discussion_up = screen.discussion_visible();
     let reviews_up = screen.reviews_visible();
     let tabs_stand = screen.tabs_stand();
@@ -259,16 +259,6 @@ impl ReviewScreen {
                     }),
             )
             .into_any_element()
-    }
-}
-
-/// The name the review goes by before its result names it: the branch,
-/// the pull request, or the working tree.
-fn source_label(target: &ReviewTarget) -> String {
-    match target {
-        ReviewTarget::Branch { branch } => branch.clone(),
-        ReviewTarget::WorkingTree => "uncommitted changes".to_owned(),
-        ReviewTarget::PullRequest { number, .. } => format!("pull request #{number}"),
     }
 }
 
@@ -1002,7 +992,9 @@ impl ReviewScreen {
     /// the discussion carries: a cached answer, an empty pane, or the
     /// fetch's complaint. The click stands the picked tab up: the
     /// discussion and reviews panes take the window's whole width,
-    /// the diff's sidebar and panes ride beneath the Diff tab.
+    /// the diff's sidebar and panes ride beneath the Diff tab. The bar
+    /// stands down with the tabs ([`TABS_STAND`](super::TABS_STAND)) —
+    /// no review draws it for now.
     pub(super) fn review_tab_bar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let selected = match self.review_tab {
             ReviewTab::Discussion => 0,
@@ -2566,12 +2558,13 @@ impl ReviewScreen {
         })
     }
 
-    /// The loading state: the spinner, the split's latest progress
-    /// line, and the way out — CANCEL fires the dispatch's cancel
-    /// token and pops the page home; ESC takes the same trip.
+    /// The loading state: the spinner, the pane's fun line, and the way
+    /// out — CANCEL fires the dispatch's cancel token and pops the page
+    /// home; ESC takes the same trip. The status bar carries what
+    /// actually runs — the bar is the source of truth; the pane stands
+    /// on the mood.
     fn loading_view(&self, cx: &Context<Self>) -> gpui_kit::AnyElement {
-        let loading_line = split_status_line(self.last_event.as_ref())
-            .unwrap_or_else(|| format!("Splitting {}…", source_label(&self.target)));
+        let mood = self.loading_mood.clone();
         // The handler outlives the render — own the handle.
         let weak_cancel = self.weak_self.clone();
         div()
@@ -2581,11 +2574,7 @@ impl ReviewScreen {
             .child(
                 centered()
                     .child(Spinner::new())
-                    .child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(loading_line),
-                    )
+                    .child(div().text_color(cx.theme().muted_foreground).child(mood))
                     .child(
                         Button::new("cancel-split")
                             .ghost()
@@ -2821,15 +2810,43 @@ fn span_highlights(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> Vec<Dif
     highlights
 }
 
-/// The loading line a split event reads as: the stage's label, a counted
-/// tick, or the note verbatim. `None` before the first event of the
-/// dispatch arrives — the caller falls back to its own text until then.
-/// The status bar's split entry reads the very same line: the page's
-/// loading line and the bar carry the dispatch's stages together.
-/// Crate-visible: the session's progress drain rides it for the bar.
-pub(super) fn split_status_line(event: Option<&SplitEvent>) -> Option<String> {
+/// The status bar's line a dispatch's progress report reads as: the
+/// worker's phase's label, or the split stage's. `None` before the
+/// first report of the dispatch arrives — the bar stands on the
+/// dispatch's first word until then. Crate-visible: the session's
+/// progress drain rides it for the bar — the bar is the source of
+/// truth of what runs.
+pub(super) fn progress_status_line(progress: Option<&ReviewProgress>) -> Option<String> {
+    match progress {
+        None => None,
+        Some(ReviewProgress::ResolvingRefs) => Some("Resolving what to review…".to_owned()),
+        Some(ReviewProgress::StoppingServers) => Some("Stopping language servers…".to_owned()),
+        Some(ReviewProgress::CheckingBase { branch }) => Some(format!(
+            "Checking base branch `{branch}` against {}…",
+            rediff_core::git::GITHUB_REMOTE
+        )),
+        Some(ReviewProgress::FetchingPullHead { number }) => {
+            Some(format!("Fetching pull request #{number} from GitHub…"))
+        }
+        Some(ReviewProgress::EnsuringLanguageServers) => {
+            Some("Checking language servers…".to_owned())
+        }
+        Some(ReviewProgress::ComputingDiff) => Some("Computing the diff…".to_owned()),
+        Some(ReviewProgress::CacheHit) => Some("Serving the stored review…".to_owned()),
+        Some(ReviewProgress::CacheMiss) => {
+            Some("No stored split for this diff — reviewing it fresh…".to_owned())
+        }
+        Some(ReviewProgress::UpdatingWorktree) => Some("Updating the worktree…".to_owned()),
+        Some(ReviewProgress::Split(event)) => split_status_line(Some(event)),
+    }
+}
+
+/// The status bar's line a split event reads as: the stage's label, a
+/// counted tick, or the note verbatim.
+fn split_status_line(event: Option<&SplitEvent>) -> Option<String> {
     match event {
         None => None,
+        Some(SplitEvent::UpdatingWorktree) => Some("Updating the worktree…".to_owned()),
         Some(SplitEvent::GettingDiff) => Some("Getting the diff…".to_owned()),
         Some(SplitEvent::ParsingDiff) => Some("Parsing the diff…".to_owned()),
         Some(SplitEvent::LSPServerStarted { server, .. }) => Some(format!("{server} started")),
@@ -3511,12 +3528,15 @@ mod tests {
         );
     }
 
-    /// The loading line reads every split stage — the bar's split
-    /// entry reads the very same line: the readiness wait names the
-    /// server it waits for, and no event stands no line.
+    /// The bar's split line reads every split stage: the readiness wait
+    /// names the server it waits for, and no event stands no line.
     #[test]
     fn the_split_stages_read_on_the_bar() {
         assert_eq!(split_status_line(None), None, "no event stands no line");
+        assert_eq!(
+            split_status_line(Some(&SplitEvent::UpdatingWorktree)),
+            Some("Updating the worktree…".to_owned())
+        );
         assert_eq!(
             split_status_line(Some(&SplitEvent::GettingDiff)),
             Some("Getting the diff…".to_owned())
@@ -3560,6 +3580,59 @@ mod tests {
         assert_eq!(
             split_status_line(Some(&SplitEvent::Completed)),
             Some("Done".to_owned())
+        );
+    }
+
+    /// The worker's own phases read on the bar too — the network trips
+    /// ahead of the split name what they wait for, and a split event
+    /// riding through reports its stage verbatim.
+    #[test]
+    fn the_review_phases_read_on_the_bar() {
+        assert_eq!(progress_status_line(None), None, "no report stands no line");
+        assert_eq!(
+            progress_status_line(Some(&ReviewProgress::ResolvingRefs)),
+            Some("Resolving what to review…".to_owned())
+        );
+        assert_eq!(
+            progress_status_line(Some(&ReviewProgress::StoppingServers)),
+            Some("Stopping language servers…".to_owned())
+        );
+        assert_eq!(
+            progress_status_line(Some(&ReviewProgress::CheckingBase {
+                branch: "main".to_owned()
+            })),
+            Some("Checking base branch `main` against origin…".to_owned()),
+            "the base check names the branch and the remote"
+        );
+        assert_eq!(
+            progress_status_line(Some(&ReviewProgress::FetchingPullHead { number: 42 })),
+            Some("Fetching pull request #42 from GitHub…".to_owned()),
+            "the head fetch names the pull request"
+        );
+        assert_eq!(
+            progress_status_line(Some(&ReviewProgress::EnsuringLanguageServers)),
+            Some("Checking language servers…".to_owned())
+        );
+        assert_eq!(
+            progress_status_line(Some(&ReviewProgress::ComputingDiff)),
+            Some("Computing the diff…".to_owned())
+        );
+        assert_eq!(
+            progress_status_line(Some(&ReviewProgress::CacheHit)),
+            Some("Serving the stored review…".to_owned())
+        );
+        assert_eq!(
+            progress_status_line(Some(&ReviewProgress::CacheMiss)),
+            Some("No stored split for this diff — reviewing it fresh…".to_owned())
+        );
+        assert_eq!(
+            progress_status_line(Some(&ReviewProgress::UpdatingWorktree)),
+            Some("Updating the worktree…".to_owned())
+        );
+        assert_eq!(
+            progress_status_line(Some(&ReviewProgress::Split(SplitEvent::PromptingModel))),
+            Some("Asking the model…".to_owned()),
+            "the split's own stages ride through"
         );
     }
 

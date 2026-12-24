@@ -5,6 +5,12 @@ use std::path::PathBuf;
 /// stage the split is in instead of waiting on the final result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SplitEvent {
+    /// Moving the review tree to `to_ref` before the diff is read —
+    /// the checkout the servers and the file reads stand on. Emitted
+    /// only when there is a `from_ref` to move from: a staged
+    /// review's tree already stands post-change and must not be
+    /// disturbed.
+    UpdatingWorktree,
     /// Fetching the raw diff between the two refs.
     GettingDiff,
     /// Parsing the raw diff into files and hunks.

@@ -10,13 +10,13 @@
 //! The left sidebar is the session's one panel — four collapsible
 //! sections (patches, files, comments, view) over the copy control and
 //! the re-generate footer, plus the review controls a pull-request
-//! review carries alone. A pull-request review stands on the
-//! conversation first, its tab bar standing from the open —
-//! Discussion, the request's title, description, and conversation,
-//! over Diff — and nothing is split until the reviewer opens the
-//! Diff tab. It rides beside the diff in the flex row: it never
-//! overlays the diff, and each section stays open until its own button
-//! closes it. Comments
+//! review carries alone. Every review — pull request included — stands
+//! on the diff from its open: the tabs (Discussion, Reviews, over
+//! Diff) stand down for now, their machinery whole behind
+//! [`TABS_STAND`], while the conversation and the reviews ride the
+//! open's fetches for the header's verdict badge. The sidebar rides
+//! beside the diff in the flex row: it never overlays the diff, and
+//! each section stays open until its own button closes it. Comments
 //! belong to this review alone — the target's file on disk — and carry
 //! the lines' content they were written against, so a split that moves
 //! the content marks them outdated.
@@ -72,7 +72,7 @@ use gpui_kit::{
         input::{InputEvent, InputState},
     },
 };
-use rediff_core::{SplitChunk, config::ContextMode, observer::SplitEvent};
+use rediff_core::{SplitChunk, config::ContextMode};
 
 use crate::{
     app::RediffApp,
@@ -130,14 +130,28 @@ pub(super) enum SidebarSection {
     PullRequest,
 }
 
+/// Whether the review page stands its tabs — the pull request's
+/// Discussion and Reviews tabs over the Diff. The tabs stand down for
+/// now: every review, pull request included, stands on the diff from
+/// its open while the conversation and the reviews find their place
+/// beside it. Everything the tabs carry — the bar, the Ctrl+Tab
+/// cycle, the conversation-first open with its deferred split — rides
+/// behind this flag; the panes themselves, their fetches, and the tab
+/// machinery stay whole, and standing the flag back up restores the
+/// old page exactly.
+pub(super) const TABS_STAND: bool = false;
+
 /// The review page's tabs: the pull request's discussion — title,
 /// description, conversation — its reviews, or the diff itself. Only
 /// a pull-request review carries tabs, and it carries them from the
 /// open: a conversation that is empty or that fails to load stands
 /// the pane's own message up, and the diff tab stands behind it
-/// always.
+/// always. The tabs stand down for now — see [`TABS_STAND`]: no
+/// review carries a tab bar, and every page stands on the diff.
+/// Crate-visible: the root's keyboard test picks the conversation's
+/// tab by hand while the bar stands down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum ReviewTab {
+pub enum ReviewTab {
     /// The diff itself — the session's standing view, and the only
     /// one a review without a discussion carries.
     #[default]
@@ -209,10 +223,11 @@ pub struct ReviewScreen {
     /// until the answer lands — a second click would queue a
     /// duplicate fetch and a duplicate re-review.
     base_fetching: bool,
-    /// The last progress event the running dispatch's split reported:
-    /// the page's loading line reads it. `None` until the first event of
-    /// the dispatch arrives.
-    last_event: Option<SplitEvent>,
+    /// The loading pane's fun line: picked when a dispatch starts,
+    /// stood by the pane while it runs — the status bar carries the
+    /// dispatch's phases; the bar is the source of truth of what runs,
+    /// the pane stands on the mood.
+    loading_mood: String,
     /// The split chunks, in review order — `None` until the first
     /// result lands.
     chunks: Option<Vec<SplitChunk>>,
@@ -338,17 +353,18 @@ pub struct ReviewScreen {
     /// timeline's place. An answer standing, cached or fresh, keeps
     /// the pane on it; the failure only toasts.
     reviews_failed: bool,
-    /// The tab the review page stands on — the pull request review's
-    /// discussion or the diff. A pull-request review starts on the
-    /// Discussion: its tabs stand from the open, whatever the
-    /// conversation carries. A review without a conversation never
-    /// leaves the diff.
+    /// The tab the review page stands on. With the tabs stood down
+    /// every review starts on the Diff and never leaves it; with the
+    /// tabs stood up a pull-request review starts on the Discussion,
+    /// whatever the conversation carries, and a review without a
+    /// conversation never leaves the diff.
     review_tab: ReviewTab,
-    /// Whether the review job has been dispatched even once — the
-    /// pull-request review's first open stands on the conversation and
-    /// the split waits for the Diff tab's click: nothing is split
-    /// until the reviewer asks for the diff. Every other review
-    /// dispatches at once through [`start`](Self::start).
+    /// Whether the review job has been dispatched even once. Every
+    /// review dispatches at once through [`start`](Self::start) — with
+    /// the tabs stood down a pull-request review's first open splits
+    /// with the rest. With the tabs stood up the pull-request review's
+    /// first open stands on the conversation instead: nothing is split
+    /// until the reviewer asks for the diff.
     /// Crate-visible: the root's keyboard test stands the split up as
     /// run so the tab cycle never dispatches.
     pub(crate) split_started: bool,
@@ -505,12 +521,12 @@ impl ReviewScreen {
             window_handle,
             matches!(target, ReviewTarget::PullRequest { .. }),
         );
-        // The tabs stand on every pull-request review from the open —
-        // the conversation may carry nothing, or fail to load, and the
-        // pane's own states stand in — so the Discussion tab is the
-        // one picked from the first frame; every other review stands
-        // at the diff.
-        let review_tab = if matches!(target, ReviewTarget::PullRequest { .. }) {
+        // With the tabs stood up, every pull-request review picks the
+        // Discussion tab from the open — the conversation may carry
+        // nothing, or fail to load, and the pane's own states stand in
+        // — while every other review stands at the diff. The tabs
+        // stand down for now: every review stands at the diff.
+        let review_tab = if TABS_STAND && matches!(target, ReviewTarget::PullRequest { .. }) {
             ReviewTab::Discussion
         } else {
             ReviewTab::Diff
@@ -530,7 +546,7 @@ impl ReviewScreen {
             failed: None,
             blocked: None,
             base_fetching: false,
-            last_event: None,
+            loading_mood: crate::app::fun_line(),
             chunks: None,
             selected_chunk: 0,
             last_installed_chunk: 0,
@@ -603,18 +619,24 @@ impl ReviewScreen {
     /// Whether the page stands on the conversation: a pull-request
     /// review whose split has not run yet — the discussion loads and
     /// stands first, and the diff waits for the reviewer's Diff tab.
-    /// Every other review, and every pull-request review once its
-    /// split has run, stands on the diff.
+    /// The tabs must stand for it: with [`TABS_STAND`] down every
+    /// review stands on the diff from its open. Every other review,
+    /// and every pull-request review once its split has run, stands on
+    /// the diff.
     pub(super) const fn discussion_stands(&self) -> bool {
-        self.is_pr_review() && !self.split_started
+        TABS_STAND && self.is_pr_review() && !self.split_started
     }
 
     /// The tab bar's click: stand the picked tab up. The pane swaps —
     /// the discussion takes the window's whole width, the diff's
     /// sidebar and panes ride beneath the Diff tab. The Diff tab's
     /// first open calls for the deferred split: the review job rides
-    /// then, the cache answering when the split has run before.
-    pub(super) fn set_review_tab(&mut self, tab: ReviewTab, cx: &mut Context<Self>) {
+    /// then, the cache answering when the split has run before. The
+    /// bar stands down for now ([`TABS_STAND`]) — the click is the
+    /// test's hand alone.
+    /// Crate-visible: the root's keyboard test stands the
+    /// conversation up by hand while the bar stands down.
+    pub(crate) fn set_review_tab(&mut self, tab: ReviewTab, cx: &mut Context<Self>) {
         if self.review_tab != tab {
             self.review_tab = tab;
             if tab == ReviewTab::Diff {
@@ -626,10 +648,11 @@ impl ReviewScreen {
 
     /// Ctrl+Tab's step: the next tab — Discussion over Reviews over
     /// Diff and back. The tab bar must stand: only a pull-request
-    /// review carries tabs, whatever its conversation holds. The
-    /// search's label follows the tab, the same as the bar's click —
-    /// and the Diff tab's first stand calls the deferred split through
-    /// [`Self::set_review_tab`].
+    /// review carries tabs, whatever its conversation holds — and with
+    /// [`TABS_STAND`] down no review carries the bar, so the cycle
+    /// steps nothing. The search's label follows the tab, the same as
+    /// the bar's click — and the Diff tab's first stand calls the
+    /// deferred split through [`Self::set_review_tab`].
     pub fn cycle_review_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs_stand() {
             return;
@@ -643,35 +666,36 @@ impl ReviewScreen {
         self.sync_search_placeholder(window, cx);
     }
 
-    /// Whether the tab bar stands: every pull-request review carries
-    /// it from the open — the discussion tab may hold a cached
+    /// Whether the tab bar stands. The tabs stand down for now
+    /// ([`TABS_STAND`]): no review carries a tab bar, and every page
+    /// stands on the diff. Stood up, every pull-request review carries
+    /// the bar from the open — the discussion tab may hold a cached
     /// answer, an empty pane, or the failure's complaint, and the tab
     /// stands regardless; the diff tab stands behind it always. A
     /// review that is no pull request carries no conversation to
     /// switch to, and no tabs.
     pub(super) const fn tabs_stand(&self) -> bool {
-        self.is_pr_review()
+        TABS_STAND && self.is_pr_review()
     }
 
     /// Whether the discussion pane stands over the diff: a
-    /// pull-request review before its split has run — the conversation
-    /// loading or standing — or the Discussion tab picked once the
-    /// tabs stand. The Reviews tab stands over it either way: picking
-    /// it before the split takes the page off the conversation. The
-    /// search reads it: the query filters the conversation's comments
-    /// while the pane stands, the chunks otherwise.
+    /// pull-request review before its split has run — the tabs stood
+    /// up, the conversation loading or standing — or the Discussion
+    /// tab picked, by the bar's click or the test's hand, the pane
+    /// standing whole whatever the tabs carry. The search reads it:
+    /// the query filters the conversation's comments while the pane
+    /// stands, the chunks otherwise.
     pub(super) fn discussion_visible(&self) -> bool {
         self.review_tab != ReviewTab::Reviews
-            && (self.discussion_stands()
-                || (self.tabs_stand() && self.review_tab == ReviewTab::Discussion))
+            && (self.discussion_stands() || self.review_tab == ReviewTab::Discussion)
     }
 
-    /// Whether the reviews pane stands: the Reviews tab picked on a
-    /// pull-request review — the tabs standing from the open, the pane
-    /// stands whatever the fetch carries. The search reads it: the
-    /// query filters the reviews while the pane stands.
+    /// Whether the reviews pane stands: the Reviews tab picked — by
+    /// the bar's click or the test's hand, the pane standing whatever
+    /// the fetch carries. The search reads it: the query filters the
+    /// reviews while the pane stands.
     pub(super) fn reviews_visible(&self) -> bool {
-        self.tabs_stand() && self.review_tab == ReviewTab::Reviews
+        self.review_tab == ReviewTab::Reviews
     }
 
     /// The search input's placeholder, with the window at hand: the
@@ -745,10 +769,11 @@ impl ReviewScreen {
                 .update(cx, |_view, window, cx| {
                     // The search filters the chunks — or the
                     // conversation's comments, on a pull-request
-                    // review whose page stands on the discussion.
+                    // review whose page stands on the discussion:
+                    // with the tabs stood up.
                     let search = cx.new(|cx| {
                         let mut input = InputState::new(window, cx);
-                        let placeholder = if pull_request {
+                        let placeholder = if pull_request && TABS_STAND {
                             "Search comments…"
                         } else {
                             "Search chunks…"
@@ -2738,7 +2763,8 @@ mod tests {
     }
 
     /// The loading pane stands its way out: while the split runs, the
-    /// spinner carries the Cancel button under the progress line.
+    /// spinner carries the Cancel button under the mood line — the
+    /// status bar is what says what runs.
     #[gpui_kit::test]
     fn the_loading_pane_draws_the_cancel_button(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -2746,7 +2772,7 @@ mod tests {
         settle(cx);
         assert!(
             cx.debug_bounds("cancel-split").is_some(),
-            "the running split draws its Cancel button under the progress line"
+            "the running split draws its Cancel button under the mood line"
         );
     }
 
@@ -2937,20 +2963,21 @@ mod tests {
         });
     }
 
-    /// A pull-request review's first open stands on the conversation:
-    /// the discussion fetch rides and nothing is split — the split
-    /// waits for the Diff tab's click, or for a discussion that
-    /// carries nothing. The working-tree review splits at once.
+    /// A pull-request review's first open stands on the diff: the
+    /// split dispatches at once like every other review's, and the
+    /// conversation's and the reviews' fetches ride beside it — the
+    /// header's badge reads them on every page. The working-tree
+    /// review splits at once the same way.
     #[gpui_kit::test]
-    fn the_first_open_defers_the_split_to_the_conversation(cx: &mut gpui_kit::TestAppContext) {
+    fn the_first_open_splits_at_once(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
-        // The pull-request review: the open stands the conversation —
-        // the fetch rides, the split waits. (The assertions ride
-        // synchronously: the deferral is what the open owes — the
-        // fetch's failure lands on the pane's complaint, the split
-        // standing deferred all the same.)
+        // The pull-request review: the open dispatches the split — the
+        // spinner takes the page — and the fetches ride beside it.
+        // (The assertions ride synchronously: the dispatch is what the
+        // open owes — the fetches' failure lands on their own states,
+        // the split standing dispatched all the same.)
         let (screen, cx) = review_over_target(
             cx,
             DiffMode::Unified,
@@ -2959,37 +2986,43 @@ mod tests {
             std::slice::from_ref(&first),
         );
         // The repo stands nowhere near the machine's own: a repository
-        // with no origin fails the fetch before any network.
+        // with no origin fails the fetches before any network.
         let repo = crate::testutil::repo_with_branches();
         screen.update(cx, |screen, _| {
             screen.repo_root = repo.path().to_path_buf();
         });
-        // The open's fetches — and the working-tree open's review job
-        // below — ride the real worker: their answers wake the awaiting
-        // tasks from the worker's own thread, which the test scheduler
-        // records as non-determinism unless parking stands allowed. The
-        // repo has no origin, so the fetches fail fast — without this
-        // the test races them.
+        // The open's fetches — and the review job dispatched below —
+        // ride the real worker: their answers wake the awaiting tasks
+        // from the worker's own thread, which the test scheduler records
+        // as non-determinism unless parking stands allowed. The repo has
+        // no origin, so the jobs fail fast — without this the test races
+        // them.
         cx.cx.dispatcher.allow_parking();
-        let (started, fetching, reviews_fetching) = screen.update(cx, |screen, cx| {
-            assert!(
-                screen.start(cx),
-                "the open stands — the fetch took the session"
-            );
+        let (started, loading, fetching, reviews_fetching) = screen.update(cx, |screen, cx| {
+            assert!(screen.start(cx), "the open stands");
             (
                 screen.split_started,
+                screen.loading,
                 screen.discussion_fetching,
                 screen.reviews_fetching,
             )
         });
-        assert!(!started, "nothing is split until the reviewer asks for it");
+        assert!(started, "the split dispatches at the open");
+        assert!(loading, "the spinner takes the page");
         assert!(fetching, "the discussion fetch rides the open");
         assert!(
             reviews_fetching,
             "the reviews fetch rides the open too — the header's badge reads them"
         );
-        // Every other review splits at once: the working-tree review's
-        // open dispatches the review job — the spinner takes the page.
+        // The page stands on the diff: the conversation does not stand
+        // over it — the tabs stand down.
+        let stands = cx.update(|_window, cx| screen.read(cx).discussion_stands());
+        assert!(
+            !stands,
+            "the tabs stand down — the conversation does not stand over the diff"
+        );
+        // Every review splits at once: the working-tree review's open
+        // dispatches the review job — the spinner takes the page.
         let (screen, cx) = review_over(
             cx,
             DiffMode::Unified,
@@ -2998,44 +3031,54 @@ mod tests {
         );
         screen.update(cx, |screen, cx| {
             assert!(screen.start(cx), "the open stands");
-            assert!(screen.loading, "every other review splits at once");
+            assert!(screen.loading, "every review splits at once");
         });
     }
 
-    /// The conversation stands first, and the split waits for the
-    /// reviewer's Diff tab: the tabs stand from the open; before the
-    /// landing, the discussion pane stands over the diff with no
-    /// sidebar; the landing replaces the pane's rows, leaving the tab
-    /// and the deferred split as they were; the Diff tab's click
-    /// calls for it.
+    /// The page stands on the diff from the open — the tabs stand
+    /// down, no conversation pane stands over the diff, and no tab bar
+    /// rides the page. The Discussion tab picked by hand still stands
+    /// the pane up — the machinery stays whole — and a landing reads
+    /// into it, leaving the page's tab alone.
     #[gpui_kit::test]
-    fn the_conversation_stands_first_and_the_diff_tab_calls_the_split(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
+    fn the_page_stands_on_the_diff_from_the_open(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
-        // Before the landing: the conversation stands, the diff waits.
+        // The open stands on the diff: no conversation pane over it,
+        // no tab bar riding the page.
         let stands = cx.update(|_window, cx| screen.read(cx).discussion_stands());
-        assert!(stands, "the conversation stands until the split runs");
+        assert!(
+            !stands,
+            "the tabs stand down — the conversation does not stand"
+        );
+        settle(cx);
+        assert!(
+            cx.debug_bounds("review-tabs").is_none(),
+            "the tab bar stands down with the tabs"
+        );
+        assert!(
+            cx.debug_bounds("discussion-loading").is_none(),
+            "no conversation pane stands over the diff"
+        );
+        assert!(
+            cx.debug_bounds("sidebar-patches-toggle").is_some(),
+            "the diff's sidebar stands from the open"
+        );
+        // The Discussion tab picked by hand still stands the pane up —
+        // the machinery stays whole behind the stood-down tabs.
+        screen.update(cx, |screen, _| {
+            screen.review_tab = ReviewTab::Discussion;
+        });
         settle(cx);
         assert!(
             cx.debug_bounds("discussion-loading").is_some(),
-            "the discussion pane stands over the diff"
+            "the picked tab stands the pane up"
         );
-        assert!(
-            cx.debug_bounds("review-tabs").is_some(),
-            "the tabs stand from the open, whatever the discussion carries"
-        );
-        assert!(
-            cx.debug_bounds("sidebar-patches-toggle").is_none(),
-            "the diff's sidebar waits for the Diff tab"
-        );
-        // The landing replaces the pane's rows — the tab stands where
-        // it stood, Discussion picked from the open, and the split
-        // stays deferred…
+        // A landing with content reads into the pane — and leaves the
+        // page's tab alone.
         screen.update(cx, |screen, cx| {
             screen.note_discussion_landed(
                 PullRequestDiscussion {
@@ -3049,25 +3092,16 @@ mod tests {
             );
         });
         settle(cx);
-        let (tab, started) =
-            cx.update(|_window, cx| (screen.read(cx).review_tab, screen.read(cx).split_started));
-        assert_eq!(tab, ReviewTab::Discussion, "the conversation stands first");
-        assert!(!started, "the landing leaves the split deferred");
-        assert!(
-            cx.debug_bounds("review-tabs").is_some(),
-            "the tabs stand through the landing"
+        let tab = cx.update(|_window, cx| screen.read(cx).review_tab);
+        assert_eq!(
+            tab,
+            ReviewTab::Discussion,
+            "the landing leaves the tab alone"
         );
-        // …until the Diff tab's click calls for it: the review job rides.
-        // The job rides the real worker: its answer wakes the awaiting
-        // task from the worker's own thread, and the test scheduler
-        // records such a wake as non-determinism unless parking stands
-        // allowed.
-        cx.cx.dispatcher.allow_parking();
-        screen.update(cx, |screen, cx| {
-            screen.set_review_tab(ReviewTab::Diff, cx);
-        });
-        let started = cx.update(|_window, cx| screen.read(cx).split_started);
-        assert!(started, "the Diff tab's click calls for the split");
+        assert!(
+            cx.debug_bounds("discussion-item-0").is_some(),
+            "the landing renders into the standing pane"
+        );
     }
 
     /// The panes' fetch states: a pane that has fetched stands on its
@@ -3169,15 +3203,15 @@ mod tests {
         });
     }
 
-    /// The tab bar's gate and the Discussion pane's rows: every
-    /// pull-request review stands the tabs from its open — whatever
-    /// the discussion carries — and a working-tree review never stands
-    /// tabs. A landing with nothing in it stands the pane's quiet line
-    /// over the comment box, the split staying deferred; the landing
-    /// with content renders the whole timeline: the description's
-    /// author and body, the comments under the refresh control.
+    /// The tabs stand down on every review — the bar rides no page,
+    /// whatever the discussion carries — but the Discussion pane's
+    /// machinery stays whole: the tab picked by hand stands the pane
+    /// up, a landing with nothing in it stands the pane's quiet line
+    /// over the comment box, and the landing with content renders the
+    /// whole timeline: the description's author and body, the comments
+    /// under the refresh control.
     #[gpui_kit::test]
-    fn the_tabs_stand_on_every_pull_request_review(cx: &mut gpui_kit::TestAppContext) {
+    fn the_tabs_stand_down_on_every_review(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
@@ -3193,21 +3227,20 @@ mod tests {
             cx.debug_bounds("review-tabs").is_none(),
             "a working-tree review stands no tabs"
         );
-        // The pull-request review before the fetch lands: the tabs
-        // stand from the open while the pane's loading line takes the
-        // wait.
+        // The pull-request review: the tabs stand down the same way —
+        // the page stands on the diff from the open.
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         settle(cx);
         assert!(
-            cx.debug_bounds("review-tabs").is_some(),
-            "the tabs stand from the open, whatever the discussion carries"
+            cx.debug_bounds("review-tabs").is_none(),
+            "the tabs stand down on the pull-request review too"
         );
-        // A landing with nothing in it — no description, no comments:
-        // the pane's quiet line stands over the comment box, the tab
-        // standing regardless, and the split stays deferred — the
-        // empty conversation is the page's answer, not a fall-through.
+        // The Discussion tab picked by hand stands the pane up: a
+        // landing with nothing in it — no description, no comments —
+        // stands the pane's quiet line over the comment box.
         screen.update(cx, |screen, cx| {
+            screen.review_tab = ReviewTab::Discussion;
             screen.note_discussion_landed(
                 PullRequestDiscussion {
                     body: "   ".to_owned(),
@@ -3221,22 +3254,12 @@ mod tests {
         });
         settle(cx);
         assert!(
-            cx.debug_bounds("review-tabs").is_some(),
-            "an empty conversation stands the tabs all the same"
-        );
-        let started = cx.update(|_window, cx| screen.read(cx).split_started);
-        assert!(
-            !started,
-            "an empty conversation does not fall through to the diff"
-        );
-        assert!(
             cx.debug_bounds("discussion-empty").is_some(),
             "the pane's quiet line stands over the comment box"
         );
         // The landing with content: the pane renders the whole
-        // timeline over the diff — the description as the first item,
-        // the Activity heading, the comment; the title rides the
-        // header alone.
+        // timeline — the description as the first item, the Activity
+        // heading, the comment; the title rides the header alone.
         screen.update(cx, |screen, cx| {
             screen.note_discussion_landed(
                 PullRequestDiscussion {
@@ -3257,16 +3280,6 @@ mod tests {
             cx.notify();
         });
         settle(cx);
-        assert!(
-            cx.debug_bounds("review-tabs").is_some(),
-            "the tabs stand through the landing"
-        );
-        let tab = cx.update(|_window, cx| screen.read(cx).review_tab);
-        assert_eq!(
-            tab,
-            ReviewTab::Discussion,
-            "the open picked the Discussion tab"
-        );
         assert!(
             cx.debug_bounds("discussion-empty").is_none(),
             "the quiet line falls with the content"
@@ -3297,6 +3310,11 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // The pane stands only on the picked tab — the tabs stand
+        // down, the machinery stands whole.
+        screen.update(cx, |screen, _| {
+            screen.review_tab = ReviewTab::Discussion;
+        });
         // The fetch fell over with nothing standing beneath it: the
         // pane's complaint and its retry take the timeline's place.
         screen.update(cx, |screen, _| {
@@ -3753,6 +3771,9 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
+            // The pane stands only on the picked tab — the tabs stand
+            // down, the machinery stands whole.
+            screen.review_tab = ReviewTab::Discussion;
             screen.note_discussion_landed(
                 PullRequestDiscussion {
                     body: "Fixes the thing.".to_owned(),
@@ -3812,10 +3833,11 @@ mod tests {
         assert!(cx.debug_bounds("discussion-item-8").is_none());
     }
 
-    /// The search's label follows the pane: the discussion stands
-    /// visible from the open, through its landing, until the Diff tab
-    /// takes the search back to the chunks — and the Discussion tab
-    /// gives it back.
+    /// The search's label follows the pane: with the tabs stood down
+    /// the page stands on the diff from the open — the search reads
+    /// the chunks — and the Discussion tab picked by hand gives the
+    /// search back to the conversation, through its landing, until the
+    /// Diff tab takes it back to the chunks.
     #[gpui_kit::test]
     fn the_search_follows_the_pane(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -3824,7 +3846,20 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         let visible = cx.update(|_window, cx| screen.read(cx).discussion_visible());
-        assert!(visible, "the conversation stands from the open");
+        assert!(
+            !visible,
+            "the tabs stand down — the page stands on the diff from the open"
+        );
+        // The Discussion tab picked by hand stands the pane up — the
+        // search follows it to the conversation.
+        screen.update(cx, |screen, cx| {
+            screen.set_review_tab(ReviewTab::Discussion, cx);
+        });
+        let visible = cx.update(|_window, cx| screen.read(cx).discussion_visible());
+        assert!(
+            visible,
+            "the Discussion tab gives the search the conversation"
+        );
         screen.update(cx, |screen, cx| {
             screen.note_discussion_landed(
                 PullRequestDiscussion {
@@ -3883,8 +3918,9 @@ mod tests {
             &display,
             &[first, second],
         );
-        // The split stands as run: the Diff tab's stand never dispatches.
+        // The split stands as run; the pane stands only on the picked tab.
         screen.update(cx, |screen, _| screen.split_started = true);
+        screen.update(cx, |screen, _| screen.review_tab = ReviewTab::Discussion);
         screen.update(cx, |screen, cx| {
             screen.note_discussion_landed(
                 PullRequestDiscussion {
@@ -4009,6 +4045,9 @@ mod tests {
             })
             .collect();
         screen.update(cx, |screen, cx| {
+            // The pane stands only on the picked tab — the tabs stand
+            // down, the machinery stands whole.
+            screen.review_tab = ReviewTab::Discussion;
             screen.note_discussion_landed(
                 PullRequestDiscussion {
                     body: "Fixes the thing.".to_owned(),
@@ -4041,11 +4080,12 @@ mod tests {
         );
     }
 
-    /// Ctrl+Tab's cycle: the tabs stand on a pull-request review whose
-    /// conversation landed — Discussion over Reviews over Diff and
-    /// back. A review carrying no tabs stands still.
+    /// Ctrl+Tab's cycle stands down with the tabs: no review carries
+    /// the tab bar for now, so the cycle steps nothing — the page
+    /// stands on the diff whatever the key rides, a pull-request
+    /// review with a landed conversation included.
     #[gpui_kit::test]
-    fn ctrl_tab_cycles_the_review_tabs(cx: &mut gpui_kit::TestAppContext) {
+    fn ctrl_tab_stands_down_with_the_tabs(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
@@ -4065,11 +4105,10 @@ mod tests {
             "a review carrying no tabs stands still"
         );
         // The pull-request review with a landed conversation: the tabs
-        // stand, and the cycle flips them — the split standing as run,
-        // the Diff tab's stand never dispatches.
+        // stand down, and the cycle steps nothing — the page stands on
+        // the diff from the open.
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
-        screen.update(cx, |screen, _| screen.split_started = true);
         screen.update(cx, |screen, cx| {
             screen.note_discussion_landed(
                 PullRequestDiscussion {
@@ -4091,16 +4130,8 @@ mod tests {
         settle(cx);
         assert_eq!(
             cx.update(|_window, cx| screen.read(cx).review_tab),
-            ReviewTab::Discussion,
-            "the landed conversation stands the Discussion tab up"
-        );
-        cx.update(|window, cx| {
-            screen.update(cx, |screen, cx| screen.cycle_review_tab(window, cx));
-        });
-        assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).review_tab),
-            ReviewTab::Reviews,
-            "the cycle stands the Reviews tab up"
+            ReviewTab::Diff,
+            "the page stands on the diff from the open"
         );
         cx.update(|window, cx| {
             screen.update(cx, |screen, cx| screen.cycle_review_tab(window, cx));
@@ -4108,15 +4139,7 @@ mod tests {
         assert_eq!(
             cx.update(|_window, cx| screen.read(cx).review_tab),
             ReviewTab::Diff,
-            "the cycle stands the Diff tab up"
-        );
-        cx.update(|window, cx| {
-            screen.update(cx, |screen, cx| screen.cycle_review_tab(window, cx));
-        });
-        assert_eq!(
-            cx.update(|_window, cx| screen.read(cx).review_tab),
-            ReviewTab::Discussion,
-            "the cycle stands the conversation back up"
+            "the cycle stands down with the tabs"
         );
     }
 
@@ -4131,6 +4154,9 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
+            // The pane stands only on the picked tab — the tabs stand
+            // down, the machinery stands whole.
+            screen.review_tab = ReviewTab::Discussion;
             screen.note_discussion_landed(
                 PullRequestDiscussion {
                     body: String::new(),
@@ -4196,6 +4222,9 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
+            // The pane stands only on the picked tab — the tabs stand
+            // down, the machinery stands whole.
+            screen.review_tab = ReviewTab::Discussion;
             screen.note_discussion_landed(
                 PullRequestDiscussion {
                     body: String::new(),
@@ -4242,6 +4271,9 @@ mod tests {
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
         screen.update(cx, |screen, cx| {
+            // The pane stands only on the picked tab — the tabs stand
+            // down, the machinery stands whole.
+            screen.review_tab = ReviewTab::Discussion;
             screen.note_discussion_landed(
                 PullRequestDiscussion {
                     body: String::new(),
@@ -4389,9 +4421,10 @@ mod tests {
         );
     }
 
-    /// A refresh landing under tabs already standing leaves the
-    /// reviewer's tab alone — the fresh list reads into whatever tab
-    /// they stand on, Discussion or Diff.
+    /// A refresh landing leaves the reviewer's tab alone — the fresh
+    /// list reads into whatever tab they stand on. With the tabs stood
+    /// down the page stands on the diff from the open; the conversation
+    /// tab picked by hand keeps the landing.
     #[gpui_kit::test]
     fn a_refresh_lands_on_the_reviewers_tab(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -4406,24 +4439,16 @@ mod tests {
             created_at: "2026-12-01T10:00:00Z".to_owned(),
             comments: Vec::new(),
         };
-        // The first landing stands the tabs and picks Discussion…
+        // The first landing leaves the page on the diff — the tabs
+        // stand down, no tab picks itself…
         screen.update(cx, |screen, cx| {
             screen.note_discussion_landed(timeline(), cx);
         });
         let tab = cx.update(|_window, cx| screen.read(cx).review_tab);
-        assert_eq!(
-            tab,
-            ReviewTab::Discussion,
-            "the first landing picks Discussion"
-        );
-        // …the reviewer moves to the diff… the stand calls the deferred
-        // split: the review job rides the real worker, and its answer
-        // wakes the awaiting task from the worker's own thread — parking
-        // stands allowed for that wake, or the scheduler records the test
-        // as non-deterministic.
-        cx.cx.dispatcher.allow_parking();
+        assert_eq!(tab, ReviewTab::Diff, "the landing leaves the diff standing");
+        // …the reviewer moves to the conversation by hand…
         screen.update(cx, |screen, cx| {
-            screen.set_review_tab(ReviewTab::Diff, cx);
+            screen.set_review_tab(ReviewTab::Discussion, cx);
         });
         // …and a refresh landing with more in it leaves them there.
         screen.update(cx, |screen, cx| {
@@ -4432,7 +4457,7 @@ mod tests {
         let tab = cx.update(|_window, cx| screen.read(cx).review_tab);
         assert_eq!(
             tab,
-            ReviewTab::Diff,
+            ReviewTab::Discussion,
             "the refresh reads into the reviewer's tab"
         );
     }

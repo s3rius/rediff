@@ -1,5 +1,5 @@
 //! The session side of the review screen: the worker dispatch and its
-//! outcome, the progress drain that feeds the loading line, the repo
+//! outcome, the progress drain that feeds the status bar, the repo
 //! watcher that raises the outdated banner, regenerate/resplit, and the
 //! diff-mode policy.
 
@@ -12,7 +12,7 @@ use crate::{
     autodownload::Notice,
     discussion_cache, reviews_cache,
     settings::DiffModePref,
-    worker::{self, CancelToken, Outcome},
+    worker::{self, CancelToken, Outcome, ReviewProgress},
 };
 
 use super::ReviewScreen;
@@ -23,11 +23,14 @@ impl ReviewScreen {
     /// transition itself. The worker holds the project's splitters;
     /// the screen only names the target.
     ///
-    /// A pull-request review's first open stands on the conversation
-    /// instead: the cached answer stands up at once, the fetch rides
-    /// behind it, and nothing is split — the review job waits for the
-    /// Diff tab's click. Every later open — a re-split, a retry, the
-    /// base's fetch — and every other review's open split at once.
+    /// Every review splits at once — the page stands on the diff from
+    /// its open. A pull-request review's first open rides the
+    /// conversation's and the reviews' cache reads and fetches beside
+    /// the split: the header's verdict badge reads them on every page.
+    /// With the tabs stood up ([`TABS_STAND`](super::TABS_STAND)) the
+    /// conversation stands first instead and nothing is split — the
+    /// review job waits for the Diff tab's click. Every later open — a
+    /// re-split, a retry, the base's fetch — splits at once.
     pub fn start(&mut self, cx: &mut Context<Self>) -> bool {
         self.generation += 1;
         // The stored comments of this review, read back once its identity
@@ -35,24 +38,31 @@ impl ReviewScreen {
         // the first render of the diff.
         self.load_stored_comments();
         if self.is_pr_review() && !self.split_started {
-            // The conversation stands first: the cache stands the last
-            // fetched answer up at once, the fetch rides behind it and
-            // replaces it when it lands, and the split waits for the
-            // reviewer's Diff tab. The reviews stand behind the
-            // conversation the same way — the header's verdict badge
-            // reads them on every tab.
+            // The conversation and the reviews ride the first open
+            // either way: the cache stands the last fetched answer up at
+            // once, the fetch rides behind it and replaces it when it
+            // lands. The header's verdict badge reads them on every
+            // page, whatever the tabs carry.
             self.load_cached_discussion(discussion_cache::default_dir().as_deref());
             self.fetch_discussion(cx);
             self.load_cached_reviews(reviews_cache::default_dir().as_deref());
             self.fetch_reviews(cx);
-            cx.notify();
-            return true;
+            if super::TABS_STAND {
+                // The tabs stand: the conversation stands first — the
+                // split waits for the reviewer's Diff tab.
+                cx.notify();
+                return true;
+            }
+            // The tabs stand down: the page stands on the diff — the
+            // split dispatches at once, like every other review's.
+            self.split_started = true;
         }
         self.dispatch_review(cx)
     }
 
     /// Send the review job and stand the dispatch up: the spinner takes
-    /// the page, the progress drain feeds the loading line, the notice
+    /// the page on its fun line, the progress drain feeds the status
+    /// bar's split entry — the bar is what says what runs — the notice
     /// drain reports the auto-download's installs, and the outcome lands
     /// through the generation guard. `false` when the worker is gone —
     /// the caller toasts and unwinds.
@@ -80,6 +90,9 @@ impl ReviewScreen {
     /// the diff, and the review job rides then. The cache answers when
     /// the split has run before. A split already running or run stands;
     /// every other review splits at once through [`start`](Self::start).
+    /// With [`TABS_STAND`](super::TABS_STAND) down the open dispatches
+    /// the split itself, so the call stands idle — it rides for the tab
+    /// bar's click alone.
     pub(super) fn ensure_split(&mut self, cx: &mut Context<Self>) {
         if !self.is_pr_review() || self.split_started {
             return;
@@ -276,16 +289,16 @@ impl ReviewScreen {
         .detach();
     }
 
-    /// A dispatch is on its way: the spinner takes the page and the
-    /// failure pane clears, the progress drain feeds the loading line
-    /// and the status bar's split entry, the notice drain reports the
+    /// A dispatch is on its way: the spinner takes the page on its fun
+    /// line, the progress drain feeds the status bar's split entry — the
+    /// bar is what says what runs — the notice drain reports the
     /// auto-download's installs, and the outcome lands through the
     /// generation guard.
     fn begin_dispatch(
         &mut self,
         generation: u64,
         rx: futures::channel::oneshot::Receiver<Outcome>,
-        progress: futures::channel::mpsc::UnboundedReceiver<SplitEvent>,
+        progress: futures::channel::mpsc::UnboundedReceiver<ReviewProgress>,
         notices: futures::channel::mpsc::UnboundedReceiver<Notice>,
         cx: &mut Context<Self>,
     ) {
@@ -294,7 +307,9 @@ impl ReviewScreen {
         // The block — if one stood — goes with the new dispatch: its
         // fetch either landed or is about to be asked for again.
         self.blocked = None;
-        self.last_event = None;
+        // The pane stands on a fresh mood; the status bar carries the
+        // dispatch's phases as they arrive.
+        self.loading_mood = crate::app::fun_line();
         // A previous dispatch's download could have been orphaned —
         // its job dropped by the drain, its notice channel dead with
         // it — and the bar's entry never got its ending word. Start
@@ -328,16 +343,16 @@ impl ReviewScreen {
         .detach();
     }
 
-    /// Drain a dispatch's progress channel into the loading line and
-    /// the status bar's split entry: every event lands on the screen —
-    /// the bar reading the very line the loading line does — until the
-    /// dispatch is superseded (then the drain stops, leaving the entry
-    /// to the dispatch that stands) or the screen dies (the entry
-    /// clearing with it, the root's handle riding along for exactly
-    /// that). The generation stamp is the same one the outcome carries
-    /// — a stale dispatch's events are not this screen's business.
+    /// Drain a dispatch's progress channel into the status bar's split
+    /// entry — the bar is the source of truth of what runs: every phase
+    /// lands on it — until the dispatch is superseded (then the drain
+    /// stops, leaving the entry to the dispatch that stands) or the
+    /// screen dies (the entry clearing with it, the root's handle
+    /// riding along for exactly that). The generation stamp is the same
+    /// one the outcome carries — a stale dispatch's events are not this
+    /// screen's business.
     fn drain_progress(
-        mut progress: futures::channel::mpsc::UnboundedReceiver<SplitEvent>,
+        mut progress: futures::channel::mpsc::UnboundedReceiver<ReviewProgress>,
         generation: u64,
         weak_root: Option<WeakEntity<RediffApp>>,
         cx: &Context<Self>,
@@ -357,12 +372,11 @@ impl ReviewScreen {
                     // The split finished: the bar's entry goes — the
                     // outcome lands right behind it. Until then, the
                     // bar carries the dispatch's stages.
-                    if event == SplitEvent::Completed {
+                    if matches!(event, ReviewProgress::Split(SplitEvent::Completed)) {
                         crate::app::busy(screen.weak.as_ref(), app::BUSY_SPLIT, None, cx);
-                    } else if let Some(line) = super::view::split_status_line(Some(&event)) {
+                    } else if let Some(line) = super::view::progress_status_line(Some(&event)) {
                         crate::app::busy(screen.weak.as_ref(), app::BUSY_SPLIT, Some(&line), cx);
                     }
-                    screen.last_event = Some(event);
                     cx.notify();
                     true
                 });

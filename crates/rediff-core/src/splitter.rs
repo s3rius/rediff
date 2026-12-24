@@ -142,15 +142,16 @@ impl Splitter {
         observer: Option<&dyn SplitObserver>,
     ) -> RediffResult<Vec<SplitChunk>> {
         let max_attempts = max_attempts.max(1);
-        observer::report(observer, &SplitEvent::GettingDiff);
         // LSP enrichment queries files by their `to_ref` (new-side)
         // ranges, so the checkout it reads must be `to_ref` — checking
         // out `from_ref` would answer against the old file contents.
         // With no `from_ref` the working tree already stands post-change
         // and must not be disturbed.
         if from_ref.is_some() {
+            observer::report(observer, &SplitEvent::UpdatingWorktree);
             git::detached_checkout(&self.repo, to_ref)?;
         }
+        observer::report(observer, &SplitEvent::GettingDiff);
         let diff = git::get_diff(&self.repo, from_ref, to_ref)?;
         observer::report(observer, &SplitEvent::ParsingDiff);
         let mut arranger = DiffArranger::parse(&diff)?;
@@ -434,6 +435,7 @@ mod tests {
         assert_eq!(
             *observer.events.lock().unwrap(),
             vec![
+                SplitEvent::UpdatingWorktree,
                 SplitEvent::GettingDiff,
                 SplitEvent::ParsingDiff,
                 SplitEvent::Completed
@@ -498,6 +500,7 @@ mod tests {
         assert_eq!(
             *observer.events.lock().unwrap(),
             vec![
+                SplitEvent::UpdatingWorktree,
                 SplitEvent::GettingDiff,
                 SplitEvent::ParsingDiff,
                 SplitEvent::Completed
@@ -524,7 +527,7 @@ mod tests {
         assert!(matches!(err, RediffError::Git(_)), "got {err}");
         assert_eq!(
             *observer.events.lock().unwrap(),
-            vec![SplitEvent::GettingDiff]
+            vec![SplitEvent::UpdatingWorktree, SplitEvent::GettingDiff]
         );
     }
 

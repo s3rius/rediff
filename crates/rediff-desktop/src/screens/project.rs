@@ -18,7 +18,7 @@ use gpui_kit::{
     Render, Subscription, Task, WeakEntity, Window,
     base::{NavMotion, NavStackState},
     component::{
-        ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         diff::DiffMode,
         h_flex,
@@ -121,6 +121,11 @@ pub struct ProjectScreen {
     worker: WorkerHandle,
     /// Stamps every dispatched job; superseded results are ignored.
     generation: u64,
+    /// A stage-all (`git add -A`) is in flight: the strip's button
+    /// stands down, and a second click cannot queue a duplicate job —
+    /// a superseded job's dropped reply would surface as a spurious
+    /// "job lost" complaint.
+    staging: bool,
 }
 
 impl ProjectScreen {
@@ -170,6 +175,7 @@ impl ProjectScreen {
             window_handle,
             worker,
             generation: 0,
+            staging: false,
         }
     }
 
@@ -355,12 +361,27 @@ impl ProjectScreen {
     /// Send the leftovers to the worker as `git add -A`. When
     /// `then_open_review` stands, the staged review rises with the
     /// stage's success — the strip's button stages alone, the palette's
-    /// entry carries the review along.
-    fn stage_leftovers(&self, then_open_review: bool, cx: &mut Context<Self>) {
+    /// entry carries the review along. The status bar's entry stands
+    /// from the click through the answer.
+    fn stage_leftovers(&mut self, then_open_review: bool, cx: &mut Context<Self>) {
+        // One stage at a time: a second click while one runs stands
+        // down with the button — see [`staging`](Self::staging).
+        if self.staging {
+            return;
+        }
+        self.staging = true;
         let repo = self.repo_root.clone();
         let count = self.info.unstaged.unwrap_or_default();
+        crate::app::busy(
+            self.weak.as_ref(),
+            crate::app::BUSY_STAGE_ALL,
+            Some("Staging changes…"),
+            cx,
+        );
         let (tx, rx) = futures::channel::oneshot::channel();
         if !self.worker.send(worker::Job::StageAll { repo, reply: tx }) {
+            self.staging = false;
+            crate::app::busy(self.weak.as_ref(), crate::app::BUSY_STAGE_ALL, None, cx);
             crate::app::toast(
                 self.weak.as_ref(),
                 Toast::Error,
@@ -369,44 +390,63 @@ impl ProjectScreen {
             );
             return;
         }
+        // The root's handle rides along: should the screen go
+        // mid-stage, the bar's entry still owes its ending word.
+        let weak_root = self.weak.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = rx.await.ok();
-            if let Some(screen) = this.upgrade() {
-                screen.update(cx, |screen, cx| match outcome {
-                    Some(Outcome::Staged(Ok(()))) => {
-                        crate::app::toast(
+            match this.upgrade() {
+                Some(screen) => {
+                    screen.update(cx, |screen, cx| {
+                        screen.staging = false;
+                        crate::app::busy(
                             screen.weak.as_ref(),
-                            Toast::Success,
-                            format!(
-                                "Staged {count} file{} into the index",
-                                if count == 1 { "" } else { "s" },
-                            ),
+                            crate::app::BUSY_STAGE_ALL,
+                            None,
                             cx,
                         );
-                        screen.refresh_branches(cx);
-                        if then_open_review {
-                            screen.open_review(ReviewTarget::WorkingTree, cx);
+                        match outcome {
+                            Some(Outcome::Staged(Ok(()))) => {
+                                crate::app::toast(
+                                    screen.weak.as_ref(),
+                                    Toast::Success,
+                                    format!(
+                                        "Staged {count} file{} into the index",
+                                        if count == 1 { "" } else { "s" },
+                                    ),
+                                    cx,
+                                );
+                                screen.refresh_branches(cx);
+                                if then_open_review {
+                                    screen.open_review(ReviewTarget::WorkingTree, cx);
+                                }
+                            }
+                            Some(Outcome::Staged(Err(err))) => {
+                                crate::app::toast(
+                                    screen.weak.as_ref(),
+                                    Toast::Error,
+                                    format!("cannot stage the changes: {err}"),
+                                    cx,
+                                );
+                            }
+                            // The job was dropped (a newer one took over) or
+                            // the worker went away mid-job: nothing landed.
+                            _ => {
+                                crate::app::toast(
+                                    screen.weak.as_ref(),
+                                    Toast::Error,
+                                    "the stage-all job was lost — try again",
+                                    cx,
+                                );
+                            }
                         }
-                    }
-                    Some(Outcome::Staged(Err(err))) => {
-                        crate::app::toast(
-                            screen.weak.as_ref(),
-                            Toast::Error,
-                            format!("cannot stage the changes: {err}"),
-                            cx,
-                        );
-                    }
-                    // The job was dropped (a newer one took over) or
-                    // the worker went away mid-job: nothing landed.
-                    _ => {
-                        crate::app::toast(
-                            screen.weak.as_ref(),
-                            Toast::Error,
-                            "the stage-all job was lost — try again",
-                            cx,
-                        );
-                    }
-                });
+                    });
+                }
+                None => {
+                    // The screen is gone: the bar's entry still owes its
+                    // ending word.
+                    crate::app::busy(weak_root.as_ref(), crate::app::BUSY_STAGE_ALL, None, cx);
+                }
             }
         })
         .detach();
@@ -750,7 +790,8 @@ impl ProjectScreen {
                     .warning()
                     .small()
                     .icon(IconName::Plus)
-                    .label("Stage all")
+                    .label(if self.staging { "Staging…" } else { "Stage all" })
+                    .disabled(self.staging)
                     .tooltip("Run git add -A: stage every uncommitted change so the staged review reads it")
                     .on_click(move |_, _, cx| {
                         entity::with_weak(weak.as_ref(), cx, Self::stage_all);
@@ -2350,6 +2391,99 @@ mod tests {
         assert!(
             cx.debug_bounds("stage-all-strip").is_none(),
             "a clean index hides the strip"
+        );
+    }
+
+    /// Stage-all rides the status bar: the click stands the bar's entry
+    /// and the screen's stage flag up together — a second click stands
+    /// down with the button, queueing no duplicate job whose superseded
+    /// reply would surface as a spurious complaint — and the answer's
+    /// landing carries both down.
+    #[gpui_kit::test]
+    fn the_stage_all_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let repo = crate::testutil::repo_with_branches();
+        // A component-rooted window over the root — the same wrapper
+        // `gpui_kit::open_window` installs: the draws below need its
+        // window state, and the toast rides its render.
+        let app_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = app_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| RediffApp::new(None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let app = app_slot.borrow().clone().expect("the root view");
+
+        let stack = cx.update(|_window, cx| cx.new(|_| NavStackState::new()));
+        let worker = worker::spawn();
+        let info = ProjectInfo {
+            repo_root: repo.path().to_path_buf(),
+            unstaged: Some(1),
+            ..info(&[], None, None, None, &[])
+        };
+        let project = cx.update(|window, cx| {
+            let window_handle = window.window_handle();
+            let weak = app.downgrade();
+            cx.new(|cx| {
+                ProjectScreen::new(
+                    Some(weak),
+                    stack.clone(),
+                    repo.path().to_path_buf(),
+                    &info,
+                    window_handle,
+                    worker.clone(),
+                    window,
+                    cx,
+                )
+            })
+        });
+        // The worker is a real thread: parking stands allowed for the
+        // wakes its replies trigger.
+        cx.cx.dispatcher.allow_parking();
+
+        // The click: the flag and the bar's entry stand together.
+        cx.update(|_window, cx| {
+            project.update(cx, ProjectScreen::stage_all);
+        });
+        let staging = cx.update(|_window, cx| project.read(cx).staging);
+        let busy = cx.update(|_window, cx| app.read(cx).busy.clone());
+        assert!(staging, "the screen's stage flag stands");
+        assert!(
+            busy.iter().any(|(key, _)| key == app::BUSY_STAGE_ALL),
+            "the bar's entry stands with it: {busy:?}"
+        );
+
+        // The second click stands down with the button — the flag
+        // stands unmoved, no duplicate job queued.
+        cx.update(|_window, cx| {
+            project.update(cx, ProjectScreen::stage_all);
+        });
+        let staging = cx.update(|_window, cx| project.read(cx).staging);
+        assert!(
+            staging,
+            "the guarded second click leaves the stage standing"
+        );
+
+        // The landing carries both down. Each turn parks and draws —
+        // the draws give the worker's real git process its wall-clock
+        // time to run, the same mix the root's bar tests ride.
+        let mut staging = true;
+        for _ in 0..200 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+            staging = cx.update(|_window, cx| project.read(cx).staging);
+            if !staging {
+                break;
+            }
+        }
+        assert!(!staging, "the stage's landing carries the flag down");
+        let busy = cx.update(|_window, cx| app.read(cx).busy.clone());
+        assert!(
+            !busy.iter().any(|(key, _)| key == app::BUSY_STAGE_ALL),
+            "the landing carries the bar's entry down: {busy:?}"
         );
     }
 }

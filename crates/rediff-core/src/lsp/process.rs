@@ -970,8 +970,13 @@ mod tests {
     async fn dropping_a_running_process_ends_its_mainloop_cleanly() {
         let config = LspProcessConfig {
             server_id: "doomed".to_string(),
-            command: "/bin/sh".to_string(),
-            args: vec!["-c".to_string(), "sleep 30".to_string()],
+            // `sleep` directly, not through a shell: under dash (CI's
+            // `/bin/sh`) `sh -c 'sleep 30'` forks, and SIGKILLing the shell
+            // leaves the `sleep` grandchild holding the stdout pipe — no EOF,
+            // so the mainloop never ends. The direct child must itself be the
+            // process whose death closes the pipes.
+            command: "/bin/sleep".to_string(),
+            args: vec!["30".to_string()],
             working_directory: None,
             environment: Vec::new(),
             timeouts: LspTimeouts::default(),
