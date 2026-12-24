@@ -620,6 +620,25 @@ pub struct CheckRun {
     pub completed_at: Option<String>,
 }
 
+/// A workflow run awaiting approval — the fork and first-time-
+/// contributor gate GitHub sets before a run from a public fork starts.
+///
+/// A waiting run is a workflow run, not a check run: its jobs — and
+/// therefore its check runs — do not exist until it is approved, so the
+/// Checks API never carries it and the Checks section would not stand
+/// it but for this. The sidebar stands one as a row over an approve
+/// action; the run's ID keys the approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWorkflowRun {
+    /// The run's ID — the approval's key.
+    pub id: u64,
+    /// The run's name — the workflow's own name when it carries one,
+    /// the run's title behind it, and a bare fallback behind that.
+    pub name: String,
+    /// The run's GitHub page — the URL the row opens.
+    pub html_url: Option<String>,
+}
+
 /// One check's job logs: the job GitHub carries behind the clicked
 /// check run, over its log text when it could be had — the checks
 /// sheet's whole content.
@@ -1288,6 +1307,59 @@ impl GithubClient {
             page += 1;
         }
         Ok(runs)
+    }
+
+    /// The workflow runs of a pull request's head awaiting approval —
+    /// the fork and first-time-contributor gate. A gated run is a
+    /// workflow run (the Actions API), not a check run: its jobs — and
+    /// therefore its check runs — do not exist until it is approved, so
+    /// the Checks API never carries it. This reads the head's runs off
+    /// the Actions API and keeps the ones the gate holds — the shapes
+    /// [`gates_on_approval`] reads. A head carrying none stands an empty
+    /// list.
+    pub async fn fetch_workflow_runs_awaiting_approval(
+        &self,
+        repo: &GithubRepo,
+        head_sha: &str,
+    ) -> RediffResult<Vec<PendingWorkflowRun>> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/actions/runs?head_sha={}&per_page={PAGE_SIZE}",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+            urlencoding::encode(head_sha),
+        );
+        let page: ApiWorkflowRuns = self
+            .octo
+            .get(&url, None::<&()>)
+            .await
+            .map_err(|err| github_error(&err, "is not a workflow-run list"))?;
+        Ok(awaiting_approval(&page.workflow_runs))
+    }
+
+    /// Approve a workflow run awaiting approval — the fork and
+    /// first-time-contributor gate. GitHub answers `201` when the run
+    /// is approved and starts; a run that stands no approval (already
+    /// running, settled, or never waiting) or a reviewer without the
+    /// repository's write access refuses as the error map reads it. The
+    /// run's ID keys the call; the approval answers no content.
+    pub async fn approve_workflow_run(&self, repo: &GithubRepo, run_id: u64) -> RediffResult<()> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/actions/runs/{run_id}/approve",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        // The approval answers no content — the raw response stands,
+        // its status read by hand: the 201 of a run approved, any other
+        // failure through the error map.
+        let response = self
+            .octo
+            ._post(url.as_str(), None::<&()>)
+            .await
+            .map_err(|err| github_error(&err, "could not be read"))?;
+        octocrab::map_github_error(response)
+            .await
+            .map_err(|err| github_error(&err, "could not be read"))?;
+        Ok(())
     }
 
     /// The log text of the job behind a check run — the checks sheet's
@@ -2239,6 +2311,49 @@ fn trim_opt(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// One API workflow run as a [`PendingWorkflowRun`]: the name stands
+/// the workflow's own when it carries one, the run's title behind it,
+/// and a bare fallback behind that — the strings trimmed and
+/// blank-as-absent, the way every read carries them.
+fn to_pending_workflow_run(api: &ApiWorkflowRun) -> PendingWorkflowRun {
+    PendingWorkflowRun {
+        id: api.id,
+        name: trim_opt(Some(api.name.as_str()))
+            .or_else(|| trim_opt(api.display_title.as_deref()))
+            .unwrap_or_else(|| "Workflow run".to_owned()),
+        html_url: trim_opt(api.html_url.as_deref()),
+    }
+}
+
+/// The workflow runs of a page that stand awaiting approval — the fork
+/// and first-time-contributor gate — as [`PendingWorkflowRun`]s, in the
+/// page's own order. A run standing past the gate has run or never met
+/// it, and stands nothing here.
+fn awaiting_approval(runs: &[ApiWorkflowRun]) -> Vec<PendingWorkflowRun> {
+    runs.iter()
+        .filter(|run| gates_on_approval(run))
+        .map(to_pending_workflow_run)
+        .collect()
+}
+
+/// Whether a workflow run stands gated on the fork approval. The API
+/// wears two shapes for it, verified against the live endpoint: the
+/// `action_required` conclusion over a completed status — the run
+/// created, never started, zero jobs, its page reading "awaiting
+/// approval from a maintainer" under a status of "Action required" —
+/// and the `waiting` status GitHub Actions reserves for runs the gate
+/// holds ("only GitHub Actions can set a status of waiting, pending, or
+/// requested"). Both stand; every other shape has passed the gate.
+fn gates_on_approval(run: &ApiWorkflowRun) -> bool {
+    run.status
+        .as_deref()
+        .is_some_and(|status| status.eq_ignore_ascii_case("waiting"))
+        || run
+            .conclusion
+            .as_deref()
+            .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("action_required"))
+}
+
 /// The check-run ID a job's `check_run_url` carries — the URL's last
 /// path segment, GitHub's own exact key from job to check. A URL that
 /// stands no ID stands nothing: the name's fallback reads behind it.
@@ -2271,12 +2386,23 @@ struct ApiWorkflowRuns {
 }
 
 /// One workflow run as the API's list carries it: the ID the job list
-/// keys on and the workflow's name — the sheet's title prefix.
+/// keys on, the workflow's name — the sheet's title prefix — and, for
+/// the approval read, the raw status and conclusion, the run's title,
+/// and the run's page. Every field but the ID defaults: a run GitHub
+/// lists without one stands with the default in it, never rejected whole.
 #[derive(serde::Deserialize)]
 struct ApiWorkflowRun {
     id: u64,
     #[serde(default, deserialize_with = "null_as_empty")]
     name: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
 }
 
 /// One page of a workflow run's jobs, exactly as the API's list
@@ -4374,6 +4500,86 @@ mod tests {
         let none: ApiWorkflowRuns =
             serde_json::from_str(r#"{"workflow_runs": []}"#).expect("the empty list parses");
         assert!(none.workflow_runs.is_empty());
+    }
+
+    /// The approval read's JSON shape: the head's workflow runs stand
+    /// the ones awaiting approval — the `action_required` conclusion
+    /// over a completed status (the live API's shape for the fork gate:
+    /// created, never started, zero jobs, its page reading "awaiting
+    /// approval from a maintainer") and the `waiting` status GitHub
+    /// Actions reserves for it — and stand the rest aside, whatever
+    /// their state. A standing run's name stands the workflow's own,
+    /// the run's title behind it, and a bare fallback behind that.
+    #[test]
+    fn the_awaiting_approval_read_keeps_only_gated_runs() {
+        let runs: ApiWorkflowRuns = serde_json::from_str(
+            r#"{
+                "workflow_runs": [
+                    {
+                        "id": 8,
+                        "name": "Testing taskiq",
+                        "status": "completed",
+                        "conclusion": "action_required"
+                    },
+                    {
+                        "id": 7,
+                        "name": "CI",
+                        "status": "waiting",
+                        "html_url": "https://github.com/o/r/actions/runs/7"
+                    },
+                    { "id": 6, "name": "CI", "status": "in_progress" },
+                    {
+                        "id": 5,
+                        "name": null,
+                        "display_title": "Merge pull request #12",
+                        "status": "waiting"
+                    },
+                    { "id": 4, "status": "completed", "conclusion": "success" },
+                    { "id": 3, "status": "completed", "conclusion": "ACTION_REQUIRED" }
+                ]
+            }"#,
+        )
+        .expect("the run list parses");
+        let pending = awaiting_approval(&runs.workflow_runs);
+        assert_eq!(
+            pending.len(),
+            4,
+            "the gated runs stand — both shapes of the gate"
+        );
+        // The live API's shape first: the completed run wearing the
+        // action-required conclusion.
+        assert_eq!(pending[0].id, 8);
+        assert_eq!(
+            pending[0].name, "Testing taskiq",
+            "the workflow's own name stands"
+        );
+        assert_eq!(pending[1].id, 7);
+        assert_eq!(
+            pending[1].html_url.as_deref(),
+            Some("https://github.com/o/r/actions/runs/7")
+        );
+        assert_eq!(
+            pending[2].id, 5,
+            "a nameless waiting run stands behind the titled ones"
+        );
+        assert_eq!(
+            pending[2].name, "Merge pull request #12",
+            "the run's title stands the nameless run"
+        );
+        assert_eq!(
+            pending[3].id, 3,
+            "the spellings stand case-folded — the gate named either way"
+        );
+        // A gated run standing no name and no title falls to the bare
+        // fallback.
+        let bare: ApiWorkflowRuns =
+            serde_json::from_str(r#"{"workflow_runs": [{ "id": 3, "status": "waiting" }]}"#)
+                .expect("the bare run parses");
+        assert_eq!(
+            awaiting_approval(&bare.workflow_runs)[0].name,
+            "Workflow run",
+            "a run standing no name stands the bare fallback"
+        );
     }
 
     /// The live API: the real GitHub, a real token, a repository with
