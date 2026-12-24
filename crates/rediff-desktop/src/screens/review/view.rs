@@ -210,26 +210,65 @@ impl ReviewScreen {
 
     /// The outdated banner: a warning strip between the header and the
     /// panes — the repository moved under the session since the split
-    /// ran, so the diff on screen is outdated. The re-split button runs
-    /// the review flow again over the repository as it stands now; the
-    /// strip stays until that click or the page's end.
+    /// ran. What the strip carries is the watch's verdict, and each
+    /// escape stands only while it has something to do: the index
+    /// moved, the diff on screen is outdated and the re-split reads the
+    /// fresh index; files stand outside the index that the split never
+    /// baselined, and the stage-all escape folds them in by staging
+    /// every one of them and splitting again. A re-split of an
+    /// unchanged index would re-split the same diff, and a stage-all
+    /// with nothing outside the index would stage nothing — neither
+    /// button stands in that state. The strip stays until the reviewer
+    /// acts or the page's end.
     fn outdated_banner(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+        let staged_review = matches!(self.target, ReviewTarget::WorkingTree);
         let (label, note) = match &self.target {
             ReviewTarget::Branch { .. } => (
                 "Re-split branch",
-                "The repository changed since this branch was split — the diff on screen is outdated.",
+                "The repository changed since this branch was split — the diff on screen is outdated.".to_owned(),
             ),
-            ReviewTarget::WorkingTree => (
-                "Re-split changes",
-                "The repository changed since these changes were split — the diff on screen is outdated.",
-            ),
+            ReviewTarget::WorkingTree => {
+                // The staged review's note names what moved: the
+                // index's move, the leftovers outside it, or both.
+                let files = |count: usize| {
+                    format!(
+                        "{count} file{}",
+                        if count == 1 { "" } else { "s" }
+                    )
+                };
+                let note = if self.staged_moved {
+                    let mut note = "The repository changed since these changes were split — the diff on screen is outdated.".to_owned();
+                    if self.leftovers > 0 {
+                        use std::fmt::Write as _;
+                        let _ = write!(
+                            note,
+                            ", and {} not in the index stay out of it.",
+                            files(self.leftovers)
+                        );
+                    }
+                    note
+                } else {
+                    format!(
+                        "{} not in the index — untracked and unstaged changes stay out of the staged review.",
+                        files(self.leftovers)
+                    )
+                };
+                ("Re-split changes", note)
+            }
             ReviewTarget::PullRequest { .. } => (
                 "Re-split pull request",
-                "The pull request's head moved since it was split — the diff on screen is outdated.",
+                "The pull request's head moved since it was split — the diff on screen is outdated.".to_owned(),
             ),
         };
+        // The escapes' stands: the staged review's re-split rides on
+        // the index's move and its stage-all on files standing outside
+        // the index; the other targets' news — a moved tip, a moved
+        // head — is the re-split's own, and it stands with the banner.
+        let resplit_stands = !staged_review || self.staged_moved;
+        let stage_all_stands = staged_review && self.leftovers > 0;
         // The handler outlives the render — own the handle.
         let weak = self.weak_self.clone();
+        let weak_stage = weak.clone();
         h_flex()
             .flex_none()
             .gap_2()
@@ -247,17 +286,45 @@ impl ReviewScreen {
                     .text_color(cx.theme().warning),
             )
             .child(div().flex_1().text_sm().child(note))
-            .child(
-                Button::new("resplit-outdated")
-                    .warning()
-                    .small()
-                    .icon(IconName::RefreshCw)
-                    .label(label)
-                    .tooltip("Run the split again over the repository as it stands now")
-                    .on_click(move |_, _, cx| {
-                        entity::with_weak(weak.as_ref(), cx, Self::resplit);
-                    }),
-            )
+            .when(resplit_stands, |this| {
+                this.child(
+                    Button::new("resplit-outdated")
+                        .debug_selector(|| "resplit-outdated".to_owned())
+                        .warning()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label(label)
+                        .tooltip("Run the split again over the repository as it stands now")
+                        .on_click(move |_, _, cx| {
+                            entity::with_weak(weak.as_ref(), cx, Self::resplit);
+                        }),
+                )
+            })
+            // The staged review alone carries the stage-all escape: its
+            // review reads the index, so the leftovers outside it are
+            // what this button folds in — stage every one of them, then
+            // split again over the fresh index. A branch or pull-request
+            // review reads committed changes the checkout's index never
+            // touches, and carries no stage-all.
+            .when(stage_all_stands, |this| {
+                this.child(
+                    Button::new("stage-all-resplit")
+                        .debug_selector(|| "stage-all-resplit".to_owned())
+                        .warning()
+                        .small()
+                        .icon(gpui_kit::assets::IconName::PackagePlus)
+                        .label(if self.staging {
+                            "Staging…"
+                        } else {
+                            "Stage all and split"
+                        })
+                        .disabled(self.staging)
+                        .tooltip("Run git add -A: stage every uncommitted change, then split again so the review reads them")
+                        .on_click(move |_, _, cx| {
+                            entity::with_weak(weak_stage.as_ref(), cx, Self::stage_all_and_resplit);
+                        }),
+                )
+            })
             .into_any_element()
     }
 }

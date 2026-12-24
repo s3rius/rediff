@@ -297,12 +297,12 @@ pub enum Job {
     /// reviewer names an account but carries no avatar; best-effort,
     /// the screen stays quiet on the failure.
     FetchUserAvatar { reply: oneshot::Sender<Outcome> },
-    /// The repo watcher's fingerprint query: the target's current git
-    /// state — the branch's tip SHA or the staged state's digest —
-    /// which the review page compares against the fingerprint its split
-    /// ran on. `Ok(None)` means the branch is gone; an `Err` means git
-    /// itself failed and the watcher stays quiet this tick rather than
-    /// cry wolf.
+    /// The repo watcher's state query: the target's current [`RepoState`]
+    /// — the branch's tip SHA or the staged state's digest, plus the
+    /// staged review's leftover count — which the review page compares
+    /// against the baselines its split ran on. An `Err` means git itself
+    /// failed and the watcher stays quiet this tick rather than cry
+    /// wolf.
     RepoFingerprint {
         repo: PathBuf,
         target: ReviewTarget,
@@ -481,6 +481,23 @@ impl From<String> for ReviewFailure {
     }
 }
 
+/// The watcher's read of a review target's repo state: the fingerprint
+/// the split baselined on, plus — for the staged review — the working
+/// tree's leftovers outside the index.
+#[derive(Debug)]
+pub struct RepoState {
+    /// The fingerprint the split baselined on: the branch's tip SHA,
+    /// the pull request's head commit, or the staged state's digest.
+    /// `None` when the target has nothing to compare yet — a pull
+    /// request before its first fetch — or the read failed.
+    pub fingerprint: Option<String>,
+    /// The staged review's leftovers: how many files `git add -A` would
+    /// stage. `None` for every other target — a branch or pull-request
+    /// review reads committed changes the checkout's working tree never
+    /// touches — and for the staged target when the read failed.
+    pub leftovers: Option<usize>,
+}
+
 /// A finished review: the split chunks and the fingerprint of the
 /// repo state the diff was fetched from.
 #[derive(Debug)]
@@ -490,6 +507,11 @@ pub struct ReviewResult {
     /// the fingerprint could not be determined — the watcher stays
     /// quiet for such reviews.
     pub fingerprint: Option<String>,
+    /// The working tree's leftover count the staged review baselined
+    /// on — the watcher fires the leftovers' banner on the count moving
+    /// away from it, while leftovers still stand. `None` for the other
+    /// targets and when the read failed at split time.
+    pub leftovers: Option<usize>,
 }
 
 /// What a peek query answered: definitions, or references when the
@@ -635,10 +657,9 @@ pub enum Outcome {
     /// `Err` with git's complaint — the screen re-reviews on the
     /// success and toasts the failure.
     Fetched(Result<(), String>),
-    /// The watcher's fingerprint answer: `Ok(None)` is a
-    /// branch that no longer exists — a change like any other; `Err` a
-    /// git failure the watcher ignores rather than surfaces.
-    Fingerprint(Result<Option<String>, String>),
+    /// The watcher's state answer: the target's current [`RepoState`].
+    /// `Err` a git failure the watcher ignores rather than surfaces.
+    Fingerprint(Result<RepoState, String>),
     /// The open pull requests of a GitHub origin: `Ok(None)` when the
     /// repository is no GitHub one or no sign-in is stored — the
     /// picker hides the section then; `Err` when the fetch itself
@@ -980,7 +1001,7 @@ fn dispatch_repo_job(runtime: &tokio::runtime::Runtime, job: Job) {
             target,
             reply,
         } => {
-            let _ = reply.send(Outcome::Fingerprint(repo_fingerprint(&repo, &target)));
+            let _ = reply.send(Outcome::Fingerprint(repo_state(&repo, &target)));
         }
         Job::FetchPrBase { repo, base, reply } => {
             // The fetch is the repository's own business: `git fetch
@@ -1589,27 +1610,41 @@ async fn delete_pending(
     Ok(deleted)
 }
 
-/// The current fingerprint of a review target: the branch's tip SHA —
-/// `Ok(None)` when the branch does not exist — or the staged state's
-/// digest. The same reads the review flow baselines on, so the
-/// comparison is apples to apples.
-fn repo_fingerprint(
-    repo: &std::path::Path,
-    target: &ReviewTarget,
-) -> Result<Option<String>, String> {
+/// The current [`RepoState`] of a review target: the fingerprint the
+/// split baselined on — the branch's tip SHA — `None` when the branch
+/// does not exist — or the staged state's digest, plus, for the staged
+/// review, the leftovers outside the index. The same reads the review
+/// flow baselines on, so the comparison is apples to apples. The
+/// leftover count degrades quietly: a failed read answers `None`, the
+/// same stance the picker's stage-all strip takes.
+fn repo_state(repo: &std::path::Path, target: &ReviewTarget) -> Result<RepoState, String> {
     match target {
         ReviewTarget::Branch { branch } => {
-            git::rev_parse_commit(repo, branch).map_err(|err| err.to_string())
+            let fingerprint = git::rev_parse_commit(repo, branch).map_err(|err| err.to_string())?;
+            Ok(RepoState {
+                fingerprint,
+                leftovers: None,
+            })
         }
-        ReviewTarget::WorkingTree => git::working_tree_fingerprint(repo)
-            .map(Some)
-            .map_err(|err| err.to_string()),
+        ReviewTarget::WorkingTree => {
+            let fingerprint = git::working_tree_fingerprint(repo).map_err(|err| err.to_string())?;
+            let leftovers = git::unstaged_file_count(repo).ok();
+            Ok(RepoState {
+                fingerprint: Some(fingerprint),
+                leftovers,
+            })
+        }
         ReviewTarget::PullRequest { number, .. } => {
             // The fetched head ref: stable once the review fetched
             // it — the watcher sees movement only when a re-fetch
-            // moves it. `Ok(None)` before the first fetch: there is
+            // moves it. `None` before the first fetch: there is
             // nothing to compare against yet.
-            git::rev_parse_commit(repo, &git::pull_ref(*number)).map_err(|err| err.to_string())
+            let fingerprint = git::rev_parse_commit(repo, &git::pull_ref(*number))
+                .map_err(|err| err.to_string())?;
+            Ok(RepoState {
+                fingerprint,
+                leftovers: None,
+            })
         }
     }
 }
@@ -1697,17 +1732,24 @@ impl SplitObserver for MpscObserver {
     }
 }
 
-/// The refs, the fingerprint baseline, and the breadcrumb for `target`.
+/// What [`review_refs`] answers: the diff's refs, the fingerprint
+/// baseline, the leftover baseline, and the breadcrumb.
+type ReviewRefs = (Option<String>, String, Option<String>, Option<usize>);
+
+/// The refs, the fingerprint baseline, the leftover baseline, and the
+/// breadcrumb for `target`.
 ///
 /// The fingerprint is taken before the split: whatever the repo does
 /// afterwards, the watcher sees the move against this baseline. A
 /// fingerprint that cannot be read leaves the review unwatched rather
-/// than failing it — the split is its substance.
+/// than failing it — the split is its substance. The leftover baseline
+/// is the staged review's copy of the same stance: the count as it
+/// stood when the split ran, `None` when the read failed.
 fn review_refs(
     repo: &std::path::Path,
     target: &ReviewTarget,
     observer: &MpscObserver,
-) -> Result<(Option<String>, String, Option<String>), ReviewFailure> {
+) -> Result<ReviewRefs, ReviewFailure> {
     match target {
         ReviewTarget::Branch { branch } => {
             let default_ref = git::default_branch_ref(repo)
@@ -1724,7 +1766,7 @@ fn review_refs(
                     None
                 }
             };
-            Ok((Some(merge_base), branch.clone(), fingerprint))
+            Ok((Some(merge_base), branch.clone(), fingerprint, None))
         }
         ReviewTarget::WorkingTree => {
             let fingerprint = match git::working_tree_fingerprint(repo) {
@@ -1734,7 +1776,8 @@ fn review_refs(
                     None
                 }
             };
-            Ok((None, "HEAD".to_owned(), fingerprint))
+            let leftovers = git::unstaged_file_count(repo).ok();
+            Ok((None, "HEAD".to_owned(), fingerprint, leftovers))
         }
         ReviewTarget::PullRequest {
             number,
@@ -1765,7 +1808,7 @@ fn review_refs(
                      `{base}`: {err}"
                 )
             })?;
-            Ok((Some(merge_base), head.clone(), Some(head)))
+            Ok((Some(merge_base), head.clone(), Some(head), None))
         }
     }
 }
@@ -1890,9 +1933,10 @@ async fn review(
 ) -> Result<ReviewResult, ReviewFailure> {
     let observer = MpscObserver(progress);
 
-    // The refs and the fingerprint baseline for the target.
+    // The refs, the fingerprint baseline, and the leftover baseline for
+    // the target.
     observer.emit(ReviewProgress::ResolvingRefs);
-    let (from_ref, to_ref, fingerprint) = review_refs(&session.repo, target, &observer)?;
+    let (from_ref, to_ref, fingerprint, leftovers) = review_refs(&session.repo, target, &observer)?;
 
     // Only the splitter this review runs on is watched: stop the
     // other's servers before the split starts any of its own.
@@ -1968,6 +2012,7 @@ async fn review(
         return Ok(ReviewResult {
             chunks,
             fingerprint,
+            leftovers,
         });
     }
     if from_cache {
@@ -2004,6 +2049,7 @@ async fn review(
     Ok(ReviewResult {
         chunks,
         fingerprint,
+        leftovers,
     })
 }
 
@@ -2720,13 +2766,14 @@ mod tests {
     fn the_branch_fingerprint_tracks_the_tip() {
         let dir = repo_with_branches();
         let repo = dir.path();
-        let first = repo_fingerprint(
+        let first = repo_state(
             repo,
             &ReviewTarget::Branch {
                 branch: "feature".to_owned(),
             },
         )
-        .expect("fingerprint")
+        .expect("state")
+        .fingerprint
         .expect("tip");
         assert_eq!(first.len(), 40, "a sha1");
 
@@ -2736,40 +2783,40 @@ mod tests {
         run_git(repo, &["commit", "-qm", "feature work"]);
         raw_checkout(repo, "main");
 
-        let moved = repo_fingerprint(
+        let moved = repo_state(
             repo,
             &ReviewTarget::Branch {
                 branch: "feature".to_owned(),
             },
         )
-        .expect("fingerprint")
+        .expect("state")
+        .fingerprint
         .expect("tip");
         assert_ne!(moved, first);
     }
 
     #[test]
-    fn the_staged_fingerprint_moves_only_with_the_index() {
+    fn the_working_tree_state_reads_the_index_and_the_leftovers() {
         let dir = repo_with_branches();
         let repo = dir.path();
-        let stable = repo_fingerprint(repo, &ReviewTarget::WorkingTree)
-            .expect("fingerprint")
-            .expect("digest");
-        // An unstaged untracked file does not move it.
+        let clean = repo_state(repo, &ReviewTarget::WorkingTree).expect("state");
+        // A clean tree: the digest stands, no leftovers.
+        assert!(clean.fingerprint.is_some());
+        assert_eq!(clean.leftovers, Some(0));
+
+        // An unstaged untracked file: a leftover — the count reads it,
+        // the staged digest stands (the index never moved).
         std::fs::write(repo.join("loose.txt"), "wip\n").expect("write");
-        assert_eq!(
-            repo_fingerprint(repo, &ReviewTarget::WorkingTree)
-                .expect("fingerprint")
-                .expect("digest"),
-            stable
-        );
-        // Staging it does.
+        let loose = repo_state(repo, &ReviewTarget::WorkingTree).expect("state");
+        assert_eq!(loose.leftovers, Some(1));
+        assert_eq!(loose.fingerprint, clean.fingerprint);
+
+        // Staging it: the digest moves — the index carries the file
+        // now — and the leftovers empty.
         run_git(repo, &["add", "loose.txt"]);
-        assert_ne!(
-            repo_fingerprint(repo, &ReviewTarget::WorkingTree)
-                .expect("fingerprint")
-                .expect("digest"),
-            stable
-        );
+        let staged = repo_state(repo, &ReviewTarget::WorkingTree).expect("state");
+        assert_eq!(staged.leftovers, Some(0));
+        assert_ne!(staged.fingerprint, loose.fingerprint);
     }
 
     /// A clone carrying a GitHub-style pull request: the origin holds
@@ -2846,8 +2893,9 @@ mod tests {
         let fingerprint = result.fingerprint.expect("a fingerprint");
         assert_eq!(fingerprint.len(), 40, "a sha1");
         assert_eq!(
-            repo_fingerprint(repo, &target)
-                .expect("fingerprint")
+            repo_state(repo, &target)
+                .expect("state")
+                .fingerprint
                 .as_deref(),
             Some(fingerprint.as_str())
         );
@@ -3006,16 +3054,17 @@ mod tests {
         let repo = work.path();
         let target = pr_target(1);
         // Before the first fetch: nothing to compare against.
-        assert_eq!(repo_fingerprint(repo, &target).expect("fingerprint"), None);
+        assert_eq!(repo_state(repo, &target).expect("state").fingerprint, None);
         // The fetch lands the head…
         git::fetch_pull_ref(repo, "origin", 1).expect("the fetch");
-        let fingerprint = repo_fingerprint(repo, &target)
-            .expect("fingerprint")
+        let fingerprint = repo_state(repo, &target)
+            .expect("state")
+            .fingerprint
             .expect("tip");
         assert_eq!(fingerprint.len(), 40, "a sha1");
         // …and the ref stands still until a re-fetch moves it.
         assert_eq!(
-            repo_fingerprint(repo, &target).expect("fingerprint"),
+            repo_state(repo, &target).expect("state").fingerprint,
             Some(fingerprint)
         );
     }
@@ -3288,6 +3337,7 @@ mod tests {
         ReviewResult {
             chunks: Vec::new(),
             fingerprint: None,
+            leftovers: None,
         }
     }
 
