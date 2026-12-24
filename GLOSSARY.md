@@ -92,6 +92,11 @@ decisions land here so future reviews share the vocabulary.
 - **the review screen** — the `ReviewScreen` entity: one per review session.
 - **the worker** — the dedicated thread owning the project session: splitting,
   GitHub calls, LSP queries; speaks `Job`/`Outcome` across a channel seam.
+  `src/worker/{mod.rs, github.rs, peek.rs}`: mod.rs keeps the loop, the
+  protocol, and the review flow; github.rs carries the GitHub calls and the
+  access module (repo path → authenticated client with a fresh token, store
+  kept current); peek.rs carries the peek family's bodies — the symbol
+  queries, the file read, the hover docs.
 - **the root** — the `RediffApp` entity: navigation stack, config and the
   startup gate, notification hub, hover-card slot.
 - **the sheets** — the attached side panes over the review screen: peek,
