@@ -44,7 +44,7 @@ impl ReviewScreen {
     /// result, and there is nothing to judge them against yet — the
     /// outcome refreshes them the moment the chunks arrive.
     pub(super) fn refresh_comment_outdated(&mut self, cx: &mut Context<Self>) {
-        let Some(chunks) = self.chunks.as_ref() else {
+        let Some(chunks) = self.diff_view.chunks() else {
             return;
         };
         self.feedback.refresh_comment_outdated(chunks);
@@ -71,7 +71,7 @@ impl ReviewScreen {
             start,
             end,
             text,
-            self.chunks.as_deref(),
+            self.diff_view.chunks().map(Vec::as_slice),
             &self.reviewer,
         );
         // Every change lands on disk right away: closing the app keeps
@@ -202,8 +202,8 @@ impl ReviewScreen {
         // sidebar lists.
         let visible = self.searchable_chunk_indices(cx);
         let chunk_of = |ix: usize| {
-            self.chunks
-                .as_ref()
+            self.diff_view
+                .chunks()
                 .and_then(|chunks| chunks.get(ix))
                 .map(|chunk| chunk.diff.as_str())
         };
@@ -230,7 +230,7 @@ impl ReviewScreen {
         // card stands. A line the installed view does not carry (the
         // patch hides it) simply does not scroll.
         let position = DiffLinePosition::new(path, side, end);
-        let diff_state = self.diff_state.clone();
+        let diff_state = self.diff_view.diff_state();
         diff_state.update(cx, move |state, cx| {
             if state.has_line(&position) {
                 state.scroll_to_line(position, cx);

@@ -1300,7 +1300,7 @@ impl ReviewScreen {
         // list — a check the list no longer carries opens no sheet.
         let Some(check) = self
             .checks
-            .as_ref()
+            .runs()
             .and_then(|checks| checks.iter().find(|run| run.id == check_id).cloned())
         else {
             return;
@@ -1389,6 +1389,7 @@ fn check_sheet_builder(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screens::review::SidebarSection;
 
     /// A job for the model tests: the fields the sheet reads, the rest
     /// standing default.
@@ -2053,8 +2054,8 @@ mod tests {
         });
         let screen = slot.borrow().clone().expect("the screen was built");
         screen.update(cx, |screen, cx| {
-            screen.loading = false;
-            screen.checks_open = true;
+            screen.session.finish_dispatch();
+            screen.sidebar.toggle_section(SidebarSection::Checks);
             seed(screen);
             cx.notify();
         });
@@ -2346,7 +2347,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_checks_section_lists_the_head_runs(cx: &mut gpui_kit::TestAppContext) {
         let (_screen, cx) = checks_over(cx, |screen| {
-            screen.checks = Some(vec![
+            screen.checks.stand_cached(vec![
                 check(
                     1,
                     "build",
@@ -2393,8 +2394,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_checks_section_stands_its_wait_while_fetching(cx: &mut gpui_kit::TestAppContext) {
         let (_screen, cx) = checks_over(cx, |screen| {
-            screen.checks = None;
-            screen.checks_fetching = true;
+            screen.checks.begin_fetch();
         });
         assert!(
             cx.debug_bounds("sidebar-checks-toggle").is_some(),
@@ -2418,7 +2418,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_completed_actions_row_opens_its_sheet(cx: &mut gpui_kit::TestAppContext) {
         let (_screen, cx) = checks_over(cx, |screen| {
-            screen.checks = Some(vec![
+            screen.checks.stand_cached(vec![
                 check(
                     1,
                     "build",

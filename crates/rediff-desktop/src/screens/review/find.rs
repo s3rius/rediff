@@ -48,7 +48,7 @@ impl ReviewScreen {
     /// Ctrl/Cmd+F: open the find bar over the diff — or put the cursor
     /// back in its input when the bar is already open.
     pub fn start_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(find) = &self.find {
+        if let Some(find) = self.diff_view.find() {
             let input = find.input.clone();
             input.read(cx).focus_handle(cx).focus(window, cx);
             return;
@@ -63,20 +63,20 @@ impl ReviewScreen {
                 screen.on_find_changed(&input, cx);
             }
         });
-        self.find = Some(Find {
+        self.diff_view.set_find(Some(Find {
             input: input.clone(),
             query: String::new(),
             matches: Vec::new(),
             current: 0,
             sub,
-        });
+        }));
         input.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
     /// Close the bar and its highlights.
     pub(super) fn close_find(&mut self, cx: &mut Context<Self>) {
-        self.find = None;
+        self.diff_view.set_find(None);
         cx.notify();
     }
 
@@ -84,7 +84,7 @@ impl ReviewScreen {
     /// the topbar search's ESC blurs itself first, so the two never
     /// compete. Returns whether the bar took the keystroke.
     pub fn escape_find(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        let Some(find) = self.find.as_ref() else {
+        let Some(find) = self.diff_view.find() else {
             return false;
         };
         if !find.input.read(cx).focus_handle(cx).is_focused(window) {
@@ -99,14 +99,14 @@ impl ReviewScreen {
     pub(super) fn on_find_changed(&mut self, input: &Entity<InputState>, cx: &mut Context<Self>) {
         let query = input.read(cx).value().to_string();
         let matches = self.scan_matches(&query, cx);
-        let Some(find) = self.find.as_mut() else {
+        let Some(find) = self.diff_view.find_mut() else {
             return;
         };
         find.query = query;
         find.matches = matches;
         find.current = 0;
         if let Some(first) = find.matches.first().map(|m| m.position.clone()) {
-            let diff_state = self.diff_state.clone();
+            let diff_state = self.diff_view.diff_state();
             diff_state.update(cx, |state, cx| state.scroll_to_line(first, cx));
         }
         cx.notify();
@@ -117,12 +117,12 @@ impl ReviewScreen {
     /// screen now, and the count clamps onto them — without scrolling,
     /// the chunk switch already placed the view.
     pub(super) fn refresh_find(&mut self, cx: &mut Context<Self>) {
-        let Some(query) = self.find.as_ref().map(|find| find.query.clone()) else {
+        let Some(query) = self.diff_view.find().map(|find| find.query.clone()) else {
             return;
         };
-        let current = self.find.as_ref().map_or(0, |find| find.current);
+        let current = self.diff_view.find().map_or(0, |find| find.current);
         let matches = self.scan_matches(&query, cx);
-        let Some(find) = self.find.as_mut() else {
+        let Some(find) = self.diff_view.find_mut() else {
             return;
         };
         find.matches = matches;
@@ -141,7 +141,7 @@ impl ReviewScreen {
     }
 
     fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(find) = self.find.as_mut() else {
+        let Some(find) = self.diff_view.find_mut() else {
             return;
         };
         if find.matches.is_empty() {
@@ -154,7 +154,7 @@ impl ReviewScreen {
             (find.current + len - 1) % len
         };
         let position = find.matches[find.current].position.clone();
-        let diff_state = self.diff_state.clone();
+        let diff_state = self.diff_view.diff_state();
         diff_state.update(cx, |state, cx| state.scroll_to_line(position, cx));
         cx.notify();
     }
@@ -164,12 +164,12 @@ impl ReviewScreen {
     /// the previous — across files, wherever the focus stands. An empty
     /// or still-loading diff simply has no groups to move to.
     pub fn jump_to_next_change(&mut self, cx: &mut Context<Self>) {
-        let diff_state = self.diff_state.clone();
+        let diff_state = self.diff_view.diff_state();
         diff_state.update(cx, DiffState::next_change);
     }
 
     pub fn jump_to_previous_change(&mut self, cx: &mut Context<Self>) {
-        let diff_state = self.diff_state.clone();
+        let diff_state = self.diff_view.diff_state();
         diff_state.update(cx, DiffState::previous_change);
     }
 
@@ -182,7 +182,7 @@ impl ReviewScreen {
             return Vec::new();
         }
         let mut matches = Vec::new();
-        for file in self.diff_state.read(cx).files() {
+        for file in self.diff_view.diff_state().read(cx).files() {
             for (position, text) in file.source_lines() {
                 for span in match_spans(text, query) {
                     matches.push(FindMatch {

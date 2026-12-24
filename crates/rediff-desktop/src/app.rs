@@ -828,7 +828,7 @@ impl RediffApp {
             return Some(project.read(cx).search.clone());
         }
         if let Some(review) = self.current_page::<ReviewScreen>(cx) {
-            return review.read(cx).search.clone();
+            return review.read(cx).search();
         }
         None
     }
@@ -1758,7 +1758,7 @@ impl RediffApp {
                 let loading = entity::with_weak(weak.as_ref(), cx, |this, cx| {
                     let _guard = root_guard::RootUpdateGuard::new();
                     this.current_page::<ReviewScreen>(cx)
-                        .filter(|review| review.read(cx).loading)
+                        .filter(|review| review.read(cx).loading())
                 });
                 match loading.flatten() {
                     // At depth zero: the trip home takes the normal
@@ -1937,7 +1937,7 @@ fn nav_target(
     if let Some(review) = review
         && review
             .read(cx)
-            .search
+            .search()
             .as_ref()
             .is_some_and(|search| search_focused(search, window, cx))
     {
@@ -3277,7 +3277,7 @@ mod tests {
         // The review stands blocked on a base the checkout lacks.
         cx.update(|_window, cx| {
             review.update(cx, |review, _| {
-                review.blocked = Some(("blocked".to_owned(), "main".to_owned()));
+                review.note_blocked("blocked".to_owned(), "main".to_owned());
             });
         });
         cx.update(|_window, cx| {
@@ -3407,7 +3407,9 @@ mod tests {
             });
             let weak_review = review.downgrade();
             review.update(cx, |review, _| review.set_weak_self(weak_review));
-            review.update(cx, |review, _| review.loading = true);
+            review.update(cx, |review, _| {
+                review.stand_dispatch(crate::worker::CancelToken::new());
+            });
             review
         });
         cx.update(|_window, cx| {

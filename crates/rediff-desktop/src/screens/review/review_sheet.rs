@@ -346,7 +346,7 @@ fn sheet_snapshot(screen: &ReviewScreen, review_id: u64) -> SheetSnapshot {
     });
     // The anchor-resolve map: the verdict the jump and the outdated
     // mark ride — computed once per render, off the split's raw diffs.
-    let chunks: &[SplitChunk] = screen.chunks.as_deref().unwrap_or_default();
+    let chunks: &[SplitChunk] = screen.diff_view.chunks().map_or(&[], Vec::as_slice);
     let mut resolves: HashMap<u64, bool> = HashMap::new();
     for message in sheet_message_walk(&messages) {
         if let (Some(id), Some((path, side, line))) = (message.database_id, &message.anchor) {
@@ -906,6 +906,7 @@ fn review_sheet_builder(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screens::review::SidebarSection;
     use rediff_core::github::{PullRequestReview, ReviewCommentSide, ReviewState, ReviewThread};
 
     /// A review for the messages tests: the ID and its comments.
@@ -1312,17 +1313,19 @@ mod tests {
         });
         let screen = slot.borrow().clone().expect("the screen was built");
         screen.update(cx, |screen, cx| {
-            screen.loading = false;
-            screen.chunks = Some(vec![rediff_core::SplitChunk {
-                title: "chunk 0".to_owned(),
-                diff: chunk_patch(10, "TEN"),
-                diff_without_tests: String::new(),
-                diff_only_tests: String::new(),
-                hunk_ids: vec![0],
-                test_hunks: Vec::new(),
-            }]);
+            screen.session.finish_dispatch();
+            screen
+                .diff_view
+                .set_chunks(Some(vec![rediff_core::SplitChunk {
+                    title: "chunk 0".to_owned(),
+                    diff: chunk_patch(10, "TEN"),
+                    diff_without_tests: String::new(),
+                    diff_only_tests: String::new(),
+                    hunk_ids: vec![0],
+                    test_hunks: Vec::new(),
+                }]));
             let _ = screen.install_chunk(cx);
-            screen.reviews_open = true;
+            screen.sidebar.toggle_section(SidebarSection::Reviews);
         });
         // The review over its two comments — one anchored at a rendered
         // line, one at a line the installed view does not carry — and

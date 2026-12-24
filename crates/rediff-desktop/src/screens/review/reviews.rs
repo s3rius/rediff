@@ -165,7 +165,7 @@ impl ReviewScreen {
     pub(super) fn rebuild_sidebar_rows(&mut self, cx: &mut Context<Self>) {
         if let Some(reviews) = self.feedback.reviews() {
             let rows = sidebar_rows(Some(reviews), self.feedback.threads());
-            self.sidebar_reviews = Some(rows);
+            self.sidebar.stand_reviews(rows);
         }
         cx.notify();
     }

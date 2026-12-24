@@ -39,6 +39,22 @@ decisions land here so future reviews share the vocabulary.
   operations to write — and never touch its fields; the screen's
   orchestration (toasts, caches, the sidebar's rebuild, the fetches'
   crossings) rides around the store's word.
+- **the review screen's groups** — decision 11's seven owned submodules the
+  review screen's state collapsed into (plain fields of the screen, not child
+  entities): **the session** (`session.rs` — the dispatch's identity and the
+  page's working state), **the repo watch** (`repo_watch.rs` — the outdated
+  banner's baselines and verdict), **the diff & chunks group** (`DiffView`,
+  `chunks.rs` — the installed diff, the chunk stack and selection, the marks,
+  the detail cards, the chunk query, the topbar search, the find bar), **the
+  feedback store** (above), **the checks group** (`checks.rs` — the head's
+  runs and the fetches' stands), **the sidebar** (`sidebar.rs` — the fold,
+  the width, the sections' toggles, the files highlight, the reviews list),
+  and **the peek & hover group** (`peek_hover.rs` — the peek stack and the
+  hover gesture's stands). Each group owns its fields; siblings attach through
+  its interface — snapshots to read, operations to write. The screen keeps
+  the shared infrastructure, the identity, the presentation state, and the
+  window-bound pieces; the root's old field bag (`loading`, `blocked`,
+  `search`) rides methods.
 - **the watcher** — the poll loop keeping PR freshness current: cadence,
   baseline, in-flight guard, error streak (`src/watcher.rs`). It reports
   updates as semantic GPUI events the screens subscribe to; the open-time

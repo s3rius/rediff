@@ -55,6 +55,150 @@ use crate::{
 
 use super::ReviewScreen;
 
+/// The Checks section's standing state: the head's check runs, the
+/// runs awaiting approval on it, and the fetches' and the approval's
+/// in-flight stands. The section's own footing — the fetches'
+/// crossings ride the screen's dispatch machinery.
+#[derive(Default)]
+pub(super) struct Checks {
+    /// The PR head's check runs: `None` until the first fetch lands,
+    /// `Some` (possibly empty) after — the section reads the difference
+    /// between "never fetched" and "no checks".
+    runs: Option<Vec<CheckRun>>,
+    /// The last fetch's complaint, standing inline until a fetch lands.
+    error: Option<String>,
+    /// The checks' fetch — the head's check runs and the runs awaiting
+    /// approval on it — is in flight: the poll does not queue behind
+    /// it, and a slow API never stacks polls.
+    fetching: bool,
+    /// The PR head's workflow runs awaiting approval — the fork and
+    /// first-time-contributor gate. `None` until the first fetch lands,
+    /// `Some` (possibly empty) after: a waiting run is a workflow run,
+    /// not a check run, so the section stands its rows above the check
+    /// runs, each over its Approve button.
+    pending_runs: Option<Vec<PendingWorkflowRun>>,
+    /// The last pending-runs fetch's complaint, standing inline until a
+    /// fetch lands — the section's own, never a toast.
+    pending_runs_error: Option<String>,
+    /// The run whose approval is in flight: its row's Approve button
+    /// stands the spinner and ignores its click until the answer lands.
+    approving_run: Option<u64>,
+}
+
+impl Checks {
+    /// The head's check runs, as the last landing stood them.
+    pub(super) fn runs(&self) -> Option<&[CheckRun]> {
+        self.runs.as_deref()
+    }
+
+    /// The last fetch's complaint, standing inline when one does.
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// A fetch is in flight.
+    pub(super) const fn fetching(&self) -> bool {
+        self.fetching
+    }
+
+    /// The runs awaiting approval, as the last landing stood them.
+    pub(super) fn pending_runs(&self) -> Option<&[PendingWorkflowRun]> {
+        self.pending_runs.as_deref()
+    }
+
+    /// The last pending-runs fetch's complaint, standing inline when
+    /// one does.
+    pub(super) fn pending_runs_error(&self) -> Option<&str> {
+        self.pending_runs_error.as_deref()
+    }
+
+    /// The run whose approval is in flight, when one is.
+    pub(super) const fn approving_run(&self) -> Option<u64> {
+        self.approving_run
+    }
+
+    /// A fetch stands up: `false` when one is already in flight — the
+    /// poll does not queue behind it, and a slow API never stacks
+    /// polls.
+    pub(super) const fn begin_fetch(&mut self) -> bool {
+        if self.fetching {
+            return false;
+        }
+        self.fetching = true;
+        true
+    }
+
+    /// The fetch's in-flight stand comes down, whatever the answer was.
+    pub(super) const fn end_fetch(&mut self) {
+        self.fetching = false;
+    }
+
+    /// A cached answer stands up at the open — `false` when an answer
+    /// already stands: this session's fetch is fresher than the cache.
+    pub(super) fn stand_cached(&mut self, checks: Vec<CheckRun>) -> bool {
+        if self.runs.is_some() {
+            return false;
+        }
+        self.runs = Some(checks);
+        true
+    }
+
+    /// The fetch's answer lands: each read's answer stands over its own
+    /// dimension — the runs over the list and the pending runs over
+    /// theirs, a failed read's complaint standing inline until the next
+    /// fetch lands. The lists stand as they were.
+    pub(super) fn land(
+        &mut self,
+        checks: Result<Vec<CheckRun>, String>,
+        pending: Result<Vec<PendingWorkflowRun>, String>,
+    ) {
+        match checks {
+            Ok(checks) => {
+                self.runs = Some(checks);
+                self.error = None;
+            }
+            Err(err) => {
+                // The complaint stands inline until a fetch lands; the
+                // list stands as it was.
+                self.error = Some(err);
+            }
+        }
+        match pending {
+            Ok(runs) => {
+                self.pending_runs = Some(runs);
+                self.pending_runs_error = None;
+            }
+            Err(err) => {
+                self.pending_runs_error = Some(err);
+            }
+        }
+    }
+
+    /// An approval stands up: `false` when one is already in flight — a
+    /// second click while the first runs would queue a duplicate.
+    pub(super) const fn begin_approval(&mut self, run_id: u64) -> bool {
+        if self.approving_run.is_some() {
+            return false;
+        }
+        self.approving_run = Some(run_id);
+        true
+    }
+
+    /// The approval's in-flight stand comes down, whatever the answer
+    /// was.
+    pub(super) const fn end_approval(&mut self) {
+        self.approving_run = None;
+    }
+
+    /// The approved run leaves the pending list at once: the approval
+    /// landed, and the re-reads replace it.
+    pub(super) fn drop_approved_run(&mut self, run_id: u64) {
+        if let Some(runs) = self.pending_runs.as_mut() {
+            runs.retain(|run| run.id != run_id);
+        }
+    }
+}
+
 impl ReviewScreen {
     /// The checks' fetch, riding the status bar: the open's fetch and
     /// the retry's click carry the bar's entry from their start to
@@ -94,10 +238,9 @@ impl ReviewScreen {
         let Some(number) = self.pr_number() else {
             return;
         };
-        if self.checks_fetching {
+        if !self.checks.begin_fetch() {
             return;
         }
-        self.checks_fetching = true;
         if !quiet {
             activity::acquire(self.weak.as_ref(), Activity::Checks, "Fetching checks…", cx);
         }
@@ -108,7 +251,7 @@ impl ReviewScreen {
             number,
             reply: tx,
         }) {
-            self.checks_fetching = false;
+            self.checks.end_fetch();
             if !quiet {
                 activity::clear(self.weak.as_ref(), Activity::Checks, cx);
             }
@@ -142,7 +285,7 @@ impl ReviewScreen {
             }
             if let Some(screen) = this.upgrade() {
                 screen.update(cx, |screen, cx| {
-                    screen.checks_fetching = false;
+                    screen.checks.end_fetch();
                     if !quiet {
                         activity::clear(screen.weak.as_ref(), Activity::Checks, cx);
                     }
@@ -169,27 +312,11 @@ impl ReviewScreen {
                                 checks,
                             );
                         }
-                        match answer.checks {
-                            Ok(checks) => {
-                                screen.checks = Some(checks);
-                                screen.checks_error = None;
-                            }
-                            Err(err) => {
-                                // The complaint stands inline until
-                                // a fetch lands; the list stands as
-                                // it was.
-                                screen.checks_error = Some(err);
-                            }
-                        }
-                        match answer.pending {
-                            Ok(runs) => {
-                                screen.pending_runs = Some(runs);
-                                screen.pending_runs_error = None;
-                            }
-                            Err(err) => {
-                                screen.pending_runs_error = Some(err);
-                            }
-                        }
+                        // The answer stands over its own dimensions: the
+                        // runs over the list and the pending runs over
+                        // theirs; a failed read's complaint stands
+                        // inline until the next fetch lands.
+                        screen.checks.land(answer.checks, answer.pending);
                     }
                     cx.notify();
                 });
@@ -215,11 +342,11 @@ impl ReviewScreen {
         let Some(number) = self.pr_number() else {
             return;
         };
-        if self.checks.is_some() {
+        if self.checks.runs().is_some() {
             return;
         }
         if let Some(checks) = cache::checks::lookup(dir, &self.repo_root, number) {
-            self.checks = Some(checks);
+            self.checks.stand_cached(checks);
             cx.notify();
         }
     }
@@ -235,10 +362,9 @@ impl ReviewScreen {
     /// this one directly, unlike the background reads' standing
     /// complaints.
     pub(super) fn approve_workflow_run(&mut self, run_id: u64, cx: &mut Context<Self>) {
-        if self.approving_run.is_some() {
+        if !self.checks.begin_approval(run_id) {
             return;
         }
-        self.approving_run = Some(run_id);
         cx.notify();
         let repo = self.repo_root.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -247,7 +373,7 @@ impl ReviewScreen {
             run_id,
             reply: tx,
         }) {
-            self.approving_run = None;
+            self.checks.end_approval();
             crate::app::toast(
                 self.weak.as_ref(),
                 crate::app::Toast::Error,
@@ -261,14 +387,12 @@ impl ReviewScreen {
             let outcome = rx.await.ok();
             if let Some(screen) = this.upgrade() {
                 screen.update(cx, |screen, cx| {
-                    screen.approving_run = None;
+                    screen.checks.end_approval();
                     match outcome {
                         Some(worker::Outcome::WorkflowRunApproved(Ok(id))) => {
                             // The run leaves the list at once: the
                             // approval landed, the re-reads replace it.
-                            if let Some(runs) = screen.pending_runs.as_mut() {
-                                runs.retain(|run| run.id != id);
-                            }
+                            screen.checks.drop_approved_run(id);
                             crate::app::toast(
                                 screen.weak.as_ref(),
                                 crate::app::Toast::Success,
@@ -725,13 +849,13 @@ pub(super) fn check_click(run: &CheckRun) -> CheckClick {
 /// empty line never stand together. While no answer stands and a fetch
 /// rides, the section stands its own wait — the spinner over its words.
 pub(super) fn check_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-    if let Some(error) = screen.checks_error.as_deref() {
+    if let Some(error) = screen.checks.error() {
         return checks_error_row(screen, error, cx);
     }
     // The runs awaiting approval stand above the check runs: nothing on
     // the head starts until they are approved.
-    let pending = screen.pending_runs.as_deref().unwrap_or_default();
-    let pending_error = screen.pending_runs_error.as_deref();
+    let pending = screen.checks.pending_runs().unwrap_or_default();
+    let pending_error = screen.checks.pending_runs_error();
     if pending.is_empty() && pending_error.is_none() {
         return checks_body(screen, cx);
     }
@@ -749,7 +873,7 @@ pub(super) fn check_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit:
         list = list.child(pending_error_row(error, cx));
     }
     list = list.children(pending.iter().map(|run| pending_run_row(screen, run, cx)));
-    match screen.checks.as_deref() {
+    match screen.checks.runs() {
         Some(checks) if !checks.is_empty() => {
             list = list.children(
                 sorted_checks(checks)
@@ -757,7 +881,7 @@ pub(super) fn check_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit:
                     .map(|run| check_row(screen, run, cx)),
             );
         }
-        None if screen.checks_fetching => {
+        None if screen.checks.fetching() => {
             list = list.child(checks_loading_row(cx));
         }
         _ => {
@@ -773,8 +897,8 @@ pub(super) fn check_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit:
 fn checks_body(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     // No answer standing yet: the fetch's spinner while one rides, the
     // quiet line standing the wait of a fetch that has not stood up.
-    let Some(checks) = screen.checks.as_deref() else {
-        return if screen.checks_fetching {
+    let Some(checks) = screen.checks.runs() else {
+        return if screen.checks.fetching() {
             checks_loading_row(cx)
         } else {
             no_checks_row(cx)
@@ -962,7 +1086,7 @@ fn pending_run_row(
             cx.open_url(&url);
         });
     }
-    let approving = screen.approving_run == Some(run_id);
+    let approving = screen.checks.approving_run() == Some(run_id);
     // The button's handler outlives the render — own the handle it rides.
     let weak_approve = screen.weak_self.clone();
     let approve = Button::new(format!("approve-workflow-run-{run_id}"))
@@ -1020,13 +1144,13 @@ pub(super) fn checks_header_badge(
     cx: &gpui_kit::App,
 ) -> Option<gpui_kit::AnyElement> {
     let mut children: Vec<gpui_kit::AnyElement> = Vec::new();
-    if let Some(pending) = screen.pending_runs.as_deref()
+    if let Some(pending) = screen.checks.pending_runs()
         && !pending.is_empty()
     {
         children.push(pending_runs_badge(pending.len(), cx));
     }
     children.extend(
-        check_badges(screen.checks.as_deref().unwrap_or_default())
+        check_badges(screen.checks.runs().unwrap_or_default())
             .into_iter()
             .map(|badge| check_badge(badge, cx)),
     );

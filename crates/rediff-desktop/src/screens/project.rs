@@ -205,7 +205,7 @@ impl ProjectScreen {
             .current()
             .cloned()
             .and_then(|view| view.downcast::<ReviewScreen>().ok())
-            .is_some_and(|review| review.update(cx, |r, _| r.loading && r.target == target));
+            .is_some_and(|review| review.update(cx, |r, _| r.loading() && r.target == target));
         if already {
             return;
         }
