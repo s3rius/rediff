@@ -68,9 +68,9 @@ impl LlmForm {
 /// config spelling ([`api_type_str`] / [`reasoning_str`]).
 const API_TYPE_OPTIONS: [(LLMApiType, &str); 2] = [
     (LLMApiType::OpenAI, "OpenAI"),
-    // The core's spelling is `Antropic` (sic) — the serde name is
-    // `"antropic"`, the same one `config.default.toml` ships.
-    (LLMApiType::Antropic, "Anthropic"),
+    // The core's spelling is `Anthropic` (sic) — the serde name is
+    // `"anthropic"`, the same one `config.default.toml` ships.
+    (LLMApiType::Anthropic, "Anthropic"),
 ];
 const REASONING_OPTIONS: [(Reasoning, &str); 6] = [
     (Reasoning::Minimal, "Minimal"),
@@ -90,13 +90,13 @@ const CONTEXT_MODE_OPTIONS: [(ContextMode, &str); 2] = [
 const fn api_type_str(api_type: LLMApiType) -> &'static str {
     match api_type {
         LLMApiType::OpenAI => "openai",
-        LLMApiType::Antropic => "antropic",
+        LLMApiType::Anthropic => "anthropic",
     }
 }
 
 fn api_type_from(spelling: &str) -> LLMApiType {
     match spelling {
-        "antropic" => LLMApiType::Antropic,
+        "anthropic" => LLMApiType::Anthropic,
         _ => LLMApiType::OpenAI,
     }
 }

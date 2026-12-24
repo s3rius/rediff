@@ -7,7 +7,7 @@ use secrecy::SecretString;
 pub enum LLMApiType {
     #[default]
     OpenAI,
-    Antropic,
+    Anthropic,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -264,14 +264,14 @@ mod tests {
     }
 
     #[test]
-    fn temperature_is_optional_and_antropic_spelling_is_accepted() {
+    fn temperature_is_optional_and_anthropic_spelling_is_accepted() {
         let config: RediffConfig = toml::from_str(
             &SAMPLE
                 .replace("temperature = 0.2", "")
-                .replace("\"openai\"", "\"antropic\""),
+                .replace("\"openai\"", "\"anthropic\""),
         )
         .unwrap();
-        assert!(matches!(config.llm.api_type, LLMApiType::Antropic));
+        assert!(matches!(config.llm.api_type, LLMApiType::Anthropic));
         assert_eq!(config.llm.temperature, None);
     }
 

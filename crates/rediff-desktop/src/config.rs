@@ -645,7 +645,7 @@ language_ids = {}
 
         save_llm(
             &path,
-            LLMApiType::Antropic,
+            LLMApiType::Anthropic,
             "https://new.example/v1",
             Reasoning::High,
             "new-key",
@@ -658,7 +658,7 @@ language_ids = {}
         // values, and everything else rode through untouched.
         let raw = fs::read_to_string(&path).expect("reads");
         let config: RediffConfig = toml::from_str(&raw).expect("the saved config parses");
-        assert_eq!(config.llm.api_type, LLMApiType::Antropic);
+        assert_eq!(config.llm.api_type, LLMApiType::Anthropic);
         assert_eq!(config.llm.reasoning, Reasoning::High);
         assert_eq!(config.llm.base_url, "https://new.example/v1");
         assert_eq!(config.llm.model, "new-model");
