@@ -4437,6 +4437,11 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // This test reads the optimistic stand the post stands up: the
+        // worker's answer — fast-failing without a sign-in, as on CI —
+        // must not revert it before the read, so the inbox is drained
+        // but never answered.
+        screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
             screen.review_threads = Some(vec![thread_fixture(
                 vec![thread_comment_fixture(10, Some(10))],
@@ -4533,6 +4538,11 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // This test reads the withdrawal and the in-flight stand the click
+        // stands up: the worker's answer — fast-failing without a sign-in,
+        // as on CI — must not lift either before the read, so the inbox is
+        // drained but never answered.
+        screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
             screen.reviewer.login = Some("reviewer_10".to_owned());
             screen.review_threads = Some(vec![thread_fixture(
@@ -4584,6 +4594,11 @@ mod tests {
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // This test reads the rewritten body the save stands up: the
+        // worker's answer — fast-failing without a sign-in, as on CI —
+        // must not restore the old body before the read, so the inbox is
+        // drained but never answered.
+        screen.update(cx, |screen, _| screen.worker = worker::spawn_silent());
         screen.update(cx, |screen, cx| {
             screen.reviewer.login = Some("reviewer_10".to_owned());
             screen.review_threads = Some(vec![thread_fixture(

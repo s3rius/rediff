@@ -2441,6 +2441,12 @@ mod tests {
                 ),
             ]);
         });
+        // The fetch rides the real worker: its answer wakes the awaiting
+        // task from the worker's own thread, and the test scheduler records
+        // such a wake as non-determinism unless parking stands allowed. The
+        // sheet stands on the click either way — the assertion reads no
+        // state the landing reverts.
+        cx.cx.dispatcher.allow_parking();
         let row = cx
             .debug_bounds("check-sidebar-row-1")
             .expect("the check's row stands in the sidebar");

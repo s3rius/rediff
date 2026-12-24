@@ -2794,7 +2794,21 @@ mod tests {
                 ),
             ]);
         });
-        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        // The window rides a component root — the wrapper
+        // `gpui_kit::open_window` installs in production — so it carries
+        // the component state every component read expects. The open
+        // Enter kicks off is async: its landing, or a toast on the way,
+        // reaches for that state whenever it arrives — which under a
+        // loaded runner is after the asserts — and a bare window with no
+        // component state panics the moment anything touches it.
+        let app_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = app_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| RediffApp::new(None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let app = app_slot.borrow().clone().expect("the root view");
         let weak = app.downgrade();
 
         // Seed the recents with two real directories — the store drops

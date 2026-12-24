@@ -144,9 +144,23 @@ pub fn unix_now() -> i64 {
 
 /// The store file: `github_token.json` under the config directory —
 /// `None` where the platform offers no config directory.
+///
+/// The test build stands no store: the machine's own sign-in is never
+/// read, written, or cleared from a test. Every GitHub job fails at the
+/// auth read — before any network — so no test spends the developer's
+/// rate limits, whatever stands in the real config directory.
 #[must_use]
+#[cfg(not(test))]
 pub fn default_path() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("rediff").join(TOKEN_FILE))
+}
+
+/// The test build's stand-in: no store stands, so no sign-in is ever
+/// read — the note on the real path carries the why.
+#[must_use]
+#[cfg(test)]
+pub const fn default_path() -> Option<PathBuf> {
+    None
 }
 
 /// The stored sign-in, `None` when the file is missing, unreadable, or
@@ -295,13 +309,32 @@ fn run_sign_in(tx: &UnboundedSender<SignInEvent>) {
     let _ = tx.unbounded_send(event);
 }
 
+/// The codes' request — the flow's first wire, and its door: with no
+/// codes standing the browser never opens and the token never polls,
+/// and the refusal rides the caller's `?` out as any failed flow's
+/// would. The test build refuses it here: no test spends GitHub's
+/// rate limits, and no test opens the developer's browser.
+#[cfg(test)]
+#[allow(clippy::unused_async)] // the refusal stands in for the real call's await
+async fn request_codes() -> RediffResult<github::DeviceCode> {
+    Err(rediff_core::RediffError::GitHub(
+        "the test build refuses the GitHub sign-in — every wire stands behind the guard".to_owned(),
+    ))
+}
+
+/// The real codes' request: GitHub's device endpoint, as the flow
+/// asks it.
+#[cfg(not(test))]
+async fn request_codes() -> RediffResult<github::DeviceCode> {
+    github::request_device_code(github::DEFAULT_CLIENT_ID, github::DEVICE_FLOW_SCOPE).await
+}
+
 /// The flow itself: request the codes, hand the prompt out, open the
 /// browser, poll until the reviewer acts, and name the account the
 /// token belongs to — best effort, a token that cannot name its
 /// account is still a token.
 async fn sign_in(tx: UnboundedSender<SignInEvent>) -> RediffResult<GithubAuth> {
-    let code =
-        github::request_device_code(github::DEFAULT_CLIENT_ID, github::DEVICE_FLOW_SCOPE).await?;
+    let code = request_codes().await?;
     // The prompt rides the channel before the browser opens: the page
     // shows the code even when the browser never lands.
     let _ = tx.unbounded_send(SignInEvent::Prompt {

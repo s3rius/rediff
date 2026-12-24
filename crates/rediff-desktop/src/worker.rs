@@ -876,6 +876,28 @@ pub fn spawn() -> WorkerHandle {
     WorkerHandle { tx }
 }
 
+/// A worker handle that accepts jobs but never answers them: the inbox
+/// is kept open and unread, so every job stays queued with its reply
+/// sender intact.
+///
+/// Tests that read the state an action stands up — the optimistic reply,
+/// the withdrawn comment, the rewritten body — ride this handle. The real
+/// worker's GitHub reads fail fast without a sign-in (as on CI, where no
+/// token stands), and that fast answer would revert the stand before the
+/// test reads it. An unanswered inbox holds the stand: the awaiting task
+/// is resolved neither with an answer nor with a "lost job" (the sender
+/// is never dropped), so it stands pending and the read sees the stand.
+///
+/// The receiver is leaked on purpose — dropping it, or any job it would
+/// hold, closes the channel and drops the reply senders, resolving the
+/// awaiting tasks and reverting the stands. The leak dies with the process.
+#[cfg(test)]
+pub fn spawn_silent() -> WorkerHandle {
+    let (tx, rx) = mpsc::channel();
+    std::mem::forget(rx);
+    WorkerHandle { tx }
+}
+
 /// Drain the inbox down to one job — but not simply the latest: the
 /// highest-priority queued job runs, the latest of its class (see
 /// [`Job::priority`]). Their oneshot replies drop with the jobs: a

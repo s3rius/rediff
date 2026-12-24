@@ -1542,6 +1542,13 @@ mod tests {
     #[gpui_kit::test]
     fn the_sheet_composer_posts_an_optimistic_reply(cx: &mut gpui_kit::TestAppContext) {
         let (screen, cx) = sheet_over(cx);
+        // This test reads the optimistic stand the post stands up: the
+        // worker's answer — fast-failing without a sign-in, as on CI —
+        // must not revert it before the read, so the inbox is drained
+        // but never answered.
+        screen.update(cx, |screen, _| {
+            screen.worker = crate::worker::spawn_silent();
+        });
         let row = cx
             .debug_bounds("review-sidebar-row-50")
             .expect("the review's row stands in the sidebar");
