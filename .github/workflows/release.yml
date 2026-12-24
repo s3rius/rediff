@@ -1,8 +1,10 @@
 name: release
 
-# Attaches the desktop artifacts to a GitHub Release as soon as that
-# release is published. github.ref_name is the release's tag, which is
-# the version verbatim.
+# Attaches the release artifacts to a GitHub Release as soon as that
+# release is published: the desktop app for macOS, Windows, and Linux
+# (AppImage/FHS tarball), plus the CLI's static musl binaries for
+# x86_64 and armv7. github.ref_name is the release's tag, which is the
+# version verbatim.
 on:
   release:
     types: [released]
@@ -187,9 +189,77 @@ jobs:
             rediff-desktop-${{ github.ref_name }}-x86_64.tar.gz
           if-no-files-found: error
 
+  # Static musl builds of the rediff CLI: fully static, so no
+  # libc-version coupling — they run on any distro, Alpine included.
+  # manylinux was the alternative and doesn't fit: it's a Python-wheel
+  # ABI spec whose images cover x86_64/i686/aarch64/s390x/ppc64le, so
+  # there is no armv7 image to build in — and GitHub has no armv7
+  # runners either, meaning armv7 has to be cross-compiled regardless.
+  # cargo-zigbuild does exactly that: zig cc compiles the C dependency
+  # (aws-lc-sys behind rustls) for the target and zig links the final
+  # static binary — no qemu, no cross toolchains. x86_64 rides the same
+  # pipeline so zig cc also picks the C deps up with the right musl
+  # target instead of the host gcc. CLI only: rediff-desktop rides
+  # gpui, which links X11/fontconfig/xkbcommon, and nothing ships musl
+  # builds of those — the desktop keeps shipping as the AppImage/FHS
+  # tarball above.
+  linux-musl:
+    name: Linux musl (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+          - target: armv7-unknown-linux-musleabihf
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Keeps the two matrix legs from sharing one cache entry.
+          key: ${{ matrix.target }}
+
+      # zig is cargo-zigbuild's cross toolchain. The action fetches the
+      # tarball from ziglang's mirrors, verifies its minisign signature,
+      # and caches it across runs; pinned to the version the builds are
+      # tested against.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-zigbuild@0.25.1
+
+      - name: Build
+        run: cargo zigbuild --release --locked -p rediff-cli --target ${{ matrix.target }}
+
+      # Flat tarball: the static binary plus the license.
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/rediff" dist/
+          cp LICENSE dist/
+          tar --create --gzip \
+            --file "rediff-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
+            --directory dist rediff LICENSE
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rediff-${{ github.ref_name }}-${{ matrix.target }}
+          path: rediff-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
   release:
     name: GitHub release
-    needs: [macos, windows, linux]
+    needs: [macos, windows, linux, linux-musl]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -199,7 +269,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           # The release already exists (it triggered this run); attach to
           # it without touching its body.

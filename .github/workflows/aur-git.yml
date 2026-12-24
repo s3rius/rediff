@@ -1,12 +1,20 @@
 name: aur-git
 
 # The -git package tracks HEAD, not releases, so this has nothing to do
-# with release.yml. Every push to master regenerates the .SRCINFO — whose
-# pkgver output moves with HEAD — and pushes both files to the AUR, so
-# the AUR copy never lags the repo. Needs the AUR account's SSH private
-# key as the AUR_SSH_KEY secret, same as release.yml's aur-sync job.
+# with release.yml. It publishes only behind a green ci run on master:
+# the workflow_run trigger fires when ci completes, and the job gate
+# keeps only pushes that finished successfully — a red or cancelled run
+# never reaches the AUR. The publish itself is unchanged: it regenerates
+# the .SRCINFO — whose pkgver output moves with HEAD — and pushes both
+# files to the AUR, so the AUR copy tracks the latest commit that passed
+# CI. Needs the AUR account's SSH private key as the AUR_SSH_KEY secret,
+# same as release.yml's aur-sync job.
 on:
-  push:
+  # The name must match ci.yml's `name:` verbatim. The branches filter
+  # keeps only master's runs — PR runs carry other head branches.
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
     branches: [master]
 
 permissions:
@@ -19,11 +27,21 @@ concurrency:
 jobs:
   publish:
     name: Publish -git PKGBUILD to the AUR
+    # ci completing triggers this workflow regardless of outcome; only a
+    # push that finished green may reach the AUR. The event check also
+    # closes the one hole the branches filter leaves: a fork PR whose
+    # source branch is itself named master.
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       # Full history: the commit count in the version must be the real one.
+      # Pinned to the commit ci actually tested — a workflow_run-triggered
+      # run's GITHUB_SHA is the default branch's latest commit, which may
+      # have moved past the tested one, and the stamped pkgver has to
+      # identify exactly the commit that passed.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
 
       # The version IS the commit identity; the publish step's
