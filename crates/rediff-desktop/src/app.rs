@@ -73,22 +73,18 @@ pub use actions::{FocusSearch, OpenCommandPalette, Quit};
 /// the standing bar say something.
 pub const BUSY_PULL_REQUESTS: &str = "pull-requests";
 pub const BUSY_LSP_DOWNLOADS: &str = "lsp-downloads";
-/// A pull request's discussion fetch in flight: the review page's
-/// conversation rides it, from the open's fetch through the watcher's
-/// refreshes.
+/// A pull request's description fetch in flight: the review header
+/// rides it, from the open's fetch through the watcher's refreshes.
 pub const BUSY_DISCUSSION: &str = "discussion";
-/// A pull request's reviews fetch in flight: the review page's reviews
-/// pane and its header's verdict badge ride it, from the open's fetch
+/// A pull request's reviews fetch in flight: the review page's sidebar
+/// list and its header's verdict badge ride it, from the open's fetch
 /// through the watcher's refreshes.
 pub const BUSY_REVIEWS: &str = "reviews";
-/// A conversation comment on its way to GitHub: the discussion pane's
-/// post rides the worker from its click to its answer.
-pub const BUSY_POST_COMMENT: &str = "comment-post";
 /// A pull request's base branch on its way into the checkout: the
 /// blocked pane's fetch rides the worker from its click to its answer.
 pub const BUSY_BASE_FETCH: &str = "base-fetch";
-/// A publish on its way to GitHub: the review verdict, its comments,
-/// and the deletion queue ride the worker from the click to the answer.
+/// A publish on its way to GitHub: the review verdict and its comments
+/// ride the worker from the click to the answer.
 pub const BUSY_PUBLISH: &str = "publish";
 /// A review's split in flight: the dispatch's progress events stand on
 /// the bar — the stages the worker reports, app-wide — from the
@@ -365,16 +361,7 @@ pub struct RediffApp {
     /// ([`hover_card_holds`]). Set as the card renders, lowered with it.
     /// Crate-visible: the review's hover tests shape it directly.
     pub(crate) hover_card_region: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
-    /// Vim's `g` prefix: the instant of the first `g`. A second `g`
-    /// inside [`VIM_G_WINDOW`] is vim's `gg` — the conversation's top;
-    /// a stale prefix re-arms instead of jumping, so the pair stands
-    /// down on its own without any clearing.
-    vim_g_pending: Option<std::time::Instant>,
 }
-
-/// How long vim's `gg` keeps its first `g`: a second one inside the
-/// window jumps the conversation to its top, a stale prefix re-arms.
-const VIM_G_WINDOW: std::time::Duration = std::time::Duration::from_millis(750);
 
 impl RediffApp {
     pub fn new(folder_arg: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -431,7 +418,6 @@ impl RediffApp {
             hover_card: None,
             hover_card_size: None,
             hover_card_region: None,
-            vim_g_pending: None,
         };
 
         // The stack emits on every change; the host re-renders on it.
@@ -1530,8 +1516,7 @@ impl RediffApp {
                     cx.stop_propagation();
                 }
                 NavTarget::Review(screen) => {
-                    // The conversation while the Discussion tab stands,
-                    // the chunks otherwise — the page's own step.
+                    // The chunks — the page's own step.
                     screen.update(cx, |screen, cx| screen.navigate(true, cx));
                     cx.stop_propagation();
                 }
@@ -1691,24 +1676,21 @@ impl RediffApp {
                     });
                 }
             });
-        let root = Self::discussion_window_actions(root, weak);
+        let root = Self::review_window_actions(root, weak);
         Self::diff_window_actions(root, weak)
     }
 
-    /// The conversation's keyboard walk at the window level: vim's
-    /// motions over the review page — `j`/`k` step its list, `G` and
-    /// `gg` jump the conversation's ends, `g` arms the pair — and
-    /// Ctrl+Tab's cycle over the review page's tabs. The bare
-    /// characters keep the discipline `/`, `n`, and `p` keep: inside a
-    /// text input they are text, and the stroke propagates into the
-    /// caret; the chord claims no input.
+    /// The review page's keyboard walk at the window level: vim's step
+    /// over it — `j`/`k` walk the diff's chunks. The bare characters
+    /// keep the discipline `/`, `n`, and `p` keep: inside a text input
+    /// they are text, and the stroke propagates into the caret.
     ///
     /// The step may read the root's own settings — the chunks' Tests
     /// filter rides the review's weak handle back to it — so the
     /// review's update runs unleased: the entity lifts out of a short
     /// guarded stand first, and the step runs after it ends, the shape
     /// [`capture_search_keys`] keeps from the other side.
-    fn discussion_window_actions(
+    fn review_window_actions(
         root: gpui_kit::Div,
         weak: Option<&WeakEntity<Self>>,
     ) -> gpui_kit::Div {
@@ -1745,69 +1727,6 @@ impl RediffApp {
                 .flatten();
                 if let Some(review) = review {
                     review.update(cx, |review, cx| review.navigate(false, cx));
-                }
-            }
-        })
-        .on_action({
-            let weak = weak.cloned();
-            move |_: &review::GoToLastComment, window, cx| {
-                // `G` inside a text input is text, not a jump.
-                if text_input_focused(window) {
-                    cx.propagate();
-                    return;
-                }
-                let review = entity::with_weak(weak.as_ref(), cx, |this, cx| {
-                    let _guard = root_guard::RootUpdateGuard::new();
-                    this.current_page::<ReviewScreen>(cx)
-                })
-                .flatten();
-                if let Some(review) = review {
-                    review.update(cx, ReviewScreen::go_to_last_comment);
-                }
-            }
-        })
-        .on_action({
-            let weak = weak.cloned();
-            move |_: &review::VimG, window, cx| {
-                // `g` inside a text input is text, not vim's prefix.
-                if text_input_focused(window) {
-                    cx.propagate();
-                    return;
-                }
-                // vim's `gg`: a second `g` inside the window jumps the
-                // conversation to its top; a stale prefix re-arms
-                // instead. The pair's stand lifts the page's handle
-                // with it — the jump runs after the lease ends.
-                let stand = entity::with_weak(weak.as_ref(), cx, |this, cx| {
-                    let _guard = root_guard::RootUpdateGuard::new();
-                    let pair = this
-                        .vim_g_pending
-                        .is_some_and(|at| at.elapsed() < VIM_G_WINDOW);
-                    if pair {
-                        this.vim_g_pending = None;
-                    } else {
-                        this.vim_g_pending = Some(std::time::Instant::now());
-                    }
-                    (pair, this.current_page::<ReviewScreen>(cx))
-                });
-                if let Some((true, Some(review))) = stand {
-                    review.update(cx, ReviewScreen::go_to_first_comment);
-                }
-            }
-        })
-        .on_action({
-            let weak = weak.cloned();
-            move |_: &review::NextTab, window, cx| {
-                // A chord, not a character: no text input claims
-                // Ctrl+Tab, so the cycle stands up from wherever the
-                // caret is — and only the review page carries tabs.
-                let review = entity::with_weak(weak.as_ref(), cx, |this, cx| {
-                    let _guard = root_guard::RootUpdateGuard::new();
-                    this.current_page::<ReviewScreen>(cx)
-                })
-                .flatten();
-                if let Some(review) = review {
-                    review.update(cx, |review, cx| review.cycle_review_tab(window, cx));
                 }
             }
         })
@@ -2056,6 +1975,23 @@ pub fn toast(
 ) {
     let message = message.into();
     entity::with_weak(weak, cx, |app, cx| app.notify(toast, message, cx));
+}
+
+/// Queue a pre-built notification from anywhere holding the root's
+/// weak handle — the sibling of [`toast`] for the toasts that carry an
+/// action of their own (the feedback poll's "jump to comment"): the
+/// plain builder stands no button, so the screen builds the whole
+/// notification and hands it over. Queueing and notifying are one step,
+/// the same pairing [`toast`] rides.
+pub fn toast_notification(
+    weak: Option<&WeakEntity<RediffApp>>,
+    notification: gpui_kit::component::notification::Notification,
+    cx: &mut impl AppContext,
+) {
+    entity::with_weak(weak, cx, |app, cx| {
+        app.notifications.push_back(notification);
+        cx.notify();
+    });
 }
 
 /// Set or clear a status-bar entry from anywhere holding the root's
@@ -3017,10 +2953,9 @@ mod tests {
         );
     }
 
-    /// Vim's motion keys keep the same discipline: `j`, `k`, and `g`
-    /// typed into the topbar search land in it — the conversations'
-    /// motions stay silent while a caret is in an input, exactly as
-    /// `n` and `p` do.
+    /// Vim's motion keys keep the same discipline: `j` and `k` typed
+    /// into the topbar search land in it — the chunks' step stays
+    /// silent while a caret is in an input, exactly as `n` and `p` do.
     #[gpui_kit::test]
     fn vim_keys_stay_out_of_text_inputs(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -3029,7 +2964,6 @@ mod tests {
                 KeyBinding::new("/", FocusSearch, None),
                 KeyBinding::new("j", review::VimDown, None),
                 KeyBinding::new("k", review::VimUp, None),
-                KeyBinding::new("g", review::VimG, None),
             ]);
         });
         let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
@@ -3054,8 +2988,8 @@ mod tests {
         cx.simulate_keystrokes("/");
         settle(cx);
         // Inside the input the same characters are text: they type
-        // instead of stepping, walking, or arming vim's pair.
-        cx.simulate_input("jkg");
+        // instead of stepping.
+        cx.simulate_input("jk");
         settle(cx);
         let value = cx.update(|_window, cx| {
             app.read(cx)
@@ -3066,7 +3000,7 @@ mod tests {
                 .value()
                 .to_string()
         });
-        assert_eq!(value, "jkg", "the characters reach the input");
+        assert_eq!(value, "jk", "the characters reach the input");
         let search_focus = cx.update(|_window, cx| {
             app.read(cx)
                 .recent
@@ -3079,163 +3013,6 @@ mod tests {
             cx.update(|window, cx| window.focused(cx)),
             Some(search_focus),
             "the focus stays in the search"
-        );
-    }
-
-    /// Three conversation comments for the root's keyboard test.
-    fn root_test_conversation() -> Vec<rediff_core::github::PullRequestComment> {
-        vec![
-            rediff_core::github::PullRequestComment {
-                id: 7,
-                author: "Copilot".to_owned(),
-                avatar_url: None,
-                body: "Summary.".to_owned(),
-                created_at: "2026-12-22T23:15:37Z".to_owned(),
-            },
-            rediff_core::github::PullRequestComment {
-                id: 8,
-                author: "octo".to_owned(),
-                avatar_url: None,
-                body: "Looks good.".to_owned(),
-                created_at: "2026-12-22T23:20:00Z".to_owned(),
-            },
-            rediff_core::github::PullRequestComment {
-                id: 9,
-                author: "octo".to_owned(),
-                avatar_url: None,
-                body: "Ship it.".to_owned(),
-                created_at: "2026-12-22T23:25:00Z".to_owned(),
-            },
-        ]
-    }
-
-    /// A pull-request review over the root's stack with its
-    /// conversation landed — the root keyboard test's stage. The split
-    /// stands as run, so the tab cycle never dispatches, and the
-    /// conversation's tab stands picked by hand — the tabs stand down
-    /// for now, the pane riding the picked tab alone.
-    fn push_conversation_review(
-        app: &Entity<RediffApp>,
-        weak: &WeakEntity<RediffApp>,
-        cx: &mut gpui_kit::VisualTestContext,
-    ) -> Entity<ReviewScreen> {
-        let review = cx.update(|window, cx| {
-            let worker = crate::worker::spawn();
-            let stack = app.read(cx).stack.clone();
-            let review = cx.new(|cx| {
-                ReviewScreen::new(
-                    Some(weak.clone()),
-                    stack,
-                    window.window_handle(),
-                    worker,
-                    PathBuf::from("."),
-                    crate::worker::ReviewTarget::PullRequest {
-                        number: 12,
-                        title: "Add a thing".to_owned(),
-                        base: "main".to_owned(),
-                    },
-                    gpui_kit::component::diff::DiffMode::Unified,
-                    crate::comments::Reviewer::default(),
-                    cx,
-                )
-            });
-            let weak_review = review.downgrade();
-            review.update(cx, |review, _| review.set_weak_self(weak_review));
-            review.update(cx, |review, _| {
-                review.loading = false;
-                review.split_started = true;
-            });
-            // The conversation pane stands only on the picked tab —
-            // the tabs stand down for now, so the test picks the tab
-            // by hand.
-            review.update(cx, |review, cx| {
-                review.set_review_tab(review::ReviewTab::Discussion, cx);
-            });
-            review.update(cx, |review, cx| {
-                review.note_discussion_landed(
-                    rediff_core::github::PullRequestDiscussion {
-                        body: "Fixes the thing.".to_owned(),
-                        author: "octo".to_owned(),
-                        author_avatar: None,
-                        created_at: "2026-12-01T10:00:00Z".to_owned(),
-                        comments: root_test_conversation(),
-                    },
-                    cx,
-                );
-            });
-            review
-        });
-        cx.update(|_window, cx| {
-            let stack = app.read(cx).stack.clone();
-            stack.update(cx, |stack, cx| {
-                stack.push(review.clone(), NavMotion::Immediate, cx);
-            });
-        });
-        settle(cx);
-        review
-    }
-
-    /// The root routes the conversation's keys: `j`/`k` step, `G` and
-    /// `gg` jump the conversation's ends, and Ctrl+Tab rides the
-    /// review page's tab cycle — the bindings dispatched from the root
-    /// focus, no input holding the caret. The cycle stands down with
-    /// the tabs: it steps nothing, and the conversation keeps the keys.
-    #[gpui_kit::test]
-    fn the_root_routes_the_conversations_keys(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.update(|cx| {
-            cx.bind_keys([
-                KeyBinding::new("j", review::VimDown, None),
-                KeyBinding::new("k", review::VimUp, None),
-                KeyBinding::new("g", review::VimG, None),
-                KeyBinding::new("G", review::GoToLastComment, None),
-                KeyBinding::new("ctrl-tab", review::NextTab, None),
-            ]);
-        });
-        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
-        let weak = app.downgrade();
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| app.initialize(weak.clone(), window, cx));
-        });
-        // Lift the gate, as the root's keyboard tests do.
-        cx.update(|_window, cx| {
-            app.update(cx, |app, _cx| app.gate_blocking = false);
-        });
-        settle(cx);
-        let review = push_conversation_review(&app, &weak, cx);
-        let selected = |cx: &mut gpui_kit::VisualTestContext| {
-            cx.update(|_window, cx| review.read(cx).selected_comment)
-        };
-
-        // `j` steps down, `k` walks back.
-        cx.simulate_keystrokes("j");
-        settle(cx);
-        assert_eq!(selected(cx), Some(7), "`j` lands on the first comment");
-        cx.simulate_keystrokes("j");
-        settle(cx);
-        assert_eq!(selected(cx), Some(8), "`j` steps down");
-        cx.simulate_keystrokes("k");
-        settle(cx);
-        assert_eq!(selected(cx), Some(7), "`k` walks back");
-        // `G` reaches the bottom…
-        cx.simulate_keystrokes("G");
-        settle(cx);
-        assert_eq!(selected(cx), Some(9), "`G` reaches the last comment");
-        // …and `gg` the top.
-        cx.simulate_keystrokes("g g");
-        settle(cx);
-        assert_eq!(selected(cx), Some(7), "`gg` reaches the first comment");
-        // Ctrl+Tab's cycle stands down with the tabs: the page carries
-        // no tab bar for now, so the key steps nothing — and `j` keeps
-        // walking the conversation.
-        cx.simulate_keystrokes("ctrl-tab");
-        settle(cx);
-        cx.simulate_keystrokes("j");
-        settle(cx);
-        assert_eq!(
-            selected(cx),
-            Some(8),
-            "the cycle stands down — `j` keeps walking the conversation"
         );
     }
 
@@ -3496,45 +3273,6 @@ mod tests {
         );
     }
 
-    /// The comment post rides the status bar: the pane's post sets the
-    /// entry synchronously — while the job dispatches — and the
-    /// answer's landing carries it down. The repository with no
-    /// origin fails the post at the git read, before any network.
-    #[gpui_kit::test]
-    fn the_post_rides_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
-        let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
-        // The pane's comment box, over a real window, with text in it.
-        cx.update(|window, cx| {
-            review.update(cx, |review, cx| {
-                let input = cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx));
-                input.update(cx, |input, cx| input.set_value("ship it", window, cx));
-                review.discussion_input = Some(input);
-            });
-        });
-        cx.update(|_window, cx| {
-            review.update(cx, |review, cx| {
-                review.post_discussion_comment(cx);
-            });
-        });
-        assert!(
-            busy_entry(&app, BUSY_POST_COMMENT, cx),
-            "the post stands the status bar's entry"
-        );
-        assert!(
-            cx.debug_bounds("status-busy").is_some(),
-            "the bar stands on the post's entry"
-        );
-        cx.cx.dispatcher.allow_parking();
-        assert!(
-            wait_for(cx, |cx| !busy_entry(&app, BUSY_POST_COMMENT, cx)),
-            "the post's landing carries the status bar's entry down"
-        );
-        assert!(
-            cx.debug_bounds("status-busy").is_none(),
-            "the busy text vanishes with its last entry"
-        );
-    }
-
     /// The base-branch fetch rides the status bar: the blocked pane's
     /// fetch sets the entry synchronously — while the job dispatches —
     /// and the answer's landing carries it down. The repository with
@@ -3587,17 +3325,13 @@ mod tests {
         // The review page on top with a discussion fetched — the
         // watcher's update of the request it reviews refreshes it.
         cx.update(|_window, cx| {
-            review.update(cx, |review, cx| {
-                review.note_discussion_landed(
-                    rediff_core::github::PullRequestDiscussion {
-                        body: "Fixes the thing.".to_owned(),
-                        author: "octo".to_owned(),
-                        author_avatar: None,
-                        created_at: "2026-12-01T10:00:00Z".to_owned(),
-                        comments: Vec::new(),
-                    },
-                    cx,
-                );
+            review.update(cx, |review, _| {
+                review.note_discussion_landed(rediff_core::github::PullRequestDiscussion {
+                    body: "Fixes the thing.".to_owned(),
+                    author: "octo".to_owned(),
+                    author_avatar: None,
+                    created_at: "2026-12-01T10:00:00Z".to_owned(),
+                });
             });
             let stack = app.read(cx).stack.clone();
             stack.update(cx, |stack, cx| {

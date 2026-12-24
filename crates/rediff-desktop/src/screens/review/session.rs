@@ -10,8 +10,9 @@ use rediff_core::observer::SplitEvent;
 use crate::{
     app::{self, RediffApp, Toast},
     autodownload::Notice,
-    discussion_cache, reviews_cache,
+    reviews_cache,
     settings::DiffModePref,
+    thread_cache,
     worker::{self, CancelToken, Outcome, ReviewProgress},
 };
 
@@ -25,12 +26,11 @@ impl ReviewScreen {
     ///
     /// Every review splits at once — the page stands on the diff from
     /// its open. A pull-request review's first open rides the
-    /// conversation's and the reviews' cache reads and fetches beside
-    /// the split: the header's verdict badge reads them on every page.
-    /// With the tabs stood up ([`TABS_STAND`](super::TABS_STAND)) the
-    /// conversation stands first instead and nothing is split — the
-    /// review job waits for the Diff tab's click. Every later open — a
-    /// re-split, a retry, the base's fetch — splits at once.
+    /// description's, the reviews', and the threads' fetches beside the
+    /// split: the session stands the description's answer (rendered
+    /// nowhere on the page) and the sidebar lists the reviews from the
+    /// first answer on. Every later open — a re-split, a retry, the
+    /// base's fetch — splits at once.
     pub fn start(&mut self, cx: &mut Context<Self>) -> bool {
         self.generation += 1;
         // The stored comments of this review, read back once its identity
@@ -38,23 +38,19 @@ impl ReviewScreen {
         // the first render of the diff.
         self.load_stored_comments();
         if self.is_pr_review() && !self.split_started {
-            // The conversation and the reviews ride the first open
-            // either way: the cache stands the last fetched answer up at
-            // once, the fetch rides behind it and replaces it when it
-            // lands. The header's verdict badge reads them on every
-            // page, whatever the tabs carry.
-            self.load_cached_discussion(discussion_cache::default_dir().as_deref());
+            // The description and the reviews ride the first open: the
+            // fetches stand their answers up when they land, the poll
+            // keeps the threads current from its next tick on, and the
+            // watcher's refreshes keep them fresh after.
             self.fetch_discussion(cx);
-            self.load_cached_reviews(reviews_cache::default_dir().as_deref());
+            self.load_cached_reviews(reviews_cache::default_dir().as_deref(), cx);
             self.fetch_reviews(cx);
-            if super::TABS_STAND {
-                // The tabs stand: the conversation stands first — the
-                // split waits for the reviewer's Diff tab.
-                cx.notify();
-                return true;
-            }
-            // The tabs stand down: the page stands on the diff — the
-            // split dispatches at once, like every other review's.
+            // The review threads ride the open the same way: the cache
+            // stands the last fetched answer up, the first fetch rides
+            // behind it — and the poll keeps both current from its next
+            // tick on.
+            self.load_cached_threads(thread_cache::default_dir().as_deref(), cx);
+            self.fetch_threads(cx);
             self.split_started = true;
         }
         self.dispatch_review(cx)
@@ -84,28 +80,6 @@ impl ReviewScreen {
         self.cancel = Some(cancel);
         self.begin_dispatch(generation, rx, progress_rx, notices_rx, cx);
         true
-    }
-
-    /// The deferred split: a pull-request review's Diff tab calls for
-    /// the diff, and the review job rides then. The cache answers when
-    /// the split has run before. A split already running or run stands;
-    /// every other review splits at once through [`start`](Self::start).
-    /// With [`TABS_STAND`](super::TABS_STAND) down the open dispatches
-    /// the split itself, so the call stands idle — it rides for the tab
-    /// bar's click alone.
-    pub(super) fn ensure_split(&mut self, cx: &mut Context<Self>) {
-        if !self.is_pr_review() || self.split_started {
-            return;
-        }
-        self.split_started = true;
-        if !self.dispatch_review(cx) {
-            crate::app::toast(
-                self.weak.as_ref(),
-                Toast::Error,
-                "the review worker is gone — restart the app",
-                cx,
-            );
-        }
     }
 
     /// Submit the re-generate dialog: the trimmed comment — when there is
@@ -708,7 +682,7 @@ impl ReviewScreen {
 
     /// Whether this screen is the page on top of the navigation stack:
     /// the watcher only queries for the page actually showing it.
-    fn is_current_page(&self, cx: &Context<Self>) -> bool {
+    pub(super) fn is_current_page(&self, cx: &Context<Self>) -> bool {
         self.stack
             .read(cx)
             .current()

@@ -28,9 +28,8 @@ use gpui_kit::{
         h_flex,
         input::{Enter, Input, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
-        scroll::{ScrollableElement as _, Scrollbar},
+        scroll::ScrollableElement as _,
         spinner::Spinner,
-        tab::{Tab, TabBar},
         tag::Tag,
         text::TextView,
         v_flex,
@@ -39,11 +38,16 @@ use gpui_kit::{
     prelude::*,
     rems,
 };
-use rediff_core::{config::ContextMode, github::ReviewEvent, observer::SplitEvent};
+use rediff_core::{
+    SplitChunk,
+    config::ContextMode,
+    github::{ReviewEvent, ThreadComment},
+    observer::SplitEvent,
+};
 
 use crate::{
     app::RediffApp,
-    comments::{DiffComment, PendingDeletion, comment_id, comments_clipboard, side_name},
+    comments::{DiffComment, comment_id, comments_clipboard, side_name},
     entity,
     settings::{DiffModePref, TestsFilter, UiSettings},
     ui::menu::{layout_dropdown, tests_dropdown, wrap_switch},
@@ -51,21 +55,17 @@ use crate::{
 };
 
 use super::{
-    ReviewScreen, ReviewTab, SaveComment, SidebarSection, discussion, has_discussion_content,
-    hover, peek,
+    ReviewScreen, SaveComment, SidebarSection,
+    comment_controls::{CommentSurface, comment_action_row, edit_composer, reply_composer},
+    details, discussion, hover, peek,
+    threads::OptimisticReply,
 };
 
 /// The entry: the whole review page.
 pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::AnyElement {
-    // The tabs stand down for now: every review — pull request
-    // included — stands on the diff from its open, the split having
-    // dispatched at the open. With the tabs stood up a pull-request
-    // review would stand on the conversation instead, the split
-    // waiting for the Diff tab's click; the Discussion tab, once stood
-    // up, takes the window's whole width over the diff.
-    let discussion_up = screen.discussion_visible();
-    let reviews_up = screen.reviews_visible();
-    let tabs_stand = screen.tabs_stand();
+    // Every review stands on the diff from its open: the header carries
+    // the pull request's description once, the sidebar lists the
+    // reviews, and the diff carries the threads inline.
     v_flex()
         .size_full()
         .child(screen.header())
@@ -75,12 +75,7 @@ pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_
         .when(screen.outdated, |this| {
             this.child(screen.outdated_banner(cx))
         })
-        .when(tabs_stand, |this| this.child(screen.review_tab_bar(cx)))
-        .child(if discussion_up {
-            screen.discussion_pane(cx)
-        } else if reviews_up {
-            screen.reviews_pane(cx)
-        } else {
+        .child(
             // `h_flex` centers its children across the cross axis
             // (gpui-base), so every pane carries an explicit `h_full` to
             // fill the row — without it each collapses to header height,
@@ -101,8 +96,8 @@ pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_
                         })
                 })
                 .child(screen.center_pane(cx))
-                .into_any_element()
-        })
+                .into_any_element(),
+        )
         .into_any_element()
 }
 
@@ -150,13 +145,12 @@ impl ViewSettings {
 // ----------------------------------------------------------------------
 
 impl ReviewScreen {
-    /// The header row: back to the picker + what is being reviewed —
+    /// The header: back to the picker + what is being reviewed —
     /// directly above the sidebar. The diff viewer's settings live in
     /// the sidebar's View section now: they belong beside the review's
     /// own panels, not in a corner icon far from them. A pull request's
-    /// verdict rides the row too — approved or changes requested, on
-    /// every tab: the answer the request carries is the review page's
-    /// first question.
+    /// verdict rides the row too — approved or changes requested: the
+    /// answer the request carries is the review page's first question.
     fn header(&self) -> gpui_kit::AnyElement {
         // The handler outlives the render — own the handle.
         let weak_back = self.weak_self.clone();
@@ -331,8 +325,8 @@ impl ReviewScreen {
 
 /// The header's "Reviewing …" title: what the review weighs, in the
 /// page's one heading — the pull request by its number and name, the
-/// branch by its name, the staged changes as such. The discussion pane
-/// carries no title of its own: the header stands as the one.
+/// branch by its name, the staged changes as such. The header stands
+/// as the page's one title.
 fn reviewing_title(target: &ReviewTarget) -> String {
     match target {
         ReviewTarget::PullRequest { number, title, .. } if !title.trim().is_empty() => {
@@ -350,18 +344,19 @@ fn reviewing_title(target: &ReviewTarget) -> String {
 
 impl ReviewScreen {
     /// The review screen's one sidebar, down the window's left edge: the
-    /// fold toggle on the top strip and the four collapsible sections —
-    /// patches, files, comments, view — plus the review controls a
-    /// pull-request review carries alone. Each section carries its own
-    /// actions: the re-generate control closes the patches list, the
-    /// copy control heads the comments, and the view section carries the
-    /// diff viewer's settings. It rides in the flex row beside the diff:
-    /// it never overlays the diff, the diff takes the width that is
-    /// left, and every section stays open until its own button closes
-    /// it. The patches list starts open; files, comments, the view
-    /// settings, and the review controls start closed. Folded — the top
-    /// strip's toggle — it shrinks to a slim rail whose one button
-    /// unfolds it, and the diff takes the window's whole width.
+    /// fold toggle on the top strip and the collapsible sections —
+    /// reviews, patches, files, comments, view — plus the review
+    /// controls a pull-request review carries alone. Each section
+    /// carries its own actions: the re-generate control closes the
+    /// patches list, the copy control heads the comments, and the view
+    /// section carries the diff viewer's settings. It rides in the flex
+    /// row beside the diff: it never overlays the diff, the diff takes
+    /// the width that is left, and every section stays open until its
+    /// own button closes it. The patches list starts open; the reviews,
+    /// files, comments, the view settings, and the review controls
+    /// start closed. Folded — the top strip's toggle — it shrinks to a
+    /// slim rail whose one button unfolds it, and the diff takes the
+    /// window's whole width.
     fn sidebar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let weak = self.weak_self.clone();
         if self.sidebar_collapsed {
@@ -384,6 +379,22 @@ impl ReviewScreen {
             .border_r_1()
             .border_color(cx.theme().border)
             .child(sidebar_top_strip(weak.as_ref(), cx))
+            // Reviews: the pull request's submitted reviews, above the
+            // chunk list — a pull-request review carries the section
+            // alone. Every row opens its review's sheet.
+            .when(self.pr_number().is_some(), |this| {
+                this.child(section_header(
+                    SidebarSection::Reviews,
+                    "Reviews",
+                    self.sidebar_reviews.as_ref().map(Vec::len),
+                    self.reviews_open,
+                    weak.clone(),
+                    cx,
+                ))
+                .when(self.reviews_open, |this| {
+                    this.child(review_sidebar_rows(self, cx))
+                })
+            })
             // Patches: the list, closed by the re-generate control.
             .child(section_header(
                 SidebarSection::Patches,
@@ -468,6 +479,7 @@ fn section_header(
     cx: &gpui_kit::App,
 ) -> Button {
     let id = match section {
+        SidebarSection::Reviews => "sidebar-reviews-toggle",
         SidebarSection::Patches => "sidebar-patches-toggle",
         SidebarSection::Files => "sidebar-files-toggle",
         SidebarSection::Comments => "sidebar-comments-toggle",
@@ -693,10 +705,171 @@ fn file_sidebar_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::Any
 /// first as the store holds them, over the pending deletions — the
 /// comments the reviewer deleted locally and GitHub may still carry,
 /// struck through and tagged, each with its restore control.
+/// The sidebar's reviews list: every submitted review of the pull
+/// request in chronological order, each row over the reviewer's face
+/// and name, the verdict's tag, the resolved/total counter, and the
+/// posting time. A row's click opens the review's sheet — its message
+/// and every comment it carries, sliding in from the left — so every
+/// review's contents stand readable, the comment-only ones among them.
+/// The reviewer's own rows carry a subtle "you" marker.
+fn review_sidebar_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+
+    let Some(rows) = screen.sidebar_reviews.as_ref() else {
+        // No reviews' answer has stood up yet — the open's fetch is in
+        // flight or the cache missed: the quiet line stands the wait.
+        return div()
+            .flex_1()
+            .min_h_0()
+            .px_3()
+            .py_2()
+            .child(div().text_sm().text_color(muted).child("No reviews yet."))
+            .into_any_element();
+    };
+    if rows.is_empty() {
+        return div()
+            .flex_1()
+            .min_h_0()
+            .px_3()
+            .py_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("No reviews on this pull request yet."),
+            )
+            .into_any_element();
+    }
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .gap_1()
+        .p_1()
+        .overflow_y_scrollbar()
+        .children(rows.iter().map(|row| review_sidebar_row(screen, row, cx)))
+        .into_any_element()
+}
+
+/// One review as the sidebar's list draws it: the face and the name on
+/// the first line with the verdict's tag at its right, the counter and
+/// the posting time on the second. The row opens the review's sheet
+/// when it carries one.
+fn review_sidebar_row(
+    screen: &ReviewScreen,
+    row: &super::SidebarReviewRow,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let hover = cx.theme().list_hover;
+    // The reviewer's own rows carry the subtle marker.
+    let mine = screen
+        .reviewer
+        .login
+        .as_deref()
+        .is_some_and(|login| login == row.author && !row.author.is_empty());
+    // The counter's tooltip in its literal words — the two numbers the
+    // row wears stand behind it.
+    let counter_tooltip = "Resolved | Total comments from this review".to_owned();
+    let counter = format!("{}/{}", row.counters.resolved, row.counters.total);
+    // The posting time reads at a glance — `3 days ago` — over the
+    // absolute stamp's tooltip. A pending review carries no stamp yet:
+    // no time stands.
+    let relative = row
+        .submitted_at
+        .as_deref()
+        .map_or_else(String::new, discussion::relative_time);
+    let absolute = row
+        .submitted_at
+        .as_deref()
+        .map_or_else(String::new, discussion::format_timestamp);
+    // The row's handler outlives the render — own the handle it rides.
+    let weak_row = screen.weak_self.clone();
+    let review_id = row.id;
+    v_flex()
+        .id(format!("review-sidebar-row-{}", row.id))
+        .debug_selector(move || format!("review-sidebar-row-{}", row.id))
+        .min_w_0()
+        .px_2()
+        .py_1()
+        .rounded(cx.theme().radius)
+        .cursor_pointer()
+        .hover(move |this| this.bg(hover))
+        .on_click(move |_, window, cx| {
+            // The outer closure is `Fn`: the inner one owns its own copy
+            // of the handle per click.
+            let weak_row = weak_row.clone();
+            entity::with_weak(weak_row.as_ref(), cx, move |screen, cx| {
+                // The click opens the review's sheet — its message and
+                // every comment it carries.
+                screen.open_review_sheet(review_id, window, cx);
+            });
+        })
+        // The author's line: the face, the name, the "you" marker, and
+        // the verdict's tag at the right.
+        .child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .min_w_0()
+                .child(comment_avatar(row.avatar_url.as_deref(), &row.author, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(row.author.clone()),
+                )
+                .when(mine, |this| {
+                    this.child(div().text_xs().text_color(muted).child("you"))
+                })
+                .child(review_state_tag(row.state, cx)),
+        )
+        // The counters' line: the resolved/total stand, then the
+        // posting time — indented to stand with the name's start.
+        .child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .min_w_0()
+                .pl_6()
+                .child(
+                    div()
+                        .id(format!("review-sidebar-counter-{}", row.id))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| {
+                                gpui_kit::component::tooltip::Tooltip::new(counter_tooltip.clone())
+                            })
+                            .into()
+                        })
+                        .text_xs()
+                        .text_color(muted)
+                        .child(counter),
+                )
+                .when(!relative.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .id(format!("review-sidebar-time-{}", row.id))
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| {
+                                    gpui_kit::component::tooltip::Tooltip::new(absolute.clone())
+                                })
+                                .into()
+                            })
+                            .text_xs()
+                            .text_color(muted)
+                            .child(relative),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
 fn comment_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
 
-    if screen.comments.is_empty() && screen.pending_deletions.is_empty() {
+    if screen.comments.is_empty() {
         return div()
             .flex_1()
             .min_h_0()
@@ -711,27 +884,18 @@ fn comment_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyEleme
             .into_any_element();
     }
 
-    let rows = screen
-        .comments
-        .iter()
-        .map(|comment| comment_row(screen, comment, cx))
-        // The pending deletions ride beneath: the comments GitHub may still
-        // carry, each with its restore control.
-        .chain(
-            screen
-                .pending_deletions
-                .iter()
-                .enumerate()
-                .map(|(ix, deletion)| deleted_comment_row(screen, deletion, ix, cx)),
-        );
-
     v_flex()
         .flex_1()
         .min_h_0()
         .gap_1()
         .p_1()
         .overflow_y_scrollbar()
-        .children(rows)
+        .children(
+            screen
+                .comments
+                .iter()
+                .map(|comment| comment_row(screen, comment, cx)),
+        )
         .into_any_element()
 }
 
@@ -812,7 +976,6 @@ fn comment_row(
                         .text_color(muted)
                         .child(author),
                 )
-                .when(comment.published, |this| this.child(published_tag()))
                 .when(outdated, |this| this.child(outdated_tag()))
                 .child(copy_comment_button(weak_copy, &id, copied)),
         )
@@ -833,119 +996,11 @@ fn comment_row(
         .into_any_element()
 }
 
-/// A pending deletion's row: the comment the reviewer deleted locally
-/// and GitHub may still carry — struck through, tagged `deleted`, with
-/// the restore control on the author's line. The queue stands until a
-/// publish deletes the comment from GitHub; until then this row offers
-/// it back. The row does not travel to the diff — the comment left it —
-/// only restores.
-fn deleted_comment_row(
-    screen: &ReviewScreen,
-    deletion: &PendingDeletion,
-    ix: usize,
-    cx: &gpui_kit::App,
-) -> gpui_kit::AnyElement {
-    let muted = cx.theme().muted_foreground;
-    let position = if deletion.start == deletion.end {
-        format!("{}:{}", deletion.path, deletion.start)
-    } else {
-        format!("{}:{}-{}", deletion.path, deletion.start, deletion.end)
-    };
-    let text = deletion.text.clone();
-    let author = deletion.author.clone();
-    // The row's face: the stamp the comment carried, the reviewer's
-    // avatar standing in until one is stamped.
-    let avatar_url = deletion
-        .avatar_url
-        .clone()
-        .or_else(|| screen.reviewer.avatar());
-    let weak_restore = screen.weak_self.clone();
-    v_flex()
-        .debug_selector(|| "deleted-comment-row".to_owned())
-        .rounded(cx.theme().radius)
-        .min_w_0()
-        .px_2()
-        .py_1()
-        .child(
-            // The author's line: the face, the name, and — at the right —
-            // the deleted tag and the restore control.
-            h_flex()
-                .gap_1()
-                .items_center()
-                .min_w_0()
-                .child(comment_avatar(avatar_url.as_deref(), &author, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(author),
-                )
-                .child(deleted_tag())
-                .child(restore_deletion_button(weak_restore, ix, screen.publishing)),
-        )
-        .child(
-            // The position — filename, lines, side — recedes as muted
-            // grey; no ellipsis, so a long one wraps to whole lines.
-            div()
-                .min_w_0()
-                .text_sm()
-                .text_color(muted)
-                .child(format!("{position} ({})", side_name(deletion.side))),
-        )
-        .child(
-            // The comment itself: struck through and muted — it left the
-            // review, the line simply remembers it.
-            div()
-                .min_w_0()
-                .text_sm()
-                .text_color(muted)
-                .line_through()
-                .child(text),
-        )
-        .into_any_element()
-}
-
-/// The outlined danger tag over a deleted comment's row: the comment
-/// left the store, and GitHub carries it until a publish lands.
-fn deleted_tag() -> gpui_kit::Div {
-    div()
-        .debug_selector(|| "comment-deleted-tag".to_owned())
-        .child(Tag::danger().outline().small().child("deleted"))
-}
-
-/// The deleted row's restore control: the comment goes back into the
-/// store — published, its ID and its face whole — and leaves the queue,
-/// so the next publish leaves it on GitHub. It stands down while a
-/// publish is in flight: the queue stands still until the publish
-/// lands. Labeled, not iconed — the card's Edit and Delete stand the
-/// same way.
-fn restore_deletion_button(
-    weak: Option<WeakEntity<ReviewScreen>>,
-    ix: usize,
-    publishing: bool,
-) -> Button {
-    Button::new(format!("restore-deletion-{ix}"))
-        .debug_selector(|| "restore-deletion".to_owned())
-        .ghost()
-        .xsmall()
-        .label("Restore")
-        .tooltip("Restore the comment — it returns to the list, and the next publish leaves it on GitHub")
-        .accessibility_label("Restore the deleted comment")
-        .disabled(publishing)
-        .on_click(move |_, _, cx| {
-            entity::with_weak(weak.as_ref(), cx, move |screen, cx| {
-                screen.restore_deletion(ix, cx);
-            });
-        })
-}
-
 /// The author's face at comment scale: the avatar image when there is
 /// one — the image cache loads it off the render, the author's initial
 /// standing in while it loads and if it fails — or the initial alone in
 /// a muted disc.
-fn comment_avatar(
+pub(super) fn comment_avatar(
     avatar_url: Option<&str>,
     author: &str,
     cx: &gpui_kit::App,
@@ -1039,818 +1094,12 @@ fn outdated_tag() -> gpui_kit::Div {
         .child(Tag::warning().outline().small().child("outdated"))
 }
 
-/// The outlined tag over a comment GitHub already carries: the
-/// publish's verdict made visible, so the rows say which comments have
-/// no business riding the next publish — the published ones stand on
-/// GitHub already, and the next publish carries only what is new.
-fn published_tag() -> gpui_kit::Div {
-    div()
-        .debug_selector(|| "comment-published-tag".to_owned())
-        .child(Tag::success().outline().small().child("published"))
-}
-
-// ----------------------------------------------------------------------
-// The discussion — the pull request's conversation, the tab's pane
-// ----------------------------------------------------------------------
-
-impl ReviewScreen {
-    /// The review's tab bar: Discussion over Reviews over Diff —
-    /// standing on every pull-request review from its open, whatever
-    /// the discussion carries: a cached answer, an empty pane, or the
-    /// fetch's complaint. The click stands the picked tab up: the
-    /// discussion and reviews panes take the window's whole width,
-    /// the diff's sidebar and panes ride beneath the Diff tab. The bar
-    /// stands down with the tabs ([`TABS_STAND`](super::TABS_STAND)) —
-    /// no review draws it for now.
-    pub(super) fn review_tab_bar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-        let selected = match self.review_tab {
-            ReviewTab::Discussion => 0,
-            ReviewTab::Reviews => 1,
-            ReviewTab::Diff => 2,
-        };
-        // The click handler outlives the render — own the handle.
-        let weak = self.weak_self.clone();
-        div()
-            .flex_none()
-            .px_4()
-            .debug_selector(|| "review-tabs".to_owned())
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                TabBar::new("review-tab-bar")
-                    .underline()
-                    .selected_index(selected)
-                    .on_click(move |ix, window, cx| {
-                        let tab = match *ix {
-                            0 => ReviewTab::Discussion,
-                            1 => ReviewTab::Reviews,
-                            _ => ReviewTab::Diff,
-                        };
-                        // The window rides the click: the search's
-                        // label follows the tab, and its setter takes
-                        // the window at hand — a handle round trip
-                        // from inside event dispatch would re-enter
-                        // the window's own update.
-                        entity::with_weak(weak.as_ref(), cx, |screen, cx| {
-                            screen.set_review_tab(tab, cx);
-                            screen.sync_search_placeholder(window, cx);
-                        });
-                    })
-                    .children([
-                        Tab::new().label("Discussion"),
-                        Tab::new().label("Reviews"),
-                        Tab::new().label("Diff"),
-                    ]),
-            )
-            .into_any_element()
-    }
-
-    /// The Discussion pane: the pull request's whole conversation in
-    /// GitHub's shape — the description as the first item, an
-    /// `Activity` heading over the comments, and the comment box at
-    /// the bottom. It takes the window's whole width: the diff's
-    /// sidebar and panes ride beneath the Diff tab. While the answer
-    /// rides the pane stands on its loading line; a fetch that fell
-    /// over stands the complaint and its retry over a cache with
-    /// nothing beneath it; a conversation carrying nothing stands the
-    /// quiet line over the comment box. The search's query filters
-    /// the comments while the pane stands.
-    pub(super) fn discussion_pane(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-        let muted = cx.theme().muted_foreground;
-        // The pane stands on whatever the conversation holds: the
-        // answer (cached or fresh) renders; without one, the fetch's
-        // complaint stands over nothing — a failed refresh beneath a
-        // standing answer keeps the answer rendering, its complaint
-        // only toasting.
-        let body: gpui_kit::AnyElement = match self.pr_timeline.as_ref() {
-            None if self.discussion_failed => {
-                let weak_retry = self.weak_self.clone();
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .child(
-                        div()
-                            .debug_selector(|| "discussion-failed".to_owned())
-                            .text_sm()
-                            .text_color(muted)
-                            .child("The discussion could not be loaded."),
-                    )
-                    .child(
-                        Button::new("retry-discussion")
-                            .debug_selector(|| "retry-discussion".to_owned())
-                            .label("Retry")
-                            .on_click(move |_, _, cx| {
-                                entity::with_weak(weak_retry.as_ref(), cx, |screen, cx| {
-                                    screen.fetch_discussion(cx);
-                                });
-                            }),
-                    )
-                    .into_any_element()
-            }
-            // The wait: the answer rides, and the pane's loading line
-            // takes it.
-            None => div()
-                .flex_1()
-                .min_h_0()
-                .px_3()
-                .py_2()
-                .child(
-                    div()
-                        .debug_selector(|| "discussion-loading".to_owned())
-                        .text_sm()
-                        .text_color(muted)
-                        .child("Loading the discussion…"),
-                )
-                .into_any_element(),
-            Some(timeline) => self.discussion_timeline(timeline, cx),
-        };
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(body)
-            .when_some(self.comment_box(cx), gpui_kit::ParentElement::child)
-            .into_any_element()
-    }
-
-    /// The conversation's rows: the description as the first item, the
-    /// `Activity` heading over the comments, and between them the
-    /// empty-match's or the quiet line's stand. The pane's own scroll
-    /// container, tracked by the screen's handle: the keyboard walk
-    /// brings the selected comment into view through it, and the
-    /// scrollbar overlay rides the same handle — the pair the
-    /// component's Scrollable composes inside itself, stood up here so
-    /// the comments are the container's direct children (the handle
-    /// counts them by index).
-    fn discussion_timeline(
-        &self,
-        timeline: &rediff_core::github::PullRequestDiscussion,
-        cx: &gpui_kit::App,
-    ) -> gpui_kit::AnyElement {
-        let muted = cx.theme().muted_foreground;
-        // The query filters the conversation's comments — the same
-        // list the pane draws and the keyboard walk steps.
-        let comments = self.visible_comments();
-        div()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .child(
-                v_flex()
-                    .id("discussion-scroll")
-                    .size_full()
-                    .track_scroll(&self.discussion_scroll)
-                    .overflow_y_scroll()
-                    .gap_2()
-                    .px_4()
-                    .py_3()
-                    // The description: the conversation's first item —
-                    // the request's own opening, in the comments' shape.
-                    .when(!timeline.body.trim().is_empty(), |this| {
-                        this.child(self.discussion_item(
-                            0,
-                            &timeline.author,
-                            timeline.author_avatar.as_deref(),
-                            &timeline.created_at,
-                            &timeline.body,
-                            cx,
-                        ))
-                    })
-                    // Activity: the heading over the comments. The
-                    // reserved border keeps its text in line with the
-                    // items' content beneath.
-                    .when(!timeline.comments.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .debug_selector(|| "discussion-activity".to_owned())
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .pt_2()
-                                .flex_none()
-                                .border_1()
-                                .border_color(gpui_kit::transparent_black())
-                                .child("Activity"),
-                        )
-                    })
-                    // The comments, in the order they were posted — the
-                    // query's filter standing between, the keyboard
-                    // selection outlined.
-                    .children(comments.iter().map(|comment| {
-                        self.discussion_item(
-                            comment.id,
-                            &comment.author,
-                            comment.avatar_url.as_deref(),
-                            &comment.created_at,
-                            &comment.body,
-                            cx,
-                        )
-                    }))
-                    // A query that matches no comment says so.
-                    .when(
-                        comments.is_empty() && !timeline.comments.is_empty(),
-                        |this| {
-                            this.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .flex_none()
-                                    .child("No comments match."),
-                            )
-                        },
-                    )
-                    // A request carrying nothing to discuss — no
-                    // description beyond whitespace, no comment: the
-                    // pane's quiet line stands over the comment box,
-                    // the tab standing regardless.
-                    .when(!has_discussion_content(timeline), |this| {
-                        this.child(
-                            div()
-                                .debug_selector(|| "discussion-empty".to_owned())
-                                .text_sm()
-                                .text_color(muted)
-                                .flex_none()
-                                .child("No conversation yet."),
-                        )
-                    }),
-            )
-            .child(
-                div().absolute().inset_0().child(
-                    Scrollbar::vertical(&self.discussion_scroll)
-                        .id("discussion-scrollbar")
-                        .viewport_from_layout(),
-                ),
-            )
-            .into_any_element()
-    }
-
-    /// The pane's comment box: the textarea over the post button — the
-    /// one piece of the conversation the reviewer writes. It stands
-    /// once the timeline has landed and the window-bound textarea is
-    /// built; a pull-request review alone carries both. The post rides
-    /// the worker to GitHub; the refresh that follows stands the new
-    /// comment in the timeline.
-    fn comment_box(&self, cx: &gpui_kit::App) -> Option<gpui_kit::AnyElement> {
-        let input = self.discussion_input.clone()?;
-        // The box stands once the timeline has landed.
-        self.pr_timeline.as_ref()?;
-        let weak_post = self.weak_self.clone();
-        Some(
-            div()
-                .flex_none()
-                .px_4()
-                .py_3()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .child(Textarea::new(&input).w_full().h(rems(3.)))
-                .child(
-                    h_flex().justify_end().pt_2().child(
-                        Button::new("discussion-post")
-                            .debug_selector(|| "discussion-post".to_owned())
-                            .primary()
-                            .small()
-                            .label("Comment")
-                            .disabled(
-                                self.posting_comment || input.read(cx).value().trim().is_empty(),
-                            )
-                            .loading(self.posting_comment)
-                            .on_click(move |_, _, cx| {
-                                entity::with_weak(
-                                    weak_post.as_ref(),
-                                    cx,
-                                    Self::post_discussion_comment,
-                                );
-                            }),
-                    ),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// One conversation item — the description or a comment — in GitHub's
-    /// shape: the author's face and name over the posting time, the item's
-    /// text beneath. The text stands indented from the author line's left
-    /// edge — a few pixels' shift, the reading GitHub's conversation
-    /// carries — and rides the Markdown's blocks: prose and collapsibles
-    /// alike. The shortcodes in the text stand up as the emoji themselves
-    /// before the render reads them, and the keyboard selection outlines
-    /// the comment it stands on.
-    fn discussion_item(
-        &self,
-        item_id: u64,
-        author: &str,
-        avatar_url: Option<&str>,
-        stamp_source: &str,
-        body: &str,
-        cx: &gpui_kit::App,
-    ) -> gpui_kit::AnyElement {
-        let muted = cx.theme().muted_foreground;
-        // The keyboard selection outlines the comment it names — the
-        // description (item `0`, never a comment's GitHub id) never.
-        let selected = self.selected_comment == Some(item_id);
-        // The posting time reads at a glance — `3 days ago` — and the
-        // tooltip carries the absolute stamp's own words.
-        let relative = discussion::relative_time(stamp_source);
-        let absolute = discussion::format_timestamp(stamp_source);
-        // GitHub's shape: the emoji shortcodes stand up as the emoji
-        // themselves before the Markdown reads them.
-        let body = discussion::replace_emoji_shortcodes(body);
-        // The keyboard selection's outline: the border stands reserved
-        // on every item — transparent until the selection names this
-        // one — so stepping never shifts the conversation's layout.
-        // The blue is the theme's own list-active border: the same
-        // blue family the projects list highlights its active row with.
-        let outline = if selected {
-            cx.theme().list_active_border
-        } else {
-            gpui_kit::transparent_black()
-        };
-        v_flex()
-            .debug_selector(move || format!("discussion-item-{item_id}"))
-            .min_w_0()
-            // The scroll container's children keep their natural
-            // height — the pane scrolls them rather than squeezing
-            // them into the viewport.
-            .flex_none()
-            .gap_1()
-            .border_1()
-            .border_color(outline)
-            // The author line: the face, the name — a link to the
-            // profile — and the posting time right after it.
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .min_w_0()
-                    .child(comment_avatar(avatar_url, author, cx))
-                    .child(author_name("discussion", item_id, author, cx))
-                    .child(
-                        div()
-                            .id(format!("discussion-time-{item_id}"))
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| {
-                                    gpui_kit::component::tooltip::Tooltip::new(absolute.clone())
-                                })
-                                .into()
-                            })
-                            .text_xs()
-                            .text_color(muted)
-                            .child(relative),
-                    ),
-            )
-            // The item's text: indented to stand with the username's
-            // start — the avatar's width plus the row's gap between —
-            // and starting right beneath the author line.
-            .child(
-                div().pl_6().min_w_0().children(
-                    discussion::split_discussion_blocks(&body)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ix, block)| {
-                            let path = ix.to_string();
-                            self.discussion_block("discussion", item_id, &path, &block, cx)
-                        }),
-                ),
-            )
-            .into_any_element()
-    }
-
-    /// One block of a conversation item's text as the pane draws it: prose
-    /// as a Markdown view with the conversation's extensions on it — the
-    /// alert surfaces, and the renderer's own autolinking turns bare URLs
-    /// into links; a `<details>` block as a collapsible — the summary's
-    /// header toggles the body's stand, and the body's own text rides the
-    /// same Markdown view.
-    ///
-    /// The `scope` names the pane the block rides — `discussion`,
-    /// `review`, `review-comment`: every id and selector the block
-    /// carries names its scope, so the reviews' items never collide
-    /// with the conversation's on GitHub's own ids — a review and a
-    /// comment carrying the same number stand as different blocks.
-    /// The `path` names the block's stand within its item — the index
-    /// chain through the nesting, `1` for a top-level block, `1-0` for
-    /// the first block within the one at `1`: every id and selector
-    /// the block carries names the path, so nested blocks never
-    /// collide with the ones standing above or around them.
-    fn discussion_block(
-        &self,
-        scope: &str,
-        item_id: u64,
-        path: &str,
-        block: &discussion::DiscussionBlock,
-        cx: &gpui_kit::App,
-    ) -> gpui_kit::AnyElement {
-        match block {
-            discussion::DiscussionBlock::Prose(text) => {
-                // The Markdown view carries the block's id; the wrapper
-                // stands its selector so the test harness can see the
-                // block's stand, the details' selectors alike.
-                let id = format!("{scope}-prose-{item_id}-{path}");
-                let selector = id.clone();
-                div()
-                    .debug_selector(move || selector)
-                    .min_w_0()
-                    .child(discussion_markdown(id, text))
-                    .into_any_element()
-            }
-            discussion::DiscussionBlock::Details {
-                summary,
-                blocks,
-                open,
-            } => {
-                let key = format!("{scope}-{item_id}-{path}");
-                let default = *open;
-                let is_open = self.details_open.get(&key).copied().unwrap_or(default);
-                let weak_toggle = self.weak_self.clone();
-                let mut element = v_flex()
-                    .debug_selector(move || format!("{scope}-details-{item_id}-{path}"))
-                    .min_w_0()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child({
-                        // The summary's content stands rendered as the
-                        // conversation's own Markdown — HTML and inline
-                        // markup alike, GitHub's own shape for the
-                        // `<summary>` block — rather than as plain text:
-                        // the button's accessibility label carries the
-                        // summary's words for the screen reader, the
-                        // Markdown view carries what the eye sees.
-                        let summary_id = format!("{scope}-details-summary-{item_id}-{path}");
-                        Button::new(format!("{scope}-details-toggle-{item_id}-{path}"))
-                            .debug_selector(move || {
-                                format!("{scope}-details-toggle-{item_id}-{path}")
-                            })
-                            .ghost()
-                            .small()
-                            .w_full()
-                            .icon(if is_open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .accessibility_label(summary.clone())
-                            .child(discussion_markdown(summary_id, summary))
-                            .on_click(move |_, _, cx| {
-                                let key = key.clone();
-                                entity::with_weak(weak_toggle.as_ref(), cx, move |screen, cx| {
-                                    screen.toggle_details(key, default, cx);
-                                });
-                            })
-                    });
-                if is_open {
-                    // The body's blocks render as blocks of their own —
-                    // prose and nested `<details>` alike — each carrying
-                    // the path one index deeper, GitHub's own nesting.
-                    element = element.child(
-                        div()
-                            .debug_selector(move || {
-                                format!("{scope}-details-body-{item_id}-{path}")
-                            })
-                            .px_3()
-                            .pb_2()
-                            .children(blocks.iter().enumerate().map(|(nix, block)| {
-                                let nested = format!("{path}-{nix}");
-                                self.discussion_block(scope, item_id, &nested, block, cx)
-                            })),
-                    );
-                }
-                element.into_any_element()
-            }
-        }
-    }
-}
-
-// ----------------------------------------------------------------------
-// The reviews — the pull request's submitted reviews, the tab's pane
-// ----------------------------------------------------------------------
-
-impl ReviewScreen {
-    /// The Reviews pane: the pull request's submitted reviews in
-    /// GitHub's shape — each review's verdict over its message, and
-    /// the review's inline comments beneath it, padded to the right of
-    /// the message so the review's words and its comments read apart.
-    /// It takes the window's whole width: the discussion pane's shape
-    /// stood up for the reviews' rows. While the answer rides the pane
-    /// stands on its loading line; a fetch that fell over stands the
-    /// complaint and its retry over a cache with nothing beneath it; a
-    /// request carrying no review stands the quiet line. The search's
-    /// query filters the reviews while the pane stands.
-    pub(super) fn reviews_pane(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
-        let muted = cx.theme().muted_foreground;
-        // The pane stands on whatever the reviews hold: the answer
-        // (cached or fresh) renders; without one, the fetch's
-        // complaint stands over nothing — a failed refresh beneath a
-        // standing answer keeps the answer rendering, its complaint
-        // only toasting.
-        let body: gpui_kit::AnyElement = match self.pr_reviews.as_ref() {
-            None if self.reviews_failed => {
-                let weak_retry = self.weak_self.clone();
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .child(
-                        div()
-                            .debug_selector(|| "reviews-failed".to_owned())
-                            .text_sm()
-                            .text_color(muted)
-                            .child("The reviews could not be loaded."),
-                    )
-                    .child(
-                        Button::new("retry-reviews")
-                            .debug_selector(|| "retry-reviews".to_owned())
-                            .label("Retry")
-                            .on_click(move |_, _, cx| {
-                                entity::with_weak(weak_retry.as_ref(), cx, |screen, cx| {
-                                    screen.fetch_reviews(cx);
-                                });
-                            }),
-                    )
-                    .into_any_element()
-            }
-            // The wait: the answer rides, and the pane's loading line
-            // takes it.
-            None => div()
-                .flex_1()
-                .min_h_0()
-                .px_3()
-                .py_2()
-                .child(
-                    div()
-                        .debug_selector(|| "reviews-loading".to_owned())
-                        .text_sm()
-                        .text_color(muted)
-                        .child("Loading the reviews…"),
-                )
-                .into_any_element(),
-            Some(reviews) => self.reviews_timeline(reviews, cx),
-        };
-        v_flex().flex_1().min_h_0().child(body).into_any_element()
-    }
-
-    /// The reviews' rows, oldest submission first — the order the fetch
-    /// stands them in. The pane's own scroll container, the discussion
-    /// pane's shape stood up for the reviews: the scrollbar overlay
-    /// rides the same handle. A query that matches no review says so;
-    /// a request carrying no review stands the quiet line, the tab
-    /// standing regardless.
-    fn reviews_timeline(
-        &self,
-        reviews: &[rediff_core::github::PullRequestReview],
-        cx: &gpui_kit::App,
-    ) -> gpui_kit::AnyElement {
-        let muted = cx.theme().muted_foreground;
-        // The query filters the reviews — the same list the pane draws.
-        let visible = self.visible_reviews();
-        div()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .child(
-                v_flex()
-                    .id("reviews-scroll")
-                    .size_full()
-                    .track_scroll(&self.reviews_scroll)
-                    .overflow_y_scroll()
-                    .gap_2()
-                    .px_4()
-                    .py_3()
-                    .children(visible.iter().map(|review| self.review_item(review, cx)))
-                    // A query that matches no review says so.
-                    .when(visible.is_empty() && !reviews.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_sm()
-                                .text_color(muted)
-                                .flex_none()
-                                .child("No reviews match."),
-                        )
-                    })
-                    // A request carrying no review — the pane's quiet
-                    // line over nothing else.
-                    .when(reviews.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .debug_selector(|| "reviews-empty".to_owned())
-                                .text_sm()
-                                .text_color(muted)
-                                .flex_none()
-                                .child("No reviews yet."),
-                        )
-                    }),
-            )
-            .child(
-                div().absolute().inset_0().child(
-                    Scrollbar::vertical(&self.reviews_scroll)
-                        .id("reviews-scrollbar")
-                        .viewport_from_layout(),
-                ),
-            )
-            .into_any_element()
-    }
-
-    /// One review as the pane draws it — the conversation item's shape:
-    /// the reviewer's face and name over the posting time, the verdict's
-    /// tag closing the author line, the review's message beneath
-    /// indented to stand with the username's start. The review's inline
-    /// comments ride beneath, padded to the right of the message — a
-    /// rule between them and their own indentation — so the review's
-    /// message and its comment list read apart at a glance.
-    fn review_item(
-        &self,
-        review: &rediff_core::github::PullRequestReview,
-        cx: &gpui_kit::App,
-    ) -> gpui_kit::AnyElement {
-        // The submission time reads at a glance — `3 days ago` — and
-        // the tooltip carries the absolute stamp's own words. A pending
-        // review carries no stamp yet: no time stands.
-        let relative = review
-            .submitted_at
-            .as_deref()
-            .map_or_else(String::new, discussion::relative_time);
-        let absolute = review
-            .submitted_at
-            .as_deref()
-            .map_or_else(String::new, discussion::format_timestamp);
-        // GitHub's shape: the emoji shortcodes stand up as the emoji
-        // themselves before the Markdown reads them.
-        let body = discussion::replace_emoji_shortcodes(&review.body);
-        v_flex()
-            .debug_selector(move || format!("review-item-{}", review.id))
-            .min_w_0()
-            // The scroll container's children keep their natural
-            // height — the pane scrolls them rather than squeezing
-            // them into the viewport.
-            .flex_none()
-            .gap_1()
-            // The author line: the face, the name — a link to the
-            // profile — the posting time after it, and the verdict's
-            // tag closing the row.
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .min_w_0()
-                    .child(comment_avatar(
-                        review.avatar_url.as_deref(),
-                        &review.author,
-                        cx,
-                    ))
-                    .child(author_name("review", review.id, &review.author, cx))
-                    .when(!relative.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .id(format!("review-time-{}", review.id))
-                                .tooltip(move |_, cx| {
-                                    cx.new(|_| {
-                                        gpui_kit::component::tooltip::Tooltip::new(absolute.clone())
-                                    })
-                                    .into()
-                                })
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(relative),
-                        )
-                    })
-                    .child(review_state_tag(review.state, cx)),
-            )
-            // The review's message: indented to stand with the
-            // username's start, beneath the author line. A review
-            // carrying no message stands the tag and the comments
-            // alone.
-            .when(!review.body.trim().is_empty(), |this| {
-                this.child(
-                    div()
-                        .debug_selector(move || format!("review-message-{}", review.id))
-                        .pl_6()
-                        .min_w_0()
-                        .children(
-                            discussion::split_discussion_blocks(&body)
-                                .into_iter()
-                                .enumerate()
-                                .map(|(ix, block)| {
-                                    let path = ix.to_string();
-                                    self.discussion_block("review", review.id, &path, &block, cx)
-                                }),
-                        ),
-                )
-            })
-            // The review's comments: padded to the right of the
-            // message — a rule between them and their own
-            // indentation — so the review's message and its comment
-            // list read apart.
-            .when(!review.comments.is_empty(), |this| {
-                this.child(
-                    div()
-                        .debug_selector(move || format!("review-comments-{}", review.id))
-                        .ml_10()
-                        .border_l_1()
-                        .border_color(cx.theme().border)
-                        .pl_3()
-                        .flex_none()
-                        .gap_2()
-                        .children(
-                            review
-                                .comments
-                                .iter()
-                                .map(|comment| self.review_comment_item(comment, cx)),
-                        ),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// One of a review's inline comments as the pane draws it — the
-    /// conversation item's shape at the review's indentation: the
-    /// commenter's face and name over the posting time, the anchor —
-    /// the file and the line the comment rides — right after them, and
-    /// the comment's text beneath.
-    fn review_comment_item(
-        &self,
-        comment: &rediff_core::github::ReviewThreadComment,
-        cx: &gpui_kit::App,
-    ) -> gpui_kit::AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let relative = discussion::relative_time(&comment.created_at);
-        let absolute = discussion::format_timestamp(&comment.created_at);
-        // GitHub's shape: the emoji shortcodes stand up as the emoji
-        // themselves before the Markdown reads them.
-        let body = discussion::replace_emoji_shortcodes(&comment.body);
-        // The anchor: the file and the line the comment rides — the
-        // path alone when GitHub reports no line (the anchor moved or
-        // went out-of-date).
-        let anchor = comment.line.map_or_else(
-            || comment.path.clone(),
-            |line| format!("{}:{}", comment.path, line),
-        );
-        v_flex()
-            .debug_selector(move || format!("review-comment-item-{}", comment.id))
-            .min_w_0()
-            .flex_none()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .min_w_0()
-                    .child(comment_avatar(
-                        comment.avatar_url.as_deref(),
-                        &comment.author,
-                        cx,
-                    ))
-                    .child(author_name(
-                        "review-comment",
-                        comment.id,
-                        &comment.author,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id(format!("review-comment-time-{}", comment.id))
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| {
-                                    gpui_kit::component::tooltip::Tooltip::new(absolute.clone())
-                                })
-                                .into()
-                            })
-                            .text_xs()
-                            .text_color(muted)
-                            .child(relative),
-                    )
-                    .child(
-                        div()
-                            .id(format!("review-comment-anchor-{}", comment.id))
-                            .ml_auto()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(anchor),
-                    ),
-            )
-            .child(
-                div().pl_6().min_w_0().children(
-                    discussion::split_discussion_blocks(&body)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ix, block)| {
-                            let path = ix.to_string();
-                            self.discussion_block("review-comment", comment.id, &path, &block, cx)
-                        }),
-                ),
-            )
-            .into_any_element()
-    }
-}
-
-/// The review's state as the pane's tag reads it: the verdict the
+/// The review's state as the sidebar's tag reads it: the verdict the
 /// approval or the request for changes carries — the same colors the
 /// header's badge rides — a comment standing as one, a dismissal as
 /// another, and a pending review as quiet text: nothing has landed to
 /// tag.
-fn review_state_tag(
+pub(super) fn review_state_tag(
     state: rediff_core::github::ReviewState,
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
@@ -1883,13 +1132,13 @@ fn review_state_tag(
     }
 }
 
-/// The author's name as the conversation draws it: a link to their
-/// GitHub profile — the click opens it in the browser. A name GitHub
-/// reports none for (a deleted account) stands as plain text: there
-/// is no profile to open. The `scope` names the pane the link rides —
-/// the conversation's and the reviews' items never collide on GitHub's
-/// own ids.
-fn author_name(
+/// The author's name as the page draws it: a link to their GitHub
+/// profile — the click opens it in the browser. A name GitHub reports
+/// none for (a deleted account) stands as plain text: there is no
+/// profile to open. The `scope` names the item the link rides — the
+/// description's and the threads' names never collide on GitHub's own
+/// ids.
+pub(super) fn author_name(
     scope: &str,
     item_id: u64,
     author: &str,
@@ -1912,13 +1161,29 @@ fn author_name(
 
 /// The conversation's Markdown view: the text as Markdown with the
 /// discussion's extensions on it — GitHub's alert markers stand as
-/// tinted surfaces. Every view of the pane rides it alike: a comment,
-/// the description, a collapsible's body.
-fn discussion_markdown(id: impl Into<gpui_kit::ElementId>, text: &str) -> TextView {
-    TextView::markdown(id, text).markdown_extensions(discussion_markdown_extensions())
+/// tinted surfaces. Every view of the page rides it alike: a thread
+/// comment, the review sheet's bodies. Every fenced code block in it
+/// carries the copy control in its corner — the code rides to the
+/// clipboard verbatim.
+pub(super) fn discussion_markdown(id: impl Into<gpui_kit::ElementId>, text: &str) -> TextView {
+    TextView::markdown(id, text)
+        .markdown_extensions(discussion_markdown_extensions())
+        .code_block_actions(|code_block, _, _| {
+            let code = code_block.code().to_string();
+            Button::new("copy-code")
+                .debug_selector(|| "copy-code-button".to_owned())
+                .ghost()
+                .xsmall()
+                .icon(gpui_kit::assets::IconName::Copy)
+                .tooltip("Copy code")
+                .accessibility_label("Copy code")
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                })
+        })
 }
 
-/// The Markdown extensions the conversation's views ride: GitHub's
+/// The Markdown extensions the page's Markdown views ride: GitHub's
 /// alert markers — `> [!NOTE]` and kin — stand as tinted surfaces
 /// with their icon and title, GitHub's own shape. The names match
 /// case-insensitively, so `[!NOTE]` opens the `note` surface.
@@ -1986,6 +1251,145 @@ fn alert_surface(
         )
 }
 
+/// The comment body as the page draws it: the prose Markdown through
+/// the conversation's view, and every `<details>` block GitHub would
+/// fold — its summary line over the content it hides — as a box whose
+/// header click flips the fold. The hidden Markdown rides the same
+/// view, so the flavor stands within it alike, and nested details fold
+/// in their turn. `owner` names the comment the body rides; `path` the
+/// block's place within it — empty at the top, `0` or `0/1` beneath.
+pub(super) fn render_body_segments(
+    body: &str,
+    owner: &str,
+    path: &str,
+    open_state: &HashMap<String, bool>,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let segments = details::split_details(body);
+    let base = details_key(owner, path);
+    // A body carrying no details stands the one Markdown view it was.
+    if let [details::BodySegment::Markdown(text)] = segments.as_slice() {
+        return discussion_markdown(format!("body-prose-{base}"), text)
+            .w_full()
+            .into_any_element();
+    }
+    let muted = cx.theme().muted_foreground;
+    let mut root = v_flex().gap_2().w_full();
+    for (ix, segment) in segments.iter().enumerate() {
+        match segment {
+            details::BodySegment::Markdown(text) => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                root = root.child(discussion_markdown(format!("body-prose-{base}-{ix}"), text));
+            }
+            details::BodySegment::Details {
+                summary,
+                initially_open,
+                inner,
+            } => {
+                // The block's path within the body — `0` at the top,
+                // `0/1` for a nested one — and the state key naming it.
+                let block_path = if path.is_empty() {
+                    ix.to_string()
+                } else {
+                    format!("{path}/{ix}")
+                };
+                let key = details_key(owner, &block_path);
+                let open = open_state.get(&key).copied().unwrap_or(*initially_open);
+                // The header's click: the block stands at the opposite
+                // of its default — the `open` attribute's own stand.
+                let weak_toggle = weak.cloned();
+                let key_toggle = key.clone();
+                let default_toggle = *initially_open;
+                let box_label_id = key.clone();
+                let header_label_id = key.clone();
+                let content_label_id = key.clone();
+                let has_summary = !summary.trim().is_empty();
+                root = root.child(
+                    v_flex()
+                        .debug_selector(move || format!("details-box-{box_label_id}"))
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            // The header: the arrow — `>` folded, `v`
+                            // standing — over the summary. The whole
+                            // header is the click that flips the fold,
+                            // GitHub's own shape.
+                            h_flex()
+                                .id(format!("details-header-{key}"))
+                                .debug_selector(move || format!("details-header-{header_label_id}"))
+                                .cursor_pointer()
+                                .gap_2()
+                                .items_center()
+                                .px_2()
+                                .py_1()
+                                .on_click(move |_, _, cx| {
+                                    let key = key_toggle.clone();
+                                    entity::with_weak(
+                                        weak_toggle.as_ref(),
+                                        cx,
+                                        move |screen, cx| {
+                                            screen.toggle_details_open(key, default_toggle, cx);
+                                        },
+                                    );
+                                })
+                                .child(
+                                    Icon::new(if open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size_3()
+                                    .text_color(muted),
+                                )
+                                .when(has_summary, |this| {
+                                    this.child(discussion_markdown(
+                                        format!("details-summary-{key}"),
+                                        summary,
+                                    ))
+                                }),
+                        )
+                        // The hidden Markdown, standing only while the
+                        // block stands open — nested segments fold in
+                        // their turn.
+                        .when(open, |this| {
+                            this.child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("details-content-{content_label_id}")
+                                    })
+                                    .px_2()
+                                    .pb_2()
+                                    .child(render_body_segments(
+                                        inner,
+                                        owner,
+                                        &block_path,
+                                        open_state,
+                                        weak,
+                                        cx,
+                                    )),
+                            )
+                        }),
+                );
+            }
+        }
+    }
+    root.into_any_element()
+}
+
+/// The state key naming a block: the owner comment's id and the block's
+/// path within it — `owner` at the top, `owner/0` beneath.
+fn details_key(owner: &str, path: &str) -> String {
+    if path.is_empty() {
+        owner.to_owned()
+    } else {
+        format!("{owner}/{path}")
+    }
+}
+
 /// The View section's rows: the diff viewer's settings — the Tests
 /// filter, the layout (diff style), and line wrapping. Each row reads
 /// as its label over its control: a dropdown carrying the current value
@@ -2041,12 +1445,13 @@ fn view_setting_row(label: &'static str, control: impl IntoElement) -> gpui_kit:
 
 /// The Pull Request section's rows: the review comment the verdict
 /// carries, and the verdict itself — Approve and Request changes, the
-/// API's word for rejecting. Every unpublished comment rides along with
-/// the review; the muted line under the buttons counts them. One publish
-/// stands at a time: both buttons stand down while it is in flight.
+/// API's word for rejecting. Every comment in the store rides along
+/// with the review; the muted line under the buttons counts them. One
+/// publish stands at a time: both buttons stand down while it is in
+/// flight.
 fn pr_review_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let unpublished = screen.unpublished_comments().len();
+    let drafts = screen.draft_comments().len();
     let weak_approve = screen.weak_self.clone();
     let weak_reject = screen.weak_self.clone();
     // The two verdict buttons share the row evenly: `flex_1` on each —
@@ -2098,18 +1503,13 @@ fn pr_review_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyEle
             this.child(Textarea::new(&body).w_full().h(rems(3.)))
         })
         .child(h_flex().gap_1().child(approve).child(reject))
-        .child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(if unpublished == 0 {
-                    "No new comments to publish".to_owned()
-                } else if unpublished == 1 {
-                    "1 comment will ride along with the review".to_owned()
-                } else {
-                    format!("{unpublished} comments will ride along with the review")
-                }),
-        )
+        .child(div().text_xs().text_color(muted).child(if drafts == 0 {
+            "No new comments to publish".to_owned()
+        } else if drafts == 1 {
+            "1 comment will ride along with the review".to_owned()
+        } else {
+            format!("{drafts} comments will ride along with the review")
+        }))
         .into_any_element()
 }
 
@@ -2135,8 +1535,7 @@ fn sidebar_top_strip(
 /// — and only the ones that are not outdated; another review's comments
 /// are not in this store to begin with. It heads the section, over the
 /// rows. Publishing rides the review itself: the verdict's buttons carry
-/// the new comments and the deletion queue to GitHub — there is no sync
-/// control of its own anymore.
+/// the comments to GitHub — there is no sync control of its own anymore.
 fn copy_comments_strip(screen: &ReviewScreen) -> gpui_kit::AnyElement {
     let weak_copy = screen.weak_self.clone();
     let row = h_flex().gap_1().child(copy_comments_button(weak_copy));
@@ -2504,6 +1903,11 @@ impl ReviewScreen {
         let (details, mut annotations) = detail_cards(self, cx);
         let (comments, comment_annotations) = comment_snapshot(self);
         annotations.extend(comment_annotations);
+        // The review threads ride beside them: one annotation per thread
+        // whose anchor renders — inline or pinned inside its file's
+        // block — and the card snapshots the render callback reads.
+        let (thread_cards, thread_annotations) = thread_snapshot(self, cx);
+        annotations.extend(thread_annotations);
         let (draft_at, draft_input) = draft_snapshot(self);
 
         let details_card = details.clone();
@@ -2519,6 +1923,9 @@ impl ReviewScreen {
         // The reviewer's avatar — the face the comment cards' stand in
         // until a comment carries a stamp of its own.
         let reviewer_avatar = self.reviewer.avatar();
+        // The thread rendering's state: the render callback reads it
+        // through this one handle.
+        let thread_state = thread_render_state(self, thread_cards);
         let revealed = self.revealed_file.clone();
         let copied = self.copied_file.clone();
         let highlights = span_highlights(self, cx);
@@ -2568,13 +1975,15 @@ impl ReviewScreen {
                         })
                         // File annotations render their detail card; comment
                         // annotations render their card — or the open composer's
-                        // box — beneath the line.
+                        // box — beneath the line; thread annotations render their
+                        // thread card.
                         .render_annotation(move |annotation, _, cx| {
                             render_annotation_content(
                                 annotation,
                                 &details_card,
                                 &comments,
                                 &outdated_card,
+                                &thread_state,
                                 comment_flash.as_deref(),
                                 draft_at.as_ref(),
                                 draft_input.as_ref(),
@@ -3307,16 +2716,18 @@ fn diff_hover_handler(
 }
 
 /// The render callback's dispatch: file annotations carry the detail
-/// card; line annotations carry the open composer's box at the draft's
-/// own annotation and the saved comment's card at the comment its id
-/// names — the id carries the whole range, so two comments ending on one
-/// line never cross wires.
+/// card — or a file-level thread's card — and line annotations carry the
+/// open composer's box at the draft's own annotation, the saved comment's
+/// card at the comment its id names, or the review thread's card at the
+/// thread its id names. The ids carry the whole position, so two cards
+/// ending on one line never cross wires.
 #[allow(clippy::too_many_arguments)]
 fn render_annotation_content(
     annotation: &DiffAnnotation,
     details: &HashMap<String, FileDetails>,
     comments: &Rc<Vec<DiffComment>>,
     outdated: &Rc<HashSet<String>>,
+    threads: &ThreadRenderState,
     flash: Option<&str>,
     draft_at: Option<&DraftAt>,
     draft_input: Option<&Entity<TextareaState>>,
@@ -3324,10 +2735,29 @@ fn render_annotation_content(
     reviewer_avatar: Option<&str>,
     cx: &gpui_kit::App,
 ) -> gpui_kit::AnyElement {
+    let id = annotation.id().to_string();
     annotation.position().map_or_else(
-        || render_file_details(annotation, details, cx),
+        || {
+            // A file annotation: a file-level thread's card, or the
+            // file's detail card.
+            if is_file_thread_annotation(&id) {
+                threads.cards.get(&id).map_or_else(
+                    || div().into_any_element(),
+                    |card| render_thread_card(card, threads, weak, reviewer_avatar, cx),
+                )
+            } else {
+                render_file_details(annotation, details, cx)
+            }
+        },
         |_| {
-            let id = annotation.id().to_string();
+            // A thread's card: inline at its anchor or pinned inside its
+            // file's block.
+            if is_line_thread_annotation(&id) {
+                return threads.cards.get(&id).map_or_else(
+                    || div().into_any_element(),
+                    |card| render_thread_card(card, threads, weak, reviewer_avatar, cx),
+                );
+            }
             let draft_here = draft_at.is_some_and(|(path, side, start, end)| {
                 id == comment_id(path, *side, *start, *end)
             });
@@ -3460,9 +2890,10 @@ fn render_comment_card(
         // own their presses.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         // The author's line: the face and the name, receding as muted
-        // grey above the comment they wrote — and the two verdict tags
-        // side by side: the publish's verdict and the outdated mark
-        // read together, not across two rows.
+        // grey — the card's face the comment's own stamp, the
+        // reviewer's avatar standing in until one is stamped. The
+        // outdated mark stands alone on the line: every comment the
+        // store carries is a draft until its publish lands.
         .child(
             h_flex()
                 .gap_1()
@@ -3482,7 +2913,6 @@ fn render_comment_card(
                         .text_color(cx.theme().muted_foreground)
                         .child(author),
                 )
-                .when(comment.published, |this| this.child(published_tag()))
                 .when(is_outdated, |this| this.child(outdated_tag())),
         )
         .child(
@@ -3556,14 +2986,684 @@ fn copy_comments_button(weak: Option<WeakEntity<ReviewScreen>>) -> Button {
         })
 }
 
+// ----------------------------------------------------------------------
+// The review threads: placement, cards, and the reply composer
+// ----------------------------------------------------------------------
+
+/// Why a thread rides displaced: the reason tag its pin carries. The
+/// verdict rides the placement judgement — [`thread_anchor_resolves`] —
+/// extended from the local comments' outdated judgement to the fetched
+/// ones: it drives the tag alone, never the counters (resolved only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ThreadPinReason {
+    /// The anchor line stands in the split's diff, but between the
+    /// rendered change clusters — or the Tests filter sliced its hunk
+    /// out of the installed view.
+    Gap,
+    /// The anchor line moved with a re-split: no chunk of the split
+    /// carries it any more.
+    Outdated,
+    /// The thread is file-level — no line to ride; the pin stands at
+    /// the file block's top.
+    FileLevel,
+}
+
+impl ThreadPinReason {
+    /// The tag's word.
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Gap => "gap",
+            Self::Outdated => "outdated",
+            Self::FileLevel => "file-level",
+        }
+    }
+}
+
+/// One review thread as the Diff's render callback draws it: the
+/// comments root-first, the resolved stand, and the placement facts a
+/// displaced pin's label reads.
+pub(super) struct ThreadCard {
+    /// The thread's GraphQL node ID — the resolve button keys on it.
+    pub node_id: String,
+    /// Whether GitHub marks the thread resolved.
+    pub resolved: bool,
+    /// The thread's comments in GitHub's order — the root first, its
+    /// replies beneath.
+    pub comments: Vec<ThreadComment>,
+    /// The pin's label — the remembered `path:line`, or the path alone
+    /// for a file-level thread — when the thread rides displaced. `None`
+    /// for a thread standing inline at its own anchor.
+    pub pin_label: Option<String>,
+    /// The reason tag when the thread rides displaced. `None` for a
+    /// thread standing inline at its own anchor.
+    pub reason: Option<ThreadPinReason>,
+}
+
+/// The thread rendering's state: the card snapshots keyed by annotation
+/// id, the expanded stands, the optimistic replies, and the open reply
+/// composer — the render callback reads them through this one handle,
+/// never through the screen's context (the Diff callbacks see `App`).
+pub(super) struct ThreadRenderState {
+    /// One card per supplied thread annotation, keyed by its id.
+    pub cards: Rc<HashMap<String, ThreadCard>>,
+    /// The resolved threads the reviewer expanded.
+    pub expanded: Rc<HashSet<String>>,
+    /// The threads the reviewer folded away to their line.
+    pub folded: Rc<HashSet<String>>,
+    /// The reviewer's stands over the bodies' `<details>` blocks, keyed
+    /// by the owner comment's id and the block's path within it.
+    pub details_open: Rc<HashMap<String, bool>>,
+    /// The replies the reviewer posted that GitHub has not carried back
+    /// yet — the optimistic cards stand beneath the comments they
+    /// answer.
+    pub optimistic: Rc<Vec<OptimisticReply>>,
+    /// The comment the open reply composer answers, and its box.
+    pub reply_parent: Option<u64>,
+    pub reply_input: Option<Entity<TextareaState>>,
+    /// The reviewer's login — the comments their own name stands on
+    /// carry the edit and the withdrawal.
+    pub my_login: Option<String>,
+    /// The comment the open edit composer stands beneath, and its box.
+    pub edit_parent: Option<u64>,
+    pub edit_input: Option<Entity<TextareaState>>,
+}
+
+/// The thread rendering's state over the screen: the card snapshots,
+/// the expanded and folded stands, the details stands, the optimistic
+/// replies, both composers' stands, and the reviewer's login — the
+/// render callback reads them all through this one handle.
+fn thread_render_state(
+    screen: &ReviewScreen,
+    cards: Rc<HashMap<String, ThreadCard>>,
+) -> ThreadRenderState {
+    ThreadRenderState {
+        cards,
+        expanded: Rc::new(screen.expanded_threads.clone()),
+        folded: Rc::new(screen.folded_threads.clone()),
+        details_open: Rc::new(screen.details_open.clone()),
+        optimistic: Rc::new(screen.optimistic_replies.clone()),
+        reply_parent: screen
+            .reply_draft
+            .as_ref()
+            .map(|draft| draft.parent_database_id),
+        reply_input: screen.reply_draft.as_ref().map(|draft| draft.input.clone()),
+        my_login: screen.reviewer.login.clone(),
+        edit_parent: screen
+            .edit_draft
+            .as_ref()
+            .map(|draft| draft.parent_database_id),
+        edit_input: screen.edit_draft.as_ref().map(|draft| draft.input.clone()),
+    }
+}
+
+/// The annotation ID a thread's card rides: `thread-{node_id}` for a
+/// line-anchored thread — inline or pinned — and `thread-file-{node_id}`
+/// for a file-level one. The prefixes never cross the comment cards'
+/// (`comment-…`) or each other's.
+fn thread_line_annotation_id(node_id: &str) -> String {
+    format!("thread-{node_id}")
+}
+
+fn thread_file_annotation_id(node_id: &str) -> String {
+    format!("thread-file-{node_id}")
+}
+
+fn is_file_thread_annotation(id: &str) -> bool {
+    id.starts_with("thread-file-")
+}
+
+fn is_line_thread_annotation(id: &str) -> bool {
+    id.starts_with("thread-") && !is_file_thread_annotation(id)
+}
+
+/// The review threads as the Diff consumes them: one card snapshot per
+/// supplied thread annotation, keyed by its id, and the annotations
+/// themselves.
+///
+/// The placement rides the installed view and the split's raw diffs,
+/// recomputed on every render — a re-split that brings a line into view
+/// re-attaches its thread inline automatically. A thread whose anchor
+/// renders stands beneath its line; a file-level thread pins at the
+/// file block's top; a displaced one pins inside its file's block at the
+/// nearest rendered line, carrying its remembered anchor and its
+/// reason's tag. A thread whose file stands in no chunk of the installed
+/// view renders nowhere — it remains visible on GitHub (the accepted
+/// limitation for a branch that moved under the review).
+fn thread_snapshot(
+    screen: &ReviewScreen,
+    cx: &Context<ReviewScreen>,
+) -> (Rc<HashMap<String, ThreadCard>>, Vec<DiffAnnotation>) {
+    let mut cards = HashMap::new();
+    let mut annotations = Vec::new();
+    let Some(threads) = screen.review_threads.as_ref() else {
+        return (Rc::new(cards), annotations);
+    };
+    let diff_state = screen.diff_state.read(cx);
+    let files = diff_state.files();
+    let chunks: &[SplitChunk] = screen.chunks.as_deref().unwrap_or_default();
+    for thread in threads {
+        // The thread stands at its root comment's anchor — the file,
+        // side, and line the thread rides. An empty thread carries no
+        // anchor and renders nowhere.
+        let Some(root) = thread.comments.first() else {
+            continue;
+        };
+        let path = root.path.clone();
+        let side = match root.side {
+            rediff_core::github::ReviewCommentSide::Original => DiffSide::Original,
+            rediff_core::github::ReviewCommentSide::Modified => DiffSide::Modified,
+        };
+        let Some(line) = root.line else {
+            // File-level: the pin stands at the file block's top, the
+            // path alone standing in for the line it has none of.
+            let id = thread_file_annotation_id(&thread.node_id);
+            annotations.push(DiffAnnotation::file(id.clone(), path.clone()));
+            cards.insert(
+                id,
+                ThreadCard {
+                    node_id: thread.node_id.clone(),
+                    resolved: thread.resolved,
+                    comments: thread.comments.clone(),
+                    pin_label: Some(path),
+                    reason: Some(ThreadPinReason::FileLevel),
+                },
+            );
+            continue;
+        };
+        let line = line as usize;
+        let position = DiffLinePosition::new(path.as_str(), side, line);
+        if diff_state.has_line(&position) {
+            // Inline: the anchor line renders — the card rides beneath it.
+            let id = thread_line_annotation_id(&thread.node_id);
+            annotations.push(DiffAnnotation::line(id.clone(), position));
+            cards.insert(
+                id,
+                ThreadCard {
+                    node_id: thread.node_id.clone(),
+                    resolved: thread.resolved,
+                    comments: thread.comments.clone(),
+                    pin_label: None,
+                    reason: None,
+                },
+            );
+            continue;
+        }
+        // Displaced: pin inside the file's block at the nearest rendered
+        // line. A file the installed view does not carry stands nowhere.
+        let Some(nearest) = nearest_rendered_line(files, &path, side, line) else {
+            continue;
+        };
+        let reason = if thread_anchor_resolves(chunks, &path, side, line) {
+            ThreadPinReason::Gap
+        } else {
+            ThreadPinReason::Outdated
+        };
+        let id = thread_line_annotation_id(&thread.node_id);
+        annotations.push(DiffAnnotation::line(id.clone(), nearest));
+        cards.insert(
+            id,
+            ThreadCard {
+                node_id: thread.node_id.clone(),
+                resolved: thread.resolved,
+                comments: thread.comments.clone(),
+                pin_label: Some(format!("{path}:{line}")),
+                reason: Some(reason),
+            },
+        );
+    }
+    (Rc::new(cards), annotations)
+}
+
+/// Whether the split's raw diffs carry the anchor line — the judgement
+/// [`refresh_comment_outdated`](super::ReviewScreen::refresh_comment_outdated)
+/// rides for the local comments, extended to the fetched ones. A line no
+/// chunk carries moved with a re-split; a line a chunk carries but the
+/// installed view does not render stands between its change clusters (or
+/// the Tests filter sliced its hunk out).
+pub(super) fn thread_anchor_resolves(
+    chunks: &[SplitChunk],
+    path: &str,
+    side: DiffSide,
+    line: usize,
+) -> bool {
+    for chunk in chunks {
+        // The cheap pre-filter: a chunk that never mentions the path
+        // cannot carry its file — skip the parse.
+        if !chunk.diff.contains(path) {
+            continue;
+        }
+        let Ok(files) = DiffFile::parse(&chunk.diff) else {
+            continue;
+        };
+        let Some(file) = files.iter().find(|file| file.path().as_str() == path) else {
+            continue;
+        };
+        if file
+            .source_lines()
+            .any(|(position, _)| position.side() == side && position.line() == line)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The nearest rendered line to the anchor: the installed file's own
+/// source lines — the anchor's side first, then either — the distance
+/// the eye reads as "near" when the pin stands in for the line it
+/// replaced. `None` when the file stands in no rendered line at all.
+///
+/// The nearest line rides the patch's own lines: a line the view folds
+/// away (context beyond the view's folded window) carries no annotation
+/// row, and the pin stands nowhere — the same standing a local comment
+/// on a folded line takes. The split's chunks carry git's own three
+/// context lines (`SPLIT_CONTEXT`), the view's folded window the same
+/// three, so a production hunk renders whole and its edges stand
+/// rendered: the fold only ever swallows a pin on a diff carrying more
+/// context than the split produces.
+fn nearest_rendered_line(
+    files: &[DiffFile],
+    path: &str,
+    side: DiffSide,
+    line: usize,
+) -> Option<DiffLinePosition> {
+    let file = files.iter().find(|file| file.path().as_str() == path)?;
+    // The rank: the anchor's side stands first, then the nearer line,
+    // then the lower number — a deterministic stand.
+    let rank = |position: &DiffLinePosition| {
+        (
+            usize::from(position.side() != side),
+            position.line().abs_diff(line),
+            position.line(),
+        )
+    };
+    file.source_lines()
+        .map(|(position, _)| position)
+        .min_by_key(|position| rank(position))
+}
+
+/// The thread card beneath its annotated line: the root comment's card
+/// with its replies nested beneath, the resolve button, and the reply
+/// controls. A resolved thread stands collapsed by nature — a strip
+/// naming the comments it carries, expandable on click; an expanded one
+/// (or an unresolved one) stands whole. A displaced pin carries its
+/// remembered anchor and its reason's tag above the comments.
+fn render_thread_card(
+    card: &ThreadCard,
+    state: &ThreadRenderState,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    reviewer_avatar: Option<&str>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    // The fold: standing closed, the box keeps its header line alone —
+    // the arrow and the click that open it.
+    let folded = state.folded.contains(&card.node_id);
+    // Resolved and not expanded: the strip stands in the card's place —
+    // the thread's comments ride beneath the click that opens it.
+    if card.resolved && !state.expanded.contains(&card.node_id) {
+        return render_resolved_strip(card, weak, cx);
+    }
+    let weak_resolve = weak.cloned();
+    let resolve_node_id = card.node_id.clone();
+    let resolved = card.resolved;
+    let resolve_label_id = card.node_id.clone();
+    let resolve = Button::new(format!("thread-resolve-{}", card.node_id))
+        .debug_selector(move || format!("thread-resolve-{resolve_label_id}"))
+        .ghost()
+        .xsmall()
+        .label(if resolved { "Unresolve" } else { "Resolve" })
+        .tooltip(if resolved {
+            "Unresolve this thread on GitHub"
+        } else {
+            "Resolve this thread on GitHub"
+        })
+        .on_click(move |_, _, cx| {
+            // The outer closure is `Fn`: the inner one gets its own
+            // copy of the node ID per click.
+            let node_id = resolve_node_id.clone();
+            entity::with_weak(weak_resolve.as_ref(), cx, move |screen, cx| {
+                screen.set_thread_resolved(node_id, !resolved, cx);
+            });
+        });
+    let collapse = card.resolved.then(|| {
+        let weak_collapse = weak.cloned();
+        let collapse_node_id = card.node_id.clone();
+        let collapse_label_id = card.node_id.clone();
+        Button::new(format!("thread-collapse-{}", card.node_id))
+            .debug_selector(move || format!("thread-collapse-{collapse_label_id}"))
+            .ghost()
+            .xsmall()
+            .label("Collapse")
+            .tooltip("Collapse the thread back to its strip")
+            .on_click(move |_, _, cx| {
+                let node_id = collapse_node_id.clone();
+                entity::with_weak(weak_collapse.as_ref(), cx, move |screen, cx| {
+                    screen.toggle_thread_expanded(node_id, cx);
+                });
+            })
+    });
+    // The header: the box's line over the comments — the fold closing
+    // the box down to it.
+    let header = render_fold_header(card, folded, weak, cx);
+    // A displaced pin's header: the remembered anchor (or the path
+    // alone for a file-level thread) and the reason's tag — the line
+    // the thread rode no longer renders.
+    let pin_label = card
+        .reason
+        .zip(card.pin_label.as_ref())
+        .map(|(reason, label)| (label.clone(), reason.label()));
+    let card_label_id = card.node_id.clone();
+    let pin_label_id = card.node_id.clone();
+    let box_label_id = card.node_id.clone();
+    v_flex()
+        .debug_selector(move || format!("thread-card-{card_label_id}"))
+        .gap_1()
+        // A press here must not start a line selection — the controls
+        // own their presses.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when_some(pin_label, |this, (label_text, tag)| {
+            this.child(
+                h_flex()
+                    .id(format!("thread-pin-{pin_label_id}"))
+                    .debug_selector(move || format!("thread-pin-{pin_label_id}"))
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(label_text)
+                    .child(Tag::warning().outline().small().child(tag)),
+            )
+        })
+        // The thread's box: the header line over the comments it
+        // carries — the fold closing the box down to its header.
+        .child(
+            v_flex()
+                .debug_selector(move || format!("thread-box-{box_label_id}"))
+                .gap_1()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(cx.theme().border)
+                .p_2()
+                .child(header)
+                .when(!folded, |this| {
+                    // The comments: the root first, its replies beneath.
+                    this.children(card.comments.iter().map(|comment| {
+                        render_thread_comment(comment, state, weak, reviewer_avatar, cx)
+                    }))
+                    // The thread's own controls: the resolve stand, and
+                    // — for a resolved thread standing whole — the
+                    // collapse back to its strip.
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .justify_end()
+                            .child(resolve)
+                            .when_some(collapse, gpui_kit::ParentElement::child),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+/// The box's header line: the arrow — `>` folded, `v` standing — over
+/// the count of the comments the box carries. The whole header is the
+/// click that flips the fold; folded, it is the line the box keeps.
+fn render_fold_header(
+    card: &ThreadCard,
+    folded: bool,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let weak_header = weak.cloned();
+    let header_node_id = card.node_id.clone();
+    let header_label_id = card.node_id.clone();
+    let count = card.comments.len();
+    let count_label = if count == 1 { "comment" } else { "comments" };
+    h_flex()
+        .id(format!("thread-fold-header-{}", card.node_id))
+        .debug_selector(move || format!("thread-fold-header-{header_label_id}"))
+        .cursor_pointer()
+        .gap_2()
+        .items_center()
+        .on_click(move |_, _, cx| {
+            let node_id = header_node_id.clone();
+            entity::with_weak(weak_header.as_ref(), cx, move |screen, cx| {
+                screen.toggle_thread_folded(node_id, cx);
+            });
+        })
+        .child(
+            Icon::new(if folded {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            })
+            .size_3()
+            .text_color(muted),
+        )
+        .child(format!("{count} {count_label}"))
+        .into_any_element()
+}
+
+/// A resolved thread's strip: the check, the word, and the count of the
+/// comments it carries — the whole click travels to the expand that
+/// opens the thread.
+fn render_resolved_strip(
+    card: &ThreadCard,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let weak_strip = weak.cloned();
+    let strip_node_id = card.node_id.clone();
+    let strip_label_id = card.node_id.clone();
+    let count = card.comments.len();
+    let label = if count == 1 {
+        "comment".to_owned()
+    } else {
+        "comments".to_owned()
+    };
+    h_flex()
+        .id(format!("thread-strip-{}", card.node_id))
+        .debug_selector(move || format!("thread-strip-{strip_label_id}"))
+        .cursor_pointer()
+        .gap_2()
+        .items_center()
+        .px_3()
+        .py_2()
+        .rounded(cx.theme().radius)
+        .text_sm()
+        .text_color(muted)
+        .on_click(move |_, _, cx| {
+            let node_id = strip_node_id.clone();
+            entity::with_weak(weak_strip.as_ref(), cx, move |screen, cx| {
+                screen.toggle_thread_expanded(node_id, cx);
+            });
+        })
+        .child(
+            Icon::new(IconName::Check)
+                .size_3()
+                .text_color(cx.theme().success),
+        )
+        .child(format!("resolved — {count} {label}"))
+        .into_any_element()
+}
+
+/// One of a thread's comments: the author's face and name over the
+/// posting time, the body as Markdown (the discussion's own treatment),
+/// the reply control — and, beneath, the open reply composer or the
+/// optimistic replies standing in for the ones GitHub has not carried
+/// back yet.
+fn render_thread_comment(
+    comment: &ThreadComment,
+    state: &ThreadRenderState,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    reviewer_avatar: Option<&str>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let relative = discussion::relative_time(&comment.created_at);
+    let absolute = discussion::format_timestamp(&comment.created_at);
+    // GitHub's shape: the emoji shortcodes stand up as the emoji
+    // themselves before the Markdown reads them.
+    let body = discussion::replace_emoji_shortcodes(&comment.body);
+    let database_id = comment.database_id;
+    // A reply stands indented beneath the comment it answers — the
+    // root's replies nest one level in, the card's own reading order.
+    let is_reply = comment.reply_to.is_some();
+    // The controls — Reply on every comment GitHub carries, Edit and
+    // Delete on the reviewer's own — the shared row both surfaces ride.
+    let action_row = comment_action_row(
+        &comment.author,
+        state.my_login.as_deref(),
+        Some(database_id),
+        &comment.body,
+        CommentSurface::Thread,
+        weak,
+    );
+    v_flex()
+        .debug_selector(move || format!("thread-comment-{database_id}"))
+        .gap_1()
+        .when(is_reply, gpui_kit::Styled::pl_6)
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .min_w_0()
+                .child(comment_avatar(
+                    comment.avatar_url.as_deref().or(reviewer_avatar),
+                    &comment.author,
+                    cx,
+                ))
+                .child(author_name(
+                    "thread-comment",
+                    database_id,
+                    &comment.author,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .id(format!("thread-comment-time-{database_id}"))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(absolute.clone()))
+                                .into()
+                        })
+                        .text_xs()
+                        .text_color(muted)
+                        .child(relative),
+                ),
+        )
+        .child(render_body_segments(
+            &body,
+            &format!("thread-comment-{database_id}"),
+            "",
+            &state.details_open,
+            weak,
+            cx,
+        ))
+        // The controls: the shared row both surfaces ride — Reply on
+        // every comment GitHub carries, Edit and Delete on the
+        // reviewer's own.
+        .when_some(action_row, gpui_kit::ParentElement::child)
+        // The open composers, when they answer this comment.
+        .when(state.reply_parent == Some(database_id), |this| {
+            this.child(reply_composer(
+                state.reply_input.as_ref(),
+                CommentSurface::Thread,
+                weak,
+            ))
+        })
+        .when(state.edit_parent == Some(database_id), |this| {
+            this.child(edit_composer(
+                state.edit_input.as_ref(),
+                CommentSurface::Thread,
+                weak,
+            ))
+        })
+        // The optimistic replies beneath: the reviewer's own, standing
+        // in for the ones GitHub has not carried back yet.
+        .children(
+            state
+                .optimistic
+                .iter()
+                .filter(|reply| reply.parent_database_id == database_id)
+                .map(|reply| render_optimistic_reply(reply, reviewer_avatar, weak, cx)),
+        )
+        .into_any_element()
+}
+
+/// An optimistic reply's card: the reviewer's own reply standing in for
+/// the one GitHub has not carried back yet — muted while the post is
+/// still in flight, at full strength once it has landed. The posted
+/// card carries the withdrawal: the reply keys on the comment's real
+/// ID, which the post's answer stands. An in-flight post carries no
+/// API to withdraw through — the card simply stands until the answer
+/// lands.
+fn render_optimistic_reply(
+    reply: &OptimisticReply,
+    reviewer_avatar: Option<&str>,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let pending = !reply.posted;
+    let delete_button = (reply.posted && reply.comment_id.is_some()).then(|| {
+        let weak_delete = weak.cloned();
+        let comment_id = reply
+            .comment_id
+            .expect("the posted reply carries its comment's ID");
+        Button::new(format!("optimistic-delete-{comment_id}"))
+            .debug_selector(move || format!("optimistic-delete-{comment_id}"))
+            .ghost()
+            .xsmall()
+            .label("Delete")
+            .tooltip("Delete this reply on GitHub")
+            .on_click(move |_, _, cx| {
+                entity::with_weak(weak_delete.as_ref(), cx, move |screen, cx| {
+                    screen.delete_thread_comment(comment_id, cx);
+                });
+            })
+    });
+    v_flex()
+        .debug_selector(|| "optimistic-reply".to_owned())
+        .gap_1()
+        // Indented to stand with the replies' own indentation — a
+        // reply's reply rides beneath its parent's line.
+        .pl_6()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(comment_avatar(reviewer_avatar, "you", cx))
+                .child(div().text_sm().text_color(muted).child("you"))
+                .when(pending, |this| {
+                    this.child(div().text_xs().text_color(muted).child("posting…"))
+                }),
+        )
+        .child(
+            div()
+                .text_sm()
+                .when(pending, |this| this.text_color(muted))
+                .child(reply.body.clone()),
+        )
+        .when_some(delete_button, |this, delete| {
+            this.child(h_flex().gap_1().justify_end().child(delete))
+        })
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk_display;
+    use gpui_kit::component::text::{
+        MarkdownNode, MarkdownParseContext, MarkdownPlugin, TableData, markdown_ast,
+    };
 
     /// The header's title: what the review weighs — the pull request
     /// by its number and name, the branch by its name, the staged
-    /// changes as such. The discussion pane carries no title of its
-    /// own: the header stands as the one.
+    /// changes as such. The header stands as the page's one title.
     #[test]
     fn the_header_names_what_the_review_weighs() {
         assert_eq!(
@@ -3592,6 +3692,89 @@ mod tests {
         assert_eq!(
             reviewing_title(&ReviewTarget::WorkingTree),
             "Reviewing staged changes"
+        );
+    }
+
+    /// A chunk carrying the hunk around line 10 — the shape the split
+    /// produces: lines 3 through 17 render, line 10 changed to TEN.
+    fn chunk_with_ten() -> SplitChunk {
+        SplitChunk {
+            title: "chunk 0".to_owned(),
+            diff: chunk_display::fixtures::chunk_patch(10, "TEN"),
+            diff_without_tests: String::new(),
+            diff_only_tests: String::new(),
+            hunk_ids: vec![0],
+            test_hunks: Vec::new(),
+        }
+    }
+
+    /// The anchor judgement — the outdated verdict extended to the
+    /// fetched comments: a line the split's chunks carry resolves; a
+    /// line beyond them moved with a re-split and does not.
+    #[test]
+    fn the_anchor_judgement_weighs_the_chunks() {
+        let chunks = [chunk_with_ten()];
+        assert!(
+            thread_anchor_resolves(&chunks, "f.txt", DiffSide::Modified, 10),
+            "the changed line resolves"
+        );
+        assert!(
+            thread_anchor_resolves(&chunks, "f.txt", DiffSide::Original, 10),
+            "the original side's line resolves too"
+        );
+        assert!(
+            thread_anchor_resolves(&chunks, "f.txt", DiffSide::Modified, 3),
+            "a context line of the hunk resolves"
+        );
+        assert!(
+            !thread_anchor_resolves(&chunks, "f.txt", DiffSide::Modified, 50),
+            "a line beyond the chunk does not resolve"
+        );
+        assert!(
+            !thread_anchor_resolves(&chunks, "other.txt", DiffSide::Modified, 10),
+            "a file no chunk carries does not resolve"
+        );
+        assert!(
+            !thread_anchor_resolves(&[], "f.txt", DiffSide::Modified, 10),
+            "no chunks at all resolves nothing"
+        );
+    }
+
+    /// The nearest rendered line: the anchor's own side stands first,
+    /// the nearer line wins, and a file the view does not carry stands
+    /// nothing.
+    #[test]
+    fn the_nearest_line_rides_the_rendered_ones() {
+        let files =
+            DiffFile::parse(&chunk_display::fixtures::chunk_patch(10, "TEN")).expect("parses");
+        // The hunk carries lines 3 through 17 on both sides: line 50's
+        // nearest rendered line is 17 — the hunk's last.
+        let nearest = nearest_rendered_line(&files, "f.txt", DiffSide::Modified, 50)
+            .expect("a rendered line");
+        assert_eq!(nearest.line(), 17);
+        // Inside the hunk, the anchor's own line is its own nearest.
+        let nearest = nearest_rendered_line(&files, "f.txt", DiffSide::Modified, 12)
+            .expect("a rendered line");
+        assert_eq!(nearest.line(), 12);
+        // A file the view does not carry stands nothing.
+        assert!(nearest_rendered_line(&files, "other.txt", DiffSide::Modified, 50).is_none());
+    }
+
+    /// The thread's annotation ids stand apart from the comment cards'
+    /// and from each other's: a file-level thread's never reads as a
+    /// line-anchored one's, and neither ever crosses a comment's.
+    #[test]
+    fn the_thread_annotation_ids_stand_apart() {
+        assert!(is_line_thread_annotation("thread-PRRT_123"));
+        assert!(!is_file_thread_annotation("thread-PRRT_123"));
+        assert!(is_file_thread_annotation("thread-file-PRRT_123"));
+        assert!(!is_line_thread_annotation("thread-file-PRRT_123"));
+        assert!(!is_line_thread_annotation("comment-f.txt-modified-10-10"));
+        assert!(!is_file_thread_annotation("comment-f.txt-modified-10-10"));
+        assert_eq!(thread_line_annotation_id("PRRT_123"), "thread-PRRT_123");
+        assert_eq!(
+            thread_file_annotation_id("PRRT_123"),
+            "thread-file-PRRT_123"
         );
     }
 
@@ -3710,9 +3893,9 @@ mod tests {
         FileDetails::from_diff_file(&files[0])
     }
 
-    /// A view that draws one Markdown text the way the discussion pane
-    /// draws a comment's prose, recording the URL of every link it
-    /// draws — the very URL a click would hand to the browser.
+    /// A view that draws one Markdown text the way the page draws a
+    /// comment's prose, recording the URL of every link it draws — the
+    /// very URL a click would hand to the browser.
     struct LinkProbe {
         text: String,
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -3767,6 +3950,167 @@ mod tests {
                 "http://www.example.com/guide".to_owned(),
             ],
             "both the https URL and the www URL must stand as clean links"
+        );
+    }
+
+    /// The plain text of an mdast node's subtree — what a struck span
+    /// reads as once its markers leave.
+    fn mdast_text(node: &markdown_ast::Node) -> String {
+        match node {
+            markdown_ast::Node::Text(text) => text.value.clone(),
+            other => other
+                .children()
+                .map_or_default(|children| children.iter().map(mdast_text).collect()),
+        }
+    }
+
+    /// A Markdown plugin that claims GitHub's strikethrough nodes and
+    /// records the struck text before the built-in ink takes it — the
+    /// probe's witness that GFM's `~strike~` stands parsed.
+    struct StrikeProbe(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl MarkdownPlugin for StrikeProbe {
+        fn name(&self) -> &'static str {
+            "strike-probe"
+        }
+
+        fn parse(
+            &self,
+            node: &markdown_ast::Node,
+            _: &MarkdownParseContext<'_>,
+        ) -> Option<MarkdownNode> {
+            if !matches!(node, markdown_ast::Node::Delete(_)) {
+                return None;
+            }
+            self.0.lock().unwrap().push(mdast_text(node));
+            Some(MarkdownNode::new("strike-probe", ()).text(""))
+        }
+    }
+
+    /// A view that draws one comment's prose the way the page draws it —
+    /// `discussion_markdown` with the discussion's own extensions — and
+    /// records everything GitHub's flavor adds over `CommonMark`: the
+    /// table's cells, the struck span, the task list's checkboxes, and
+    /// the autolinked bare URL.
+    struct GfmProbe {
+        text: String,
+        tables: std::sync::Arc<std::sync::Mutex<Vec<TableData>>>,
+        strikes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tasks: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+        links: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Render for GfmProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let tables = self.tables.clone();
+            let strikes = self.strikes.clone();
+            let tasks = self.tasks.clone();
+            let links = self.links.clone();
+            // The discussion's extensions, plus two probes: the plugin
+            // claims GFM strikethrough, the block parser claims the task
+            // list's checked items — each recording before the built-in
+            // ink takes the node.
+            let extensions = discussion_markdown_extensions()
+                .plugin(StrikeProbe(strikes))
+                .block_parser(move |node, _| match node {
+                    markdown_ast::Node::ListItem(item) if item.checked.is_some() => {
+                        tasks.lock().unwrap().push(item.checked.unwrap_or(false));
+                        Some(MarkdownNode::new("task-probe", ()).text(""))
+                    }
+                    _ => None,
+                });
+            div().child(
+                discussion_markdown("gfm-probe", &self.text)
+                    .markdown_extensions(extensions)
+                    .table_actions(move |data, _, _| {
+                        tables.lock().unwrap().push(data.clone());
+                        div()
+                    })
+                    .link(move |link, _| {
+                        links.lock().unwrap().push(link.url.to_string());
+                        Some(link.clone())
+                    }),
+            )
+        }
+    }
+
+    /// Deduplicate across draw frames, keeping order.
+    fn uniq<T: PartialEq + Clone>(values: Vec<T>) -> Vec<T> {
+        let mut seen: Vec<T> = Vec::new();
+        for value in values {
+            if !seen.contains(&value) {
+                seen.push(value);
+            }
+        }
+        seen
+    }
+
+    /// GitHub's flavor stands rendered through the page's prose path:
+    /// the table's header and rows, the struck span, the task list's
+    /// checkboxes, and the autolinked bare URL — every mark GFM adds
+    /// over `CommonMark`, on the very view a comment's body rides.
+    #[gpui_kit::test]
+    fn githubs_flavor_stands_rendered_in_a_comment(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let tables = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let strikes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tasks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let links = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let body = "\
+| Fruit | Color |
+| --- | --- |
+| apple | red |
+| banana | yellow |
+
+The ~struck~ span stays.
+
+- [x] done
+- [ ] open
+
+Visit www.example.com/guide today.";
+        let (_view, cx) = cx.add_window_view(|_, _| GfmProbe {
+            text: body.to_owned(),
+            tables: tables.clone(),
+            strikes: strikes.clone(),
+            tasks: tasks.clone(),
+            links: links.clone(),
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        }
+        let drawn_tables = uniq(tables.lock().unwrap().clone());
+        assert_eq!(drawn_tables.len(), 1, "the one table stands once");
+        let table = &drawn_tables[0];
+        assert_eq!(
+            table.headers,
+            vec!["Fruit".to_owned(), "Color".to_owned()],
+            "the table's header stands"
+        );
+        assert_eq!(
+            table.rows,
+            vec![
+                vec!["apple".to_owned(), "red".to_owned()],
+                vec!["banana".to_owned(), "yellow".to_owned()],
+            ],
+            "the table's rows stand as their cells"
+        );
+        assert_eq!(
+            uniq(strikes.lock().unwrap().clone()),
+            vec!["struck".to_owned()],
+            "GFM's ~strike~ stands parsed as strikethrough"
+        );
+        assert_eq!(
+            uniq(tasks.lock().unwrap().clone()),
+            vec![true, false],
+            "the task list's checkboxes stand parsed"
+        );
+        assert_eq!(
+            uniq(links.lock().unwrap().clone()),
+            vec!["http://www.example.com/guide".to_owned()],
+            "the bare URL autolinks"
         );
     }
 
