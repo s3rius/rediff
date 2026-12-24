@@ -62,8 +62,13 @@ decisions land here so future reviews share the vocabulary.
 - **the sheet module** — `screens/review/sheet.rs`: open, close, stacking,
   and entity lifecycle for the sheets; each sheet contributes content only.
 - **the hover card module** — `src/hover_card.rs`: placement, measurement,
-  keep-open region, and close rules for the hover docs card; the root renders
-  the slot, the review screen keeps the gesture policy.
+  the keep-open region, and the close rules for the hover docs card —
+  `show`/`clear`/`holds` as the stand rules, `element` as the render, and
+  the paint-side layer. The root renders the slot (deferred at the module's
+  priority) and wires the layer's close callback from the page on top — the
+  gesture's stand-down while its screen lives, the card's own lowering once
+  it does not — so the module never names a screen; the review screen keeps
+  the gesture policy (`screens/review/hover.rs`).
 - **the components library** — `ui/`: the pure presentation pieces. A piece
   never reaches into app entities or screens; domain-specific UI lives in
   screens. Domain-aware but entity-free patterns shared across screens (e.g.

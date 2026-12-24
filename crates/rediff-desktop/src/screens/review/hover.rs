@@ -8,7 +8,7 @@
 //! letting go, or a newer word superseding the query all lower the card
 //! and the underline — unless the pointer rests over the card or in
 //! the reach between it and the word, which holds the card up while
-//! the docs are read and scrolled ([`crate::app::hover_card_holds`]);
+//! the docs are read and scrolled ([`crate::hover_card::holds`]);
 //! the word rules take over again once it leaves. The page keeps only
 //! the query's stamp and the anchor — the card itself rides the root,
 //! whose coordinate space the mouse's shares.
@@ -100,7 +100,7 @@ impl ReviewScreen {
         // The card's keep-open reach holds the gesture: the pointer
         // traveling to the card or resting inside it reads the docs,
         // it does not gesture — whatever stands, the word rules wait.
-        if crate::app::hover_card_holds(self.weak.as_ref(), window.mouse_position(), cx) {
+        if crate::hover_card::holds(self.weak.as_ref(), window.mouse_position(), cx) {
             return;
         }
         // The gesture's reach: the new side — the diff's Modified side,
@@ -150,7 +150,7 @@ impl ReviewScreen {
         self.lower_hover_underline(cx);
         self.peek_hover.set_hover_sheet(sheet);
         self.peek_hover.set_hover_pending_underline(Some(underline));
-        crate::app::clear_hover_card(self.weak.as_ref(), cx);
+        crate::hover_card::clear(self.weak.as_ref(), cx);
         let (tx, rx) = oneshot::channel();
         if !self.worker.send(worker::Job::Hover {
             target: self.target.clone(),
@@ -182,7 +182,7 @@ impl ReviewScreen {
         self.peek_hover.set_hover_query(None);
         self.peek_hover.set_hover_pending_underline(None);
         self.lower_hover_underline(cx);
-        crate::app::clear_hover_card(self.weak.as_ref(), cx);
+        crate::hover_card::clear(self.weak.as_ref(), cx);
     }
 
     /// Lower the standing underline — the diff's, or the peek sheet's
@@ -243,12 +243,7 @@ impl ReviewScreen {
             .and_then(|probe| probe.docs)
             .filter(|docs| !docs.text.trim().is_empty());
         if let Some(docs) = docs {
-            crate::app::show_hover_card(
-                self.weak.as_ref(),
-                docs,
-                self.peek_hover.hover_anchor(),
-                cx,
-            );
+            crate::hover_card::show(self.weak.as_ref(), docs, self.peek_hover.hover_anchor(), cx);
         }
     }
 }

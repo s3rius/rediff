@@ -487,7 +487,7 @@ impl ReviewScreen {
         // The peek sheets are the review's — they go with the page.
         self.close_peek_sheets(cx);
         // So does the hover docs card standing over the diff.
-        crate::app::clear_hover_card(self.weak.as_ref(), cx);
+        crate::hover_card::clear(self.weak.as_ref(), cx);
         // Fire-and-forget: the worker processes it in order, after any
         // split still in flight, and the servers restart lazily on
         // the next review.

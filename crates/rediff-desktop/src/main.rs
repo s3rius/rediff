@@ -18,6 +18,7 @@ mod dispatch;
 mod entity;
 mod github_auth;
 mod highlight;
+mod hover_card;
 mod http_client;
 mod recent;
 mod root_guard;
