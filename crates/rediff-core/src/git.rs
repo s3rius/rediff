@@ -298,7 +298,7 @@ pub fn short_ref(reference: &str) -> &str {
 }
 
 /// The default branch `D`: the repository's own answer (`origin/HEAD`)
-/// first, then [`DEFAULT_BRANCH_CANDIDATES`], then
+/// first, then `DEFAULT_BRANCH_CANDIDATES`, then
 /// `git var GIT_DEFAULT_BRANCH`.
 pub fn default_branch_ref(repo: &Path) -> RediffResult<String> {
     if let Some(target) = git_quiet(

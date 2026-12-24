@@ -236,13 +236,12 @@ pub struct ReviewScreen {
     watch_sub: Option<Subscription>,
     /// The session's standing state: the dispatch's identity and the
     /// page's working state — the spinner, the failure and block panes,
-    /// the in-flight fetches and the stage. See
-    /// [`Session`](session::Session).
+    /// the in-flight fetches and the stage. See [`Session`].
     session: Session,
     /// The diff & chunks group: what the diff viewer stands on — the
     /// installed diff and its mode, the chunk stack and the selection,
     /// the marks, the detail cards, the chunk query, the topbar search,
-    /// and the find bar. See [`DiffView`](chunks::DiffView).
+    /// and the find bar. See [`DiffView`].
     diff_view: DiffView,
 
     /// The main repo root — the watcher fingerprints against it.
@@ -251,13 +250,13 @@ pub struct ReviewScreen {
     pub target: ReviewTarget,
     /// The repo watch: the baselines the split ran on and the banner's
     /// news — the outdated banner's state and the judgement that raises
-    /// it. See [`RepoWatch`](repo_watch::RepoWatch).
+    /// it. See [`RepoWatch`].
     repo_watch: RepoWatch,
     /// The feedback store: the fetched feedback (the description, the
     /// reviews, the threads), the drafts and composers, the optimistic
     /// stands, the baselines, and the comments cluster — the screens and
     /// the sheets ask it, never touch its fields. See
-    /// [`FeedbackStore`](feedback::FeedbackStore).
+    /// [`FeedbackStore`].
     feedback: FeedbackStore,
     /// The comment a jump just landed on: its card flashes for a moment
     /// so the eye catches it among the diff's lines. Cleared by a timer
@@ -266,11 +265,11 @@ pub struct ReviewScreen {
     comment_flash: Option<String>,
     /// The sidebar's standing state: the fold, the width, the sections'
     /// toggles, the files highlight, and the reviews list. See
-    /// [`Sidebar`](sidebar::Sidebar).
+    /// [`Sidebar`].
     sidebar: Sidebar,
     /// The Checks section's standing state: the head's check runs and
     /// the runs awaiting approval on it, and the fetches' and the
-    /// approval's in-flight stands. See [`Checks`](checks::Checks).
+    /// approval's in-flight stands. See [`Checks`].
     checks: Checks,
     /// The thread comments whose resolved strips the reviewer expanded:
     /// a resolved thread stands collapsed by nature (a strip naming the
@@ -302,7 +301,7 @@ pub struct ReviewScreen {
     /// duplicate publish.
     publishing: bool,
     /// The peek & hover group: the stacked peek sheets and the hover
-    /// gesture's stands. See [`PeekHover`](peek_hover::PeekHover).
+    /// gesture's stands. See [`PeekHover`].
     peek_hover: PeekHover,
 }
 

@@ -1526,7 +1526,7 @@ impl RediffApp {
     /// filter rides the review's weak handle back to it — so the
     /// review's update runs unleased: the entity lifts out of a short
     /// guarded stand first, and the step runs after it ends, the shape
-    /// [`capture_search_keys`] keeps from the other side.
+    /// [`RediffApp::capture_search_keys`] keeps from the other side.
     fn review_window_actions(
         root: gpui_kit::Div,
         weak: Option<&WeakEntity<Self>>,
@@ -1571,8 +1571,8 @@ impl RediffApp {
 
     /// The diff viewer's window actions: the running split's cancel,
     /// the find bar, and the change jumps — the same plain-closure
-    /// shape [`window_actions`] keeps, grouped apart so both stay
-    /// under the line limit.
+    /// shape [`RediffApp::window_actions`] keeps, grouped apart so both
+    /// stay under the line limit.
     fn diff_window_actions(root: gpui_kit::Div, weak: Option<&WeakEntity<Self>>) -> gpui_kit::Div {
         root.on_action({
             let weak = weak.cloned();

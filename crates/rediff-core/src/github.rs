@@ -1458,7 +1458,7 @@ impl GithubClient {
     /// therefore its check runs — do not exist until it is approved, so
     /// the Checks API never carries it. This reads the head's runs off
     /// the Actions API and keeps the ones the gate holds — the shapes
-    /// [`gates_on_approval`] reads. A head carrying none stands an empty
+    /// `gates_on_approval` reads. A head carrying none stands an empty
     /// list.
     pub async fn fetch_workflow_runs_awaiting_approval(
         &self,

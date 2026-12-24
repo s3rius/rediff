@@ -793,9 +793,10 @@ impl ReviewScreen {
     /// One watcher tick: ask for the target's current repo state when
     /// there is something to compare — no dispatch running, no banner
     /// already up, a baseline to compare against — and let
-    /// [`watch_verdict`] judge the answer: the index moved, or files
-    /// stand outside the index that the split never baselined. A git
-    /// failure keeps quiet: the next tick asks again.
+    /// [`super::repo_watch::watch_verdict`] judge the answer: the
+    /// index moved, or files stand outside the index that the split
+    /// never baselined. A git failure keeps quiet: the next tick asks
+    /// again.
     fn watch_tick(&self, cx: &Context<Self>) {
         // A running dispatch speaks for itself, and a raised banner
         // stands until the reviewer acts on it.

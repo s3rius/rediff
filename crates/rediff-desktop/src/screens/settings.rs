@@ -86,7 +86,7 @@ const CONTEXT_MODE_OPTIONS: [(ContextMode, &str); 2] = [
 ];
 
 /// The provider as its config spelling — the serde rename the TOML uses.
-/// [`api_type_spelling_matches_serde`] pins it to the derive.
+/// `api_type_spelling_matches_serde` pins it to the derive.
 const fn api_type_str(api_type: LLMApiType) -> &'static str {
     match api_type {
         LLMApiType::OpenAI => "openai",
@@ -102,7 +102,7 @@ fn api_type_from(spelling: &str) -> LLMApiType {
 }
 
 /// The reasoning level as its config spelling — the serde rename the
-/// TOML uses. [`reasoning_spelling_matches_serde`] pins it to the derive.
+/// TOML uses. `reasoning_spelling_matches_serde` pins it to the derive.
 fn reasoning_str(reasoning: Reasoning) -> &'static str {
     reasoning.as_str()
 }
@@ -119,7 +119,7 @@ fn reasoning_from(spelling: &str) -> Reasoning {
 }
 
 /// The context mode as its config spelling — the serde rename the TOML
-/// uses. [`context_mode_spelling_matches_serde`] pins it to the derive.
+/// uses. `context_mode_spelling_matches_serde` pins it to the derive.
 const fn context_mode_str(context_mode: ContextMode) -> &'static str {
     match context_mode {
         ContextMode::Minimal => "minimal",

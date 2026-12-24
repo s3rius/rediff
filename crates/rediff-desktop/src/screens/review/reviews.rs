@@ -174,17 +174,17 @@ impl ReviewScreen {
 /// The sidebar's rows from the standing answers: every review in
 /// chronological order (oldest first), each over its counters — the
 /// reply-created shells folded into the review that owns the thread
-/// (see [`reply_roots`]): a review standing with nothing but replies
-/// stands no row of its own, its replies rendering within the root's
-/// review alone. The row carries no anchor of its own any more — its
-/// click opens the review's sheet, and the jump stands on each comment
-/// within it.
+/// (see [`super::feedback::reply_roots`]): a review standing with
+/// nothing but replies stands no row of its own, its replies rendering
+/// within the root's review alone. The row carries no anchor of its
+/// own any more — its click opens the review's sheet, and the jump
+/// stands on each comment within it.
 ///
 /// The order rides `submitted_at` — the API's own ISO 8601 stamps sort
 /// as strings, the shape's fixed format making the lex order the time
 /// order; a stamp the shape allows but the endpoint never sends stands
-/// first. The counters ride [`review_counters`]: the REST attribution
-/// joined with the threads' resolution index.
+/// first. The counters ride [`rediff_core::github::review_counters`]:
+/// the REST attribution joined with the threads' resolution index.
 pub(super) fn sidebar_rows(
     reviews: Option<&[rediff_core::github::PullRequestReview]>,
     threads: Option<&[rediff_core::github::ReviewThread]>,

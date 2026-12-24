@@ -151,7 +151,7 @@ impl ReviewScreen {
     /// design: a background read carries no status-bar entry, and its
     /// failure toasts the streak's first complaint only. A read already
     /// in flight is not queued behind. The open's first fetch rides it
-    /// from [`start`](super::session::ReviewScreen::start), the poll
+    /// from [`start`](super::ReviewScreen::start), the poll
     /// from [`feedback_tick`](Self::feedback_tick), and the publish's
     /// refetch from [`refetch_after_publish`](Self::refetch_after_publish).
     pub(super) fn fetch_threads(&mut self, cx: &mut Context<Self>) {

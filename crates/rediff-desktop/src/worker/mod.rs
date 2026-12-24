@@ -1,7 +1,7 @@
 //! The review worker: one dedicated OS thread owning the git +
 //! split pipeline, with its own tokio runtime.
 //!
-//! The [`Splitter`](rediff_core::Splitter) futures are deliberately `!Send`,
+//! The [`Splitter`] futures are deliberately `!Send`,
 //! so the session can never live on the GPUI executor's move-across-threads
 //! path — it lives here, on one thread, sequentially. The UI sends jobs
 //! over a channel; a new job supersedes queued ones (latest wins), and the

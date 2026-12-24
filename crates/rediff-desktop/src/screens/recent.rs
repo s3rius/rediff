@@ -140,7 +140,7 @@ impl RecentScreen {
     }
 
     /// Enter in the search: open the selected project, if any — the
-    /// selection clears the filter on its way out ([`open_project`]).
+    /// selection clears the filter on its way out ([`Self::open_project`]).
     /// Returns whether a project was opened.
     pub fn confirm_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(path) = self

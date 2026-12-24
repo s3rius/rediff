@@ -297,7 +297,7 @@ fn update_error(err: &octocrab::Error) -> String {
     }
 }
 
-/// One check: the cached answer when [`allow_cache`] and one stands
+/// One check: the cached answer when `allow_cache` and one stands
 /// within its day, otherwise the wire's — the fresh answer replaces
 /// the cache either way. The comparison is against the version this
 /// binary was stamped with.
