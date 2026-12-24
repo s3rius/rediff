@@ -4,14 +4,24 @@
 //!
 //! Three halves live here and in [`crate::git`]:
 //!
-//! * [`GithubClient`] lists a repository's open pull requests over the
-//!   REST API, authenticated with the signed-in user's OAuth token.
+//! * [`GithubClient`] lists a repository's open pull requests, reads
+//!   their discussions and reviews, and publishes the review — every
+//!   call riding octocrab's request pipeline (the bearer header, the
+//!   retries, the redirects, the error mapping) over the workspace's
+//!   reqwest transport. The answers are read by this module's own
+//!   shapes: the API's leniency — a null it may send, an account
+//!   GitHub has lost, a state it has not spelled yet — stands in
+//!   every read, and one unspelled field never rejects a whole answer.
 //! * The OAuth device flow — [`request_device_code`] and
 //!   [`await_device_authorization`], with [`refresh_access_token`]
 //!   renewing the token when it expires — signs the user in. No
 //!   credential is typed or kept in the config file: rediff asks
 //!   GitHub for a device code, the user authorizes at the verification
-//!   URI, and the poll lands an access token.
+//!   URI, and the poll lands an access token. The flow stays on
+//!   reqwest's own form posts: octocrab's device flow names only the
+//!   two waiting answers of the token endpoint — its `TokenResponse`
+//!   carries no denial or expiry — and has no refresh grant, where
+//!   this one classifies every answer GitHub sends.
 //! * [`parse_github_remote`] tells whether a git remote is a GitHub
 //!   repository at all, and which one — the origin URL decides whether
 //!   the pull-request list appears.
@@ -23,13 +33,21 @@
 
 use std::time::Duration;
 
-use secrecy::{ExposeSecret as _, SecretString};
+use octocrab::Octocrab;
+use secrecy::SecretString;
 
 use crate::{RediffError, error::RediffResult};
 
 /// The API the client talks to: GitHub's REST API, versioned through
 /// the request header rather than the URL path.
 const API_BASE: &str = "https://api.github.com";
+/// The accept every API call carries: the API's own JSON spelling.
+const API_ACCEPT: &str = "application/vnd.github+json";
+/// What a rejected bearer token says: the stored sign-in is dead —
+/// expired, revoked, or renewed elsewhere — and only a fresh sign-in
+/// brings it back.
+const SIGN_IN_REJECTED: &str =
+    "the GitHub API rejected the stored sign-in (401) — sign in again from Settings → GitHub";
 /// Where a device + user code pair is requested: the OAuth device
 /// flow's first step.
 const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
@@ -495,16 +513,41 @@ fn split_host_path(rest: &str) -> Option<(&str, &str)> {
 /// client that cannot build is an environment failure, surfaced as one.
 fn http_client() -> RediffResult<reqwest::Client> {
     reqwest::Client::builder()
-        .user_agent(concat!("rediff/", env!("CARGO_PKG_VERSION")))
+        .user_agent(user_agent())
         .build()
         .map_err(|err| RediffError::GitHub(format!("cannot build the GitHub client: {err}")))
 }
 
-/// The GitHub API client: one token, one HTTP stack, every call
+/// rediff's user agent — the identity every GitHub call carries; the
+/// API requires one.
+fn user_agent() -> String {
+    concat!("rediff/", env!("CARGO_PKG_VERSION")).to_owned()
+}
+
+/// The octocrab client every API call rides: the HTTP stack above as
+/// its transport, authenticated with the bearer token, carrying
+/// rediff's user agent and the API's JSON accept — octocrab's own
+/// default user agent stands replaced by the former. A client that
+/// cannot build is an environment failure, surfaced as one.
+fn api_client(token: SecretString) -> RediffResult<Octocrab> {
+    let http = http_client()?;
+    Octocrab::builder()
+        .personal_token(token)
+        .add_header(reqwest::header::USER_AGENT, user_agent())
+        .add_header(reqwest::header::ACCEPT, API_ACCEPT.to_owned())
+        .build_with_reqwest(http)
+        .map_err(|err| RediffError::GitHub(format!("cannot build the GitHub client: {err}")))
+}
+
+/// The GitHub API client: one token, one octocrab client, every call
 /// authenticated with it.
+///
+/// The calls ride octocrab's request pipeline — the bearer header, the
+/// user agent, the retries, the redirects, and the error mapping — over
+/// the workspace's reqwest transport; the answers are read by this
+/// module's own shapes, the API's leniency standing in every read.
 pub struct GithubClient {
-    token: SecretString,
-    http: reqwest::Client,
+    octo: Octocrab,
 }
 
 impl GithubClient {
@@ -512,8 +555,7 @@ impl GithubClient {
     /// issued (or [`refresh_access_token`] renewed).
     pub fn try_new(token: SecretString) -> RediffResult<Self> {
         Ok(Self {
-            token,
-            http: http_client()?,
+            octo: api_client(token)?,
         })
     }
 
@@ -529,38 +571,11 @@ impl GithubClient {
             urlencoding::encode(&repo.owner),
             urlencoding::encode(&repo.name),
         );
-        let response = self
-            .http
-            .get(url)
-            .bearer_auth(self.token.expose_secret())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
+        let pulls: Vec<ApiPullRequest> = self
+            .octo
+            .get(&url, None::<&()>)
             .await
-            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
-        let status = response.status();
-        let body = response.text().await.map_err(|err| {
-            RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
-        })?;
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            // A rejected bearer token: the stored sign-in is dead —
-            // expired, revoked, or renewed elsewhere — and only a fresh
-            // sign-in brings it back.
-            return Err(RediffError::GitHub(
-                "the GitHub API rejected the stored sign-in (401) — sign in again from Settings → GitHub".to_owned(),
-            ));
-        }
-        if !status.is_success() {
-            return Err(RediffError::GitHub(format!(
-                "the GitHub API returned {status}: {}",
-                excerpt(&body)
-            )));
-        }
-        let pulls: Vec<ApiPullRequest> = serde_json::from_str(&body).map_err(|err| {
-            RediffError::GitHub(format!(
-                "the GitHub API's answer is not a pull-request list: {err}"
-            ))
-        })?;
+            .map_err(|err| github_error(&err, "is not a pull-request list"))?;
         Ok(pulls.iter().map(to_pull_request).collect())
     }
 
@@ -584,26 +599,11 @@ impl GithubClient {
             "query": REVIEW_DECISIONS_QUERY,
             "variables": { "owner": repo.owner, "name": repo.name },
         });
-        let response = self
-            .http
-            .post(format!("{API_BASE}/graphql"))
-            .bearer_auth(self.token.expose_secret())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&payload)
-            .send()
+        let envelope: ApiDecisionEnvelope = self
+            .octo
+            .post(&format!("{API_BASE}/graphql"), Some(&payload))
             .await
-            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
-        let status = response.status();
-        let body = response.text().await.map_err(|err| {
-            RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
-        })?;
-        check_api_status(status, &body)?;
-        let envelope: ApiDecisionEnvelope = serde_json::from_str(&body).map_err(|err| {
-            RediffError::GitHub(format!(
-                "the GitHub API's answer is not a decisions answer: {err}"
-            ))
-        })?;
+            .map_err(|err| github_error(&err, "is not a decisions answer"))?;
         decisions_from_envelope(envelope)
     }
 
@@ -619,25 +619,11 @@ impl GithubClient {
             urlencoding::encode(&repo.owner),
             urlencoding::encode(&repo.name),
         );
-        let response = self
-            .http
-            .get(url)
-            .bearer_auth(self.token.expose_secret())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
+        let pull: ApiPullRequest = self
+            .octo
+            .get(&url, None::<&()>)
             .await
-            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
-        let status = response.status();
-        let body = response.text().await.map_err(|err| {
-            RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
-        })?;
-        check_api_status(status, &body)?;
-        let pull: ApiPullRequest = serde_json::from_str(&body).map_err(|err| {
-            RediffError::GitHub(format!(
-                "the GitHub API's answer is not a pull request: {err}"
-            ))
-        })?;
+            .map_err(|err| github_error(&err, "is not a pull request"))?;
         pull.head
             .and_then(|head| head.sha)
             .filter(|sha| !sha.trim().is_empty())
@@ -665,7 +651,8 @@ impl GithubClient {
             urlencoding::encode(&repo.name),
         );
         let payload = review_payload(commit_id, event, body, comments);
-        self.post_api_json(&url, payload).await.map(|_| ())
+        self.post_api_json(&url, &payload).await?;
+        Ok(())
     }
 
     /// Post one inline review comment on pull request `number` on its
@@ -691,7 +678,7 @@ impl GithubClient {
             "side": comment.side.as_str(),
             "line": comment.line,
         });
-        let answer = self.post_api_json(&url, payload).await?;
+        let answer = self.post_api_json(&url, &payload).await?;
         answer
             .get("id")
             .and_then(serde_json::Value::as_u64)
@@ -715,21 +702,21 @@ impl GithubClient {
             urlencoding::encode(&repo.owner),
             urlencoding::encode(&repo.name),
         );
+        // The deletion answers no content — the raw response stands,
+        // its status read by hand: the 404 of a comment GitHub has
+        // already lost, any other failure through the error map.
         let response = self
-            .http
-            .delete(url)
-            .bearer_auth(self.token.expose_secret())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
+            .octo
+            ._delete(url.as_str(), None::<&()>)
             .await
-            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
+            .map_err(|err| github_error(&err, "could not be read"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(());
         }
-        let body = response.text().await.unwrap_or_default();
-        check_api_status(status, &body)
+        octocrab::map_github_error(response)
+            .await
+            .map_err(|err| github_error(&err, "could not be read"))?;
+        Ok(())
     }
 
     /// The pull request's review comments, every page of them: the
@@ -748,28 +735,11 @@ impl GithubClient {
                 urlencoding::encode(&repo.owner),
                 urlencoding::encode(&repo.name),
             );
-            let response = self
-                .http
-                .get(&url)
-                .bearer_auth(self.token.expose_secret())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .send()
+            let page_listed: Vec<ListedReviewComment> = self
+                .octo
+                .get(&url, None::<&()>)
                 .await
-                .map_err(|err| {
-                    RediffError::GitHub(format!("cannot reach the GitHub API: {err}"))
-                })?;
-            let status = response.status();
-            let body = response.text().await.map_err(|err| {
-                RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
-            })?;
-            check_api_status(status, &body)?;
-            let page_listed: Vec<ListedReviewComment> =
-                serde_json::from_str(&body).map_err(|err| {
-                    RediffError::GitHub(format!(
-                        "the GitHub API's answer is not a comment list: {err}"
-                    ))
-                })?;
+                .map_err(|err| github_error(&err, "is not a comment list"))?;
             let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
             listed.extend(page_listed);
             if last {
@@ -798,27 +768,11 @@ impl GithubClient {
                 urlencoding::encode(&repo.owner),
                 urlencoding::encode(&repo.name),
             );
-            let response = self
-                .http
-                .get(&url)
-                .bearer_auth(self.token.expose_secret())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .send()
+            let page_listed: Vec<ApiIssueComment> = self
+                .octo
+                .get(&url, None::<&()>)
                 .await
-                .map_err(|err| {
-                    RediffError::GitHub(format!("cannot reach the GitHub API: {err}"))
-                })?;
-            let status = response.status();
-            let body = response.text().await.map_err(|err| {
-                RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
-            })?;
-            check_api_status(status, &body)?;
-            let page_listed: Vec<ApiIssueComment> = serde_json::from_str(&body).map_err(|err| {
-                RediffError::GitHub(format!(
-                    "the GitHub API's answer is not a comment list: {err}"
-                ))
-            })?;
+                .map_err(|err| github_error(&err, "is not a comment list"))?;
             let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
             listed.extend(page_listed.into_iter().map(to_pull_request_comment));
             if last {
@@ -844,25 +798,11 @@ impl GithubClient {
             urlencoding::encode(&repo.owner),
             urlencoding::encode(&repo.name),
         );
-        let response = self
-            .http
-            .get(&url)
-            .bearer_auth(self.token.expose_secret())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
+        let details: ApiPullRequestDetails = self
+            .octo
+            .get(&url, None::<&()>)
             .await
-            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
-        let status = response.status();
-        let body = response.text().await.map_err(|err| {
-            RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
-        })?;
-        check_api_status(status, &body)?;
-        let details: ApiPullRequestDetails = serde_json::from_str(&body).map_err(|err| {
-            RediffError::GitHub(format!(
-                "the GitHub API's answer is not a pull-request page: {err}"
-            ))
-        })?;
+            .map_err(|err| github_error(&err, "is not a pull-request page"))?;
         let comments = self.list_pull_request_comments(repo, number).await?;
         Ok(PullRequestDiscussion {
             body: details.body,
@@ -899,28 +839,11 @@ impl GithubClient {
                 urlencoding::encode(&repo.owner),
                 urlencoding::encode(&repo.name),
             );
-            let response = self
-                .http
-                .get(&url)
-                .bearer_auth(self.token.expose_secret())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .send()
+            let page_listed: Vec<ApiPullRequestReview> = self
+                .octo
+                .get(&url, None::<&()>)
                 .await
-                .map_err(|err| {
-                    RediffError::GitHub(format!("cannot reach the GitHub API: {err}"))
-                })?;
-            let status = response.status();
-            let body = response.text().await.map_err(|err| {
-                RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
-            })?;
-            check_api_status(status, &body)?;
-            let page_listed: Vec<ApiPullRequestReview> =
-                serde_json::from_str(&body).map_err(|err| {
-                    RediffError::GitHub(format!(
-                        "the GitHub API's answer is not a review list: {err}"
-                    ))
-                })?;
+                .map_err(|err| github_error(&err, "is not a review list"))?;
             let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
             listed.extend(page_listed.into_iter().map(to_pull_request_review));
             if last {
@@ -958,28 +881,11 @@ impl GithubClient {
                 urlencoding::encode(&repo.owner),
                 urlencoding::encode(&repo.name),
             );
-            let response = self
-                .http
-                .get(&url)
-                .bearer_auth(self.token.expose_secret())
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .send()
-                .await
-                .map_err(|err| {
-                    RediffError::GitHub(format!("cannot reach the GitHub API: {err}"))
-                })?;
-            let status = response.status();
-            let body = response.text().await.map_err(|err| {
-                RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
-            })?;
-            check_api_status(status, &body)?;
             let page_listed: Vec<ApiReviewThreadComment> =
-                serde_json::from_str(&body).map_err(|err| {
-                    RediffError::GitHub(format!(
-                        "the GitHub API's answer is not a review-comment list: {err}"
-                    ))
-                })?;
+                self.octo
+                    .get(&url, None::<&()>)
+                    .await
+                    .map_err(|err| github_error(&err, "is not a review-comment list"))?;
             let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
             listed.extend(page_listed);
             if last {
@@ -1007,34 +913,24 @@ impl GithubClient {
             urlencoding::encode(&repo.name),
         );
         let payload = serde_json::json!({ "body": body });
-        self.post_api_json(&url, payload).await.map(|_| ())
+        self.post_api_json(&url, &payload).await?;
+        Ok(())
     }
 
-    /// POST `payload` as JSON to `url` with the bearer token, surfacing
-    /// a rejected sign-in and any other failure in as many words. The
-    /// answer's body is read for the comment the post created and, on
-    /// a failure, to name the complaint.
+    /// POST `payload` as JSON to `url`, reading the answer as JSON —
+    /// the shape the API's posts answer with. A failure names itself:
+    /// a rejected sign-in in as many words, any other complaint through
+    /// the error map, and an answer that will not read named by its
+    /// own complaint.
     async fn post_api_json(
         &self,
         url: &str,
-        payload: serde_json::Value,
+        payload: &serde_json::Value,
     ) -> RediffResult<serde_json::Value> {
-        let response = self
-            .http
-            .post(url)
-            .bearer_auth(self.token.expose_secret())
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&payload)
-            .send()
+        self.octo
+            .post(url, Some(payload))
             .await
-            .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        check_api_status(status, &body)?;
-        serde_json::from_str(&body).map_err(|err| {
-            RediffError::GitHub(format!("the GitHub API's answer is not JSON: {err}"))
-        })
+            .map_err(|err| github_error(&err, "is not JSON"))
     }
 }
 
@@ -1080,22 +976,44 @@ pub fn listed_comment_matches(
         && (listed.line == Some(line) || listed.original_line == Some(line))
 }
 
-/// The API's answer: a rejected sign-in says so in as many words, any
-/// other failure names its status and the complaint's first line, and a
-/// success stands.
-fn check_api_status(status: reqwest::StatusCode, body: &str) -> RediffResult<()> {
+/// The octocrab failure as rediff's GitHub error, `complaint` naming
+/// what the answer was expected to carry when it would not read: a
+/// rejected sign-in says so in as many words, any other status names
+/// itself and the complaint, a transport failure says it could not
+/// reach, and an answer that will not read names `complaint`.
+fn github_error(err: &octocrab::Error, complaint: &str) -> RediffError {
+    match err {
+        octocrab::Error::GitHub { source, .. } => {
+            github_status_error(source.status_code, &source.message)
+        }
+        octocrab::Error::Reqwest { source, .. } => {
+            RediffError::GitHub(format!("cannot reach the GitHub API: {source}"))
+        }
+        octocrab::Error::Hyper { source, .. } => {
+            RediffError::GitHub(format!("cannot reach the GitHub API: {source}"))
+        }
+        octocrab::Error::Json { source, .. } => {
+            RediffError::GitHub(format!("the GitHub API's answer {complaint}: {source}"))
+        }
+        octocrab::Error::Serde { source, .. } => {
+            RediffError::GitHub(format!("the GitHub API's answer {complaint}: {source}"))
+        }
+        _ => RediffError::GitHub(format!("the GitHub API call failed: {err}")),
+    }
+}
+
+/// The API's status failure as rediff's error: a rejected bearer token
+/// says so in as many words — the stored sign-in is dead, and only a
+/// fresh sign-in brings it back — and any other status names itself
+/// and the complaint's first line.
+fn github_status_error(status: reqwest::StatusCode, message: &str) -> RediffError {
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(RediffError::GitHub(
-            "the GitHub API rejected the stored sign-in (401) — sign in again from Settings → GitHub".to_owned(),
-        ));
+        return RediffError::GitHub(SIGN_IN_REJECTED.to_owned());
     }
-    if !status.is_success() {
-        return Err(RediffError::GitHub(format!(
-            "the GitHub API returned {status}: {}",
-            excerpt(body)
-        )));
-    }
-    Ok(())
+    RediffError::GitHub(format!(
+        "the GitHub API returned {status}: {}",
+        excerpt(message)
+    ))
 }
 
 // ----------------------------------------------------------------------
@@ -1316,28 +1234,11 @@ pub struct GithubUser {
 /// Best-effort by contract: a token that cannot name its account is
 /// still a token.
 pub async fn fetch_user(token: &SecretString) -> RediffResult<GithubUser> {
-    let http = http_client()?;
-    let response = http
-        .get(format!("{API_BASE}/user"))
-        .bearer_auth(token.expose_secret())
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
+    let octo = api_client(token.clone())?;
+    let user: ApiUser = octo
+        .get(&format!("{API_BASE}/user"), None::<&()>)
         .await
-        .map_err(|err| RediffError::GitHub(format!("cannot reach the GitHub API: {err}")))?;
-    let status = response.status();
-    let body = response.text().await.map_err(|err| {
-        RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
-    })?;
-    if !status.is_success() {
-        return Err(RediffError::GitHub(format!(
-            "the GitHub API returned {status}: {}",
-            excerpt(&body)
-        )));
-    }
-    let user: ApiUser = serde_json::from_str(&body).map_err(|err| {
-        RediffError::GitHub(format!("the GitHub API's answer carries no account: {err}"))
-    })?;
+        .map_err(|err| github_error(&err, "carries no account"))?;
     Ok(GithubUser {
         login: user.login.trim().to_owned(),
         avatar_url: user
@@ -1895,6 +1796,8 @@ fn attach_review_comments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The device-flow tests read the token back out of its secrecy.
+    use secrecy::ExposeSecret as _;
 
     /// The details API's JSON reads into the fields the discussion
     /// carries: the description, the opening time, the author's login
@@ -2587,6 +2490,28 @@ mod tests {
         assert_eq!(excerpt("\n  first line\nsecond\n"), "first line");
         assert_eq!(excerpt("   "), "");
         assert_eq!(excerpt(""), "");
+    }
+
+    /// The status failure's two faces: a rejected bearer token says so
+    /// in as many words — the stored sign-in is dead — and any other
+    /// status names itself and the complaint's first line.
+    #[test]
+    fn the_status_errors_name_the_complaint() {
+        let rejected = github_status_error(reqwest::StatusCode::UNAUTHORIZED, "Bad credentials");
+        assert_eq!(
+            rejected.to_string(),
+            "GitHub error: the GitHub API rejected the stored sign-in (401) — sign in again from Settings → GitHub",
+            "the dead sign-in says so in as many words"
+        );
+        let forbidden = github_status_error(
+            reqwest::StatusCode::FORBIDDEN,
+            "API rate limit exceeded\nsecond line",
+        );
+        assert_eq!(
+            forbidden.to_string(),
+            "GitHub error: the GitHub API returned 403 Forbidden: API rate limit exceeded",
+            "the status names itself and the complaint's first line"
+        );
     }
 
     #[test]

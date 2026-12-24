@@ -232,30 +232,33 @@ struct ApiAsset {
 }
 
 /// The newest release off GitHub's API — unauthenticated, the
-/// repository being public. A failure — network, status, or a shape
+/// repository being public, the call riding octocrab over the
+/// workspace's reqwest stack. A failure — network, status, or a shape
 /// GitHub did not send — names itself.
 async fn fetch_latest_release() -> Result<Release, String> {
+    let user_agent = concat!("rediff-desktop/", env!("CARGO_PKG_VERSION")).to_owned();
     let client = reqwest::Client::builder()
-        .user_agent(concat!("rediff-desktop/", env!("CARGO_PKG_VERSION")))
+        .user_agent(&user_agent)
         .timeout(DOWNLOAD_TIMEOUT)
         .build()
         .map_err(|err| format!("cannot build the update-check client: {err}"))?;
-    let response = client
-        .get(REPO_API_URL)
-        .header("Accept", "application/vnd.github+json")
-        .send()
+    // The check is one ask bounded by the timeout: a retry would
+    // multiply that bound on a hung connection, so none stands. The
+    // user agent and the accept ride octocrab's headers — the ones
+    // that reach the wire.
+    let octo = octocrab::Octocrab::builder()
+        .add_header(reqwest::header::USER_AGENT, user_agent)
+        .add_header(
+            reqwest::header::ACCEPT,
+            "application/vnd.github+json".to_owned(),
+        )
+        .add_retry_config(octocrab::service::middleware::retry::RetryConfig::None)
+        .build_with_reqwest(client)
+        .map_err(|err| format!("cannot build the update-check client: {err}"))?;
+    let release: ApiRelease = octo
+        .get(REPO_API_URL, None::<&()>)
         .await
-        .map_err(|err| format!("cannot reach the GitHub API: {err}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|err| format!("the GitHub API's answer could not be read: {err}"))?;
-    if !status.is_success() {
-        return Err(format!("the GitHub API returned {status}"));
-    }
-    let release: ApiRelease = serde_json::from_str(&body)
-        .map_err(|err| format!("the GitHub API's answer carries no release: {err}"))?;
+        .map_err(|err| update_error(&err))?;
     Ok(Release {
         tag: release.tag_name,
         url: release.html_url,
@@ -268,6 +271,30 @@ async fn fetch_latest_release() -> Result<Release, String> {
             })
             .collect(),
     })
+}
+
+/// The update check's octocrab failure in the check's own words: a
+/// transport failure says it could not reach, a status names itself,
+/// and an answer that will not read carries no release.
+fn update_error(err: &octocrab::Error) -> String {
+    match err {
+        octocrab::Error::GitHub { source, .. } => {
+            format!("the GitHub API returned {}", source.status_code)
+        }
+        octocrab::Error::Reqwest { source, .. } => {
+            format!("cannot reach the GitHub API: {source}")
+        }
+        octocrab::Error::Hyper { source, .. } => {
+            format!("cannot reach the GitHub API: {source}")
+        }
+        octocrab::Error::Json { source, .. } => {
+            format!("the GitHub API's answer carries no release: {source}")
+        }
+        octocrab::Error::Serde { source, .. } => {
+            format!("the GitHub API's answer carries no release: {source}")
+        }
+        other => format!("the GitHub API call failed: {other}"),
+    }
 }
 
 /// One check: the cached answer when [`allow_cache`] and one stands

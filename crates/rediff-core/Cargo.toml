@@ -10,8 +10,9 @@ workspace = true
 diffy.workspace = true
 lsp-types.workspace = true
 async-lsp.workspace = true
-# The GitHub API client: the pull-request list rides reqwest, the same
-# HTTP stack the LLM client and the desktop's auto-download use.
+# The GitHub API client: octocrab's calls ride the workspace's reqwest —
+# the same HTTP stack the LLM client and the desktop's auto-download use.
+octocrab.workspace = true
 reqwest.workspace = true
 rig.workspace = true
 schemars.workspace = true

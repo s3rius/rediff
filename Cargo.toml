@@ -29,12 +29,22 @@ async-lsp = { version = "0.2", default-features = false, features = ["tracing"] 
 tokio-util = { version = "0.7", features = ["compat"] }
 rig = { version = "0.47", default-features = false, features = ["agent", "derive", "reqwest", "rustls"] }
 schemars = { version = "1", features = ["derive"] }
-# HTTP: the GitHub API client and the OAuth device flow's form posts
-# (core) and the LSP auto-download (desktop). Pinned to 0.13 so it
-# unifies with rig's copy in the tree (rustls TLS, the workspace's
-# stack; the system certificate store verifies GitHub's chains). The
-# `form` feature carries the device flow's urlencoded posts; `stream`
-# carries the desktop's gpui HTTP adapter's streaming request bodies.
+# The GitHub API client: the pull-request list, the reviews, and the
+# comments ride octocrab, whose `reqwest` feature is its optional
+# transport — the workspace's own reqwest below, so the tree keeps a
+# single HTTP stack. Pinned off default features: the hyper default
+# client and the JWT auth are unused; the reqwest transport, redirects,
+# retries, and tracing are what the integration wants. The OAuth device
+# flow stays on reqwest's form posts: octocrab's device flow loses the
+# token endpoint's error classification (its `TokenResponse` names only
+# pending and slow-down) and carries no refresh grant.
+octocrab = { version = "0.55", default-features = false, features = ["reqwest", "follow-redirect", "retry", "tracing"] }
+# HTTP: the device flow's form posts (core), octocrab's transport, and
+# the LSP auto-download (desktop). Pinned to 0.13 so it unifies with
+# rig's copy in the tree (rustls TLS, the workspace's stack; the system
+# certificate store verifies GitHub's chains). The `form` feature
+# carries the device flow's urlencoded posts; `stream` carries the
+# desktop's gpui HTTP adapter's streaming request bodies.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs", "form", "stream"] }
 # Core: the LLM API key rides as a SecretString — redacted Debug, no
 # plaintext Serialize, zeroized on drop.

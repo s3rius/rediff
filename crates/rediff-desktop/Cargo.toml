@@ -43,8 +43,10 @@ dirs = "6"
 # (the workspace pins the version so it unifies with rig's and the core's
 # copies in the tree). tar/flate2/zip unpack them; xz2 decodes the
 # `tar.xz` assets — unix-only, both because the windows releases ship
-# zips and because liblzma is not a windows dependency.
+# zips and because liblzma is not a windows dependency. The update check
+# rides octocrab over the same reqwest stack for the release read.
 reqwest.workspace = true
+octocrab.workspace = true
 tar = "0.4"
 flate2 = "1"
 zip = "2"
