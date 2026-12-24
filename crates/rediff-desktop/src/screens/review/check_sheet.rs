@@ -2035,6 +2035,7 @@ mod tests {
                         stack,
                         window.window_handle(),
                         worker.clone(),
+                        None,
                         std::path::PathBuf::from("/nonexistent-rediff-checks-test"),
                         ReviewTarget::PullRequest {
                             number: 12,
@@ -2095,6 +2096,7 @@ mod tests {
                     stack.clone(),
                     window.window_handle(),
                     worker.clone(),
+                    None,
                     std::path::PathBuf::from("/nonexistent-rediff-checks-test"),
                     ReviewTarget::PullRequest {
                         number: 12,

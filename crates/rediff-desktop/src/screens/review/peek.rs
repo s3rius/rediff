@@ -1695,6 +1695,7 @@ mod tests {
                         stack,
                         window.window_handle(),
                         worker.clone(),
+                        None,
                         PathBuf::from("."),
                         ReviewTarget::WorkingTree,
                         DiffMode::Unified,

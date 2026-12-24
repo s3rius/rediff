@@ -1294,6 +1294,7 @@ mod tests {
                         stack,
                         window.window_handle(),
                         worker.clone(),
+                        None,
                         std::path::PathBuf::from("."),
                         ReviewTarget::PullRequest {
                             number: 12,

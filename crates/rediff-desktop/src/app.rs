@@ -34,14 +34,11 @@ use gpui_kit::{
 
 use futures::StreamExt as _;
 
-use rediff_core::{
-    config::RediffConfig,
-    github::{PullRequest, PullRequestUpdate, diff_pull_requests},
-};
+use rediff_core::{config::RediffConfig, github::PullRequestUpdate};
 
 use crate::{
     activity::{self, Activity},
-    cache, config, entity, hover_card, root_guard,
+    config, entity, hover_card, root_guard,
     screens::{
         project::{ProjectScreen, ProjectTab},
         recent::RecentScreen,
@@ -50,6 +47,7 @@ use crate::{
     },
     settings::{DiffModePref, TestsFilter, UiSettings},
     theme, ui, update,
+    watcher::{self, Watcher},
     worker::{self, Outcome, WorkerHandle},
 };
 
@@ -265,22 +263,16 @@ pub struct RediffApp {
     /// opens.
     current_project: Option<Entity<ProjectScreen>>,
 
-    /// The PR watcher's baseline: the last fetched open pull-request
-    /// list. The first fetch stands it up without toasting — what moved
-    /// before the app opened is news the watcher never saw — and every
-    /// fetch after it is judged against this. `None` until the first
-    /// fetch lands, and again whenever the project changes or the
-    /// integration falls away.
-    pr_watch_baseline: Option<Vec<PullRequest>>,
-    /// The repo of the pull-request fetch in flight: a tick with one
-    /// standing skips — the replies must not interleave, and a slow API
-    /// must not queue polls behind it. The repo rides so a reply that
-    /// lands after the project changed is no longer this project's news.
-    pr_watch_in_flight: Option<PathBuf>,
-    /// The watcher toasted its error streak's first failure: a fetch
-    /// that keeps failing stays quiet until one lands — the streak's
-    /// complaint would otherwise re-toast every tick.
-    pr_watch_error_toasted: bool,
+    /// The PR watcher: the app's own poll of GitHub for the open
+    /// project's pull-request list — cadence, baseline, in-flight
+    /// guard, and error streak ride it, and its news reaches the
+    /// screens as events. `None` until initialize stands it up.
+    watcher: Option<Entity<Watcher>>,
+    /// Kept alive for the root's lifetime — dropping a subscription
+    /// detaches the wiring: the watcher's toasts ride it. Write-only
+    /// by design: the field exists purely for the subscription's
+    /// `Drop` side effect.
+    watcher_sub: Option<Subscription>,
 
     worker: WorkerHandle,
     /// Stamps every open job; results for superseded generations are
@@ -384,9 +376,8 @@ impl RediffApp {
             recent,
             settings,
             current_project: None,
-            pr_watch_baseline: None,
-            pr_watch_in_flight: None,
-            pr_watch_error_toasted: false,
+            watcher: None,
+            watcher_sub: None,
             worker,
             generation: 0,
             reconfigure_serial: 0,
@@ -430,16 +421,27 @@ impl RediffApp {
         // it from here on.
         let _guard = root_guard::RootUpdateGuard::new();
         root_guard::register_root(weak.entity_id().as_u64());
+        // The watcher's handle: cloned before `set_weak` takes the
+        // parameter — the watcher rides a handle of its own.
+        let root_weak = weak.clone();
         self.set_weak(weak, cx);
         self.watch_system_appearance(window, cx);
         self.restore_focus_on_loss(window, cx);
         self.startup(window, cx);
         // The PR watcher rides the app itself: every
         // [`PR_WATCH_INTERVAL`](worker::PR_WATCH_INTERVAL) it fetches
-        // the open project's pull-request list and toasts what moved —
-        // on whatever page shows, the news is the app's, not the
-        // page's. Inert until a project opens.
-        Self::spawn_pr_watch(cx);
+        // the open project's pull-request list and reports what moved
+        // as events — on whatever page shows, the news is the app's,
+        // not the page's. Inert until a project opens.
+        let watcher = cx.new(|_| Watcher::new(self.worker.clone(), Some(root_weak)));
+        watcher.update(cx, |_, cx| Watcher::spawn_loop(cx));
+        self.watcher_sub = Some(cx.subscribe(
+            &watcher,
+            |app, _watcher, ev: &watcher::Event, cx| {
+                app.on_watch_event(ev, cx);
+            },
+        ));
+        self.watcher = Some(watcher);
         // The check rides a thread of its own and answers over a
         // oneshot: the answer wakes the task below from that thread,
         // which the test scheduler reads as non-determinism — a late
@@ -815,6 +817,19 @@ impl RediffApp {
         }
     }
 
+    /// The repo the PR watcher fetches on its cadence: the open
+    /// project's — `None` while none stands or one is standing up. The
+    /// watcher's tick asks per wake; the open-time fetch stays the
+    /// project screen's.
+    pub(crate) fn pr_watch_target(&self, cx: &App) -> Option<PathBuf> {
+        if self.opening.is_some() {
+            return None;
+        }
+        self.current_project
+            .as_ref()
+            .map(|project| project.read(cx).repo_root().to_path_buf())
+    }
+
     /// The topbar's search input: the current page's own search state.
     /// `None` — the bar carries no search — on Settings (which has no
     /// search of its own and is where the startup gate holds the app),
@@ -1042,6 +1057,7 @@ impl RediffApp {
         let weak = self.weak.clone();
         let window_handle = self.window_handle;
         let worker = self.worker.clone();
+        let watcher = self.watcher.clone();
         // The title reads the folder name; snapshot it before the folder
         // moves into the page-creation closure.
         let title = entity::display_name(&folder);
@@ -1055,6 +1071,7 @@ impl RediffApp {
                     &info,
                     window_handle,
                     worker,
+                    watcher,
                     window,
                     cx,
                 )
@@ -1083,9 +1100,9 @@ impl RediffApp {
         // project's baseline is no news for this one, and a fetch of
         // the old one in flight is no longer this project's business —
         // its reply is dropped by the in-flight guard when it lands.
-        self.pr_watch_baseline = None;
-        self.pr_watch_in_flight = None;
-        self.pr_watch_error_toasted = false;
+        if let Some(watcher) = &self.watcher {
+            watcher.update(cx, |watcher, _| watcher.reset());
+        }
         let stack = self.stack.clone();
         stack.update(cx, |stack, cx| {
             stack.clear(cx);
@@ -1174,224 +1191,34 @@ impl RediffApp {
         }
     }
 
-    // ------------------------------------------------------------------
-    // The pull-request watcher
-    // ------------------------------------------------------------------
-
-    /// The watcher's loop: every [`PR_WATCH_INTERVAL`](worker::PR_WATCH_INTERVAL)
-    /// it wakes, upgrades its handle, and lets
-    /// [`pr_watch_tick`](Self::pr_watch_tick) judge whether a project
-    /// stands to watch. The loop rides the root entity: it dies with
-    /// the app, and a tick with no project open simply sleeps again.
-    fn spawn_pr_watch(cx: &Context<Self>) {
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(worker::PR_WATCH_INTERVAL)
-                    .await;
-                let Some(app) = this.upgrade() else {
-                    return;
-                };
-                // The tick stands the re-entrancy wire up for its
-                // duration (`crate::root_guard`): the guard lives
-                // inside the update, where the root's lease does.
-                app.update(cx, |app, cx| {
-                    let _guard = root_guard::RootUpdateGuard::new();
-                    app.pr_watch_tick(cx);
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// One watcher tick: fetch the open project's pull-request list —
-    /// when a project stands and no fetch is already in flight — and
-    /// let [`on_pr_watch_outcome`](Self::on_pr_watch_outcome) judge the
-    /// answer. The fetch rides the same job the picker's open-time
-    /// fetch does; the watcher simply asks on its own cadence, and its
-    /// answer is its own — the status bar's entry stays the screen's.
-    fn pr_watch_tick(&mut self, cx: &Context<Self>) {
-        // No project open, or one standing up: nothing to watch yet.
-        if self.opening.is_some() {
-            return;
-        }
-        let Some(project) = self.current_project.clone() else {
-            return;
-        };
-        // A fetch in flight speaks for itself: the replies must not
-        // interleave, and a slow API must not queue polls behind it.
-        if self.pr_watch_in_flight.is_some() {
-            return;
-        }
-        let repo = project.read(cx).repo_root().to_path_buf();
-        self.pr_watch_in_flight = Some(repo.clone());
-        let (tx, rx) = futures::channel::oneshot::channel();
-        if !self.worker.send(worker::Job::FetchPullRequests {
-            repo: repo.clone(),
-            reply: tx,
-        }) {
-            self.pr_watch_in_flight = None;
-            return;
-        }
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let outcome = rx.await.ok();
-            let Some(app) = this.upgrade() else {
-                return;
-            };
-            app.update(cx, |app, cx| {
-                // The answer stands the re-entrancy wire up for its
-                // duration (`crate::root_guard`): a synchronous reach
-                // back to the root through a screen's handle trips
-                // here with the sanctioned patterns named, instead of
-                // panicking the entity map opaquely. The page's
-                // reactions ride `cx.defer` — they run at the flush,
-                // past the guard and the lease alike.
-                let _guard = root_guard::RootUpdateGuard::new();
-                app.on_pr_watch_outcome(&repo, outcome, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// The watcher's fetch answered. The first successful fetch stands
-    /// the baseline up without toasting — what moved before the app
-    /// opened is news the watcher never saw — and every fetch after it
-    /// is judged against the baseline: the updates toast, the review
-    /// page on top reacts to the request it reviews, and the picker's
-    /// list stands fresh. A failed fetch toasts its streak's first
-    /// complaint and stays quiet until one lands; an answer that is no
-    /// list — the integration fell away, the job was dropped — leaves
-    /// the state as it stands.
-    fn on_pr_watch_outcome(
-        &mut self,
-        repo: &std::path::Path,
-        outcome: Option<Outcome>,
-        cx: &mut Context<Self>,
-    ) {
-        // The reply of a fetch the watcher has moved past — a project
-        // switch dropped its in-flight state — is no longer this
-        // project's news.
-        if self.pr_watch_in_flight.as_deref() != Some(repo) {
-            return;
-        }
-        self.pr_watch_in_flight = None;
-        match outcome {
-            Some(Outcome::PullRequests(Ok(Some(fresh)))) => {
-                self.pr_watch_error_toasted = false;
-                let previous = self.pr_watch_baseline.take();
-                self.pr_watch_baseline = Some(fresh.clone());
-                // The first fetch: the baseline stands, no news. Every
-                // fetch after it is judged against the last one.
-                if let Some(previous) = previous {
-                    let updates = diff_pull_requests(&previous, &fresh);
-                    if !updates.is_empty() {
-                        self.notify_pull_request_updates(&updates, cx);
-                    }
-                }
-                self.forward_pull_requests(&fresh, cx);
-            }
-            Some(Outcome::PullRequests(Ok(None))) => {
-                // The integration fell away — no origin, no sign-in:
-                // the baseline falls with it, and the next fetch that
-                // lands stands a fresh one without toasting its own
-                // arrival.
-                self.pr_watch_baseline = None;
-            }
-            Some(Outcome::PullRequests(Err(err))) => {
-                tracing::warn!("the pull-request watch fetch failed: {err}");
-                // The streak's first complaint toasts; the rest of the
-                // streak stays quiet — a fetch that keeps failing would
-                // otherwise re-toast every tick.
-                if !self.pr_watch_error_toasted {
-                    self.pr_watch_error_toasted = true;
-                    self.notify(Toast::Error, err, cx);
+    /// The watcher's news as the root's own: the updates toast — one
+    /// per request that moved — and the streak's first complaint. The
+    /// fresh list rides to the project screen itself; the review page
+    /// on top reacts to the request it reviews through the watcher's
+    /// events too.
+    fn on_watch_event(&mut self, ev: &watcher::Event, cx: &mut Context<Self>) {
+        match ev {
+            watcher::Event::Updates(updates) => {
+                for update in updates {
+                    let message = match update {
+                        PullRequestUpdate::HeadMoved { number } => {
+                            format!("New commits on pull request #{number}")
+                        }
+                        PullRequestUpdate::Updated { number } => {
+                            format!("Pull request #{number} was updated")
+                        }
+                        PullRequestUpdate::Opened { number } => {
+                            format!("New pull request #{number}")
+                        }
+                        PullRequestUpdate::NoLongerOpen { number } => {
+                            format!("Pull request #{number} was merged or closed")
+                        }
+                    };
+                    self.notify(Toast::Info, message, cx);
                 }
             }
-            // The job was dropped or the worker went away mid-fetch:
-            // the next tick asks again.
-            _ => {}
-        }
-    }
-
-    /// The watcher's updates as toasts — one per request that moved —
-    /// and the reactions the review page on top owes them: a head move
-    /// raises its outdated banner (the re-split fetches the fresh head
-    /// and re-runs the review on it), an update refreshes the discussion
-    /// of the request it reviews.
-    fn notify_pull_request_updates(
-        &mut self,
-        updates: &[PullRequestUpdate],
-        cx: &mut Context<Self>,
-    ) {
-        let review = self.current_page::<ReviewScreen>(cx);
-        for update in updates {
-            let (message, moved) = match update {
-                PullRequestUpdate::HeadMoved { number } => {
-                    (format!("New commits on pull request #{number}"), *number)
-                }
-                PullRequestUpdate::Updated { number } => {
-                    (format!("Pull request #{number} was updated"), *number)
-                }
-                PullRequestUpdate::Opened { number } => {
-                    (format!("New pull request #{number}"), *number)
-                }
-                PullRequestUpdate::NoLongerOpen { number } => (
-                    format!("Pull request #{number} was merged or closed"),
-                    *number,
-                ),
-            };
-            self.notify(Toast::Info, message, cx);
-            // Only the review page on top reacts — and only to the
-            // request it reviews.
-            let Some(review) = review.as_ref() else {
-                continue;
-            };
-            let theirs = matches!(
-                &review.read(cx).target,
-                worker::ReviewTarget::PullRequest { number, .. } if *number == moved
-            );
-            if !theirs {
-                continue;
-            }
-            // The reactions ride the end of the effect cycle, not
-            // this update: the watcher's answer lands inside a root
-            // update, and the page's reaction — the discussion
-            // refresh's status entry reaches the root — would panic
-            // the entity map reaching the root through a screen's
-            // handle while the root stands leased. The deferral runs
-            // them once the root's lease is over: `cx.defer` is the
-            // documented escape hatch (`crate::root_guard`).
-            let review = review.clone();
-            match update {
-                PullRequestUpdate::HeadMoved { .. } => {
-                    cx.defer(move |cx| {
-                        review.update(cx, ReviewScreen::note_pr_head_moved);
-                    });
-                }
-                PullRequestUpdate::Updated { .. } => {
-                    cx.defer(move |cx| {
-                        review.update(cx, ReviewScreen::note_pr_request_updated);
-                    });
-                }
-                PullRequestUpdate::Opened { .. } | PullRequestUpdate::NoLongerOpen { .. } => {}
-            }
-        }
-    }
-
-    /// Stand the picker's list up on the watcher's fresh fetch — and
-    /// the cache with it. The rows swap only when what they show moved:
-    /// a list differing only in the head or the activity stamp leaves
-    /// the picker — and its selection — undisturbed.
-    fn forward_pull_requests(&self, pulls: &[PullRequest], cx: &mut Context<Self>) {
-        let Some(project) = self.current_project.clone() else {
-            return;
-        };
-        let repo = project.read(cx).repo_root().to_path_buf();
-        let swapped = project.update(cx, |project, cx| project.apply_pulled_requests(pulls, cx));
-        if swapped {
-            // The fresh list stands in the cache too: the next entry
-            // stands up on it at once.
-            cache::pr::store(cache::pr::default_dir().as_deref(), &repo, pulls);
+            watcher::Event::Failed(err) => self.notify(Toast::Error, err.as_str(), cx),
+            watcher::Event::Fetched(_) => {}
         }
     }
 
@@ -2725,12 +2552,16 @@ mod tests {
         let review = cx.update(|window, cx| {
             let worker = crate::worker::spawn();
             let stack = app.read(cx).stack.clone();
+            // The review rides the app's watcher, as production raises
+            // it: the page's subscription stands with the page.
+            let watcher = app.read(cx).watcher.clone();
             let review = cx.new(|cx| {
                 ReviewScreen::new(
                     Some(weak.clone()),
                     stack,
                     window.window_handle(),
                     worker,
+                    watcher,
                     repo.path().to_path_buf(),
                     target,
                     gpui_kit::component::diff::DiffMode::Unified,
@@ -2980,16 +2811,17 @@ mod tests {
         );
     }
 
-    /// The watcher's page reactions ride the end of the effect cycle:
-    /// the watcher's answer lands inside a root update, and the
-    /// review page's reaction — the discussion refresh, whose status
-    /// entry reaches the root — ran synchronously before and panicked
-    /// the entity map ("cannot update `RediffApp` while it is already
-    /// being updated"). The deferral runs the reaction once the
-    /// root's lease is over: the refresh dispatches, its entry stands,
-    /// and its landing carries it down.
+    /// The watcher's news reaches the page through its subscription:
+    /// the event emits from the watcher's own update — no root lease
+    /// stands — so the review page's reaction runs directly: the
+    /// discussion refresh dispatches, its entry stands, and its
+    /// landing carries it down. The deferral this test replaced ran
+    /// the reaction past a root update's lease; the watcher's own
+    /// update needs no such escape.
     #[gpui_kit::test]
-    fn the_watcher_reactions_ride_the_end_of_the_cycle(cx: &mut gpui_kit::TestAppContext) {
+    fn the_watchers_news_reaches_the_page_through_its_subscription(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
         let (app, review, _repo, cx) = status_bar_review_stage(cx, pr_target_12());
         // The review page on top with a discussion fetched — the
         // watcher's update of the request it reviews refreshes it.
@@ -3008,19 +2840,25 @@ mod tests {
             });
         });
         settle(cx);
-        // The watcher's answer lands inside a root update — the very
-        // lease the synchronous reaction used to re-enter.
+        // The watcher reports the request's update — the emit rides
+        // the watcher's own context, the root's lease standing nowhere.
         cx.update(|_window, cx| {
-            app.update(cx, |app, cx| {
-                let _guard = root_guard::RootUpdateGuard::new();
-                app.notify_pull_request_updates(&[PullRequestUpdate::Updated { number: 12 }], cx);
+            let watcher = app
+                .read(cx)
+                .watcher
+                .clone()
+                .expect("initialize stood the watcher up");
+            watcher.update(cx, |_, cx| {
+                cx.emit(watcher::Event::Updates(vec![PullRequestUpdate::Updated {
+                    number: 12,
+                }]));
             });
         });
-        // The reaction rode the update's flush — past the root's
-        // lease — and the refresh dispatched: its status entry stands.
+        // The reaction ran outside any root lease: the refresh
+        // dispatched — its status entry stands.
         assert!(
             busy_entry(&app, Activity::Discussion, cx),
-            "the deferred refresh dispatched its fetch"
+            "the subscribed refresh dispatched its fetch"
         );
         // The refresh's landing carries the entry down: the repository
         // with no origin fails it at the git read, before any network.
@@ -3074,6 +2912,7 @@ mod tests {
                     stack,
                     window_handle,
                     worker,
+                    None,
                     PathBuf::from("."),
                     crate::worker::ReviewTarget::WorkingTree,
                     gpui_kit::component::diff::DiffMode::Unified,
@@ -3613,6 +3452,7 @@ mod tests {
                     &info,
                     window_handle,
                     worker,
+                    None,
                     window,
                     cx,
                 )
@@ -3701,6 +3541,7 @@ mod tests {
                     &info,
                     window_handle,
                     worker,
+                    None,
                     window,
                     cx,
                 )
@@ -3825,6 +3666,7 @@ mod tests {
                     &info,
                     window_handle,
                     worker,
+                    None,
                     window,
                     cx,
                 )

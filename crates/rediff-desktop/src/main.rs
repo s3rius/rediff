@@ -29,6 +29,7 @@ mod testutil;
 mod theme;
 mod ui;
 mod update;
+mod watcher;
 mod worker;
 
 use std::{borrow::Cow, path::PathBuf};

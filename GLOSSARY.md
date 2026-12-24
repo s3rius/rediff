@@ -55,10 +55,13 @@ decisions land here so future reviews share the vocabulary.
   the shared infrastructure, the identity, the presentation state, and the
   window-bound pieces; the root's old field bag (`loading`, `blocked`,
   `search`) rides methods.
-- **the watcher** — the poll loop keeping PR freshness current: cadence,
-  baseline, in-flight guard, error streak (`src/watcher.rs`). It reports
-  updates as semantic GPUI events the screens subscribe to; the open-time
-  fetch stays with the project screen.
+- **the watcher** — `src/watcher.rs`: the poll entity keeping PR freshness
+  current — cadence, baseline, in-flight guard, and error streak ride it.
+  It reports as semantic GPUI events (`Fetched`, `Updates`, `Failed`) the
+  screens subscribe to: the root toasts what moved, the project screen
+  stands the fresh list up, the review page on top reacts to the request
+  it reviews. The open-time fetch stays with the project screen; the tick
+  asks the root (`pr_watch_target`) which repo stands to watch.
 - **the sheet module** — `screens/review/sheet.rs`: open, close, stacking,
   and entity lifecycle for the sheets; each sheet contributes content only.
 - **the hover card module** — `src/hover_card.rs`: placement, measurement,

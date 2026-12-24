@@ -64,7 +64,7 @@ use crate::{
 /// thread.
 pub const REPO_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The pull-request watcher's polling period: how often the root
+/// The pull-request watcher's polling period: how often the watcher
 /// re-fetches the open pull-request list to judge what moved — heads,
 /// activity, the list itself. Slower than the repo watcher's git reads:
 /// every poll is a GitHub API call against the account's rate limit,

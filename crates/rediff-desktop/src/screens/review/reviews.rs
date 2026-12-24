@@ -1,6 +1,6 @@
 //! The pull request's reviews — their fetch from GitHub (each submitted
 //! review over the verdict it carries and the inline comments it
-//! rides), the standing answers, and the refresh the root's PR watcher
+//! rides), the standing answers, and the refresh the PR watcher
 //! raises. These are the reviews reviewers submitted on the request —
 //! approvals, requests for changes — not the reviewer's own comments:
 //! those live in [`crate::comments`] and [`super::comments`], and
@@ -10,7 +10,7 @@
 //! the cached answer — the last fetched reviews,
 //! [`crate::cache::reviews`]'s — stands at the open and the fetch
 //! replaces it when it lands. The header's verdict badge reads the
-//! same answer. The root's PR watcher raises
+//! same answer. The PR watcher raises
 //! [`ReviewScreen::note_pr_request_updated`] when the request the page
 //! reviews moves: a fetch already landed refreshes, so the list reads
 //! the fresh reviews.

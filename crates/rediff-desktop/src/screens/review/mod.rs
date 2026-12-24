@@ -103,7 +103,7 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, IntoElement, Render,
-    WeakEntity, Window,
+    Subscription, WeakEntity, Window,
     base::{NavMotion, NavStackState},
     component::{
         diff::{DiffFile, DiffMode, DiffState},
@@ -115,6 +115,7 @@ use crate::{
     app::RediffApp,
     comments::Reviewer,
     settings::DiffModePref,
+    watcher::{self, Watcher},
     worker::{self, ReviewTarget, WorkerHandle},
 };
 // The root's trip-home test stands a dispatch through the review's
@@ -220,6 +221,15 @@ pub struct ReviewScreen {
     weak_self: Option<WeakEntity<Self>>,
     window_handle: AnyWindowHandle,
     worker: WorkerHandle,
+    /// The app's PR watcher's news, subscribed at birth: the page on
+    /// top reacts to the request it reviews. Kept alive for the
+    /// screen's lifetime — dropping the subscription detaches the
+    /// wiring. `None` in a harness without a watcher.
+    ///
+    /// Write-only by design: nothing reads the handle back, the field
+    /// exists purely for the subscription's `Drop` side effect.
+    #[expect(dead_code)]
+    watch_sub: Option<Subscription>,
     /// The session's standing state: the dispatch's identity and the
     /// page's working state — the spinner, the failure and block panes,
     /// the in-flight fetches and the stage. See
@@ -301,6 +311,7 @@ impl ReviewScreen {
         stack: Entity<NavStackState>,
         window_handle: AnyWindowHandle,
         worker: WorkerHandle,
+        watcher: Option<Entity<Watcher>>,
         repo_root: PathBuf,
         target: ReviewTarget,
         diff_mode: DiffMode,
@@ -308,12 +319,22 @@ impl ReviewScreen {
         cx: &mut Context<Self>,
     ) -> Self {
         let diff_state = Self::birth_setup(cx, window_handle, &target, diff_mode);
+        // The watcher's news rides the page from birth: the page on
+        // top reacts to the request it reviews — the subscription
+        // stands with the page, and the reaction checks the top when
+        // it lands.
+        let watch_sub = watcher.map(|watcher| {
+            cx.subscribe(&watcher, |screen, _watcher, ev: &watcher::Event, cx| {
+                screen.on_watch_event(ev, cx);
+            })
+        });
         Self {
             weak,
             stack,
             weak_self: None,
             window_handle,
             worker,
+            watch_sub,
             repo_root,
             // The session's group: the dispatch's identity and the
             // page's working state — the spinner takes the page from
@@ -725,6 +746,7 @@ mod tests {
                     stack.clone(),
                     window.window_handle(),
                     worker.clone(),
+                    None,
                     PathBuf::from("."),
                     target,
                     mode,
@@ -796,6 +818,7 @@ mod tests {
                             stack,
                             handle,
                             worker,
+                            None,
                             PathBuf::from("."),
                             pr_target(),
                             DiffMode::Unified,
@@ -833,6 +856,7 @@ mod tests {
                     view_stack,
                     window.window_handle(),
                     worker,
+                    None,
                     PathBuf::from("."),
                     ReviewTarget::WorkingTree,
                     DiffMode::Unified,
@@ -1968,6 +1992,7 @@ mod tests {
                     stack.clone(),
                     window.window_handle(),
                     worker.clone(),
+                    None,
                     PathBuf::from("."),
                     ReviewTarget::WorkingTree,
                     DiffMode::Unified,
@@ -2195,6 +2220,7 @@ mod tests {
                     stack.clone(),
                     window.window_handle(),
                     worker.clone(),
+                    None,
                     PathBuf::from("."),
                     ReviewTarget::WorkingTree,
                     DiffMode::Unified,

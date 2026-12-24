@@ -48,6 +48,7 @@ use crate::{
     screens::review::ReviewScreen,
     settings::DiffModePref,
     ui,
+    watcher::{self, Watcher},
     worker::{self, Outcome, ProjectInfo, ReviewTarget, WorkerHandle},
 };
 
@@ -123,6 +124,10 @@ pub struct ProjectScreen {
     subs: Vec<Subscription>,
     window_handle: AnyWindowHandle,
     worker: WorkerHandle,
+    /// The app's PR watcher: its fresh-list news stands the picker's
+    /// rows up, and the review pages raised from here ride its events
+    /// too. `None` in a harness without a root.
+    watcher: Option<Entity<Watcher>>,
     /// Stamps every dispatched job; superseded results are ignored.
     generation: u64,
     /// A stage-all (`git add -A`) is in flight: the strip's button
@@ -141,6 +146,7 @@ impl ProjectScreen {
         info: &ProjectInfo,
         window_handle: AnyWindowHandle,
         worker: WorkerHandle,
+        watcher: Option<Entity<Watcher>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -165,7 +171,7 @@ impl ProjectScreen {
             input
         });
         let list = cx.new(|cx| ListState::new(delegate, window, cx));
-        let subs = Self::wire(cx, &search, &list);
+        let subs = Self::wire(cx, &search, &list, watcher.as_ref());
         Self::spawn_repo_watch(cx);
         Self {
             weak,
@@ -179,6 +185,7 @@ impl ProjectScreen {
             subs,
             window_handle,
             worker,
+            watcher,
             generation: 0,
             staging: false,
         }
@@ -234,6 +241,7 @@ impl ProjectScreen {
                 stack.clone(),
                 self.window_handle,
                 self.worker.clone(),
+                self.watcher.clone(),
                 self.repo_root.clone(),
                 target,
                 mode,
@@ -270,11 +278,13 @@ impl ProjectScreen {
 
     /// Search + list event wiring. Every search change re-filters the
     /// picker list instantly; Enter confirms the selected row — clicks
-    /// are handled by the rows themselves.
+    /// are handled by the rows themselves. The watcher's fresh-list
+    /// news stands the picker's rows up on its landing.
     fn wire(
         cx: &mut Context<Self>,
         search: &Entity<InputState>,
         list: &Entity<ListState<PickerDelegate>>,
+        watcher: Option<&Entity<Watcher>>,
     ) -> Vec<Subscription> {
         let search_sub = cx.subscribe(search, |screen, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -288,7 +298,30 @@ impl ProjectScreen {
                 screen.open_review(target, cx);
             }
         });
-        vec![search_sub, list_sub]
+        let mut subs = vec![search_sub, list_sub];
+        if let Some(watcher) = watcher {
+            let watcher_sub = cx.subscribe(watcher, |screen, _watcher, ev: &watcher::Event, cx| {
+                screen.on_watch_event(ev, cx);
+            });
+            subs.push(watcher_sub);
+        }
+        subs
+    }
+
+    /// The watcher's news as the screen's own: the fresh list stands
+    /// the picker's rows up — and the cache with it. The rows swap only
+    /// when what they show moved: a list differing only in the head or
+    /// the activity stamp leaves the picker — and its selection —
+    /// undisturbed.
+    fn on_watch_event(&self, ev: &watcher::Event, cx: &mut Context<Self>) {
+        let watcher::Event::Fetched(pulls) = ev else {
+            return;
+        };
+        if self.apply_pulled_requests(pulls, cx) {
+            // The fresh list stands in the cache too: the next entry
+            // stands up on it at once.
+            cache::pr::store(cache::pr::default_dir().as_deref(), self.repo_root(), pulls);
+        }
     }
 
     /// The `/` keybinding: put the cursor in the branch search. Takes
@@ -487,9 +520,9 @@ impl ProjectScreen {
         true
     }
 
-    /// The repository root the screen was opened at — the root's PR
-    /// watcher reads it to fetch the project's pull requests on its own
-    /// cadence.
+    /// The repository root the screen was opened at — the PR watcher's
+    /// tick asks the root for it to fetch the project's pull requests
+    /// on its own cadence.
     pub fn repo_root(&self) -> &std::path::Path {
         &self.repo_root
     }
@@ -2064,6 +2097,7 @@ mod tests {
                     &info,
                     window_handle,
                     worker.clone(),
+                    None,
                     window,
                     cx,
                 )
@@ -2132,6 +2166,7 @@ mod tests {
                 &info,
                 window.window_handle(),
                 worker.clone(),
+                None,
                 window,
                 cx,
             )
@@ -2180,6 +2215,7 @@ mod tests {
                 &info,
                 window.window_handle(),
                 worker.clone(),
+                None,
                 window,
                 cx,
             )
@@ -2247,6 +2283,7 @@ mod tests {
                 &info,
                 window.window_handle(),
                 worker.clone(),
+                None,
                 window,
                 cx,
             )
@@ -2300,6 +2337,7 @@ mod tests {
                 &info,
                 window.window_handle(),
                 worker.clone(),
+                None,
                 window,
                 cx,
             )
@@ -2334,6 +2372,7 @@ mod tests {
                 &info,
                 window.window_handle(),
                 worker.clone(),
+                None,
                 window,
                 cx,
             )
@@ -2396,6 +2435,7 @@ mod tests {
                     &info,
                     window_handle,
                     worker.clone(),
+                    None,
                     window,
                     cx,
                 )

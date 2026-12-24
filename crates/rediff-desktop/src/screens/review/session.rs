@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use futures::StreamExt as _;
 use gpui_kit::{Context, WeakEntity};
-use rediff_core::{config::ContextMode, observer::SplitEvent};
+use rediff_core::{config::ContextMode, github::PullRequestUpdate, observer::SplitEvent};
 
 use crate::{
     activity::{self, Activity},
@@ -16,6 +16,7 @@ use crate::{
     autodownload::Notice,
     cache, dispatch,
     settings::DiffModePref,
+    watcher,
     worker::{self, CancelToken, Outcome, ReviewProgress},
 };
 
@@ -846,7 +847,32 @@ impl ReviewScreen {
         .detach();
     }
 
-    /// The root's PR watcher raised a head move for the request this
+    /// The watcher's news as the page's own: only the page on top
+    /// reacts, and only to the request it reviews — a head move raises
+    /// the outdated banner, an update refreshes the discussion of the
+    /// request the page reviews. Crate-visible: the page's own
+    /// subscription callback (the review module's constructor) rides it.
+    pub(super) fn on_watch_event(&mut self, ev: &watcher::Event, cx: &mut Context<Self>) {
+        let watcher::Event::Updates(updates) = ev else {
+            return;
+        };
+        if !self.is_current_page(cx) {
+            return;
+        }
+        for update in updates {
+            match update {
+                PullRequestUpdate::HeadMoved { number } if self.pr_number() == Some(*number) => {
+                    self.note_pr_head_moved(cx);
+                }
+                PullRequestUpdate::Updated { number } if self.pr_number() == Some(*number) => {
+                    self.note_pr_request_updated(cx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The watcher raised a head move for the request this
     /// page reviews: commits were pushed to it since the split ran —
     /// the diff on screen is outdated exactly like the repo-side move
     /// is, and the banner's re-split fetches the fresh head and re-runs
