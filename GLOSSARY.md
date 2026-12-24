@@ -62,8 +62,13 @@ decisions land here so future reviews share the vocabulary.
   stands the fresh list up, the review page on top reacts to the request
   it reviews. The open-time fetch stays with the project screen; the tick
   asks the root (`pr_watch_target`) which repo stands to watch.
-- **the sheet module** — `screens/review/sheet.rs`: open, close, stacking,
-  and entity lifecycle for the sheets; each sheet contributes content only.
+- **the sheet module** — `screens/review/sheet.rs`: the stand the
+  review's three sheets ride — `close_active` lowers the single top
+  before an opener stands its sheet, `scaffold` builds the sheet at its
+  fraction with the content's word ruling the rest, and the module's
+  doc owns the view-entity liveness discipline. Each sheet contributes
+  its content (title, body, close unwind); the peek sheet keeps its
+  stack policy on top.
 - **the hover card module** — `src/hover_card.rs`: placement, measurement,
   the keep-open region, and the close rules for the hover docs card —
   `show`/`clear`/`holds` as the stand rules, `element` as the render, and

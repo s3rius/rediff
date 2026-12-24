@@ -30,8 +30,8 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui_kit::{
-    ClipboardItem, Context, DefiniteLength, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, Render, StatefulInteractiveElement as _, WeakEntity, Window,
+    ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, Render,
+    StatefulInteractiveElement as _, WeakEntity, Window,
     base::SelectableText,
     component::{
         ActiveTheme as _, Placement, Sizable as _, WindowExt as _,
@@ -61,6 +61,7 @@ use super::{
         CheckClick, check_click, check_display, check_status_element, display_from, job_time_text,
         stamp_epoch_secs, strip_ansi,
     },
+    sheet,
 };
 
 /// The fraction of the window the sheet covers: log lines need width —
@@ -1308,11 +1309,9 @@ impl ReviewScreen {
         if check_click(&check) != CheckClick::Sheet {
             return;
         }
-        close_check_sheet(window, cx);
-        // The view stands up once, here — the builder reuses it. A view
-        // built inside the builder itself lands outside the sheet's hit
-        // tree: the builder runs per paint pass, and each fresh entity
-        // draws without a hitbox of its own.
+        sheet::close_active(window, cx);
+        // The view stands up once, here — the builder reuses it: the
+        // sheet module's liveness discipline.
         let view = cx.new(|cx| {
             CheckSheetView::new(
                 &check,
@@ -1328,16 +1327,6 @@ impl ReviewScreen {
         let view_weak = view.downgrade();
         view.update(cx, |view, _| view.set_self_weak(view_weak));
         window.open_sheet_at(Placement::Right, cx, check_sheet_builder(view));
-    }
-}
-
-/// Close the standing checks sheet, if one stands — the sheet layer
-/// keeps a single top, so this clears whatever stands before the new
-/// one opens. A free function: the sheet's standing belongs to the
-/// window, not to any one screen's state.
-fn close_check_sheet(window: &mut Window, cx: &mut gpui_kit::App) {
-    if window.has_active_sheet(cx) {
-        window.close_sheet(cx);
     }
 }
 
@@ -1377,13 +1366,7 @@ fn download_log(
 fn check_sheet_builder(
     view: Entity<CheckSheetView>,
 ) -> impl Fn(Sheet, &mut Window, &mut gpui_kit::App) -> Sheet + 'static {
-    Box::new(move |sheet: Sheet, _: &mut Window, _: &mut gpui_kit::App| {
-        // The builder rides `Fn`: every paint pass hands the sheet its
-        // own handle to the one view, standing it up once.
-        sheet
-            .size(DefiniteLength::Fraction(SHEET_FRACTION))
-            .child(view.clone())
-    })
+    sheet::scaffold(SHEET_FRACTION, move |sheet, _, _| sheet.child(view.clone()))
 }
 
 #[cfg(test)]

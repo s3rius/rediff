@@ -23,8 +23,8 @@ use std::path::PathBuf;
 
 use futures::channel::oneshot;
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, DefiniteLength, Entity, HighlightStyle, IntoElement,
-    Render, WeakEntity, Window,
+    App, AppContext as _, ClickEvent, Context, Entity, HighlightStyle, IntoElement, Render,
+    WeakEntity, Window,
     component::{
         ActiveTheme as _, WindowExt as _,
         diff::{
@@ -50,7 +50,7 @@ use crate::{
     worker::{self, PeekContext, PeekKind, PeekLocation},
 };
 
-use super::{ReviewScreen, hover};
+use super::{ReviewScreen, hover, sheet};
 
 /// The fraction of the window a peek sheet covers: code needs width —
 /// the sheet's 350px default fits a sentence, not a line of it.
@@ -696,26 +696,24 @@ impl PeekSheetView {
 fn peek_sheet_builder(
     weak: WeakEntity<ReviewScreen>,
 ) -> impl Fn(Sheet, &mut Window, &mut App) -> Sheet + 'static {
-    Box::new(move |sheet: Sheet, _: &mut Window, cx: &mut App| {
+    sheet::scaffold(SHEET_FRACTION, move |sheet, _, cx| {
         let weak_close = weak.clone();
         let body =
             entity::read_weak(Some(&weak), cx, |screen| screen.peek_hover.peek_top()).flatten();
-        let sheet = sheet
-            .size(DefiniteLength::Fraction(SHEET_FRACTION))
-            .on_close(move |_, window, cx| {
-                // The gesture that stood in the closing sheet dies with
-                // it — the card and the underline lower.
-                entity::with_weak(Some(&weak_close), cx, |screen, cx| {
-                    screen.hover_stand_down(cx);
-                });
-                let more = entity::with_weak(Some(&weak_close), cx, |screen, _| {
-                    screen.peek_hover.pop_peek_sheet();
-                    !screen.peek_hover.peek_sheets().is_empty()
-                });
-                if more == Some(true) {
-                    window.open_sheet(cx, peek_sheet_builder(weak_close.clone()));
-                }
+        let sheet = sheet.on_close(move |_, window, cx| {
+            // The gesture that stood in the closing sheet dies with
+            // it — the card and the underline lower.
+            entity::with_weak(Some(&weak_close), cx, |screen, cx| {
+                screen.hover_stand_down(cx);
             });
+            let more = entity::with_weak(Some(&weak_close), cx, |screen, _| {
+                screen.peek_hover.pop_peek_sheet();
+                !screen.peek_hover.peek_sheets().is_empty()
+            });
+            if more == Some(true) {
+                window.open_sheet(cx, peek_sheet_builder(weak_close.clone()));
+            }
+        });
         match body {
             Some(view) => sheet.child(view),
             None => sheet,
@@ -728,9 +726,7 @@ fn peek_sheet_builder(
 /// does not fire the unwind callback, so the stack stands.
 fn replace_top_sheet(window: &mut Window, cx: &mut App, weak: Option<&WeakEntity<ReviewScreen>>) {
     let Some(weak) = weak else { return };
-    if window.has_active_sheet(cx) {
-        window.close_sheet(cx);
-    }
+    sheet::close_active(window, cx);
     window.open_sheet(cx, peek_sheet_builder(weak.clone()));
 }
 
@@ -1222,9 +1218,7 @@ impl ReviewScreen {
         let handle = self.window_handle;
         cx.spawn(async move |_: WeakEntity<Self>, cx| {
             let _ = handle.update(cx, |_, window, cx| {
-                if window.has_active_sheet(cx) {
-                    window.close_sheet(cx);
-                }
+                sheet::close_active(window, cx);
             });
         })
         .detach();

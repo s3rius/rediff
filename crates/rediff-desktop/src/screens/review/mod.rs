@@ -57,6 +57,9 @@
 //! - [`check_sheet`] — the checks sheet: the right-side drawer a
 //!   completed Actions row opens, carrying the workflow run's jobs
 //!   and the completed ones' logs;
+//! - [`sheet`] — the sheet module: the stand the review's three sheets
+//!   ride — the single top's close, the builder scaffold, and the
+//!   view-entity liveness discipline;
 //! - [`github`] — publishing the review's comments to GitHub: the
 //!   approve/reject review carrying every comment in the store as its
 //!   inline comments;
@@ -92,6 +95,7 @@ mod repo_watch;
 mod review_sheet;
 mod reviews;
 mod session;
+mod sheet;
 mod sidebar;
 mod threads;
 mod view;

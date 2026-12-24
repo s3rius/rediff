@@ -27,8 +27,8 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{
-    App, Context, DefiniteLength, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    Render, WeakEntity, Window,
+    App, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, Render, WeakEntity,
+    Window,
     component::{
         ActiveTheme as _, Placement, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -59,6 +59,7 @@ use super::{
     comment_controls::{CommentSurface, comment_action_row, edit_composer, reply_composer},
     discussion,
     feedback::{OptimisticReply, ThreadPinReason, reply_roots, thread_anchor_resolves},
+    sheet,
     view::{author_name, render_body_segments},
 };
 
@@ -693,7 +694,7 @@ fn sheet_jump(
                 entity::with_weak(Some(&weak_jump), cx, move |screen, cx| {
                     // The sheet closes beneath the jump — the diff
                     // stands whole where it lands.
-                    close_review_sheet(window, cx);
+                    sheet::close_active(window, cx);
                     if let Some((path, side, line)) = anchor {
                         screen.jump_to_comment(&path, side, line as usize, line as usize, cx);
                     }
@@ -719,7 +720,7 @@ impl ReviewScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        close_review_sheet(window, cx);
+        sheet::close_active(window, cx);
         // The screen's own handle rides the sheet: the view reads the
         // screen through it. A session without one stands no sheet —
         // the root sets the handle right after construction, so a click
@@ -727,10 +728,8 @@ impl ReviewScreen {
         let Some(weak) = self.weak_self.clone() else {
             return;
         };
-        // The view stands up once, here — the builder reuses it. A view
-        // built inside the builder itself lands outside the sheet's hit
-        // tree: the builder runs per paint pass, and each fresh entity
-        // draws without a hitbox of its own.
+        // The view stands up once, here — the builder reuses it: the
+        // sheet module's liveness discipline.
         let view = cx.new(|cx| ReviewSheetView::new(weak.clone(), review_id, cx));
         window.open_sheet_at(
             Placement::Left,
@@ -822,16 +821,6 @@ impl ReviewScreen {
     }
 }
 
-/// Close the standing sheet, if one stands — the jump rides it: the
-/// sheet closes beneath the diff the travel lands on. A free function:
-/// the sheet's standing belongs to the window, not to any one screen's
-/// state.
-fn close_review_sheet(window: &mut Window, cx: &mut App) {
-    if window.has_active_sheet(cx) {
-        window.close_sheet(cx);
-    }
-}
-
 /// The window's sheet builder for a review sheet: the sheet's title
 /// bar carries the review's own header — the reviewer's face and name
 /// over the verdict's tag and the posting time — and its body is the
@@ -841,7 +830,7 @@ fn review_sheet_builder(
     review_id: u64,
     view: Entity<ReviewSheetView>,
 ) -> impl Fn(Sheet, &mut Window, &mut App) -> Sheet + 'static {
-    Box::new(move |sheet: Sheet, _: &mut Window, cx: &mut App| {
+    sheet::scaffold(SHEET_FRACTION, move |sheet, _, cx| {
         // The title's line: the review as the list's row reads it. A
         // review the list no longer carries stands the empty title —
         // the sheet's body carries the quiet line.
@@ -894,12 +883,7 @@ fn review_sheet_builder(
                     .into_any_element()
             },
         );
-        sheet
-            .size(DefiniteLength::Fraction(SHEET_FRACTION))
-            .title(title)
-            // The builder rides `Fn`: every paint pass hands the sheet
-            // its own handle to the one view, standing it up once.
-            .child(view.clone())
+        sheet.title(title).child(view.clone())
     })
 }
 
