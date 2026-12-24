@@ -81,7 +81,7 @@ impl LLMClient {
                     .completion(&config.model);
                 AgentBuilder::new(model)
             }
-            crate::config::LLMApiType::Antropic => {
+            crate::config::LLMApiType::Anthropic => {
                 let model = AnthropicConfig::new(config.api_key.expose_secret())
                     .with_base_url(&config.base_url)
                     .client()
@@ -146,8 +146,8 @@ mod tests {
         for (api_type, temperature) in [
             (LLMApiType::OpenAI, None),
             (LLMApiType::OpenAI, Some(0.2)),
-            (LLMApiType::Antropic, None),
-            (LLMApiType::Antropic, Some(0.0)),
+            (LLMApiType::Anthropic, None),
+            (LLMApiType::Anthropic, Some(0.0)),
         ] {
             let client = LLMClient::new(config(api_type, temperature));
             assert_eq!(client.config.temperature, temperature);

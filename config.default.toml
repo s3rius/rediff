@@ -4,7 +4,7 @@
 # into reviewable chunks — fill in `api_key` and `model`.
 
 [llm]
-# 'openapi' (any OpenAI-shaped gateway) or 'antropic'.
+# 'openapi' (any OpenAI-shaped gateway) or 'anthropic'.
 api_type = "openai"
 base_url = "https://api.openai.com/v1"
 # Reasoning effort: 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max'.
