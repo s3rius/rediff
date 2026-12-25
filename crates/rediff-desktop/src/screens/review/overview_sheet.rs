@@ -39,7 +39,9 @@ use crate::{
 
 use super::{
     ReviewScreen,
-    comment_controls::{CommentSurface, comment_action_row, composer_box, edit_composer},
+    comment_controls::{
+        CommentSurface, comment_action_row, comment_copy_control, composer_box, edit_composer,
+    },
     discussion, sheet,
     view::{author_name, render_body_segments},
 };
@@ -348,6 +350,14 @@ fn overview_message(
     // themselves before the Markdown reads them.
     let body = discussion::replace_emoji_shortcodes(message.body);
     let muted = cx.theme().muted_foreground;
+    // The copy control stands at the author line's right — the comment's
+    // top — the comment's own text riding the clipboard. The description
+    // stands without one: it is the request's opening, not a comment.
+    let copy = comment_copy_control(
+        controls.map(|_| message.item_id),
+        message.body,
+        CommentSurface::Overview,
+    );
     let mut element = v_flex()
         .debug_selector(move || format!("overview-sheet-message-{}", message.owner))
         .gap_1()
@@ -357,6 +367,7 @@ fn overview_message(
             message.author,
             message.avatar_url,
             message.created_at,
+            copy,
             cx,
         ));
     match (body.trim().is_empty(), message.empty_note) {
@@ -404,14 +415,16 @@ fn overview_message(
 }
 
 /// The author line: the face, the name's link to their GitHub profile,
-/// and the posting time over the absolute stamp's tooltip — the review
-/// sheet's own reading, its pieces alike.
+/// the posting time over the absolute stamp's tooltip, and — when one
+/// stands — the copy control at the line's right, the comment's top.
+/// The review sheet's own reading, its pieces alike.
 fn overview_author_line(
     owner: &str,
     item_id: u64,
     author: &str,
     avatar_url: Option<&str>,
     created_at: &str,
+    copy: Option<gpui_kit::AnyElement>,
     cx: &App,
 ) -> gpui_kit::Div {
     let muted = cx.theme().muted_foreground;
@@ -437,6 +450,11 @@ fn overview_author_line(
                 .text_color(muted)
                 .child(relative),
         );
+    }
+    if let Some(copy) = copy {
+        // The copy rides the line's right — the comment's top, the
+        // code block's copy riding its own corner.
+        line = line.child(div().flex_1()).child(copy);
     }
     line
 }
@@ -1016,6 +1034,34 @@ mod tests {
         assert!(
             cx.debug_bounds("overview-provenance-branch-copied")
                 .is_some(),
+            "the word answers beside the control"
+        );
+    }
+
+    /// The conversation's comments carry the copy control: the
+    /// comment's own text rides to the clipboard at one click, and the
+    /// word answers beside the control. Whose words they are makes no
+    /// difference — and with no Reply and no Edit or Delete in sight,
+    /// the control stands at the comment's top alone.
+    #[gpui_kit::test]
+    fn the_conversation_comments_carry_the_copy_control(cx: &mut gpui_kit::TestAppContext) {
+        let (screen, cx) = overview_over(cx, |screen| {
+            screen.note_discussion_landed(landed_discussion());
+        });
+        open_overview(cx, &screen);
+        let copy = cx
+            .debug_bounds("overview-copy-7")
+            .expect("the conversation comment carries its copy control");
+        cx.simulate_click(copy.center(), Modifiers::default());
+        settle(cx);
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            clipboard.as_deref(),
+            Some("The bot's summary."),
+            "the comment's own text rides the copy"
+        );
+        assert!(
+            cx.debug_bounds("overview-copy-7-copied").is_some(),
             "the word answers beside the control"
         );
     }

@@ -56,7 +56,8 @@ use crate::{
 use super::{
     ReviewScreen, SidebarSection, checks,
     comment_controls::{
-        CommentSurface, comment_action_row, draft_composer, edit_composer, reply_composer,
+        CommentSurface, comment_action_row, comment_copy_control, draft_composer, edit_composer,
+        reply_composer,
     },
     details, discussion,
     feedback::{
@@ -3418,8 +3419,9 @@ fn render_resolved_strip(
 }
 
 /// One of a thread's comments: the author's face and name over the
-/// posting time, the body as Markdown (the discussion's own treatment),
-/// the reply control — and, beneath, the open reply composer or the
+/// posting time, the copy control at the line's right — the comment's
+/// top — the body as Markdown (the discussion's own treatment), the
+/// reply control — and, beneath, the open reply composer or the
 /// optimistic replies standing in for the ones GitHub has not carried
 /// back yet.
 fn render_thread_comment(
@@ -3479,6 +3481,14 @@ fn render_thread_comment(
                         .text_xs()
                         .text_color(muted)
                         .child(relative),
+                )
+                // The copy control rides the line's right — the
+                // comment's top, the code block's copy riding its own
+                // corner.
+                .child(div().flex_1())
+                .when_some(
+                    comment_copy_control(Some(database_id), &comment.body, CommentSurface::Thread),
+                    gpui_kit::ParentElement::child,
                 ),
         )
         .child(render_body_segments(
