@@ -100,7 +100,14 @@ impl ReviewScreen {
         if let Some(threads) = cache::threads::lookup(dir, &self.repo_root, number)
             && self.feedback.stand_cached_threads(threads)
         {
+            tracing::debug!(
+                "the threads cache stood up for pull request #{number} — this session's fetch replaces it when it lands"
+            );
             self.rebuild_sidebar_rows(cx);
+        } else {
+            tracing::debug!(
+                "the threads cache holds nothing for pull request #{number} — the first fetch stands them up"
+            );
         }
     }
 
@@ -223,6 +230,9 @@ impl ReviewScreen {
                 &self.repo_root,
                 number,
                 threads,
+            );
+            tracing::debug!(
+                "the threads cache stands the fresh answer for pull request #{number} — the next open renders it at once"
             );
         }
         // The threads' landing moves the counters: the sidebar's list

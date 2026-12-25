@@ -91,6 +91,9 @@ impl ReviewScreen {
                                 number,
                                 &reviews,
                             );
+                            tracing::debug!(
+                                "the reviews cache stands the fresh answer for pull request #{number} — the next open renders it at once"
+                            );
                             screen.note_reviews_landed(reviews, cx);
                         }
                         Some(worker::Outcome::PullRequestReviews(Err(err))) => {
@@ -132,7 +135,14 @@ impl ReviewScreen {
         if let Some(reviews) = cache::reviews::lookup(dir, &self.repo_root, number)
             && self.feedback.stand_cached_reviews(reviews)
         {
+            tracing::debug!(
+                "the reviews cache stood up for pull request #{number} — this session's fetch replaces it when it lands"
+            );
             self.rebuild_sidebar_rows(cx);
+        } else {
+            tracing::debug!(
+                "the reviews cache holds nothing for pull request #{number} — the sidebar waits for the fetch"
+            );
         }
     }
 

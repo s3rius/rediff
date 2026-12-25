@@ -36,6 +36,14 @@
 //! the access module they ride; [`peek`] carries the peek family's
 //! bodies — the symbol queries, the file read, the hover docs. The
 //! loop, the protocol, and the review flow stay here.
+//!
+//! The GitHub calls run on their own thread beside the worker —
+//! [`github_pool`]: they are stateless (the repo path and the stored
+//! sign-in carry them), so the open's burst of reads rides beside the
+//! split instead of queueing behind it, and a slow read never holds
+//! the worker's split hostage. [`WorkerHandle::send`] routes each job
+//! to its inbox; the worker keeps the session-bound jobs and the one
+//! GitHub job whose guard reads the session — the pull-request list.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -58,6 +66,7 @@ use tokio::sync::watch;
 use crate::{autodownload::Notice, cache};
 
 mod github;
+mod github_pool;
 mod peek;
 
 /// The repo watcher's polling period: how often each visible
@@ -432,11 +441,6 @@ pub enum Job {
         notices: fmpsc::UnboundedSender<Notice>,
         cancel: CancelToken,
     },
-    /// The review page went away: stop every language server. The
-    /// splitters and the worktree stay — only the diff was being
-    /// watched, and watching is what the servers were for.
-    /// Fire-and-forget.
-    StopLsp,
     /// Resolve the symbol at `file`:`line`:`character` (zero-based,
     /// the LSP unit) through the target's language servers:
     /// definitions first, references when none answer. The review
@@ -470,48 +474,71 @@ pub enum Job {
 }
 
 impl Job {
+    /// Whether the job rides the GitHub pool's inbox rather than the
+    /// worker's: every GitHub job but the pull-request list — the one
+    /// whose "no project is open" guard reads the session, which lives
+    /// on the worker. The pool's jobs are stateless: the repo path and
+    /// the stored sign-in carry them all, so they run beside the split
+    /// instead of queueing behind it.
+    const fn is_github_pool(&self) -> bool {
+        matches!(
+            self,
+            Self::FetchPullRequestDiscussion { .. }
+                | Self::FetchPullRequestReviews { .. }
+                | Self::FetchReviewThreads { .. }
+                | Self::ResolveThread { .. }
+                | Self::ReplyReviewComment { .. }
+                | Self::DeleteReviewComment { .. }
+                | Self::UpdateReviewComment { .. }
+                | Self::FetchUserAvatar { .. }
+                | Self::SubmitPullRequestReview { .. }
+                | Self::FetchChecks { .. }
+                | Self::FetchCheckLogs { .. }
+                | Self::ApproveWorkflowRun { .. }
+        )
+    }
+
     /// What the drain weighs: a user-initiated job — the kind a waiting
     /// screen blocks on — never drops behind a watcher's poll, and a
     /// watcher's poll never drops one. Within one class the latest job
-    /// wins, as before.
+    /// wins, as before. The pool's jobs never ride the drain — their
+    /// classes stand only for the record, the pull-request list's the
+    /// one that still weighs.
     const fn priority(&self) -> u8 {
         match self {
-            // Stage-all, the base-branch fetch, and the GitHub
-            // publishes are waiting screens' jobs like the others — the
-            // screen blocks on their answer to act on it.
+            // Stage-all and the base-branch fetch are waiting screens'
+            // jobs like the others — the screen blocks on their answer
+            // to act on it.
             Self::OpenProject { .. }
             | Self::Review { .. }
             | Self::Regenerate { .. }
             | Self::StageAll { .. }
-            | Self::FetchPrBase { .. }
-            | Self::SubmitPullRequestReview { .. } => 2,
+            | Self::FetchPrBase { .. } => 2,
             // A peek is user-initiated but cheap: it queues with the
             // watchers rather than jumping a split — the language
             // servers it queries are the split's, and asking mid-split
-            // would only queue behind it anyway.
+            // would only queue behind it anyway. The pull-request list
+            // rides here too: user-facing but not urgent — a watcher
+            // poll never drops it, and it never jumps a review the
+            // reviewer is waiting on. The pool's jobs stand at the same
+            // class for the record — the drain never weighs them; the
+            // pool's inbox runs them first in, first run.
             Self::Reconfigure { .. }
-            | Self::StopLsp
             | Self::Peek { .. }
             | Self::PeekFile { .. }
-            // The pull-request list, the feedback reads, and the avatar
-            // ask are user-facing but not urgent: a watcher poll never
-            // drops them, and neither do they jump a review the
-            // reviewer is waiting on. The thread's resolve, the
-            // comment's reply, and the workflow run's approval ride
-            // with them — each stands the screen's own busy stand, so
-            // no pane blocks on their answer.
             | Self::FetchPullRequests { .. }
             | Self::FetchPullRequestDiscussion { .. }
             | Self::FetchPullRequestReviews { .. }
             | Self::FetchReviewThreads { .. }
-            | Self::FetchChecks { .. }
-            | Self::FetchCheckLogs { .. }
-            | Self::ApproveWorkflowRun { .. }
             | Self::ResolveThread { .. }
             | Self::ReplyReviewComment { .. }
             | Self::DeleteReviewComment { .. }
             | Self::UpdateReviewComment { .. }
-            | Self::FetchUserAvatar { .. } => 1,
+            | Self::FetchUserAvatar { .. }
+            | Self::SubmitPullRequestReview { .. }
+            | Self::FetchChecks { .. }
+            | Self::FetchCheckLogs { .. }
+            | Self::ApproveWorkflowRun { .. } => 1,
             // Hover rides with the watchers: the docs under the pointer
             // are the most transient job there is — the next hover event
             // supersedes it within milliseconds — and a drain must never
@@ -544,7 +571,6 @@ impl Job {
             Self::RepoFingerprint { .. } => "repo-fingerprint",
             Self::Review { .. } => "review",
             Self::Regenerate { .. } => "regenerate",
-            Self::StopLsp => "stop-lsp",
             Self::Peek { .. } => "peek",
             Self::PeekFile { .. } => "peek-file",
             Self::Hover { .. } => "hover",
@@ -555,7 +581,10 @@ impl Job {
 /// One project's splitting session: the main repo and its detached
 /// `/tmp` worktree, with one splitter rooted at each. The splitters
 /// are built at project open; their language servers start on the
-/// first split that needs them and stop when the diff is left.
+/// first split that needs them and stand while the session lives —
+/// leaving a diff or browsing the projects list keeps them warm, and
+/// only a teardown (opening a different project, or the app's exit),
+/// or a reconfigure, stops them.
 struct ProjectSession {
     repo: PathBuf,
     worktree: PathBuf,
@@ -815,52 +844,66 @@ pub enum Outcome {
     Hover(Result<HoverOutcome, String>),
 }
 
-/// The UI-side handle: clone-free sends into the worker's inbox. Every
-/// screen that dispatches jobs holds a clone — one inbox, one thread.
+/// The UI-side handle: clone-free sends into the worker's inbox and
+/// the GitHub pool's. Every screen that dispatches jobs holds a clone —
+/// one inbox each, one thread each. [`Job::is_github_pool`] decides
+/// the inbox at the send, so no caller weighs the split.
 #[derive(Clone)]
 pub struct WorkerHandle {
     tx: Sender<Job>,
+    github_tx: Sender<Job>,
 }
 
 impl WorkerHandle {
-    /// Queue `job`. Returns false when the worker is gone — the app should
-    /// treat that as fatal-ish and notify, though in practice it never is.
+    /// Queue `job` on the inbox it rides — the pool's for the GitHub
+    /// jobs, the worker's for the rest. Returns false when that inbox
+    /// is gone — the app should treat that as fatal-ish and notify,
+    /// though in practice it never is.
     pub fn send(&self, job: Job) -> bool {
-        self.tx.send(job).is_ok()
+        if job.is_github_pool() {
+            self.github_tx.send(job).is_ok()
+        } else {
+            self.tx.send(job).is_ok()
+        }
     }
 }
 
-/// Start the worker thread. The thread outlives every view: it exits when
-/// its inbox sender is dropped (app shutdown).
+/// Start the worker thread and the GitHub pool beside it. Both outlive
+/// every view: they exit when their inbox senders are dropped (app
+/// shutdown).
 pub fn spawn() -> WorkerHandle {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("rediff-review".to_owned())
         .spawn(move || run(&rx))
         .expect("the review worker thread spawns");
-    WorkerHandle { tx }
+    let github_tx = github_pool::spawn();
+    WorkerHandle { tx, github_tx }
 }
 
-/// A worker handle that accepts jobs but never answers them: the inbox
-/// is kept open and unread, so every job stays queued with its reply
-/// sender intact.
+/// A worker handle that accepts jobs but never answers them: both
+/// inboxes — the worker's and the pool's — are kept open and unread, so
+/// every job stays queued with its reply sender intact.
 ///
 /// Tests that read the state an action stands up — the optimistic reply,
 /// the withdrawn comment, the rewritten body — ride this handle. The real
-/// worker's GitHub reads fail fast without a sign-in (as on CI, where no
+/// pool's GitHub reads fail fast without a sign-in (as on CI, where no
 /// token stands), and that fast answer would revert the stand before the
 /// test reads it. An unanswered inbox holds the stand: the awaiting task
 /// is resolved neither with an answer nor with a "lost job" (the sender
 /// is never dropped), so it stands pending and the read sees the stand.
 ///
-/// The receiver is leaked on purpose — dropping it, or any job it would
-/// hold, closes the channel and drops the reply senders, resolving the
-/// awaiting tasks and reverting the stands. The leak dies with the process.
+/// The receivers are leaked on purpose — dropping them, or any job they
+/// would hold, closes the channels and drops the reply senders,
+/// resolving the awaiting tasks and reverting the stands. The leaks die
+/// with the process.
 #[cfg(test)]
 pub fn spawn_silent() -> WorkerHandle {
     let (tx, rx) = mpsc::channel();
     std::mem::forget(rx);
-    WorkerHandle { tx }
+    let (github_tx, github_rx) = mpsc::channel();
+    std::mem::forget(github_rx);
+    WorkerHandle { tx, github_tx }
 }
 
 /// A worker already gone at the door: the inbox's receiver is dropped,
@@ -872,7 +915,9 @@ pub fn spawn_silent() -> WorkerHandle {
 pub fn spawn_dead() -> WorkerHandle {
     let (tx, rx) = mpsc::channel();
     drop(rx);
-    WorkerHandle { tx }
+    let (github_tx, github_rx) = mpsc::channel();
+    drop(github_rx);
+    WorkerHandle { tx, github_tx }
 }
 
 /// Drain the inbox down to one job — but not simply the latest: the
@@ -892,8 +937,10 @@ fn next_job(rx: &Receiver<Job>, first: Job) -> Job {
 
 /// A current-thread runtime with every driver: the core's pipeline uses
 /// `tokio::process` and tasks, all of which run fine on one thread — and
-/// the `!Send` split futures never leave it.
-fn worker_runtime() -> Option<tokio::runtime::Runtime> {
+/// the `!Send` split futures never leave it. The GitHub pool rides the
+/// same builder on its own thread: its jobs are network-bound awaits,
+/// and one thread drives them all in arrival order.
+pub fn worker_runtime() -> Option<tokio::runtime::Runtime> {
     match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1001,32 +1048,32 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
         Job::RefreshBranches { repo, reply } => {
             let _ = reply.send(Outcome::Project(project_info(&repo)));
         }
-        Job::FetchPullRequests { .. }
-        | Job::FetchPullRequestDiscussion { .. }
+        Job::FetchPullRequests { repo, reply } => {
+            // The pull-request list: the one GitHub job that rides the
+            // worker — its "no project is open" guard reads the
+            // session, which lives here.
+            github::dispatch_pull_list_job(runtime, session.is_some(), &repo, reply);
+        }
+        Job::FetchPullRequestDiscussion { .. }
         | Job::FetchPullRequestReviews { .. }
         | Job::FetchReviewThreads { .. }
         | Job::ResolveThread { .. }
         | Job::ReplyReviewComment { .. }
         | Job::DeleteReviewComment { .. }
         | Job::UpdateReviewComment { .. }
-        | Job::FetchUserAvatar { .. } => {
-            // GitHub's own business — the origin URL and the stored
-            // sign-in carry it, the repo path alone.
-            github::dispatch_github_job(runtime, session.as_ref(), job);
+        | Job::FetchUserAvatar { .. }
+        | Job::SubmitPullRequestReview { .. }
+        | Job::FetchChecks { .. }
+        | Job::FetchCheckLogs { .. }
+        | Job::ApproveWorkflowRun { .. } => {
+            // The GitHub jobs' business rides the pool's inbox —
+            // [`WorkerHandle::send`] routes them there, so none of them
+            // arrives here.
+            unreachable!("the GitHub jobs ride the pool's inbox");
         }
-        Job::FetchChecks { .. } | Job::FetchCheckLogs { .. } | Job::ApproveWorkflowRun { .. } => {
-            // The checks' business — GitHub's own as well, stood out of
-            // the dispatcher's arms: the head's checks and the runs
-            // awaiting approval on it, the log sheet's workflow logs,
-            // and the run's approval.
-            github::dispatch_check_job(runtime, job);
-        }
-        Job::StageAll { .. }
-        | Job::RepoFingerprint { .. }
-        | Job::FetchPrBase { .. }
-        | Job::SubmitPullRequestReview { .. } => {
+        Job::StageAll { .. } | Job::RepoFingerprint { .. } | Job::FetchPrBase { .. } => {
             // The repository's own business — no session needed.
-            dispatch_repo_job(runtime, job);
+            dispatch_repo_job(job);
         }
         Job::Review {
             target,
@@ -1062,7 +1109,6 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
                 &cancel,
             ));
         }
-        Job::StopLsp => stop_lsp(runtime, session),
         Job::Peek { .. } | Job::PeekFile { .. } | Job::Hover { .. } => {
             peek::run_peek_job(runtime, session, job);
         }
@@ -1070,11 +1116,11 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
 }
 
 /// The session-free jobs: the repository's own business, live or not —
-/// the git runs on the repo path alone and the GitHub publishes on the
-/// origin URL and the stored sign-in. Each answers its reply; the loop
-/// routes them here so the session-bound arms stay the loop's whole
-/// business.
-fn dispatch_repo_job(runtime: &tokio::runtime::Runtime, job: Job) {
+/// the git runs on the repo path alone. Each answers its reply; the
+/// loop routes them here so the session-bound arms stay the loop's
+/// whole business. The GitHub publish is no longer one of them: it
+/// rides the pool's inbox.
+fn dispatch_repo_job(job: Job) {
     match job {
         Job::StageAll { repo, reply } => {
             // Staging is the repository's own business: `git add -A`
@@ -1095,24 +1141,6 @@ fn dispatch_repo_job(runtime: &tokio::runtime::Runtime, job: Job) {
             // origin <base>` runs on the repo path alone.
             let _ = reply.send(Outcome::Fetched(
                 git::fetch_branch(&repo, git::GITHUB_REMOTE, &base).map_err(|err| err.to_string()),
-            ));
-        }
-        Job::SubmitPullRequestReview {
-            repo,
-            number,
-            event,
-            body,
-            comments,
-            reply,
-        } => {
-            // The publish is GitHub's own business — the origin URL
-            // and the stored sign-in carry it, the repo path alone.
-            let _ = reply.send(github::publish_outcome(
-                runtime,
-                &repo,
-                number,
-                Some((event, body)),
-                &comments,
             ));
         }
         _ => unreachable!("only the session-free jobs arrive"),
@@ -1208,18 +1236,6 @@ fn reconfigure(
     // may group differently now. Drop them: the next review splits
     // fresh and the cache stands again.
     cache::splits::drop_for(session.cache_dir.as_deref(), &session.repo);
-}
-
-/// Stop every language server the session's splitters started. The
-/// splitters and the worktree stay — only the diff was being watched.
-fn stop_lsp(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSession>) {
-    let Some(session) = session.as_mut() else {
-        return;
-    };
-    runtime.block_on(async {
-        session.main.lsp().shutdown().await;
-        session.branch.lsp().shutdown().await;
-    });
 }
 
 /// Tear a session down: stop its servers, remove its worktree, drop
@@ -1356,10 +1372,6 @@ pub enum ReviewProgress {
     /// and staged targets resolve locally; a pull request's two network
     /// trips report their own detail below.
     ResolvingRefs,
-    /// Stopping the other splitter's language servers — only this
-    /// review's splitter is watched, so the idle one's servers stand
-    /// down before the split starts any of its own.
-    StoppingServers,
     /// Weighing a pull request's base branch against the remote — the
     /// `ls-remote` that tells whether the checkout's base has caught
     /// up with it.
@@ -1441,7 +1453,14 @@ type ReviewRefs = (Option<String>, String, Option<String>, Option<usize>);
 /// than failing it — the split is its substance. The leftover baseline
 /// is the staged review's copy of the same stance: the count as it
 /// stood when the split ran, `None` when the read failed.
-fn review_refs(
+///
+/// A pull request's two network reads — the base check's `ls-remote`
+/// and the head's fetch — ride side by side on the blocking pool: they
+/// weigh different refs, neither waits on the other, and the round
+/// trips overlap. The base check keeps the precedence it held when the
+/// two ran in series: a base the checkout has not fetched refuses the
+/// review whatever the head fetch stood.
+async fn review_refs(
     repo: &std::path::Path,
     target: &ReviewTarget,
     observer: &MpscObserver,
@@ -1481,23 +1500,44 @@ fn review_refs(
             base,
         } => {
             // The base: the PR's base branch when the checkout
-            // carries it, the default branch otherwise. Resolved
-            // before the head fetch — a base the checkout has not
-            // fully fetched refuses the review before anything else
-            // runs.
+            // carries it, the default branch otherwise — a local read,
+            // stood before the two network reads race.
             let base_ref = pr_base_ref(repo, base)?;
             if !base.is_empty() {
                 observer.emit(ReviewProgress::CheckingBase {
                     branch: base.clone(),
                 });
             }
-            ensure_base_fetched(repo, *number, base, &base_ref)?;
             // The head: GitHub's pull ref for the PR — the fork's
             // head commit included — fetched into rediff's own ref
             // and resolved to its commit.
             observer.emit(ReviewProgress::FetchingPullHead { number: *number });
-            let head = git::fetch_pull_ref(repo, git::GITHUB_REMOTE, *number)
-                .map_err(|err| format!("cannot fetch the head of pull request #{number}: {err}"))?;
+            let number = *number;
+            let (base_check, head) = tokio::join!(
+                tokio::task::spawn_blocking({
+                    let repo = repo.to_path_buf();
+                    let base = base.clone();
+                    let base_ref = base_ref.clone();
+                    move || ensure_base_fetched(&repo, number, &base, &base_ref)
+                }),
+                tokio::task::spawn_blocking({
+                    let repo = repo.to_path_buf();
+                    move || git::fetch_pull_ref(&repo, git::GITHUB_REMOTE, number)
+                }),
+            );
+            // The base check's verdict answers first: a base the
+            // checkout has not fetched refuses the review before the
+            // head matters — the block pane's standing, as it ever was.
+            base_check.map_err(|err| {
+                ReviewFailure::Other(format!("the base-branch check was lost: {err}"))
+            })??;
+            let head = head
+                .map_err(|err| ReviewFailure::Other(format!("the head fetch was lost: {err}")))?
+                .map_err(|err| {
+                    ReviewFailure::Other(format!(
+                        "cannot fetch the head of pull request #{number}: {err}"
+                    ))
+                })?;
             let merge_base = git::merge_base(repo, &head, &base_ref).map_err(|err| {
                 format!(
                     "cannot find the branching point between pull request #{number} and \
@@ -1609,9 +1649,10 @@ async fn review_cancellable(
 /// index), branch reviews on the worktree splitter (`merge_base` →
 /// branch).
 ///
-/// Before splitting, the other splitter's servers are stopped and
-/// the language servers this diff needs are ensured — a config
-/// rewrite rebuilds both splitters on their existing repos.
+/// Before splitting, the language servers this diff needs are
+/// ensured — a config rewrite rebuilds both splitters on their
+/// existing repos. The servers stand across reviews: leaving a diff
+/// does not stop them, so the next review rides warm processes.
 ///
 /// `from_cache` says whether an unchanged diff may be served by the
 /// split cache: a review may — the stored chunks stand, the worktree
@@ -1632,21 +1673,13 @@ async fn review(
     // The refs, the fingerprint baseline, and the leftover baseline for
     // the target.
     observer.emit(ReviewProgress::ResolvingRefs);
-    let (from_ref, to_ref, fingerprint, leftovers) = review_refs(&session.repo, target, &observer)?;
-
-    // Only the splitter this review runs on is watched: stop the
-    // other's servers before the split starts any of its own.
-    observer.emit(ReviewProgress::StoppingServers);
-    if target.uses_worktree() {
-        session.main.lsp().shutdown().await;
-    } else {
-        session.branch.lsp().shutdown().await;
-    }
+    let (from_ref, to_ref, fingerprint, leftovers) =
+        review_refs(&session.repo, target, &observer).await?;
 
     // The servers this review needs: installed where missing, and
     // the config rewritten to point at the managed copies. A rewrite
-    // rebuilds both splitters — one config shape for the project —
-    // which is also what drops the just-stopped servers' state.
+    // stops the running servers and rebuilds both splitters — one
+    // config shape for the project.
     observer.emit(ReviewProgress::EnsuringLanguageServers);
     let mut config = session.config.clone();
     let file_names = git::diff_file_names(&session.repo, from_ref.as_deref(), &to_ref)
@@ -1904,12 +1937,7 @@ mod tests {
             result.chunks[0].diff
         );
 
-        // Leaving the viewer stops the servers but keeps the session
-        // and its worktree; teardown is a separate step.
-        let mut held = Some(session);
-        stop_lsp(&runtime(), &mut held);
-        assert!(held.as_ref().is_some_and(|s| s.worktree.is_dir()));
-        teardown_session(&runtime(), held.take().expect("session"));
+        teardown_session(&runtime(), session);
     }
 
     #[test]
@@ -1998,7 +2026,6 @@ mod tests {
             second_events,
             vec![
                 ReviewProgress::ResolvingRefs,
-                ReviewProgress::StoppingServers,
                 ReviewProgress::EnsuringLanguageServers,
                 ReviewProgress::ComputingDiff,
                 ReviewProgress::CacheHit,
@@ -2104,7 +2131,6 @@ mod tests {
             cached_events,
             vec![
                 ReviewProgress::ResolvingRefs,
-                ReviewProgress::StoppingServers,
                 ReviewProgress::EnsuringLanguageServers,
                 ReviewProgress::ComputingDiff,
                 ReviewProgress::CacheHit,
@@ -2164,7 +2190,6 @@ mod tests {
             cached_events,
             vec![
                 ReviewProgress::ResolvingRefs,
-                ReviewProgress::StoppingServers,
                 ReviewProgress::EnsuringLanguageServers,
                 ReviewProgress::ComputingDiff,
                 ReviewProgress::CacheHit,
@@ -2530,6 +2555,86 @@ mod tests {
             "{}",
             result.chunks[0].diff
         );
+        teardown_session(&runtime(), session);
+    }
+
+    /// The two network reads ride side by side: a pull request whose
+    /// head ref the origin does not carry stands the base check and
+    /// fails the head fetch — the review refuses with the head's
+    /// complaint, the block pane's standing untouched.
+    #[test]
+    fn a_pull_request_with_no_head_ref_refuses_with_the_heads_complaint() {
+        let (_origin, work) = repo_with_pull_request();
+        let repo = work.path();
+        let (mut session, _cache_dir) = open_with_cache(repo);
+        // PR #2: the origin carries no `refs/pull/2/head` — the base
+        // check stands (`main` is fetched whole), the head fetch
+        // cannot land.
+        let target = pr_target(2);
+        let (progress_tx, _progress_rx) = fmpsc::unbounded::<ReviewProgress>();
+        let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
+        let err = runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                None,
+                true,
+                progress_tx,
+                &notices_tx,
+            ))
+            .expect_err("the headless pull request refuses the review");
+        match err {
+            ReviewFailure::Other(message) => {
+                assert!(
+                    message.contains("cannot fetch the head of pull request #2"),
+                    "{message}"
+                );
+            }
+            ReviewFailure::BaseNotFetched { .. } => {
+                panic!("a fetched base is no base block");
+            }
+        }
+        teardown_session(&runtime(), session);
+    }
+
+    /// The base check keeps its precedence when the two reads run side
+    /// by side and both fail: a base the checkout has not fetched
+    /// refuses the review whatever the head fetch stood — the block
+    /// pane's standing, as it ever was.
+    #[test]
+    fn the_base_block_wins_when_both_pull_request_reads_fail() {
+        let (origin, work) = repo_with_pull_request();
+        let repo = work.path();
+        // The origin's `main` moves ahead — the clone never fetches
+        // it — and PR #2 carries no head ref either.
+        std::fs::write(origin.path().join("base.txt"), "moved on\n").expect("write");
+        run_git(origin.path(), &["commit", "-aqm", "main moves"]);
+
+        let (mut session, _cache_dir) = open_with_cache(repo);
+        let target = pr_target(2);
+        let (progress_tx, _progress_rx) = fmpsc::unbounded::<ReviewProgress>();
+        let (notices_tx, _notices_rx) = fmpsc::unbounded::<Notice>();
+        let err = runtime()
+            .block_on(review(
+                &mut session,
+                &target,
+                None,
+                None,
+                true,
+                progress_tx,
+                &notices_tx,
+            ))
+            .expect_err("the unfetched base refuses the review");
+        match err {
+            ReviewFailure::BaseNotFetched { base, message } => {
+                assert_eq!(base, "main");
+                assert!(message.contains("git fetch origin main"), "{message}");
+            }
+            ReviewFailure::Other(message) => {
+                panic!("the block must name the base branch, not the head: {message:?}");
+            }
+        }
         teardown_session(&runtime(), session);
     }
 

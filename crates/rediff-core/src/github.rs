@@ -12,7 +12,10 @@
 //!   conditional requests: the last answer's `ETag` stands as
 //!   `If-None-Match`, GitHub's 304 for an unchanged resource costs no
 //!   rate limit, and the answer's body stands in the process's answer
-//!   cache until the resource moves. The answers are read by this
+//!   cache until the resource moves. The cache persists to a file the
+//!   host app registers ([`set_answer_cache_file`]), so a restart's
+//!   first reads ride the last session's `ETag`s instead of fetching
+//!   every URL whole. The answers are read by this
 //!   module's own shapes: the API's leniency — a null it may send, an
 //!   account GitHub has lost, a state it has not spelled yet — stands
 //!   in every read, and one unspelled field never rejects a whole
@@ -43,8 +46,12 @@
 //! fetches into rediff's own ref namespace.
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use octocrab::Octocrab;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -858,21 +865,47 @@ struct CachedAnswer {
     /// The body the `ETag` identified: the parse's raw material when
     /// GitHub answers 304 and carries none of its own.
     body: String,
+    /// The least-recently-used ordering key: the [`next_tick`] the
+    /// answer stood or was last read at. A read touches the answer, so
+    /// the eviction spares the URLs the polls ride.
+    last_used: u64,
+    /// The unix seconds the answer stood — the persisted file's own
+    /// ordering key, carried across restarts so the oldest-stored
+    /// answer is the first to fall.
+    stored_at: u64,
 }
 
 /// The most answers the cache stands at once. The poll's URLs are a
 /// handful per repository and pull request; the cap stands the
-/// process's memory bounded — the cache clears whole when an answer
-/// would stand over the full mark, and the next round of reads simply
-/// refills it with one full pass.
+/// process's memory bounded — past the cap the least-recently-used
+/// answer falls, one entry at a time, so a cache under poll load keeps
+/// standing the hot URLs' `ETag`s instead of clearing whole and making
+/// the next round of reads fetch every URL anew.
 const ANSWER_CACHE_MAX: usize = 64;
 
+/// The tick counter the answers' `last_used` rides: monotonic, one per
+/// stand or read — the ordering key of the eviction.
+static ANSWER_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// The next tick: every stand and read takes one, so the counters only
+/// ever grow.
+fn next_tick() -> u64 {
+    ANSWER_TICK.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The unix seconds as the persisted answers' stamps.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 /// The process's stored answers, keyed by request URL. Every read
-/// rides the one review worker — the jobs run one at a time — and the
-/// mutex stands the rare concurrent reach anyway. A poisoned lock
-/// stands its contents over: the cache holds nothing but answers and
-/// their stamps, and a panic anywhere else in the process has already
-/// said whatever it had to say.
+/// rides the GitHub pool's one thread — the jobs run one at a time —
+/// and the mutex stands the rare concurrent reach anyway. A poisoned
+/// lock stands its contents over: the cache holds nothing but answers
+/// and their stamps, and a panic anywhere else in the process has
+/// already said whatever it had to say.
 static ANSWER_CACHE: OnceLock<Mutex<HashMap<String, CachedAnswer>>> = OnceLock::new();
 
 /// The cache as it stands — built on the first reach.
@@ -888,47 +921,310 @@ fn answer_cache_lock() -> std::sync::MutexGuard<'static, HashMap<String, CachedA
 }
 
 /// The `ETag` GitHub's last answer for `url` carried, when one stands —
-/// the next read's `If-None-Match`.
+/// the next read's `If-None-Match`. The read touches the answer: the
+/// URL the polls ride stands out of the eviction's reach.
 fn cached_etag(url: &str) -> Option<String> {
-    answer_cache_lock()
-        .get(url)
-        .map(|answer| answer.etag.clone())
+    let mut cache = answer_cache_lock();
+    let etag = cache.get_mut(url).map(|answer| {
+        answer.last_used = next_tick();
+        answer.etag.clone()
+    });
+    // The guard falls the moment the touch is done — the poll's
+    // reads must not queue behind a clone.
+    drop(cache);
+    etag
 }
 
 /// The body the cache stands for `url`, when one stands — the 304's
-/// parse's raw material.
+/// parse's raw material. The read touches the answer, as
+/// [`cached_etag`]'s does.
 fn cached_body(url: &str) -> Option<String> {
-    answer_cache_lock()
-        .get(url)
-        .map(|answer| answer.body.clone())
+    let mut cache = answer_cache_lock();
+    let body = cache.get_mut(url).map(|answer| {
+        answer.last_used = next_tick();
+        answer.body.clone()
+    });
+    // The guard falls the moment the touch is done, as in
+    // [`cached_etag`].
+    drop(cache);
+    body
 }
 
 /// Stand `etag` and `body` as the stored answer for `url`, through
-/// [`insert_answer`].
+/// [`insert_answer`] — and stand the cache's whole shape out to the
+/// persisted file, when one is registered.
 fn store_answer(url: &str, etag: &str, body: &str) {
-    insert_answer(&mut answer_cache_lock(), url, etag, body);
+    let snapshot = {
+        let mut cache = answer_cache_lock();
+        insert_answer(
+            &mut cache,
+            url,
+            CachedAnswer {
+                etag: etag.to_owned(),
+                body: body.to_owned(),
+                last_used: next_tick(),
+                stored_at: unix_now(),
+            },
+        );
+        cache.clone()
+    };
+    flush_persisted(&snapshot);
 }
 
-/// Stand the answer for `url` in `cache`, the cache clearing whole
-/// when it stands full ([`ANSWER_CACHE_MAX`]). The bound's own shape,
-/// stood pure so a test can pin it without riding the process's cache.
-fn insert_answer(cache: &mut HashMap<String, CachedAnswer>, url: &str, etag: &str, body: &str) {
-    if cache.len() >= ANSWER_CACHE_MAX {
-        cache.clear();
+/// Stand the answer for `url` in `cache`. A store over a standing URL
+/// replaces it — the cache does not grow. A store of a new URL past the
+/// cap ([`ANSWER_CACHE_MAX`]) takes the least-recently-used answer down
+/// to make room: one entry falls at a time, so the hot URLs' `ETag`s
+/// stand under poll load. The bound's own shape, stood pure so a test
+/// can pin it without riding the process's cache.
+fn insert_answer(cache: &mut HashMap<String, CachedAnswer>, url: &str, answer: CachedAnswer) {
+    if !cache.contains_key(url)
+        && cache.len() >= ANSWER_CACHE_MAX
+        && let Some(victim) = cache
+            .iter()
+            .min_by_key(|(_, standing)| standing.last_used)
+            .map(|(victim, _)| victim.clone())
+    {
+        tracing::debug!(
+            "the answer cache stood full — the least-recently-used {victim} fell to make room"
+        );
+        cache.remove(&victim);
     }
-    cache.insert(
-        url.to_owned(),
-        CachedAnswer {
-            etag: etag.to_owned(),
-            body: body.to_owned(),
-        },
-    );
+    cache.insert(url.to_owned(), answer);
 }
 
 /// Forget `url`'s stored answer — a fresh answer carrying no `ETag`
-/// stands nothing to condition on, and the old one must not ride.
+/// stands nothing to condition on, and the old one must not ride. The
+/// cache's shape stands out to the persisted file once it did.
 fn forget_answer(url: &str) {
-    answer_cache_lock().remove(url);
+    let snapshot = {
+        let mut cache = answer_cache_lock();
+        if cache.remove(url).is_none() {
+            return;
+        }
+        cache.clone()
+    };
+    flush_persisted(&snapshot);
+}
+
+// ----------------------------------------------------------------------
+// The answer cache's persisted file
+// ----------------------------------------------------------------------
+
+/// The file the answer cache persists to, as the host app registered
+/// it — `None` when no file stands registered and the cache is the
+/// process's memory alone, as it ever was.
+static ANSWER_CACHE_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Register the file the answer cache persists across restarts: the
+/// host app names it once at startup, and the stored answers seed the
+/// cache.
+///
+/// The next read of a seeded URL rides its `ETag` as `If-None-Match`
+/// instead of fetching whole.
+///
+/// `None` stands caching off: the cache is the process's memory alone.
+/// A second registration stands ignored. The file is best-effort
+/// through and through — a missing, unreadable, corrupt, or
+/// old-version file is an empty cache, never a failure.
+pub fn set_answer_cache_file(file: Option<PathBuf>) {
+    if ANSWER_CACHE_FILE.set(file).is_err() {
+        tracing::debug!("the answer cache file was already registered — standing ignored");
+        return;
+    }
+    if let Some(Some(file)) = ANSWER_CACHE_FILE.get() {
+        seed_from_file(file);
+    }
+}
+
+/// Seed the process's cache from the persisted file: the stored
+/// answers fill the keys nothing stands under yet — the process's own
+/// answers are fresher than the file's — ordered by their stamps so
+/// the oldest-stored answer carries the lowest tick and the eviction
+/// spares the newest first.
+fn seed_from_file(file: &Path) {
+    let persisted = load_persisted(file);
+    let mut ordered: Vec<(String, PersistedAnswer)> = persisted.answers.into_iter().collect();
+    // The stamps decide the order, the URL breaking ties — the same
+    // spelling the flush stands, so a reload reads the file back the
+    // way it wrote it.
+    ordered.sort_by(|(left_url, left), (right_url, right)| {
+        left.stored_at
+            .cmp(&right.stored_at)
+            .then_with(|| left_url.cmp(right_url))
+    });
+    let seeded = ordered.len();
+    let mut stood = 0usize;
+    let mut cache = answer_cache_lock();
+    for (index, (url, answer)) in ordered.into_iter().enumerate() {
+        if cache.contains_key(&url) || answer.etag.is_empty() {
+            continue;
+        }
+        cache.insert(
+            url,
+            CachedAnswer {
+                etag: answer.etag,
+                body: answer.body,
+                // The position in the stamp order is the tick: every
+                // seeded answer stands below the process's own, the
+                // oldest-stored first to fall.
+                last_used: u64::try_from(index).unwrap_or(u64::MAX),
+                stored_at: answer.stored_at,
+            },
+        );
+        stood += 1;
+    }
+    tracing::debug!(
+        "the persisted answer cache {} stood {stood} of {seeded} answers up — the next reads of those URLs ride conditional asks",
+        file.display()
+    );
+    // The guard falls with the seed done — the counter stands free of
+    // it.
+    drop(cache);
+    // The tick counter stands above the seeded stamps — every live
+    // stand or read after the seed outranks the seeded answers, so the
+    // eviction spares the fresh and falls the stale, never the reverse.
+    ANSWER_TICK.fetch_max(u64::try_from(seeded).unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// One answer's persisted shape.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedAnswer {
+    etag: String,
+    body: String,
+    /// The unix seconds the answer stood — the reload's ordering key.
+    stored_at: u64,
+}
+
+/// The persisted file's envelope. The version stands with every write:
+/// a read at a version it does not know stands simply nothing, and the
+/// next round of reads refills the file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedAnswers {
+    version: u32,
+    answers: HashMap<String, PersistedAnswer>,
+}
+
+/// The envelope's version, written with every file.
+const PERSISTED_VERSION: u32 = 1;
+
+/// The most bytes the persisted file may carry and still be read: a
+/// hand-edited or enormous file stands no seed — the guard stands the
+/// parse away from the memory it could blow.
+const MAX_PERSISTED_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The file's answers, `HashMap::new()`'s empty on any failure — no
+/// file, no read, no parse, a wrong version, an empty `ETag`: the cache
+/// simply starts empty, as it does on a first run.
+fn load_persisted(file: &Path) -> PersistedAnswers {
+    let empty = || PersistedAnswers {
+        version: PERSISTED_VERSION,
+        answers: HashMap::new(),
+    };
+    let Ok(meta) = fs::metadata(file) else {
+        return empty();
+    };
+    if meta.len() > MAX_PERSISTED_BYTES {
+        tracing::warn!(
+            "the persisted answer cache {} is too large to seed from",
+            file.display()
+        );
+        return empty();
+    }
+    let Ok(raw) = fs::read_to_string(file) else {
+        return empty();
+    };
+    let persisted: PersistedAnswers = match serde_json::from_str(&raw) {
+        Ok(persisted) => persisted,
+        Err(err) => {
+            tracing::debug!("the persisted answer cache could not be read: {err}");
+            return empty();
+        }
+    };
+    if persisted.version != PERSISTED_VERSION {
+        return empty();
+    }
+    persisted
+}
+
+/// The cache's answers spelled as the persisted envelope: the stamps
+/// ride through, the ticks do not — they are the process's own.
+fn to_persisted(cache: &HashMap<String, CachedAnswer>) -> PersistedAnswers {
+    PersistedAnswers {
+        version: PERSISTED_VERSION,
+        answers: cache
+            .iter()
+            .map(|(url, answer)| {
+                (
+                    url.clone(),
+                    PersistedAnswer {
+                        etag: answer.etag.clone(),
+                        body: answer.body.clone(),
+                        stored_at: answer.stored_at,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+/// Stand the cache's shape out to the persisted file, when one is
+/// registered. Every failure is logged — the cache is an optimization,
+/// never a requirement.
+fn flush_persisted(cache: &HashMap<String, CachedAnswer>) {
+    let Some(Some(file)) = ANSWER_CACHE_FILE.get() else {
+        return;
+    };
+    let raw = match serde_json::to_string(&to_persisted(cache)) {
+        Ok(raw) => raw,
+        Err(err) => {
+            tracing::warn!("the persisted answer cache could not be serialized: {err}");
+            return;
+        }
+    };
+    if write_persisted(file, &raw) {
+        tracing::debug!(
+            "the answer cache flushed {} answers to {}",
+            cache.len(),
+            file.display()
+        );
+    }
+}
+
+/// The atomic write under the flush: a temp file in the target's
+/// directory renamed over the target, so an interrupted write never
+/// leaves a half file. `true` when the file stands whole — every
+/// failure path has already logged its complaint.
+fn write_persisted(file: &Path, raw: &str) -> bool {
+    let Some(dir) = file.parent() else {
+        return false;
+    };
+    if let Err(err) = fs::create_dir_all(dir) {
+        tracing::warn!("the persisted answer cache directory could not be created: {err}");
+        return false;
+    }
+    let mut tmp = match tempfile::NamedTempFile::new_in(dir) {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            tracing::warn!(
+                "the persisted answer cache temp file could not be created in {}: {err}",
+                dir.display()
+            );
+            return false;
+        }
+    };
+    if let Err(err) = tmp.write_all(raw.as_bytes()) {
+        tracing::warn!("the persisted answer cache temp file could not be written: {err}");
+        return false;
+    }
+    if let Err(err) = tmp.persist(file) {
+        tracing::warn!(
+            "the persisted answer cache could not be replaced: {}",
+            err.error
+        );
+        return false;
+    }
+    true
 }
 
 /// The GitHub API client: one token, one octocrab client, every call
@@ -1013,7 +1309,12 @@ impl GithubClient {
             // read over an unreachable spelling.
             if let Ok(value) = etag.parse() {
                 headers.insert("If-None-Match", value);
+                tracing::debug!("asking {url} conditionally — the answer cache stands its ETag");
             }
+        } else {
+            tracing::debug!(
+                "fetching {url} whole — the answer cache stands nothing to condition on"
+            );
         }
         let response = self
             .octo
@@ -1030,6 +1331,9 @@ impl GithubClient {
             let body = cached_body(url).ok_or_else(|| {
                 github_status_error(status, "the cache stands no body for the ETag it was sent")
             })?;
+            tracing::debug!(
+                "the answer cache stood for {url}: the 304's stored body parses — no fetch, no rate limit"
+            );
             return parse_json(&body, complaint);
         }
         if !status.is_success() {
@@ -1055,7 +1359,12 @@ impl GithubClient {
             RediffError::GitHub(format!("the GitHub API's answer could not be read: {err}"))
         })?;
         match etag {
-            Some(etag) => store_answer(url, &etag, &body),
+            Some(etag) => {
+                tracing::debug!(
+                    "the answer for {url} stands fresh — its ETag and body cache for the next ask"
+                );
+                store_answer(url, &etag, &body);
+            }
             None => forget_answer(url),
         }
         parse_json(&body, complaint)
@@ -4766,24 +5075,199 @@ mod tests {
         forget_answer(other);
     }
 
-    /// The cache clears whole when an answer would stand over the
-    /// full mark — the bound's own shape, pinned on a cache of its
-    /// own so the test never rides the process's.
+    /// One answer for the cache tests: the stamps the test stands
+    /// itself — the tick and the unix seconds its own spelling.
+    fn cache_answer(etag: &str, last_used: u64, stored_at: u64) -> CachedAnswer {
+        CachedAnswer {
+            etag: etag.to_owned(),
+            body: "body".to_owned(),
+            last_used,
+            stored_at,
+        }
+    }
+
+    /// The cache stands full at its cap and evicts the
+    /// least-recently-used answer past it — one entry at a time, so
+    /// the hot URLs' `ETag`s stand under poll load instead of the whole
+    /// cache clearing. A store over a standing URL replaces it without
+    /// evicting. Pinned on a cache of its own so the test never rides
+    /// the process's.
     #[test]
-    fn the_answer_cache_clears_when_it_stands_full() {
+    fn the_answer_cache_evicts_the_least_recently_used_past_its_cap() {
         let mut cache = HashMap::new();
         for ix in 0..ANSWER_CACHE_MAX {
-            insert_answer(&mut cache, &format!("url-{ix}"), "\"etag\"", "body");
+            insert_answer(
+                &mut cache,
+                &format!("url-{ix}"),
+                cache_answer(
+                    "\"etag\"",
+                    u64::try_from(ix).unwrap(),
+                    u64::try_from(ix).unwrap(),
+                ),
+            );
         }
         assert_eq!(cache.len(), ANSWER_CACHE_MAX, "the cache stands full");
-        // The next answer would stand over the mark: the cache
-        // clears whole and the new answer stands alone.
-        insert_answer(&mut cache, "url-over", "\"etag\"", "body");
-        assert_eq!(cache.len(), 1, "the full cache cleared for the new answer");
+        // The next answer would stand over the mark: the
+        // least-recently-used falls — `url-0`, the oldest stand — and
+        // the rest stand.
+        insert_answer(
+            &mut cache,
+            "url-over",
+            cache_answer("\"etag\"", ANSWER_CACHE_MAX as u64, 0),
+        );
+        assert_eq!(
+            cache.len(),
+            ANSWER_CACHE_MAX,
+            "the eviction made room one entry at a time"
+        );
+        assert!(!cache.contains_key("url-0"), "the least-recently-used fell");
+        assert!(cache.contains_key("url-1"), "the rest stand");
         assert!(cache.contains_key("url-over"));
-        // A store under the mark stands beside what stands.
-        insert_answer(&mut cache, "url-under", "\"etag\"", "body");
-        assert_eq!(cache.len(), 2);
+        // A store over a standing URL replaces it — no eviction, the
+        // cache does not grow.
+        insert_answer(
+            &mut cache,
+            "url-1",
+            cache_answer("\"etag-two\"", ANSWER_CACHE_MAX as u64 + 1, 0),
+        );
+        assert_eq!(cache.len(), ANSWER_CACHE_MAX);
+        assert_eq!(
+            cache.get("url-1").map(|standing| standing.etag.as_str()),
+            Some("\"etag-two\""),
+            "the standing answer was replaced"
+        );
+        assert!(
+            cache.contains_key("url-2"),
+            "nothing fell to the replacement"
+        );
+    }
+
+    /// The persisted file round-trips: the answers stand out to disk
+    /// and read back with their stamps, a corrupt or old-version file
+    /// stands simply nothing — the cache's rule, the file's own.
+    #[test]
+    fn the_persisted_answers_round_trip_and_a_bad_file_stands_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("answers.json");
+        let mut answers = HashMap::new();
+        answers.insert(
+            "https://persist.test/a".to_owned(),
+            PersistedAnswer {
+                etag: "\"a\"".to_owned(),
+                body: "A".to_owned(),
+                stored_at: 100,
+            },
+        );
+        answers.insert(
+            "https://persist.test/b".to_owned(),
+            PersistedAnswer {
+                etag: "\"b\"".to_owned(),
+                body: "B".to_owned(),
+                stored_at: 200,
+            },
+        );
+        let written = PersistedAnswers {
+            version: PERSISTED_VERSION,
+            answers: answers.clone(),
+        };
+        let raw = serde_json::to_string(&written).expect("the envelope serializes");
+        write_persisted(&file, &raw);
+        assert_eq!(load_persisted(&file), written, "the file reads back whole");
+
+        // A corrupt file stands nothing.
+        std::fs::write(&file, "{ not json").expect("writes");
+        assert!(load_persisted(&file).answers.is_empty());
+        // A file at a version this build does not know stands nothing.
+        let old = PersistedAnswers {
+            version: PERSISTED_VERSION + 1,
+            answers,
+        };
+        let raw = serde_json::to_string(&old).expect("the envelope serializes");
+        write_persisted(&file, &raw);
+        assert!(load_persisted(&file).answers.is_empty());
+        // A missing file stands nothing, without a complaint.
+        assert!(
+            load_persisted(&dir.path().join("no-such.json"))
+                .answers
+                .is_empty()
+        );
+    }
+
+    /// The registration seeds the process's cache from the file: the
+    /// stored answers stand under their URLs — the seeded URLs' `ETag`s
+    /// ride the next read's conditional ask — and a store over one
+    /// stands the cache's shape back out to the file. The registration
+    /// is the process's own once-over: this test stands it and no
+    /// other does.
+    #[test]
+    fn the_registration_seeds_the_cache_from_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("etag_answers.json");
+        let mut answers = HashMap::new();
+        answers.insert(
+            "https://persist-seed.test/a".to_owned(),
+            PersistedAnswer {
+                etag: "\"seed-a\"".to_owned(),
+                body: "A".to_owned(),
+                stored_at: 100,
+            },
+        );
+        answers.insert(
+            "https://persist-seed.test/b".to_owned(),
+            PersistedAnswer {
+                etag: "\"seed-b\"".to_owned(),
+                body: "B".to_owned(),
+                stored_at: 200,
+            },
+        );
+        let raw = serde_json::to_string(&PersistedAnswers {
+            version: PERSISTED_VERSION,
+            answers,
+        })
+        .expect("the envelope serializes");
+        write_persisted(&file, &raw);
+
+        set_answer_cache_file(Some(file.clone()));
+        assert_eq!(
+            cached_etag("https://persist-seed.test/a").as_deref(),
+            Some("\"seed-a\""),
+            "the seeded answer stands under its URL"
+        );
+        assert_eq!(
+            cached_body("https://persist-seed.test/b").as_deref(),
+            Some("B")
+        );
+
+        // A store stands the cache's shape back out to the file: the
+        // fresh answer reads from the file the next session would. The
+        // read stands a bounded retry — the process's cache is shared
+        // with the suite's parallel tests, and a foreign store whose
+        // snapshot predates this one could land its write behind: the
+        // file is a cache, last writer wins, and the next store stands
+        // the shape out again.
+        store_answer("https://persist-seed.test/c", "\"seed-c\"", "C");
+        let mut reloaded = load_persisted(&file);
+        for _ in 0..64 {
+            if reloaded.answers.contains_key("https://persist-seed.test/c") {
+                break;
+            }
+            std::thread::yield_now();
+            store_answer("https://persist-seed.test/c", "\"seed-c\"", "C");
+            reloaded = load_persisted(&file);
+        }
+        let stood = reloaded
+            .answers
+            .get("https://persist-seed.test/c")
+            .expect("the fresh answer stands in the file");
+        assert_eq!(stood.etag, "\"seed-c\"");
+        assert_eq!(stood.body, "C");
+
+        // The process's own answers clear out: the registration
+        // stands for the process, and the later tests' stores should
+        // not ride these URLs.
+        forget_answer("https://persist-seed.test/a");
+        forget_answer("https://persist-seed.test/b");
+        forget_answer("https://persist-seed.test/c");
     }
 
     /// An answer that will not parse names its complaint — the error

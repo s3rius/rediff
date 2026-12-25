@@ -120,7 +120,7 @@ use crate::{
     comments::Reviewer,
     settings::DiffModePref,
     watcher::{self, Watcher},
-    worker::{self, ReviewTarget, WorkerHandle},
+    worker::{ReviewTarget, WorkerHandle},
 };
 // The root's trip-home test stands a dispatch through the review's
 // crate-visible door: the token type rides the test build alone.
@@ -502,22 +502,17 @@ impl ReviewScreen {
         self.weak_self = Some(weak);
     }
 
-    /// The header's back button: pop to the picker. The diff is no
-    /// longer being watched, so the language servers stop — the
-    /// splitters and the worktree stay for the next review of this
-    /// project. The page underneath refreshes: the tree may have
-    /// moved outside the app while this page was covered.
+    /// The header's back button: pop to the picker. The language
+    /// servers keep running — the splitters and the worktree stay for
+    /// the next review of this project, and a warm server answers the
+    /// next diff's questions without a restart. The page underneath
+    /// refreshes: the tree may have moved outside the app while this
+    /// page was covered.
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
         // The peek sheets are the review's — they go with the page.
         self.close_peek_sheets(cx);
         // So does the hover docs card standing over the diff.
         crate::hover_card::clear(self.weak.as_ref(), cx);
-        // Fire-and-forget: the worker processes it in order, after any
-        // split still in flight, and the servers restart lazily on
-        // the next review.
-        if !self.worker.send(worker::Job::StopLsp) {
-            tracing::warn!("the review worker is gone — language servers stop at shutdown");
-        }
         let stack = self.stack.clone();
         stack.update(cx, |stack, cx| {
             stack.pop(NavMotion::Immediate, cx);
@@ -534,7 +529,7 @@ impl ReviewScreen {
     /// The CANCEL button or ESC over a running split: fire the
     /// dispatch's cancel token — the worker drops whatever the split
     /// waits on with the future — and take the trip home: the back
-    /// button's own pop, the language servers' shutdown and all.
+    /// button's own pop.
     pub fn cancel_split(&mut self, cx: &mut Context<Self>) {
         if !self.session.loading() {
             return;
@@ -619,7 +614,11 @@ mod tests {
         },
     };
 
-    use crate::{chunk_display, settings::TestsFilter, worker::CancelToken};
+    use crate::{
+        chunk_display,
+        settings::TestsFilter,
+        worker::{self, CancelToken},
+    };
 
     use super::*;
 

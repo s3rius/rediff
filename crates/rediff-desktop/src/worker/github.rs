@@ -4,8 +4,9 @@
 //! (the thread's resolve, the comment's reply, edit, and delete, the
 //! run's approval), and the publish — together with the access module
 //! they all ride: the repo path to an authenticated client with a fresh
-//! token, the store kept current. The loop routes the jobs here; the
-//! protocol (`Job`, `Outcome`) stays in the worker's root.
+//! token, the store kept current. The pool's loop routes the jobs here
+//! — the list alone rides the worker, its guard reading the session;
+//! the protocol (`Job`, `Outcome`) stays in the worker's root.
 
 use futures::channel::oneshot;
 use rediff_core::{
@@ -19,27 +20,19 @@ use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::github_auth::{self, GithubAuth};
 
-use super::{ChecksAnswer, Job, Outcome, ProjectSession};
+use super::{ChecksAnswer, Job, Outcome};
 
-/// The GitHub reads: the pull-request list, the request's conversation,
-/// its reviews, the comment box's post, and the sign-in's face. Each
-/// rides the origin URL and the stored sign-in — the repo path alone —
-/// and answers its reply; the loop routes them here so the
-/// session-bound arms stay the loop's whole business.
-pub(super) fn dispatch_github_job(
-    runtime: &tokio::runtime::Runtime,
-    session: Option<&ProjectSession>,
-    job: Job,
-) {
+/// The GitHub reads and writes: the request's conversation, its
+/// reviews, the threads, the comment box's post, the sign-in's face,
+/// and the publish. Each rides the origin URL and the stored sign-in —
+/// the repo path alone — and answers its reply; the pool's loop routes
+/// them here.
+///
+/// The pull-request list is not one of them: its "no project is open"
+/// guard reads the session, which lives on the worker —
+/// [`dispatch_pull_list_job`] stands that job's body.
+pub(super) fn dispatch_github_job(runtime: &tokio::runtime::Runtime, job: Job) {
     match job {
-        Job::FetchPullRequests { repo, reply } => {
-            let outcome = runtime.block_on(fetch_pull_requests(
-                session,
-                &repo,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::PullRequests(outcome));
-        }
         Job::FetchPullRequestDiscussion {
             repo,
             number,
@@ -125,8 +118,40 @@ pub(super) fn dispatch_github_job(
                 runtime.block_on(fetch_user_avatar(github_auth::default_path().as_deref()));
             let _ = reply.send(Outcome::UserAvatar(outcome));
         }
-        _ => unreachable!("only the GitHub reads arrive"),
+        Job::SubmitPullRequestReview {
+            repo,
+            number,
+            event,
+            body,
+            comments,
+            reply,
+        } => {
+            // The publish is GitHub's own business too — the origin URL
+            // and the stored sign-in carry it, the repo path alone.
+            let outcome = publish_outcome(runtime, &repo, number, Some((event, body)), &comments);
+            let _ = reply.send(outcome);
+        }
+        _ => unreachable!("only the GitHub's jobs arrive"),
     }
+}
+
+/// The pull-request list's job body: the one GitHub job that rides the
+/// review worker — its "no project is open" guard reads the session,
+/// which lives there. The worker hands the session's standing as a
+/// plain fact; the fetch itself rides the repo path and the stored
+/// sign-in like every other.
+pub(super) fn dispatch_pull_list_job(
+    runtime: &tokio::runtime::Runtime,
+    project_open: bool,
+    repo: &std::path::Path,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(fetch_pull_requests(
+        project_open,
+        repo,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::PullRequests(outcome));
 }
 
 /// The checks' business: the head's check runs and the log sheet's
@@ -248,16 +273,18 @@ fn reply_review_comment_job(
 /// The open pull requests of `repo`'s GitHub origin: the repository
 /// from the origin URL, the sign-in from the store at `auth_file` —
 /// refreshed ahead of its expiry when the store carries the companion.
-/// `Ok(None)` when the integration does not apply — an origin that is
-/// no GitHub repository, or no stored sign-in to read the list with —
-/// and the picker hides the section; `Err` when the fetch itself
-/// failed or the sign-in died and a new one is owed.
+/// `project_open` stands the session's fact the caller read — the job
+/// rides the worker for this guard alone. `Ok(None)` when the
+/// integration does not apply — an origin that is no GitHub repository,
+/// or no stored sign-in to read the list with — and the picker hides
+/// the section; `Err` when no project stands, the fetch itself failed,
+/// or the sign-in died and a new one is owed.
 async fn fetch_pull_requests(
-    session: Option<&ProjectSession>,
+    project_open: bool,
     repo: &std::path::Path,
     auth_file: Option<&std::path::Path>,
 ) -> Result<Option<Vec<PullRequest>>, String> {
-    if session.is_none() {
+    if !project_open {
         return Err("no project is open".to_owned());
     }
     // The integration applies only with a GitHub origin and a stored
@@ -658,31 +685,27 @@ async fn publish_to_github(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        teardown_session,
-        tests::{open, runtime},
-    };
+    use super::super::tests::runtime;
     use super::*;
     use crate::testutil::{repo_with_branches, run_git};
 
     #[test]
     fn the_pull_request_list_needs_a_github_origin_and_a_sign_in() {
-        // No session: the job has nothing to read a sign-in from.
+        // No project standing: the job says so rather than fetching —
+        // the guard the worker's session stands for.
         let dir = repo_with_branches();
         let auth_file = dir.path().join("github_token.json");
         let auth_file = Some(auth_file.as_path());
         assert_eq!(
-            runtime().block_on(fetch_pull_requests(None, dir.path(), auth_file)),
+            runtime().block_on(fetch_pull_requests(false, dir.path(), auth_file)),
             Err("no project is open".to_owned())
         );
 
         // No origin at all: the section stays hidden, silently.
-        let session = open(dir.path());
         assert_eq!(
-            runtime().block_on(fetch_pull_requests(Some(&session), dir.path(), auth_file)),
+            runtime().block_on(fetch_pull_requests(true, dir.path(), auth_file)),
             Ok(None)
         );
-        teardown_session(&runtime(), session);
 
         // An origin that is no GitHub repository: the same silence.
         run_git(
@@ -694,12 +717,10 @@ mod tests {
                 "https://gitlab.com/owner/repo.git",
             ],
         );
-        let session = open(dir.path());
         assert_eq!(
-            runtime().block_on(fetch_pull_requests(Some(&session), dir.path(), auth_file)),
+            runtime().block_on(fetch_pull_requests(true, dir.path(), auth_file)),
             Ok(None)
         );
-        teardown_session(&runtime(), session);
 
         // A GitHub origin but no stored sign-in: the same silence —
         // the list needs one to read. (The origin URL is never dialled
@@ -713,12 +734,10 @@ mod tests {
                 "git@github.com:owner/repo.git",
             ],
         );
-        let session = open(dir.path());
         assert_eq!(
-            runtime().block_on(fetch_pull_requests(Some(&session), dir.path(), auth_file)),
+            runtime().block_on(fetch_pull_requests(true, dir.path(), auth_file)),
             Ok(None)
         );
-        teardown_session(&runtime(), session);
     }
 
     #[test]
@@ -742,9 +761,8 @@ mod tests {
                 avatar_url: None,
             },
         );
-        let session = open(dir.path());
         let outcome = runtime().block_on(fetch_pull_requests(
-            Some(&session),
+            true,
             dir.path(),
             Some(auth_file.as_path()),
         ));
@@ -752,7 +770,6 @@ mod tests {
             Err(message) => assert!(message.contains("sign in again"), "{message}"),
             Ok(other) => panic!("the expired sign-in must be an error, not {other:?}"),
         }
-        teardown_session(&runtime(), session);
     }
 
     /// The avatar ask's preconditions: no stored sign-in says so in as

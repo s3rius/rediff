@@ -160,7 +160,16 @@ impl ProjectScreen {
         if let Some(cached) =
             cache::pr::lookup(cache::pr::default_dir().as_deref(), &info.repo_root)
         {
+            tracing::debug!(
+                "the pull-request cache stood up for {} — the fresh fetch replaces it in the background",
+                info.repo_root.display()
+            );
             delegate.update_pull_requests(&cached, true);
+        } else {
+            tracing::debug!(
+                "the pull-request cache holds nothing for {} — the list waits for the fetch",
+                info.repo_root.display()
+            );
         }
         // The search input and the list need the window at hand; they are
         // built once and never replaced — every refresh updates the
@@ -321,6 +330,10 @@ impl ProjectScreen {
             // The fresh list stands in the cache too: the next entry
             // stands up on it at once.
             cache::pr::store(cache::pr::default_dir().as_deref(), self.repo_root(), pulls);
+            tracing::debug!(
+                "the pull-request cache stands the fresh list for {} — the next entry renders it at once",
+                self.repo_root().display()
+            );
         }
     }
 
@@ -757,6 +770,10 @@ fn apply_pull_outcome(
                 cache::pr::default_dir().as_deref(),
                 &screen.repo_root,
                 &pulls,
+            );
+            tracing::debug!(
+                "the pull-request cache stands the fresh list for {} — the next entry renders it at once",
+                screen.repo_root.display()
             );
         }
         Some(Outcome::PullRequests(Ok(None))) => {
