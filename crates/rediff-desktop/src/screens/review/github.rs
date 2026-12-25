@@ -2,11 +2,12 @@
 //! comments — and the review's verdict — to the pull request being
 //! reviewed, the request's own merge and close, and the reviewer's own
 //! avatar — asked of the API when the stored sign-in carries no image
-//! yet. One publish rides from here: the approve/reject review, which
-//! carries every comment in the store as inline review comments under
-//! the verdict. Beside it stand the request's two ends — the merge into
-//! the base branch and the close without merging — each riding one at a
-//! time under the pull-request section's buttons. A publish in flight stands
+//! yet. One publish rides from here: the review itself — approve,
+//! request changes, or comment without a verdict — which carries every
+//! comment in the store as inline review comments under it. Beside it
+//! stand the request's two ends — the merge into the base branch and
+//! the close without merging — each riding one at a time under the
+//! pull-request section's buttons. A publish in flight stands
 //! the buttons down until its answer lands; the comments it carried
 //! leave the store by their very identity once it does — GitHub carries
 //! them now, and the refetch that follows stands them up as threads — so
@@ -116,12 +117,12 @@ impl ReviewScreen {
         .detach();
     }
 
-    /// The approve/reject button: submit the review for the pull
-    /// request — the verdict event, the section's box's comment, and
-    /// every comment in the store riding as an inline review comment.
-    /// The review body is optional: an approval without one stands as
-    /// GitHub accepts it. Crate-visible: the root's status-bar test
-    /// publishes through it.
+    /// The review section's buttons: submit the review for the pull
+    /// request — the event (approve, request changes, or comment), the
+    /// section's box's comment, and every comment in the store riding
+    /// as an inline review comment. The review body is optional: an
+    /// approval without one stands as GitHub accepts it. Crate-visible:
+    /// the root's status-bar test publishes through it.
     pub(crate) fn submit_review(&mut self, event: ReviewEvent, cx: &mut Context<Self>) {
         let Some(number) = self.pr_number() else {
             return;

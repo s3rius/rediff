@@ -1357,20 +1357,26 @@ fn view_setting_row(label: &'static str, control: impl IntoElement) -> gpui_kit:
 }
 
 /// The review section's rows: the review comment the verdict carries,
-/// and the verdict itself — Approve and Request changes, the API's
-/// word for rejecting. Every comment in the store rides along with the
-/// review; the muted line under the buttons counts them. One publish
-/// stands at a time: both buttons stand down while it is in flight.
+/// and the verdict itself — Approve, Request changes (the API's word
+/// for rejecting), and Comment, the verdict-less review. Every comment
+/// in the store rides along with the review; the muted line under the
+/// buttons counts them. One publish stands at a time: all three
+/// buttons stand down while it is in flight.
 fn pr_review_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
     let drafts = screen.draft_comments().len();
     let weak_approve = screen.weak_self.clone();
     let weak_reject = screen.weak_self.clone();
-    // The two verdict buttons share the row evenly: `flex_1` on each —
-    // grow from a zero basis. A full width would not do: the button's
-    // own render stands flex-shrink at zero, so two full-width buttons
-    // overflow the row and the second lands outside the sidebar, under
-    // the diff pane.
+    let weak_comment = screen.weak_self.clone();
+    // The buttons stand at their content widths: the button's own
+    // render stands flex-shrink at zero, so a full width would
+    // overflow the row and the last button land outside the sidebar,
+    // under the diff pane. Three content widths do not fit the
+    // sidebar's default width, so the row wraps — the two verdict
+    // buttons stand on the first line, the Comment button wraps
+    // beneath, and all three stand on one line once the sidebar is
+    // dragged wide enough. The `flex_1` on each keeps them sharing
+    // the row should the render ever grow them again.
     let approve = Button::new("pr-approve")
         .debug_selector(|| "pr-approve".to_owned())
         .small()
@@ -1402,6 +1408,24 @@ fn pr_review_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyEle
                 screen.submit_review(ReviewEvent::RequestChanges, cx);
             });
         });
+    let comment = Button::new("pr-comment")
+        .debug_selector(|| "pr-comment".to_owned())
+        .outline()
+        .small()
+        .flex_1()
+        // Beyond the default bundle's reach: the catalog's comment icon,
+        // stood in main.rs's asset list beside it.
+        .icon(gpui_kit::assets::IconName::MessageSquareText)
+        .label("Comment")
+        .tooltip("Comment without a verdict — every new comment rides along with the review")
+        .accessibility_label("Comment on the pull request")
+        .disabled(screen.publishing)
+        .loading(screen.publishing)
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak_comment.as_ref(), cx, |screen, cx| {
+                screen.submit_review(ReviewEvent::Comment, cx);
+            });
+        });
     v_flex()
         .debug_selector(|| "pr-review-rows".to_owned())
         .flex_none()
@@ -1414,7 +1438,14 @@ fn pr_review_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyEle
         .when_some(screen.review_body.clone(), |this, body| {
             this.child(Textarea::new(&body).w_full().h(rems(3.)))
         })
-        .child(h_flex().gap_1().child(approve).child(reject))
+        .child(
+            h_flex()
+                .gap_1()
+                .flex_wrap()
+                .child(approve)
+                .child(reject)
+                .child(comment),
+        )
         .child(div().text_xs().text_color(muted).child(if drafts == 0 {
             "No new comments to publish".to_owned()
         } else if drafts == 1 {

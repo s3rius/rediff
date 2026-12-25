@@ -45,7 +45,8 @@ use gpui_kit::{
 // for; the app reaches beyond it: the sidebar's projects-list item
 // wants the catalog's List, the command palette the PackagePlus,
 // FolderPlus, and Git's trio, the pull-request section's merge and
-// close buttons the GitMerge and GitPullRequestClosed, the review sheet's
+// close buttons the GitMerge and GitPullRequestClosed, the review
+// section's Comment button the MessageSquareText, the review sheet's
 // jump arrow the ArrowUpRight, the checks sheet's download button the
 // Download, and the sidebar's Checks section the status icons — Clock,
 // X, Circle, CircleDot, and CircleMinus — none of them in the bundle,
@@ -64,6 +65,7 @@ gpui_kit::assets::icon_assets!(
         GitFork,
         GitMerge,
         GitPullRequestClosed,
+        MessageSquareText,
         Clock,
         X,
         Circle,
@@ -251,6 +253,7 @@ mod tests {
             "icons/git-fork.svg",
             "icons/git-merge.svg",
             "icons/git-pull-request-closed.svg",
+            "icons/message-square-text.svg",
             "icons/clock.svg",
             "icons/x.svg",
             "icons/circle.svg",

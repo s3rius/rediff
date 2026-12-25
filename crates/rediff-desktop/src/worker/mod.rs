@@ -392,7 +392,7 @@ pub enum Job {
         base: String,
         reply: oneshot::Sender<Outcome>,
     },
-    /// Submit a review for pull request `number` on GitHub: the verdict
+    /// Submit a review for pull request `number` on GitHub: the review
     /// event, the optional review body, and the inline comments — all
     /// published as one against the pull request's head commit.
     /// Replies with how it landed; the screen removes exactly the
