@@ -108,7 +108,7 @@ pub struct LspProcessConfig {
     pub args: Vec<String>,
     /// The working directory, when it differs from the inherited one.
     pub working_directory: Option<PathBuf>,
-    /// Environment added on top of the inherited one — `ty`'s `VIRTUAL_ENV`
+    /// Environment added on top of the inherited one — `pyrefly`'s `VIRTUAL_ENV`
     /// and rust-analyzer's `CARGO_TARGET_DIR` ride here.
     pub environment: Vec<(String, String)>,
     /// The startup and request deadlines every call observes.

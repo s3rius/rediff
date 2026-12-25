@@ -214,18 +214,18 @@ version = "0.14.1"
 "windows-x86_64" = "https://github.com/coder3101/protols/releases/download/{version}/protols-x86_64-pc-windows-msvc.zip"
 
 # Python. The tag and asset names carry no version prefix; each archive
-# nests the binary under a per-target directory (`ty-<target>/ty`), and
-# members are matched by file name, so no `path` is needed.
+# holds the bare binary at its root, and members are matched by file
+# name, so no `path` is needed.
 [[lsp_autodownload.bin]]
-name = "ty"
-version = "1.5.0"
+name = "pyrefly"
+version = "1.5.3"
 [lsp_autodownload.bin.links]
-"linux-x86_64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-x86_64-unknown-linux-gnu.tar.gz"
-"linux-aarch64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-aarch64-unknown-linux-gnu.tar.gz"
-"macos-x86_64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-x86_64-apple-darwin.tar.gz"
-"macos-aarch64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-aarch64-apple-darwin.tar.gz"
-"windows-x86_64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-x86_64-pc-windows-msvc.zip"
-"windows-aarch64" = "https://github.com/astral-sh/ty/releases/download/{version}/ty-aarch64-pc-windows-msvc.zip"
+"linux-x86_64" = "https://github.com/pyrefly-org/pyrefly/releases/download/{version}/pyrefly-linux-x86_64.tar.gz"
+"linux-aarch64" = "https://github.com/pyrefly-org/pyrefly/releases/download/{version}/pyrefly-linux-arm64.tar.gz"
+"macos-x86_64" = "https://github.com/pyrefly-org/pyrefly/releases/download/{version}/pyrefly-macos-x86_64.tar.gz"
+"macos-aarch64" = "https://github.com/pyrefly-org/pyrefly/releases/download/{version}/pyrefly-macos-arm64.tar.gz"
+"windows-x86_64" = "https://github.com/pyrefly-org/pyrefly/releases/download/{version}/pyrefly-windows-x86_64.zip"
+"windows-aarch64" = "https://github.com/pyrefly-org/pyrefly/releases/download/{version}/pyrefly-windows-arm64.zip"
 
 # Kotlin. The server is a whole IntelliJ-platform tree — the launcher
 # needs its `lib`, `plugins` and bundled JBR beside it — so the tree is

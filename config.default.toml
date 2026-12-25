@@ -98,10 +98,10 @@ root_markers = ["Cargo.toml", ".git"]
 language_ids = {}
 
 # Python.
-[lsp.ty]
-cmd = ["ty", "server"]
+[lsp.pyrefly]
+cmd = ["pyrefly", "lsp"]
 file_extensions = ["py", "py3", "pyi"]
-root_markers = ["ty.toml", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", ".git"]
+root_markers = ["pyrefly.toml", "pyproject.toml", "setup.py", "mypy.ini", "pyrightconfig.json", ".git"]
 language_ids = {}
 
 # Go.

@@ -16,7 +16,7 @@ use crate::{config::LspWarmup, lsp::process::LspProcess};
 /// environment and no notification forwarding.
 pub trait ServerAdapter {
     /// Environment variables for the server process, on top of the
-    /// inherited one — `ty`'s virtualenv rides here. The default names
+    /// inherited one — `pyrefly`'s virtualenv rides here. The default names
     /// none.
     fn environment(&self, _cx: &ServerContext<'_>) -> Vec<(String, String)> {
         Vec::new()
@@ -70,7 +70,7 @@ impl ServerContext<'_> {
     /// layout, so the anchor's path inside the review tree lands on its
     /// counterpart inside the checkout. This is where an adapter starts
     /// resolving everything the checkout holds that the review tree
-    /// does not — `ty`'s virtualenv walk and rust-analyzer's cargo
+    /// does not — `pyrefly`'s virtualenv walk and rust-analyzer's cargo
     /// `target` walk both begin here — and what they must resolve from,
     /// rather than the checkout root itself: a monorepo keeps its
     /// per-app environments and build artifacts below the app's own

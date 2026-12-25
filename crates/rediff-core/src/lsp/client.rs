@@ -19,7 +19,7 @@ use super::{
     definitions::Definition,
     hover::HoverDocs,
     process::{LspProcess, LspProcessConfig},
-    servers::{rust_analyzer::RustAnalyzer, ty::Ty, vue::Vue},
+    servers::{pyrefly::Pyrefly, rust_analyzer::RustAnalyzer, vue::Vue},
     traits::{ServerAdapter, ServerContext},
 };
 use crate::{
@@ -109,8 +109,8 @@ impl LSPClient {
     /// Point the servers started from here at `checkout`: every server
     /// with an adapter is spawned with the environment that adapter
     /// names for it, resolved from where the server roots mirrored
-    /// onto the checkout — `ty`, for one, gets `VIRTUAL_ENV` pointing
-    /// at the virtualenv closest to its root, rust-analyzer
+    /// onto the checkout — `pyrefly`, for one, gets `VIRTUAL_ENV`
+    /// pointing at the virtualenv closest to its root, rust-analyzer
     /// `CARGO_TARGET_DIR` at the cargo `target` serving its — so
     /// dependency resolution, build-artifact reuse, and the library
     /// docs they feed come from the checkout's environment instead of
@@ -959,8 +959,8 @@ impl Drop for LSPClient {
 /// notification forwarding. More keys join as servers need handling.
 fn adapter_for(name: &str) -> Option<&'static (dyn ServerAdapter + Sync)> {
     match name {
+        "pyrefly" => Some(&Pyrefly),
         "rust-analyzer" => Some(&RustAnalyzer),
-        "ty" => Some(&Ty),
         "vue-language-server" => Some(&Vue),
         _ => None,
     }
@@ -1478,7 +1478,7 @@ mod tests {
     #[test]
     fn adapter_for_claims_the_known_servers() {
         assert!(adapter_for("rust-analyzer").is_some());
-        assert!(adapter_for("ty").is_some());
+        assert!(adapter_for("pyrefly").is_some());
         assert!(adapter_for("vue-language-server").is_some());
         assert!(adapter_for("gopls").is_none());
         assert!(adapter_for("").is_none());

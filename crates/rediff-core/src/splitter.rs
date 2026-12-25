@@ -84,7 +84,7 @@ impl Splitter {
     /// checkout the review tree was materialized from. Every server
     /// started from here is spawned with the environment its adapter
     /// names for it, each resolved from the directory the server roots
-    /// at mirrored onto the checkout: `ty`'s `VIRTUAL_ENV` the
+    /// at mirrored onto the checkout: `pyrefly`'s `VIRTUAL_ENV` the
     /// virtualenv closest to it — a monorepo's per-app `.venv`, a
     /// plain project's root one — and rust-analyzer's
     /// `CARGO_TARGET_DIR` the cargo `target` serving it, so the

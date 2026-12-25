@@ -45,7 +45,7 @@ impl ServerAdapter for RustAnalyzer {
     /// the sharing honest: packages whose inputs differ still
     /// rebuild. The root the server was started on decides *which*
     /// `target`: a monorepo keeps one per app, so the anchor maps
-    /// the root onto the checkout the same way the Python `ty`
+    /// the root onto the checkout the same way the Python `pyrefly`
     /// adapter maps its virtualenv — see [`checkout_target`].
     /// Without a checkout, the server keeps whatever the inherited
     /// environment carries.
