@@ -1,6 +1,7 @@
 //! The comment controls and composers the review screen's surfaces
-//! share: the diff's thread cards, the review sheet's messages, and
-//! the inline draft beneath a commented line.
+//! share: the diff's thread cards, the review sheet's messages, the
+//! inline draft beneath a commented line, and the overview sheet's
+//! conversation box.
 //!
 //! One implementation rides every surface. The Reply/Edit/Delete row
 //! and the composers were written once per surface — and the copies
@@ -34,44 +35,64 @@ use crate::entity;
 use super::{ReviewScreen, SaveComment};
 
 /// The surface a comment's controls and composers stand on: the diff's
-/// thread cards or the review sheet's messages. The surface names the
-/// handlers the controls dispatch to and the ids they carry — the shape
-/// is one, written once in this module.
+/// thread cards, the review sheet's messages, or the overview sheet's
+/// conversation comments. The surface names the handlers the controls
+/// dispatch to and the ids they carry — the shape is one, written once
+/// in this module.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum CommentSurface {
     /// The diff's inline thread cards.
     Thread,
     /// The review sheet's messages.
     Sheet,
+    /// The overview sheet's conversation comments — posted on the
+    /// request itself rather than on a line of its diff.
+    Overview,
 }
 
 impl CommentSurface {
     /// The id prefix the surface's control buttons carry: `thread` for
-    /// the diff's cards, `review-sheet` for the sheet's messages.
+    /// the diff's cards, `review-sheet` for the sheet's messages,
+    /// `overview` for the conversation's.
     const fn id_prefix(self) -> &'static str {
         match self {
             Self::Thread => "thread",
             Self::Sheet => "review-sheet",
+            Self::Overview => "overview",
         }
     }
 
     /// The id prefix the surface's composers carry: nothing for the
     /// diff's cards (`reply-composer`), `sheet-` for the sheet's
-    /// messages (`sheet-reply-composer`).
+    /// messages (`sheet-reply-composer`), `overview-` for the
+    /// conversation's (`overview-edit-composer`).
     const fn composer_prefix(self) -> &'static str {
         match self {
             Self::Thread => "",
             Self::Sheet => "sheet-",
+            Self::Overview => "overview-",
         }
+    }
+
+    /// Whether the surface's comments carry a reply control: the
+    /// diff's thread cards' and the review sheet's do — every comment
+    /// GitHub carries stands one — while the conversation's carry
+    /// none: the conversation is flat, GitHub offers no reply there,
+    /// and the overview sheet's comment box answers anew.
+    const fn carries_reply(self) -> bool {
+        !matches!(self, Self::Overview)
     }
 }
 
 /// The control row over one comment the reviewer can act on: **Reply**
 /// stands on every comment GitHub carries — the reviewer can answer it
 /// — and **Edit** and **Delete** stand on the reviewer's own alone. One
-/// row, both surfaces: the diff's thread cards and the sheet's messages
-/// ride it alike, so the controls never drift apart again. The row
-/// stands whole — Edit and Delete are never gated on Reply's presence.
+/// row, every surface: the diff's thread cards, the sheet's messages,
+/// and the conversation's comments ride it alike, so the controls
+/// never drift apart again. The row stands whole — Edit and Delete are
+/// never gated on Reply's presence. The conversation's comments carry
+/// no Reply: the conversation is flat, and the overview sheet's
+/// comment box answers anew.
 ///
 /// `database_id` is the comment's GitHub ID (`None` for the reviewer's
 /// in-flight replies, which carry no controls); `body` is the comment's
@@ -86,22 +107,32 @@ pub(super) fn comment_action_row(
 ) -> Option<gpui_kit::AnyElement> {
     let prefix = surface.id_prefix();
     // The reply control: every comment GitHub carries stands one — the
-    // composer opens beneath the comment it answers.
-    let reply = database_id.map(|id| {
-        let weak_reply = weak.cloned();
-        Button::new(format!("{prefix}-reply-{id}"))
-            .debug_selector(move || format!("{prefix}-reply-{id}"))
-            .ghost()
-            .xsmall()
-            .label("Reply")
-            .tooltip("Reply to this comment on GitHub")
-            .on_click(move |_, window, cx| {
-                entity::with_weak(weak_reply.as_ref(), cx, move |screen, cx| match surface {
-                    CommentSurface::Thread => screen.start_reply(id, window, cx),
-                    CommentSurface::Sheet => screen.start_sheet_reply(id, window, cx),
-                });
-            })
-    });
+    // composer opens beneath the comment it answers. The conversation's
+    // carry none: the conversation is flat, and the overview sheet's
+    // comment box answers anew.
+    let reply = if surface.carries_reply() {
+        database_id.map(|id| {
+            let weak_reply = weak.cloned();
+            Button::new(format!("{prefix}-reply-{id}"))
+                .debug_selector(move || format!("{prefix}-reply-{id}"))
+                .ghost()
+                .xsmall()
+                .label("Reply")
+                .tooltip("Reply to this comment on GitHub")
+                .on_click(move |_, window, cx| {
+                    entity::with_weak(weak_reply.as_ref(), cx, move |screen, cx| match surface {
+                        CommentSurface::Thread => screen.start_reply(id, window, cx),
+                        CommentSurface::Sheet => screen.start_sheet_reply(id, window, cx),
+                        // The conversation carries no reply — the row
+                        // never stands one; the arm stands for the
+                        // match's exhaustiveness alone.
+                        CommentSurface::Overview => {}
+                    });
+                })
+        })
+    } else {
+        None
+    };
     // The edit and the withdrawal: the reviewer's own comments GitHub
     // carries alone — GitHub's controls on their own words.
     let is_mine = my_login.is_some_and(|login| author == login);
@@ -126,10 +157,14 @@ pub(super) fn comment_action_row(
                         CommentSurface::Sheet => {
                             screen.start_sheet_edit(id, edit_body, window, cx);
                         }
+                        CommentSurface::Overview => {
+                            screen.start_overview_edit(id, edit_body, window, cx);
+                        }
                     });
                 });
             // The withdrawal: the comment leaves at once, the refusal
-            // restoring it through the refetch.
+            // restoring it through the refetch. The conversation's
+            // comments withdraw from the conversation's own store.
             let weak_delete = weak.cloned();
             let delete = Button::new(format!("{prefix}-delete-{id}"))
                 .debug_selector(move || format!("{prefix}-delete-{id}"))
@@ -138,8 +173,13 @@ pub(super) fn comment_action_row(
                 .label("Delete")
                 .tooltip("Delete this comment on GitHub")
                 .on_click(move |_, _, cx| {
-                    entity::with_weak(weak_delete.as_ref(), cx, |screen, cx| {
-                        screen.delete_thread_comment(id, cx);
+                    entity::with_weak(weak_delete.as_ref(), cx, move |screen, cx| match surface {
+                        CommentSurface::Overview => {
+                            screen.delete_conversation_comment(id, cx);
+                        }
+                        CommentSurface::Thread | CommentSurface::Sheet => {
+                            screen.delete_thread_comment(id, cx);
+                        }
                     });
                 });
             (Some(edit), Some(delete))
@@ -171,7 +211,7 @@ pub(super) fn comment_action_row(
 /// button's word. `cancel` and `save` dispatch the handlers through
 /// the handles the caller owns — they ride the button and the binding
 /// alike, one handler per door.
-fn composer_box(
+pub(super) fn composer_box(
     id_base: &str,
     input: &Entity<TextareaState>,
     save_label: &'static str,
@@ -239,9 +279,9 @@ pub(super) fn draft_composer(
 
 /// The reply composer beneath the comment it answers: the rich box plus
 /// its controls — Save posts the reply immediately (the optimistic card
-/// standing in its place), Cancel discards it. One composer, both
-/// surfaces: the surface names the handlers and the ids. The composer is
-/// written where it sits, never in a popup.
+/// standing in its place), Cancel discards it. One composer, every
+/// surface that carries a reply: the surface names the handlers and
+/// the ids. The composer is written where it sits, never in a popup.
 pub(super) fn reply_composer(
     input: Option<&Entity<TextareaState>>,
     surface: CommentSurface,
@@ -261,12 +301,16 @@ pub(super) fn reply_composer(
             entity::with_weak(weak_cancel.as_ref(), cx, |screen, cx| match surface {
                 CommentSurface::Thread => screen.cancel_reply(cx),
                 CommentSurface::Sheet => screen.cancel_sheet_reply(cx),
+                // The conversation carries no reply composer — the
+                // arm stands for the match's exhaustiveness alone.
+                CommentSurface::Overview => {}
             });
         },
         move |cx| {
             entity::with_weak(weak_save.as_ref(), cx, |screen, cx| match surface {
                 CommentSurface::Thread => screen.save_reply(cx),
                 CommentSurface::Sheet => screen.save_sheet_reply(cx),
+                CommentSurface::Overview => {}
             });
         },
     )
@@ -275,7 +319,7 @@ pub(super) fn reply_composer(
 /// The edit composer beneath the comment it rewrites: the rich box over
 /// the comment's current text plus its controls — Save posts the edit
 /// (the new body standing over the comment at once), Cancel discards it.
-/// One composer, both surfaces: the surface names the handlers and the
+/// One composer, every surface: the surface names the handlers and the
 /// ids. The composer is written where it sits, never in a popup.
 pub(super) fn edit_composer(
     input: Option<&Entity<TextareaState>>,
@@ -296,12 +340,14 @@ pub(super) fn edit_composer(
             entity::with_weak(weak_cancel.as_ref(), cx, |screen, cx| match surface {
                 CommentSurface::Thread => screen.cancel_edit(cx),
                 CommentSurface::Sheet => screen.cancel_sheet_edit(cx),
+                CommentSurface::Overview => screen.cancel_overview_edit(cx),
             });
         },
         move |cx| {
             entity::with_weak(weak_save.as_ref(), cx, |screen, cx| match surface {
                 CommentSurface::Thread => screen.save_edit(cx),
                 CommentSurface::Sheet => screen.save_sheet_edit(cx),
+                CommentSurface::Overview => screen.save_overview_edit(cx),
             });
         },
     )

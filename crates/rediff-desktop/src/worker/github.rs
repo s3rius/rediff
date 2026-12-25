@@ -2,12 +2,12 @@
 //! the reads (the pull-request list, the conversation, the reviews, the
 //! threads, the checks and their logs, the sign-in's face), the writes
 //! (the thread's resolve, the comment's reply, edit, and delete, the
-//! run's approval, the request's merge and close), and the publish —
-//! together with the access module they all ride: the repo path to an
-//! authenticated client with a fresh token, the store kept current. The
-//! pool's loop routes the jobs here — the list alone rides the worker,
-//! its guard reading the session; the protocol (`Job`, `Outcome`) stays
-//! in the worker's root.
+//! conversation's post, the run's approval, the request's merge and
+//! close), and the publish — together with the access module they all
+//! ride: the repo path to an authenticated client with a fresh token,
+//! the store kept current. The pool's loop routes the jobs here — the
+//! list alone rides the worker, its guard reading the session; the
+//! protocol (`Job`, `Outcome`) stays in the worker's root.
 
 use futures::channel::oneshot;
 use rediff_core::{
@@ -39,36 +39,21 @@ pub(super) fn dispatch_github_job(runtime: &tokio::runtime::Runtime, job: Job) {
             number,
             reply,
         } => {
-            let outcome = runtime.block_on(fetch_pull_request_discussion(
-                &repo,
-                number,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::PullRequestDiscussion(outcome));
+            fetch_pull_request_discussion_job(runtime, &repo, number, reply);
         }
         Job::FetchPullRequestReviews {
             repo,
             number,
             reply,
         } => {
-            let outcome = runtime.block_on(fetch_pull_request_reviews(
-                &repo,
-                number,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::PullRequestReviews(outcome));
+            fetch_pull_request_reviews_job(runtime, &repo, number, reply);
         }
         Job::FetchReviewThreads {
             repo,
             number,
             reply,
         } => {
-            let outcome = runtime.block_on(fetch_review_threads(
-                &repo,
-                number,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::ReviewThreads(outcome));
+            fetch_review_threads_job(runtime, &repo, number, reply);
         }
         Job::ResolveThread {
             thread_id,
@@ -91,12 +76,7 @@ pub(super) fn dispatch_github_job(runtime: &tokio::runtime::Runtime, job: Job) {
             database_id,
             reply,
         } => {
-            let outcome = runtime.block_on(delete_review_comment(
-                &repo,
-                database_id,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::CommentDeleted(outcome));
+            delete_review_comment_job(runtime, &repo, database_id, reply);
         }
         Job::UpdateReviewComment {
             repo,
@@ -104,13 +84,30 @@ pub(super) fn dispatch_github_job(runtime: &tokio::runtime::Runtime, job: Job) {
             body,
             reply,
         } => {
-            let outcome = runtime.block_on(update_review_comment(
-                &repo,
-                database_id,
-                &body,
-                github_auth::default_path().as_deref(),
-            ));
-            let _ = reply.send(Outcome::CommentUpdated(outcome));
+            update_review_comment_job(runtime, &repo, database_id, &body, reply);
+        }
+        Job::PostPullRequestComment {
+            repo,
+            number,
+            body,
+            reply,
+        } => {
+            post_pull_request_comment_job(runtime, &repo, number, &body, reply);
+        }
+        Job::DeletePullRequestComment {
+            repo,
+            comment_id,
+            reply,
+        } => {
+            delete_conversation_comment_job(runtime, &repo, comment_id, reply);
+        }
+        Job::UpdatePullRequestComment {
+            repo,
+            comment_id,
+            body,
+            reply,
+        } => {
+            update_conversation_comment_job(runtime, &repo, comment_id, &body, reply);
         }
         Job::FetchUserAvatar { reply } => {
             // The face is the sign-in's own business — the store's
@@ -295,6 +292,55 @@ fn rerun_workflow_runs_job(
     let _ = reply.send(Outcome::WorkflowRerun(outcome));
 }
 
+/// The request's own page: its description, the two ends it stands
+/// between, and the conversation comments — the overview sheet's
+/// fetch.
+fn fetch_pull_request_discussion_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    number: u64,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(fetch_pull_request_discussion(
+        repo,
+        number,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::PullRequestDiscussion(outcome));
+}
+
+/// The request's review list: the submitted reviews of `repo`'s pull
+/// request `number` — the sidebar's list's fetch.
+fn fetch_pull_request_reviews_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    number: u64,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(fetch_pull_request_reviews(
+        repo,
+        number,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::PullRequestReviews(outcome));
+}
+
+/// The request's threads: GitHub's own grouping of the feedback — the
+/// diff's inline cards' fetch — of `repo`'s pull request `number`.
+fn fetch_review_threads_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    number: u64,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(fetch_review_threads(
+        repo,
+        number,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::ReviewThreads(outcome));
+}
+
 /// The thread's resolve: the mutation keys on the thread's global node
 /// ID — no repository-scoped URL: the client rides the stored sign-in
 /// alone.
@@ -330,6 +376,96 @@ fn reply_review_comment_job(
         github_auth::default_path().as_deref(),
     ));
     let _ = reply.send(Outcome::CommentReplied(outcome));
+}
+
+/// The review comment's withdrawal: the reviewer's own review comment
+/// deleted from `repo`'s pull request — the thread card's row's
+/// withdrawal.
+fn delete_review_comment_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    comment_id: u64,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(delete_review_comment(
+        repo,
+        comment_id,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::CommentDeleted(outcome));
+}
+
+/// The review comment's edit: the reviewer's own review comment's new
+/// body rewritten on `repo`'s pull request — the thread card's row's
+/// edit.
+fn update_review_comment_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    comment_id: u64,
+    body: &str,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(update_review_comment(
+        repo,
+        comment_id,
+        body,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::CommentUpdated(outcome));
+}
+
+/// The conversation comment's post: the text rides to GitHub on the
+/// request itself — `repo`'s pull request `number`, the overview
+/// sheet's comment box's post.
+fn post_pull_request_comment_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    number: u64,
+    body: &str,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(post_pull_request_comment(
+        repo,
+        number,
+        body,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::CommentPosted(outcome));
+}
+
+/// The conversation comment's withdrawal: the comment leaves GitHub —
+/// `repo`'s pull request, the overview sheet's row's withdrawal.
+fn delete_conversation_comment_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    comment_id: u64,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(delete_conversation_comment(
+        repo,
+        comment_id,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::CommentDeleted(outcome));
+}
+
+/// The conversation comment's edit: the new body rides to GitHub on
+/// the request itself — `repo`'s pull request, the overview sheet's
+/// row's edit.
+fn update_conversation_comment_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    comment_id: u64,
+    body: &str,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(update_conversation_comment(
+        repo,
+        comment_id,
+        body,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::CommentUpdated(outcome));
 }
 
 /// The open pull requests of `repo`'s GitHub origin: the repository
@@ -389,9 +525,10 @@ async fn fetch_pull_requests(
     Ok(Some(pulls))
 }
 
-/// The conversation comments of `repo`'s pull request `number`: the
-/// origin URL and the stored sign-in carry the call — the same context
-/// every GitHub read rides — the repo path alone.
+/// The pull request's own page — its description, the two ends it
+/// stands between, and the conversation comments: the origin URL and
+/// the stored sign-in carry the call — the same context every GitHub
+/// read rides — the repo path alone.
 async fn fetch_pull_request_discussion(
     repo: &std::path::Path,
     number: u64,
@@ -400,6 +537,56 @@ async fn fetch_pull_request_discussion(
     let (client, github_repo) = github_context(repo, auth_file).await?;
     client
         .fetch_pull_request_discussion(&github_repo, number)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The conversation comment posted on `repo`'s pull request `number` —
+/// the overview sheet's comment box's post: the origin URL and the
+/// stored sign-in carry the call — the same context every GitHub read
+/// rides — the repo path alone.
+async fn post_pull_request_comment(
+    repo: &std::path::Path,
+    number: u64,
+    body: &str,
+    auth_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .post_pull_request_comment(&github_repo, number, body)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The conversation comment withdrawn from `repo`'s pull request —
+/// the overview sheet's row's withdrawal: the origin URL and the
+/// stored sign-in carry the call — the same context every GitHub read
+/// rides — the repo path alone.
+async fn delete_conversation_comment(
+    repo: &std::path::Path,
+    comment_id: u64,
+    auth_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .delete_conversation_comment(&github_repo, comment_id)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The conversation comment rewritten on `repo`'s pull request — the
+/// overview sheet's row's edit: the origin URL and the stored sign-in
+/// carry the call — the same context every GitHub read rides — the
+/// repo path alone.
+async fn update_conversation_comment(
+    repo: &std::path::Path,
+    comment_id: u64,
+    body: &str,
+    auth_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .update_conversation_comment(&github_repo, comment_id, body)
         .await
         .map_err(|err| err.to_string())
 }

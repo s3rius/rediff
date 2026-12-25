@@ -390,14 +390,38 @@ pub struct ReviewComment {
     pub body: String,
 }
 
-/// A pull request's description — the request's own opening, as the
-/// review screen's header carries it once.
+/// One conversation comment on a pull request — posted on the request
+/// itself rather than on a line of its diff.
+///
+/// A bot's summary, a reviewer's question, anything the conversation
+/// carries: the comments the API's issue endpoint lists for the
+/// request. They stand apart from the diff's inline comments and the
+/// review threads, which ride lines and ride their own fetches. The
+/// serde derives ride the discussion's own.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PullRequestComment {
+    /// The comment's ID — GitHub's own, stable across edits.
+    pub id: u64,
+    /// The author's login; empty when GitHub reports no user (a
+    /// deleted account).
+    pub author: String,
+    /// The author's avatar image URL, when GitHub reports one.
+    pub avatar_url: Option<String>,
+    /// The comment's text — Markdown, as GitHub carries it.
+    pub body: String,
+    /// When the comment was posted — the API's `created_at`, ISO 8601.
+    pub created_at: String,
+}
+
+/// A pull request's own page — the review screen's Overview sheet
+/// reads it: the request's opening, the two ends it stands between,
+/// and the conversation comments posted on the request itself.
 ///
 /// The description carries its author, the time it was posted, and
-/// the Markdown body. The conversation comments that once rode beside
-/// it are dropped from the UI entirely: issue and conversation
-/// comments appear nowhere on the review page — the request's feedback
-/// lives in its review threads, which ride their own fetch.
+/// the Markdown body; the ends carry the head repository, both
+/// branches' names, and the fork flag the picker's row reads. The
+/// reviews and the review threads ride their own fetches — the
+/// discussion carries none of their feedback.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PullRequestDiscussion {
     /// The pull request's description — Markdown, as GitHub carries it;
@@ -411,6 +435,21 @@ pub struct PullRequestDiscussion {
     /// When the pull request was opened — the API's `created_at`,
     /// ISO 8601. The description's timestamp reads it.
     pub created_at: String,
+    /// `owner/name` of the repository holding the head commits — the
+    /// fork, for a fork PR. `None` when GitHub reports no head
+    /// repository (a deleted fork): the sheet simply cannot name where
+    /// the commits live.
+    pub head_repo: Option<String>,
+    /// The head branch's name in its repository.
+    pub head_ref: String,
+    /// The branch the PR merges into.
+    pub base_ref: String,
+    /// Whether the head lives outside the base repository — a fork —
+    /// or GitHub reports no head repository at all.
+    pub fork: bool,
+    /// The conversation comments, oldest first — the ones posted on
+    /// the request itself.
+    pub comments: Vec<PullRequestComment>,
 }
 
 /// The state a submitted review carries — the API's own spelling.
@@ -1634,6 +1673,68 @@ impl GithubClient {
         Ok(())
     }
 
+    /// Delete the conversation comment `comment_id` carries — the
+    /// comment posted on the request itself rather than on a line of
+    /// its diff, the API's issue-comments endpoint keyed by the
+    /// comment's ID. A comment GitHub has already lost stands as
+    /// deleted: the retry after a partial sync finds it gone and
+    /// moves on, rather than failing over a comment that is no
+    /// longer there.
+    pub async fn delete_conversation_comment(
+        &self,
+        repo: &GithubRepo,
+        comment_id: u64,
+    ) -> RediffResult<()> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/issues/comments/{comment_id}",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        // The deletion answers no content — the raw response stands,
+        // its status read by hand: the 404 of a comment GitHub has
+        // already lost, any other failure through the error map.
+        let response = self
+            .octo
+            ._delete(url.as_str(), None::<&()>)
+            .await
+            .map_err(|err| github_error(&err, "could not be read"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        octocrab::map_github_error(response)
+            .await
+            .map_err(|err| github_error(&err, "could not be read"))?;
+        Ok(())
+    }
+
+    /// Rewrite the conversation comment `comment_id` carries' body —
+    /// the API's issue-comments endpoint, keyed by the comment's ID,
+    /// the reviewer's own comment under their own sign-in. The answer
+    /// carries the edited comment; the call stands or falls by its
+    /// status alone, GitHub's reading of the body riding the answer.
+    pub async fn update_conversation_comment(
+        &self,
+        repo: &GithubRepo,
+        comment_id: u64,
+        body: &str,
+    ) -> RediffResult<()> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/issues/comments/{comment_id}",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let payload = serde_json::json!({ "body": body });
+        // The PATCH answers the edited comment itself — a JSON value
+        // the caller has no use for; the status carries the whole
+        // story, and any complaint travels the error map.
+        let _: serde_json::Value = self
+            .octo
+            .patch(&url, Some(&payload))
+            .await
+            .map_err(|err| github_error(&err, "is not an edited comment"))?;
+        Ok(())
+    }
+
     /// The merge method GitHub takes for pull request `number`: the
     /// viewer's default when the repository allows it, else the first
     /// allowed in GitHub's preference order — the repository's flags
@@ -1745,11 +1846,12 @@ impl GithubClient {
         Ok(listed)
     }
 
-    /// The pull request `number`'s description: the request's own
-    /// details — the description, its author, the opening time — and
-    /// nothing else. The conversation comments are dropped from the UI
-    /// entirely (the review screen keeps the description once, in its
-    /// header); the fetch reads the request's page alone.
+    /// The pull request `number`'s own page: the request's details —
+    /// the description, its author, the opening time, the two ends it
+    /// stands between — over the conversation comments, every page of
+    /// them. One read of the request's page and one walk of its
+    /// comments; either failing fails the whole, the caller standing
+    /// with whatever it held before.
     pub async fn fetch_pull_request_discussion(
         &self,
         repo: &GithubRepo,
@@ -1762,17 +1864,59 @@ impl GithubClient {
         );
         let details: ApiPullRequestDetails =
             self.get_json(&url, "is not a pull-request page").await?;
-        Ok(PullRequestDiscussion {
-            body: details.body,
-            author: details
-                .user
-                .as_ref()
-                .map(|user| user.login.trim().to_owned())
-                .filter(|login| !login.is_empty())
-                .unwrap_or_default(),
-            author_avatar: details.user.and_then(|user| user.avatar_url),
-            created_at: details.created_at,
-        })
+        let comments = self.list_conversation_comments(repo, number).await?;
+        Ok(to_pull_request_discussion(details, comments))
+    }
+
+    /// The conversation comments of pull request `number`, every page
+    /// of them: the ones posted on the request itself — a bot's
+    /// summary, a reviewer's question — not the diff's inline review
+    /// comments. The API spells them issue comments: a pull request
+    /// is an issue whose conversation the endpoint carries.
+    async fn list_conversation_comments(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+    ) -> RediffResult<Vec<PullRequestComment>> {
+        let mut listed = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let url = format!(
+                "{API_BASE}/repos/{}/{}/issues/{number}/comments?per_page={PAGE_SIZE}&page={page}",
+                urlencoding::encode(&repo.owner),
+                urlencoding::encode(&repo.name),
+            );
+            let page_listed: Vec<ApiIssueComment> =
+                self.get_json(&url, "is not a comment list").await?;
+            let last = page_listed.len() < usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
+            listed.extend(page_listed.into_iter().map(to_pull_request_comment));
+            if last {
+                break;
+            }
+            page += 1;
+        }
+        Ok(listed)
+    }
+
+    /// Post one conversation comment on pull request `number` — the
+    /// kind the request's own page carries, posted on the request
+    /// itself rather than on a line of its diff. The overview sheet's
+    /// comment box rides it; the refresh that follows reads the
+    /// comment into the conversation.
+    pub async fn post_pull_request_comment(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+        body: &str,
+    ) -> RediffResult<()> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/issues/{number}/comments",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let payload = serde_json::json!({ "body": body });
+        self.post_api_json(&url, &payload).await?;
+        Ok(())
     }
 
     /// The submitted reviews of pull request `number`, every page of
@@ -2777,9 +2921,10 @@ struct ApiPullRequest {
 }
 
 /// The JSON the pull-request-details API carries — the fields the
-/// discussion reads: the description, the opening time, and the author.
-/// The description reads `null` for a request left blank — the empty
-/// default stands in its place.
+/// discussion reads: the description, the opening time, the author,
+/// and the two ends the request stands between. The description reads
+/// `null` for a request left blank — the empty default stands in its
+/// place.
 #[derive(serde::Deserialize)]
 struct ApiPullRequestDetails {
     #[serde(default, deserialize_with = "null_as_empty")]
@@ -2789,6 +2934,26 @@ struct ApiPullRequestDetails {
     created_at: String,
     #[serde(default)]
     user: Option<ApiUser>,
+    /// The head and the base side — the ends the row's fields read,
+    /// as the list entry carries them.
+    #[serde(default)]
+    head: Option<ApiHead>,
+    #[serde(default)]
+    base: Option<ApiHead>,
+}
+
+/// One conversation comment as the API's issue-comment entry carries
+/// it: the ID, the author (a deleted account's comment stands without
+/// one), the text, and the posting time.
+#[derive(serde::Deserialize)]
+struct ApiIssueComment {
+    id: u64,
+    #[serde(default)]
+    user: Option<ApiUser>,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    body: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    created_at: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -2842,17 +3007,36 @@ fn head_sha(api: &ApiPullRequest) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// One API entry as a [`PullRequest`]: the fork flag falls out of the
-/// two sides' repositories — different repositories, a fork; no head
-/// repository reported, the head lived outside the base all the same.
-fn to_pull_request(api: &ApiPullRequest) -> PullRequest {
-    let (head_repo, base_repo) = (full_name(api.head.as_ref()), full_name(api.base.as_ref()));
+/// The two ends a pull request stands between, as the picker's row
+/// reads them: the head repository's `owner/name`, both branches'
+/// names, and the fork flag falling out of the two sides'
+/// repositories — different repositories, a fork; no head repository
+/// reported, the head lived outside the base all the same. The
+/// request's page and the list entry carry the sides alike, and both
+/// reads ride this one judgement.
+fn pull_request_sides(
+    head: Option<&ApiHead>,
+    base: Option<&ApiHead>,
+) -> (Option<String>, String, String, bool) {
+    let (head_repo, base_repo) = (full_name(head), full_name(base));
     let fork = match (head_repo, base_repo) {
         (Some(head), Some(base)) => head != base,
         // No head repository reported: the commits lived outside the
         // base — a deleted fork.
         _ => true,
     };
+    (
+        head_repo.map(str::to_owned),
+        head.map_or_else(String::new, |head| head.r#ref.clone()),
+        base.map_or_else(String::new, |base| base.r#ref.clone()),
+        fork,
+    )
+}
+
+/// One API entry as a [`PullRequest`].
+fn to_pull_request(api: &ApiPullRequest) -> PullRequest {
+    let (head_repo, head_ref, base_ref, fork) =
+        pull_request_sides(api.head.as_ref(), api.base.as_ref());
     PullRequest {
         number: api.number,
         title: api.title.trim().to_owned(),
@@ -2862,15 +3046,9 @@ fn to_pull_request(api: &ApiPullRequest) -> PullRequest {
             .map(|user| user.login.trim().to_owned())
             .filter(|login| !login.is_empty())
             .unwrap_or_default(),
-        head_repo: head_repo.map(str::to_owned),
-        head_ref: api
-            .head
-            .as_ref()
-            .map_or_else(String::new, |head| head.r#ref.clone()),
-        base_ref: api
-            .base
-            .as_ref()
-            .map_or_else(String::new, |base| base.r#ref.clone()),
+        head_repo,
+        head_ref,
+        base_ref,
         fork,
         head_sha: head_sha(api),
         updated_at: api.updated_at.trim().to_owned(),
@@ -2878,6 +3056,57 @@ fn to_pull_request(api: &ApiPullRequest) -> PullRequest {
         // read fills it in, the row standing without its badge until
         // it does.
         review_decision: None,
+    }
+}
+
+/// The API's pull-request page as a [`PullRequestDiscussion`]: the
+/// description over its author and stamp, the two ends as the row's
+/// fields read them, and the conversation comments beneath.
+fn to_pull_request_discussion(
+    api: ApiPullRequestDetails,
+    comments: Vec<PullRequestComment>,
+) -> PullRequestDiscussion {
+    let (head_repo, head_ref, base_ref, fork) =
+        pull_request_sides(api.head.as_ref(), api.base.as_ref());
+    PullRequestDiscussion {
+        body: api.body,
+        author: api
+            .user
+            .as_ref()
+            .map(|user| user.login.trim().to_owned())
+            .filter(|login| !login.is_empty())
+            .unwrap_or_default(),
+        author_avatar: api.user.and_then(|user| user.avatar_url),
+        created_at: api.created_at,
+        head_repo,
+        head_ref,
+        base_ref,
+        fork,
+        comments,
+    }
+}
+
+/// One API entry as a [`PullRequestComment`]: the author and the
+/// avatar ride the entry's user, a deleted account's comment standing
+/// without either.
+fn to_pull_request_comment(api: ApiIssueComment) -> PullRequestComment {
+    PullRequestComment {
+        id: api.id,
+        author: api
+            .user
+            .as_ref()
+            .map(|user| user.login.trim().to_owned())
+            .filter(|login| !login.is_empty())
+            .unwrap_or_default(),
+        avatar_url: api
+            .user
+            .as_ref()
+            .and_then(|user| user.avatar_url.as_deref())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned),
+        body: api.body,
+        created_at: api.created_at,
     }
 }
 
@@ -4930,6 +5159,108 @@ mod tests {
         ));
         assert_eq!(pr.head_sha, None);
         assert_eq!(pr.updated_at, "");
+    }
+
+    /// The discussion's page JSON as the API carries it.
+    fn api_details(json: &str) -> ApiPullRequestDetails {
+        serde_json::from_str(json).expect("the page parses")
+    }
+
+    #[test]
+    fn the_discussion_carries_its_two_ends() {
+        let discussion = to_pull_request_discussion(
+            api_details(
+                r#"{
+                    "body": "Fixes the thing.",
+                    "created_at": "2026-12-01T10:00:00Z",
+                    "user": { "login": "contributor", "avatar_url": "https://face" },
+                    "head": { "ref": "feature", "repo": { "full_name": "contributor/repo" } },
+                    "base": { "ref": "main", "repo": { "full_name": "owner/repo" } }
+                }"#,
+            ),
+            vec![PullRequestComment {
+                id: 7,
+                author: "octo".to_owned(),
+                avatar_url: None,
+                body: "The bot's summary.".to_owned(),
+                created_at: "2026-12-02T09:00:00Z".to_owned(),
+            }],
+        );
+        assert_eq!(discussion.body, "Fixes the thing.");
+        assert_eq!(discussion.author, "contributor");
+        assert_eq!(discussion.author_avatar.as_deref(), Some("https://face"));
+        assert_eq!(discussion.created_at, "2026-12-01T10:00:00Z");
+        assert_eq!(discussion.head_repo.as_deref(), Some("contributor/repo"));
+        assert_eq!(discussion.head_ref, "feature");
+        assert_eq!(discussion.base_ref, "main");
+        assert!(discussion.fork);
+        // The conversation comments ride through as they were listed.
+        assert_eq!(discussion.comments.len(), 1);
+        assert_eq!(discussion.comments[0].author, "octo");
+    }
+
+    #[test]
+    fn a_same_repository_discussion_is_no_fork() {
+        let discussion = to_pull_request_discussion(
+            api_details(
+                r#"{
+                    "head": { "ref": "fix", "repo": { "full_name": "owner/repo" } },
+                    "base": { "ref": "main", "repo": { "full_name": "owner/repo" } }
+                }"#,
+            ),
+            Vec::new(),
+        );
+        assert!(!discussion.fork);
+        assert_eq!(discussion.head_repo.as_deref(), Some("owner/repo"));
+    }
+
+    #[test]
+    fn a_deleted_forks_discussion_names_no_repository() {
+        // GitHub reports no head repository once the fork is gone: the
+        // discussion stands the fork flag and the branch alone — there
+        // is no repository left to name. A blank body reads as the
+        // empty default.
+        let discussion = to_pull_request_discussion(
+            api_details(
+                r#"{ "head": { "ref": "ghost" }, "base": { "ref": "main", "repo": { "full_name": "owner/repo" } } }"#,
+            ),
+            Vec::new(),
+        );
+        assert!(discussion.fork);
+        assert_eq!(discussion.head_repo, None);
+        assert_eq!(discussion.head_ref, "ghost");
+        assert_eq!(discussion.body, "");
+    }
+
+    #[test]
+    fn a_conversation_comment_stands_with_its_author_and_face() {
+        let listed: ApiIssueComment = serde_json::from_str(
+            r#"{
+                "id": 7,
+                "user": { "login": "octo", "avatar_url": "https://face" },
+                "body": "Looks good to me",
+                "created_at": "2026-12-02T09:00:00Z"
+            }"#,
+        )
+        .expect("the entry parses");
+        let comment = to_pull_request_comment(listed);
+        assert_eq!(comment.id, 7);
+        assert_eq!(comment.author, "octo");
+        assert_eq!(comment.avatar_url.as_deref(), Some("https://face"));
+        assert_eq!(comment.body, "Looks good to me");
+        assert_eq!(comment.created_at, "2026-12-02T09:00:00Z");
+    }
+
+    #[test]
+    fn a_deleted_accounts_conversation_comment_stands_without_either() {
+        let listed: ApiIssueComment =
+            serde_json::from_str(r#"{ "id": 8, "user": null, "body": null }"#)
+                .expect("the entry parses");
+        let comment = to_pull_request_comment(listed);
+        assert_eq!(comment.author, "");
+        assert_eq!(comment.avatar_url, None);
+        assert_eq!(comment.body, "");
+        assert_eq!(comment.created_at, "");
     }
 
     /// A pull request for the diff tests: the number, the head SHA,

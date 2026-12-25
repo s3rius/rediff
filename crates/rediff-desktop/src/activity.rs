@@ -30,8 +30,12 @@ pub enum Activity {
     PullRequests,
     /// A language server's auto-download.
     LspDownloads,
-    /// A pull request's description fetch.
+    /// A pull request's own page fetch — its description, the two ends
+    /// it stands between, and the conversation comments.
     Discussion,
+    /// A conversation comment on its way to GitHub — the overview
+    /// sheet's comment box's post.
+    PostComment,
     /// A pull request's reviews fetch.
     Reviews,
     /// The head's check-runs fetch.
