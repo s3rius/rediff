@@ -609,8 +609,8 @@ mod tests {
         SplitChunk,
         config::ContextMode,
         github::{
-            PendingWorkflowRun, PullRequestDiscussion, PullRequestReview, ReviewCommentSide,
-            ReviewEvent, ReviewState, ReviewThread, ThreadComment,
+            CheckRun, PendingWorkflowRun, PullRequestDiscussion, PullRequestReview,
+            ReviewCommentSide, ReviewEvent, ReviewState, ReviewThread, ThreadComment,
         },
     };
 
@@ -1733,6 +1733,171 @@ mod tests {
                 screen.checks.approving_run(),
                 Some(7),
                 "the in-flight approval stands, the second never rides"
+            );
+        });
+    }
+
+    /// An Actions check run for the re-run tests: the app slug and the
+    /// suite the re-run's chain anchors on.
+    fn actions_check(
+        id: u64,
+        name: &str,
+        status: &str,
+        conclusion: Option<&str>,
+        check_suite_id: Option<u64>,
+    ) -> CheckRun {
+        CheckRun {
+            id,
+            name: name.to_owned(),
+            status: status.to_owned(),
+            conclusion: conclusion.map(str::to_owned),
+            html_url: None,
+            app_slug: Some("github-actions".to_owned()),
+            check_suite_id,
+            started_at: None,
+            completed_at: None,
+        }
+    }
+
+    /// The re-run controls stand beneath the Checks section's rows when
+    /// every check completed and an Actions one failed or was
+    /// cancelled — and nowhere else: a running check unsettles the
+    /// head, and the pair stands back once the head settles again.
+    #[gpui_kit::test]
+    fn the_rerun_controls_stand_when_the_head_settled_and_failed(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        screen.update(cx, |screen, _| {
+            screen.session.note_split_started();
+        });
+        // The section opens over a settled, failed head: the pair of
+        // controls stands beneath the rows.
+        screen.update(cx, |screen, cx| {
+            screen.toggle_sidebar_section(SidebarSection::Checks, cx);
+            screen.checks.land(
+                Ok(vec![
+                    actions_check(1, "build", "completed", Some("success"), Some(10)),
+                    actions_check(2, "test", "completed", Some("failure"), Some(10)),
+                ]),
+                Ok(vec![]),
+            );
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("rerun-all-jobs").is_some(),
+            "the re-run-all control stands"
+        );
+        assert!(
+            cx.debug_bounds("rerun-failed-jobs").is_some(),
+            "the re-run-failed control stands"
+        );
+        // The pair shares the strip evenly: both controls stay inside
+        // the sidebar's width — neither spills past its edge.
+        let sidebar = cx
+            .debug_bounds("review-sidebar")
+            .expect("the sidebar draws");
+        for selector in ["rerun-all-jobs", "rerun-failed-jobs"] {
+            let control = cx.debug_bounds(selector).expect("the control draws");
+            assert!(
+                control.origin.x + control.size.width <= sidebar.origin.x + sidebar.size.width,
+                "{selector} stays inside the sidebar"
+            );
+        }
+
+        // A check still running: the head has not settled — the pair
+        // stands down.
+        screen.update(cx, |screen, cx| {
+            screen.checks.land(
+                Ok(vec![
+                    actions_check(1, "build", "in_progress", None, Some(10)),
+                    actions_check(2, "test", "completed", Some("failure"), Some(10)),
+                ]),
+                Ok(vec![]),
+            );
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("rerun-all-jobs").is_none(),
+            "a running check stands the re-run-all control down"
+        );
+        assert!(
+            cx.debug_bounds("rerun-failed-jobs").is_none(),
+            "a running check stands the re-run-failed control down"
+        );
+
+        // The head settles again — this time on a cancelled check: the
+        // pair stands back, cancelled work counting as worth
+        // re-running.
+        screen.update(cx, |screen, cx| {
+            screen.checks.land(
+                Ok(vec![
+                    actions_check(1, "build", "completed", Some("success"), Some(10)),
+                    actions_check(2, "test", "completed", Some("cancelled"), Some(10)),
+                ]),
+                Ok(vec![]),
+            );
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("rerun-all-jobs").is_some(),
+            "the settled head stands the re-run-all control back"
+        );
+        assert!(
+            cx.debug_bounds("rerun-failed-jobs").is_some(),
+            "the settled head stands the re-run-failed control back"
+        );
+    }
+
+    /// The re-run rides one at a time: the in-flight press stands the
+    /// screen's busy state and a second press stands down until the
+    /// answer lands. The repo has no origin, so the re-run fails fast;
+    /// parking stands allowed or the test races the landing.
+    #[gpui_kit::test]
+    fn the_workflow_rerun_rides_one_at_a_time(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
+        // The scope stands: a failed Actions check carrying its suite.
+        screen.update(cx, |screen, _| {
+            screen.checks.land(
+                Ok(vec![actions_check(
+                    2,
+                    "test",
+                    "completed",
+                    Some("failure"),
+                    Some(10),
+                )]),
+                Ok(vec![]),
+            );
+        });
+        cx.cx.dispatcher.allow_parking();
+        screen.update(cx, |screen, cx| {
+            screen.rerun_workflow_runs(false, cx);
+            assert_eq!(
+                screen.checks.rerunning(),
+                Some(false),
+                "the re-run went out"
+            );
+            // …and a second call with one in flight stands down.
+            screen.rerun_workflow_runs(true, cx);
+            assert_eq!(
+                screen.checks.rerunning(),
+                Some(false),
+                "the in-flight re-run stands, the second never rides"
             );
         });
     }

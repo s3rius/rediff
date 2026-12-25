@@ -348,7 +348,6 @@ impl ReviewScreen {
         let patches_count = self.visible_chunk_indices(cx).len();
         let files_count = self.diff_view.diff_state().read(cx).files().len();
         let comments_open = self.sidebar.section_open(SidebarSection::Comments);
-        // The copy control stands only while a comment is worth copying.
         let has_copyable = !self.copyable_comments().is_empty();
 
         v_flex()
@@ -369,10 +368,11 @@ impl ReviewScreen {
             // Every completed Actions row opens its run's log sheet;
             // every other row carrying a page opens it in the browser.
             .when(self.pr_number().is_some(), |this| {
-                this.child(checks_header(self, cx))
-                    .when(self.sidebar.section_open(SidebarSection::Checks), |this| {
-                        this.child(checks::check_rows(self, cx))
-                    })
+                let open = self.sidebar.section_open(SidebarSection::Checks);
+                this.child(checks_header(self, cx)).when(open, |this| {
+                    this.child(checks::check_rows(self, cx))
+                        .when_some(checks::rerun_strip(self), gpui_kit::ParentElement::child)
+                })
             })
             // Reviews: the pull request's submitted reviews, above the
             // chunk list — a pull-request review carries the section
