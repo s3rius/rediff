@@ -311,6 +311,9 @@ impl ReviewScreen {
                                 number,
                                 checks,
                             );
+                            tracing::debug!(
+                                "the checks cache stands the fresh answer for pull request #{number} — the next open renders it at once"
+                            );
                         }
                         // The answer stands over its own dimensions: the
                         // runs over the list and the pending runs over
@@ -346,8 +349,15 @@ impl ReviewScreen {
             return;
         }
         if let Some(checks) = cache::checks::lookup(dir, &self.repo_root, number) {
+            tracing::debug!(
+                "the checks cache stood up for pull request #{number} — this session's fetch replaces it when it lands"
+            );
             self.checks.stand_cached(checks);
             cx.notify();
+        } else {
+            tracing::debug!(
+                "the checks cache holds nothing for pull request #{number} — the fetch stands the section up"
+            );
         }
     }
 

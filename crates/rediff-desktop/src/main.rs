@@ -98,6 +98,15 @@ fn main() {
     cache::splits::remove_legacy();
     cache::pr::remove_legacy();
 
+    // The GitHub answer cache persists across restarts: the store
+    // directory's own file carries the last session's ETags and
+    // bodies, so a restart's first reads ride conditional asks instead
+    // of fetching every URL whole. Best-effort throughout — the file
+    // is a cache, never a requirement.
+    rediff_core::github::set_answer_cache_file(
+        recent::store_dir().map(|dir| dir.join("etag_answers.json")),
+    );
+
     // An in-place update parks its predecessor beside the running app
     // — the Windows exe's `.old`, the macOS bundle's `.old` sibling —
     // until the next start, when nothing holds them any more.
