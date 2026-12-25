@@ -1116,8 +1116,9 @@ pub(super) fn discussion_markdown(id: impl Into<gpui_kit::ElementId>, text: &str
         .markdown_extensions(discussion_markdown_extensions())
         .code_block_actions(|code_block, _, _| {
             let code = code_block.code().to_string();
-            ui::copy::copy_button("copy-code", code, "Copy code")
+            div()
                 .debug_selector(|| "copy-code-button".to_owned())
+                .child(ui::copy::copy_button("copy-code", code, "Copy code"))
         })
 }
 

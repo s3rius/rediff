@@ -229,13 +229,25 @@ fn overview_content(
         .gap_3()
         .debug_selector(|| "overview-sheet-body".to_owned());
     if !line.is_empty() {
-        column = column.child(
-            div()
-                .debug_selector(|| "overview-sheet-provenance".to_owned())
-                .font_family(mono)
-                .text_sm()
-                .child(line),
-        );
+        // The row: the line's text — which ends with the branch name —
+        // and beside it the copy control. The branch alone rides the
+        // copy: a fork's repository prefix stands out of it. A head
+        // GitHub reports none stands no branch to copy, and stands no
+        // control.
+        let mut row = h_flex()
+            .gap_1()
+            .debug_selector(|| "overview-sheet-provenance".to_owned())
+            .font_family(mono)
+            .text_sm()
+            .child(div().child(line));
+        if !discussion.head_ref.is_empty() {
+            row = row.child(ui::copy::copy_button(
+                "overview-provenance-branch",
+                discussion.head_ref.clone(),
+                "Copy the branch name",
+            ));
+        }
+        column = column.child(row);
     }
     // The description: the request's own opening — the author's face
     // and name over the posting time, the Markdown body beneath. The
@@ -972,5 +984,59 @@ mod tests {
             screen.feedback.conversation_comment_body(7).is_some()
         });
         assert!(!stood, "the discussion stands no trace of the comment");
+    }
+
+    /// The provenance line stands the copy control beside the branch
+    /// name: the click carries the branch alone to the clipboard — a
+    /// fork's repository prefix stands out of the copy — and the
+    /// "Copied!" word answers beside the control.
+    #[gpui_kit::test]
+    fn the_provenance_line_copies_the_branch_alone(cx: &mut gpui_kit::TestAppContext) {
+        let (screen, cx) = overview_over(cx, |screen| {
+            screen.note_discussion_landed(landed_discussion());
+        });
+        open_overview(cx, &screen);
+        // The line stands: a fork's request — the repository prefixes
+        // the branch.
+        assert!(
+            cx.debug_bounds("overview-sheet-provenance").is_some(),
+            "the two ends' line stands"
+        );
+        let copy = cx
+            .debug_bounds("overview-provenance-branch")
+            .expect("the copy control stands beside the line");
+        cx.simulate_click(copy.center(), Modifiers::default());
+        settle(cx);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some("feature"),
+            "the branch alone rides the copy — the fork's repository stands out"
+        );
+        assert!(
+            cx.debug_bounds("overview-provenance-branch-copied")
+                .is_some(),
+            "the word answers beside the control"
+        );
+    }
+
+    /// A line with no branch stands no copy control: GitHub reports no
+    /// head, and there is no branch to copy.
+    #[gpui_kit::test]
+    fn a_line_with_no_branch_stands_no_copy_control(cx: &mut gpui_kit::TestAppContext) {
+        let (screen, cx) = overview_over(cx, |screen| {
+            let mut discussion = landed_discussion();
+            discussion.head_ref = String::new();
+            screen.note_discussion_landed(discussion);
+        });
+        open_overview(cx, &screen);
+        assert!(
+            cx.debug_bounds("overview-sheet-provenance").is_some(),
+            "the line stands over the base alone"
+        );
+        assert!(
+            cx.debug_bounds("overview-provenance-branch").is_none(),
+            "no branch to copy stands no control"
+        );
     }
 }
