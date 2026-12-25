@@ -36,9 +36,9 @@ pub(super) struct PeekHover {
     /// line, and the word itself — `None` while no query stands. The
     /// same word again neither re-dispatches nor re-stamps.
     hover_query: Option<(String, usize, String)>,
-    /// The mouse's spot at the last hover dispatch, in the window's
-    /// coordinates: the root's card lands beside it when the answer
-    /// arrives.
+    /// The mouse's spot at the last hover event — the dispatch, or a
+    /// move within the standing word — in the window's coordinates: the
+    /// root's card lands beside it when the answer arrives.
     hover_anchor: Point<Pixels>,
     /// The span the standing hover query would underline — the word
     /// the pointer stands on, held back until the servers answer
@@ -126,8 +126,11 @@ impl PeekHover {
         self.hover_query = query;
     }
 
-    /// The mouse's spot at the last dispatch — the card lands beside
-    /// it when the answer arrives.
+    /// The mouse's spot the gesture last heard — the floor for where
+    /// the card lands when the answer arrives. The raise reads the
+    /// window's live mouse spot first (the pointer may have wandered
+    /// within the hold since); this stored spot is what the card falls
+    /// back to when the window cannot be read for it.
     pub(super) const fn hover_anchor(&self) -> Point<Pixels> {
         self.hover_anchor
     }
