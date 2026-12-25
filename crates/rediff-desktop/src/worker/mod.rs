@@ -432,11 +432,6 @@ pub enum Job {
         notices: fmpsc::UnboundedSender<Notice>,
         cancel: CancelToken,
     },
-    /// The review page went away: stop every language server. The
-    /// splitters and the worktree stay — only the diff was being
-    /// watched, and watching is what the servers were for.
-    /// Fire-and-forget.
-    StopLsp,
     /// Resolve the symbol at `file`:`line`:`character` (zero-based,
     /// the LSP unit) through the target's language servers:
     /// definitions first, references when none answer. The review
@@ -490,7 +485,6 @@ impl Job {
             // servers it queries are the split's, and asking mid-split
             // would only queue behind it anyway.
             Self::Reconfigure { .. }
-            | Self::StopLsp
             | Self::Peek { .. }
             | Self::PeekFile { .. }
             // The pull-request list, the feedback reads, and the avatar
@@ -544,7 +538,6 @@ impl Job {
             Self::RepoFingerprint { .. } => "repo-fingerprint",
             Self::Review { .. } => "review",
             Self::Regenerate { .. } => "regenerate",
-            Self::StopLsp => "stop-lsp",
             Self::Peek { .. } => "peek",
             Self::PeekFile { .. } => "peek-file",
             Self::Hover { .. } => "hover",
@@ -555,7 +548,10 @@ impl Job {
 /// One project's splitting session: the main repo and its detached
 /// `/tmp` worktree, with one splitter rooted at each. The splitters
 /// are built at project open; their language servers start on the
-/// first split that needs them and stop when the diff is left.
+/// first split that needs them and stand while the session lives —
+/// leaving a diff or browsing the projects list keeps them warm, and
+/// only a teardown (opening a different project, or the app's exit),
+/// or a reconfigure, stops them.
 struct ProjectSession {
     repo: PathBuf,
     worktree: PathBuf,
@@ -1062,7 +1058,6 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
                 &cancel,
             ));
         }
-        Job::StopLsp => stop_lsp(runtime, session),
         Job::Peek { .. } | Job::PeekFile { .. } | Job::Hover { .. } => {
             peek::run_peek_job(runtime, session, job);
         }
@@ -1210,18 +1205,6 @@ fn reconfigure(
     cache::splits::drop_for(session.cache_dir.as_deref(), &session.repo);
 }
 
-/// Stop every language server the session's splitters started. The
-/// splitters and the worktree stay — only the diff was being watched.
-fn stop_lsp(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSession>) {
-    let Some(session) = session.as_mut() else {
-        return;
-    };
-    runtime.block_on(async {
-        session.main.lsp().shutdown().await;
-        session.branch.lsp().shutdown().await;
-    });
-}
-
 /// Tear a session down: stop its servers, remove its worktree, drop
 /// the splitters. Best-effort by contract — a failed removal leaves
 /// the directory to the prune at the next first open.
@@ -1356,10 +1339,6 @@ pub enum ReviewProgress {
     /// and staged targets resolve locally; a pull request's two network
     /// trips report their own detail below.
     ResolvingRefs,
-    /// Stopping the other splitter's language servers — only this
-    /// review's splitter is watched, so the idle one's servers stand
-    /// down before the split starts any of its own.
-    StoppingServers,
     /// Weighing a pull request's base branch against the remote — the
     /// `ls-remote` that tells whether the checkout's base has caught
     /// up with it.
@@ -1609,9 +1588,10 @@ async fn review_cancellable(
 /// index), branch reviews on the worktree splitter (`merge_base` →
 /// branch).
 ///
-/// Before splitting, the other splitter's servers are stopped and
-/// the language servers this diff needs are ensured — a config
-/// rewrite rebuilds both splitters on their existing repos.
+/// Before splitting, the language servers this diff needs are
+/// ensured — a config rewrite rebuilds both splitters on their
+/// existing repos. The servers stand across reviews: leaving a diff
+/// does not stop them, so the next review rides warm processes.
 ///
 /// `from_cache` says whether an unchanged diff may be served by the
 /// split cache: a review may — the stored chunks stand, the worktree
@@ -1634,19 +1614,10 @@ async fn review(
     observer.emit(ReviewProgress::ResolvingRefs);
     let (from_ref, to_ref, fingerprint, leftovers) = review_refs(&session.repo, target, &observer)?;
 
-    // Only the splitter this review runs on is watched: stop the
-    // other's servers before the split starts any of its own.
-    observer.emit(ReviewProgress::StoppingServers);
-    if target.uses_worktree() {
-        session.main.lsp().shutdown().await;
-    } else {
-        session.branch.lsp().shutdown().await;
-    }
-
     // The servers this review needs: installed where missing, and
     // the config rewritten to point at the managed copies. A rewrite
-    // rebuilds both splitters — one config shape for the project —
-    // which is also what drops the just-stopped servers' state.
+    // stops the running servers and rebuilds both splitters — one
+    // config shape for the project.
     observer.emit(ReviewProgress::EnsuringLanguageServers);
     let mut config = session.config.clone();
     let file_names = git::diff_file_names(&session.repo, from_ref.as_deref(), &to_ref)
@@ -1904,12 +1875,7 @@ mod tests {
             result.chunks[0].diff
         );
 
-        // Leaving the viewer stops the servers but keeps the session
-        // and its worktree; teardown is a separate step.
-        let mut held = Some(session);
-        stop_lsp(&runtime(), &mut held);
-        assert!(held.as_ref().is_some_and(|s| s.worktree.is_dir()));
-        teardown_session(&runtime(), held.take().expect("session"));
+        teardown_session(&runtime(), session);
     }
 
     #[test]
@@ -1998,7 +1964,6 @@ mod tests {
             second_events,
             vec![
                 ReviewProgress::ResolvingRefs,
-                ReviewProgress::StoppingServers,
                 ReviewProgress::EnsuringLanguageServers,
                 ReviewProgress::ComputingDiff,
                 ReviewProgress::CacheHit,
@@ -2104,7 +2069,6 @@ mod tests {
             cached_events,
             vec![
                 ReviewProgress::ResolvingRefs,
-                ReviewProgress::StoppingServers,
                 ReviewProgress::EnsuringLanguageServers,
                 ReviewProgress::ComputingDiff,
                 ReviewProgress::CacheHit,
@@ -2164,7 +2128,6 @@ mod tests {
             cached_events,
             vec![
                 ReviewProgress::ResolvingRefs,
-                ReviewProgress::StoppingServers,
                 ReviewProgress::EnsuringLanguageServers,
                 ReviewProgress::ComputingDiff,
                 ReviewProgress::CacheHit,

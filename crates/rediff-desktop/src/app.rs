@@ -596,7 +596,9 @@ impl RediffApp {
     /// Sidebar → Projects: the initial page with the project list. The
     /// stack resets to it — the list is the root of navigation from here
     /// on. The page is persistent, so it is kept and re-pushed, never
-    /// rebuilt.
+    /// rebuilt. Browsing the list leaves the project's session and its
+    /// language servers standing — only opening a different project or
+    /// the app's exit tears them down.
     pub fn goto_projects(&mut self, cx: &mut Context<Self>) {
         if self.current_page::<RecentScreen>(cx).is_some() {
             return;

@@ -2132,7 +2132,6 @@ pub(super) fn progress_status_line(progress: Option<&ReviewProgress>) -> Option<
     match progress {
         None => None,
         Some(ReviewProgress::ResolvingRefs) => Some("Resolving what to review…".to_owned()),
-        Some(ReviewProgress::StoppingServers) => Some("Stopping language servers…".to_owned()),
         Some(ReviewProgress::CheckingBase { branch }) => Some(format!(
             "Checking base branch `{branch}` against {}…",
             rediff_core::git::GITHUB_REMOTE
@@ -3499,10 +3498,6 @@ mod tests {
         assert_eq!(
             progress_status_line(Some(&ReviewProgress::ResolvingRefs)),
             Some("Resolving what to review…".to_owned())
-        );
-        assert_eq!(
-            progress_status_line(Some(&ReviewProgress::StoppingServers)),
-            Some("Stopping language servers…".to_owned())
         );
         assert_eq!(
             progress_status_line(Some(&ReviewProgress::CheckingBase {
