@@ -70,7 +70,10 @@ fn run_job(runtime: &tokio::runtime::Runtime, job: Job) {
         | Job::SubmitPullRequestReview { .. } => {
             github::dispatch_github_job(runtime, job);
         }
-        Job::FetchChecks { .. } | Job::FetchCheckLogs { .. } | Job::ApproveWorkflowRun { .. } => {
+        Job::FetchChecks { .. }
+        | Job::FetchCheckLogs { .. }
+        | Job::ApproveWorkflowRun { .. }
+        | Job::RerunWorkflowRuns { .. } => {
             github::dispatch_check_job(runtime, job);
         }
         _ => unreachable!("only the pool's jobs arrive"),
@@ -93,72 +96,7 @@ mod tests {
         // the avatar ask would read the developer's own sign-in.
         let handle = super::super::spawn_silent();
         let repo = std::path::PathBuf::from("/repos/alpha");
-        let pool_jobs = [
-            Job::FetchPullRequestDiscussion {
-                repo: repo.clone(),
-                number: 1,
-                reply: oneshot::channel().0,
-            },
-            Job::FetchPullRequestReviews {
-                repo: repo.clone(),
-                number: 1,
-                reply: oneshot::channel().0,
-            },
-            Job::FetchReviewThreads {
-                repo: repo.clone(),
-                number: 1,
-                reply: oneshot::channel().0,
-            },
-            Job::ResolveThread {
-                thread_id: "T_1".to_owned(),
-                resolved: true,
-                reply: oneshot::channel().0,
-            },
-            Job::ReplyReviewComment {
-                repo: repo.clone(),
-                number: 1,
-                database_id: 7,
-                body: "reply".to_owned(),
-                reply: oneshot::channel().0,
-            },
-            Job::DeleteReviewComment {
-                repo: repo.clone(),
-                database_id: 7,
-                reply: oneshot::channel().0,
-            },
-            Job::UpdateReviewComment {
-                repo: repo.clone(),
-                database_id: 7,
-                body: "edit".to_owned(),
-                reply: oneshot::channel().0,
-            },
-            Job::FetchUserAvatar {
-                reply: oneshot::channel().0,
-            },
-            Job::SubmitPullRequestReview {
-                repo: repo.clone(),
-                number: 1,
-                event: rediff_core::github::ReviewEvent::Approve,
-                body: None,
-                comments: vec![],
-                reply: oneshot::channel().0,
-            },
-            Job::FetchChecks {
-                repo: repo.clone(),
-                number: 1,
-                reply: oneshot::channel().0,
-            },
-            Job::FetchCheckLogs {
-                repo: repo.clone(),
-                check: test_check(),
-                reply: oneshot::channel().0,
-            },
-            Job::ApproveWorkflowRun {
-                repo: repo.clone(),
-                run_id: 3,
-                reply: oneshot::channel().0,
-            },
-        ];
+        let pool_jobs = pool_jobs(&repo);
         for job in &pool_jobs {
             assert!(job.is_github_pool(), "{} rides the pool", job.label());
         }
@@ -194,6 +132,83 @@ mod tests {
         for job in pool_jobs {
             assert!(handle.send(job), "the pool's inbox took the job");
         }
+    }
+
+    /// The jobs that ride the pool's inbox — every one
+    /// [`Job::is_github_pool`] names, over `repo`.
+    fn pool_jobs(repo: &std::path::Path) -> Vec<Job> {
+        vec![
+            Job::FetchPullRequestDiscussion {
+                repo: repo.to_path_buf(),
+                number: 1,
+                reply: oneshot::channel().0,
+            },
+            Job::FetchPullRequestReviews {
+                repo: repo.to_path_buf(),
+                number: 1,
+                reply: oneshot::channel().0,
+            },
+            Job::FetchReviewThreads {
+                repo: repo.to_path_buf(),
+                number: 1,
+                reply: oneshot::channel().0,
+            },
+            Job::ResolveThread {
+                thread_id: "T_1".to_owned(),
+                resolved: true,
+                reply: oneshot::channel().0,
+            },
+            Job::ReplyReviewComment {
+                repo: repo.to_path_buf(),
+                number: 1,
+                database_id: 7,
+                body: "reply".to_owned(),
+                reply: oneshot::channel().0,
+            },
+            Job::DeleteReviewComment {
+                repo: repo.to_path_buf(),
+                database_id: 7,
+                reply: oneshot::channel().0,
+            },
+            Job::UpdateReviewComment {
+                repo: repo.to_path_buf(),
+                database_id: 7,
+                body: "edit".to_owned(),
+                reply: oneshot::channel().0,
+            },
+            Job::FetchUserAvatar {
+                reply: oneshot::channel().0,
+            },
+            Job::SubmitPullRequestReview {
+                repo: repo.to_path_buf(),
+                number: 1,
+                event: rediff_core::github::ReviewEvent::Approve,
+                body: None,
+                comments: vec![],
+                reply: oneshot::channel().0,
+            },
+            Job::FetchChecks {
+                repo: repo.to_path_buf(),
+                number: 1,
+                reply: oneshot::channel().0,
+            },
+            Job::FetchCheckLogs {
+                repo: repo.to_path_buf(),
+                check: test_check(),
+                reply: oneshot::channel().0,
+            },
+            Job::ApproveWorkflowRun {
+                repo: repo.to_path_buf(),
+                run_id: 3,
+                reply: oneshot::channel().0,
+            },
+            Job::RerunWorkflowRuns {
+                repo: repo.to_path_buf(),
+                check_suite_ids: vec![4],
+                failed_only: false,
+                reply: oneshot::channel().0,
+            },
+        ]
     }
 
     /// A check run for the log fetch's job shape — every field at its

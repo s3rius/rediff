@@ -315,6 +315,19 @@ pub enum Job {
         run_id: u64,
         reply: oneshot::Sender<Outcome>,
     },
+    /// Re-run the workflow runs standing behind `check_suite_ids` —
+    /// the suites the head's failed or cancelled checks carry — on
+    /// `repo`: every job of each run (`failed_only` false) or only the
+    /// failed ones (true). The runs resolve through the suite chain at
+    /// the job; GitHub answers `201` when a re-run queues and starts,
+    /// and a run that will not re-run refuses as the outcome's
+    /// complaint — the screen toasts the refusal.
+    RerunWorkflowRuns {
+        repo: PathBuf,
+        check_suite_ids: Vec<u64>,
+        failed_only: bool,
+        reply: oneshot::Sender<Outcome>,
+    },
     /// Set the review thread `thread_id` carries resolved or
     /// unresolved — the whole thread stands or falls together. The
     /// thread's node ID is global: no repository-scoped URL, the client
@@ -495,6 +508,7 @@ impl Job {
                 | Self::FetchChecks { .. }
                 | Self::FetchCheckLogs { .. }
                 | Self::ApproveWorkflowRun { .. }
+                | Self::RerunWorkflowRuns { .. }
         )
     }
 
@@ -538,7 +552,8 @@ impl Job {
             | Self::SubmitPullRequestReview { .. }
             | Self::FetchChecks { .. }
             | Self::FetchCheckLogs { .. }
-            | Self::ApproveWorkflowRun { .. } => 1,
+            | Self::ApproveWorkflowRun { .. }
+            | Self::RerunWorkflowRuns { .. } => 1,
             // Hover rides with the watchers: the docs under the pointer
             // are the most transient job there is — the next hover event
             // supersedes it within milliseconds — and a drain must never
@@ -560,6 +575,7 @@ impl Job {
             Self::FetchChecks { .. } => "fetch-checks",
             Self::FetchCheckLogs { .. } => "fetch-check-logs",
             Self::ApproveWorkflowRun { .. } => "approve-workflow-run",
+            Self::RerunWorkflowRuns { .. } => "rerun-workflow-runs",
             Self::ResolveThread { .. } => "resolve-thread",
             Self::ReplyReviewComment { .. } => "reply-review-comment",
             Self::DeleteReviewComment { .. } => "delete-review-comment",
@@ -803,6 +819,13 @@ pub enum Outcome {
     /// the repository's write access). The screen re-reads the section
     /// and toasts the refusal.
     WorkflowRunApproved(Result<u64, String>),
+    /// The re-run's answer: `Ok` when every workflow run behind the
+    /// failed or cancelled checks started again — every job or only
+    /// the failed ones, as asked — `Err` with the API's refusal when
+    /// it will not (a run still in progress, or a reviewer without the
+    /// repository's write access). The screen re-reads the section and
+    /// toasts either.
+    WorkflowRerun(Result<(), String>),
     /// The thread's resolved stand: `Ok` when GitHub stands the thread
     /// resolved or unresolved as asked — `Err` with the API's refusal
     /// when it will not (a reviewer without the repository's write
@@ -1065,7 +1088,8 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
         | Job::SubmitPullRequestReview { .. }
         | Job::FetchChecks { .. }
         | Job::FetchCheckLogs { .. }
-        | Job::ApproveWorkflowRun { .. } => {
+        | Job::ApproveWorkflowRun { .. }
+        | Job::RerunWorkflowRuns { .. } => {
             // The GitHub jobs' business rides the pool's inbox —
             // [`WorkerHandle::send`] routes them there, so none of them
             // arrives here.

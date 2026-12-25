@@ -1810,6 +1810,80 @@ impl GithubClient {
         Ok(())
     }
 
+    /// Re-run a workflow run — every job of it, or only the failed
+    /// ones (`failed_only`): GitHub's own pair of endpoints. GitHub
+    /// answers `201` when the re-run queues and starts; a run that
+    /// will not re-run (still in progress, settled beyond re-running,
+    /// or a reviewer without the repository's write access) refuses as
+    /// the error map reads it. The run's ID keys the call; the re-run
+    /// answers no content.
+    pub async fn rerun_workflow_run(
+        &self,
+        repo: &GithubRepo,
+        run_id: u64,
+        failed_only: bool,
+    ) -> RediffResult<()> {
+        let endpoint = if failed_only {
+            "rerun-failed-jobs"
+        } else {
+            "rerun"
+        };
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/actions/runs/{run_id}/{endpoint}",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        // The re-run answers no content — the raw response stands,
+        // its status read by hand: the 201 of a re-run queued, any
+        // other failure through the error map.
+        let response = self
+            .octo
+            ._post(url.as_str(), None::<&()>)
+            .await
+            .map_err(|err| github_error(&err, "could not be read"))?;
+        octocrab::map_github_error(response)
+            .await
+            .map_err(|err| github_error(&err, "could not be read"))?;
+        Ok(())
+    }
+
+    /// The workflow runs standing behind check suites — the suite
+    /// chain the log fetch rides: each suite reads the runs that carry
+    /// it and the latest stands first, its ID the re-run's key.
+    /// Duplicate suites stand once — the checks of one job share the
+    /// suite, and the run behind them is one run. A suite no run
+    /// carries refuses in as many words: the re-run's whole scope
+    /// stands or fails together.
+    pub async fn workflow_runs_behind_suites(
+        &self,
+        repo: &GithubRepo,
+        check_suite_ids: &[u64],
+    ) -> RediffResult<Vec<u64>> {
+        let mut run_ids = Vec::with_capacity(check_suite_ids.len());
+        let mut suites_stood = Vec::with_capacity(check_suite_ids.len());
+        for &check_suite_id in check_suite_ids {
+            // A suite stood once: its run stands once among them.
+            if suites_stood.contains(&check_suite_id) {
+                continue;
+            }
+            suites_stood.push(check_suite_id);
+            // The run behind the suite — the latest one carries it.
+            let url = format!(
+                "{API_BASE}/repos/{}/{}/actions/runs?check_suite_id={check_suite_id}&per_page={PAGE_SIZE}",
+                urlencoding::encode(&repo.owner),
+                urlencoding::encode(&repo.name),
+            );
+            let runs: ApiWorkflowRuns = self.get_json(&url, "is not a workflow-run list").await?;
+            let run = runs.workflow_runs.first().ok_or_else(|| {
+                RediffError::GitHub(format!(
+                    "no workflow run carries check suite {check_suite_id}"
+                ))
+            })?;
+            run_ids.push(run.id);
+        }
+        Ok(run_ids)
+    }
+
     /// The log text of the job behind a check run — the checks sheet's
     /// fetch. The check's own GitHub page stands the job's ID whole —
     /// the Actions URL `…/actions/runs/{run}/job/{job}` — and the job

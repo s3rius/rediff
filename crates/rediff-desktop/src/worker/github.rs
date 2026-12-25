@@ -179,6 +179,14 @@ pub(super) fn dispatch_check_job(runtime: &tokio::runtime::Runtime, job: Job) {
         } => {
             approve_workflow_run_job(runtime, &repo, run_id, reply);
         }
+        Job::RerunWorkflowRuns {
+            repo,
+            check_suite_ids,
+            failed_only,
+            reply,
+        } => {
+            rerun_workflow_runs_job(runtime, &repo, &check_suite_ids, failed_only, reply);
+        }
         _ => unreachable!("only the checks' business arrives"),
     }
 }
@@ -231,6 +239,25 @@ fn approve_workflow_run_job(
         github_auth::default_path().as_deref(),
     ));
     let _ = reply.send(Outcome::WorkflowRunApproved(outcome.map(|()| run_id)));
+}
+
+/// The re-run's job body: stood out of the dispatch like the others —
+/// the runs behind the failed or cancelled checks' suites resolved,
+/// each one's re-run posted, the ask riding the mode.
+fn rerun_workflow_runs_job(
+    runtime: &tokio::runtime::Runtime,
+    repo: &std::path::Path,
+    check_suite_ids: &[u64],
+    failed_only: bool,
+    reply: oneshot::Sender<Outcome>,
+) {
+    let outcome = runtime.block_on(rerun_workflow_runs(
+        repo,
+        check_suite_ids,
+        failed_only,
+        github_auth::default_path().as_deref(),
+    ));
+    let _ = reply.send(Outcome::WorkflowRerun(outcome));
 }
 
 /// The thread's resolve: the mutation keys on the thread's global node
@@ -452,6 +479,32 @@ async fn approve_workflow_run(
         .approve_workflow_run(&github_repo, run_id)
         .await
         .map_err(|err| err.to_string())
+}
+
+/// The re-run: the failed or cancelled checks' suites resolved to the
+/// runs standing behind them — the suite chain the log fetch rides —
+/// then each run's re-run posted, every job or only the failed ones as
+/// asked. One run's refusal stands the whole re-run's error: the
+/// reviewer asked for the pair, and a half-posted scope reads as a
+/// failure, not a success.
+async fn rerun_workflow_runs(
+    repo: &std::path::Path,
+    check_suite_ids: &[u64],
+    failed_only: bool,
+    auth_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    let run_ids = client
+        .workflow_runs_behind_suites(&github_repo, check_suite_ids)
+        .await
+        .map_err(|err| err.to_string())?;
+    for run_id in run_ids {
+        client
+            .rerun_workflow_run(&github_repo, run_id, failed_only)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
 }
 
 /// The thread's resolved stand: the mutation keys on the thread's

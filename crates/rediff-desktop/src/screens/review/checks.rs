@@ -20,6 +20,14 @@
 //! leaves the list, and the section re-reads. No cache stands them: a
 //! waiting run is fleeting.
 //!
+//! The re-run controls stand beneath the rows when the head has
+//! settled and something went wrong: every check completed and an
+//! Actions one failed or was cancelled — a pair re-runs every job of
+//! the workflow runs behind those checks, or only their failed ones.
+//! GitHub re-runs workflow runs, not checks: the runs stand behind the
+//! checks' suites — the chain the log fetch rides — resolved at the
+//! press, the re-run posted to each of them.
+//!
 //! The open's fetch stands the cached answer up at once
 //! ([`crate::cache::checks`]) and replaces it when the fresh one lands;
 //! the drain drops same-class jobs behind a newer one, so a dropped
@@ -40,8 +48,12 @@
 use gpui_kit::{
     Context, Hsla, InteractiveElement as _, WeakEntity,
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Sizable as _, button::Button, h_flex,
-        scroll::ScrollableElement as _, spinner::Spinner, v_flex,
+        ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        h_flex,
+        scroll::ScrollableElement as _,
+        spinner::Spinner,
+        v_flex,
     },
     div,
     prelude::*,
@@ -83,6 +95,11 @@ pub(super) struct Checks {
     /// The run whose approval is in flight: its row's Approve button
     /// stands the spinner and ignores its click until the answer lands.
     approving_run: Option<u64>,
+    /// The re-run in flight: which of the pair the reviewer pressed —
+    /// `Some` while one rides, carrying the failed-only mode so the
+    /// pressed button stands the spinner and its sibling stands down.
+    /// One re-run at a time.
+    rerunning: Option<bool>,
 }
 
 impl Checks {
@@ -196,6 +213,55 @@ impl Checks {
         if let Some(runs) = self.pending_runs.as_mut() {
             runs.retain(|run| run.id != run_id);
         }
+    }
+
+    /// The re-run in flight, when one is: the failed-only mode the
+    /// pressed button carries.
+    pub(super) const fn rerunning(&self) -> Option<bool> {
+        self.rerunning
+    }
+
+    /// A re-run stands up: `false` when one is already in flight — a
+    /// second press while the first runs would queue a duplicate.
+    pub(super) const fn begin_rerun(&mut self, failed_only: bool) -> bool {
+        if self.rerunning.is_some() {
+            return false;
+        }
+        self.rerunning = Some(failed_only);
+        true
+    }
+
+    /// The re-run's in-flight stand comes down, whatever the answer
+    /// was.
+    pub(super) const fn end_rerun(&mut self) {
+        self.rerunning = None;
+    }
+
+    /// Whether the re-run controls stand: every check the head carries
+    /// has completed — nothing queued or running — no run stands
+    /// awaiting approval to start, the fetch stands no complaint, and
+    /// at least one failed or cancelled Actions check carries a suite
+    /// to re-run behind. The pair answers the reviewer's ask exactly
+    /// when the head's CI has settled and something went wrong.
+    pub(super) fn rerun_stands(&self) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        let Some(checks) = self.runs.as_deref() else {
+            return false;
+        };
+        if checks.is_empty()
+            || self
+                .pending_runs
+                .as_deref()
+                .is_some_and(|runs| !runs.is_empty())
+        {
+            return false;
+        }
+        checks
+            .iter()
+            .all(|run| run.status.eq_ignore_ascii_case("completed"))
+            && !failed_or_cancelled_actions_checks(checks).is_empty()
     }
 }
 
@@ -430,6 +496,90 @@ impl ReviewScreen {
         })
         .detach();
     }
+
+    /// The head's failed workflow runs re-run — the pair of buttons
+    /// beneath the Checks section's rows fire it. Every job of the
+    /// runs behind the failed or cancelled checks starts again
+    /// (`failed_only` false), or only their failed jobs (true). One
+    /// re-run rides at a time: the pressed button stands the spinner
+    /// and its sibling stands down until the answer lands. The success
+    /// toasts and re-reads the section — the runs start, and their
+    /// fresh checks ride the next fetches; GitHub's refusal toasts too
+    /// — the reviewer asked for this directly, unlike the background
+    /// reads' standing complaints.
+    pub(super) fn rerun_workflow_runs(&mut self, failed_only: bool, cx: &mut Context<Self>) {
+        if !self.checks.begin_rerun(failed_only) {
+            return;
+        }
+        // The scope: the failed or cancelled Actions checks' suites —
+        // the runs standing behind them are what GitHub re-runs.
+        let check_suite_ids: Vec<u64> = self
+            .checks
+            .runs()
+            .into_iter()
+            .flat_map(failed_or_cancelled_actions_checks)
+            .filter_map(|run| run.check_suite_id)
+            .collect();
+        if check_suite_ids.is_empty() {
+            // No failed or cancelled Actions check stands — the
+            // controls never ride this road; stand down rather than
+            // ask for nothing.
+            self.checks.end_rerun();
+            return;
+        }
+        cx.notify();
+        let repo = self.repo_root.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::RerunWorkflowRuns {
+            repo,
+            check_suite_ids,
+            failed_only,
+            reply: tx,
+        }) {
+            self.checks.end_rerun();
+            crate::app::toast(
+                self.weak.as_ref(),
+                crate::app::Toast::Error,
+                "the review worker is gone — restart the app",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| {
+                    screen.checks.end_rerun();
+                    match outcome {
+                        Some(worker::Outcome::WorkflowRerun(Ok(()))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                crate::app::Toast::Success,
+                                "Re-run started",
+                                cx,
+                            );
+                            screen.fetch_checks_quiet(cx);
+                        }
+                        Some(worker::Outcome::WorkflowRerun(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                crate::app::Toast::Error,
+                                format!("could not re-run the workflow runs: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped or the worker went away:
+                        // the section stands as it was, the next press
+                        // asks again.
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -534,6 +684,30 @@ fn spelled(value: &str, spellings: &[&str]) -> bool {
     spellings
         .iter()
         .any(|spelling| value.eq_ignore_ascii_case(spelling))
+}
+
+// ----------------------------------------------------------------------
+// The re-run's scope
+// ----------------------------------------------------------------------
+
+/// The failed or cancelled Actions checks carrying a suite — the
+/// re-run's scope: GitHub re-runs workflow runs, and an Actions job
+/// stands behind every suite the Checks API carries one for. Settled
+/// successes, running checks, third-party failures, and suite-less
+/// rows all stand out — no run rides for them to re-run.
+#[must_use]
+pub(super) fn failed_or_cancelled_actions_checks(checks: &[CheckRun]) -> Vec<&CheckRun> {
+    checks
+        .iter()
+        .filter(|run| {
+            run.app_slug.as_deref() == Some("github-actions")
+                && run.check_suite_id.is_some()
+                && matches!(
+                    check_display(run),
+                    CheckDisplay::Failed | CheckDisplay::Cancelled
+                )
+        })
+        .collect()
 }
 
 // ----------------------------------------------------------------------
@@ -1143,6 +1317,78 @@ fn pending_run_row(
     .into_any_element()
 }
 
+/// The re-run controls: the pair of buttons the Checks section stands
+/// beneath its rows when every check has completed and an Actions one
+/// failed or was cancelled — re-running every job of the workflow
+/// runs behind those checks, or only their failed ones. While a re-run
+/// rides, the pressed button stands the spinner and its sibling stands
+/// down: one re-run at a time. The controls stand nowhere else — an
+/// unsettled head, a clean one, or a third-party failure has no run
+/// for them to re-run.
+pub(super) fn rerun_strip(screen: &ReviewScreen) -> Option<gpui_kit::AnyElement> {
+    if !screen.checks.rerun_stands() {
+        return None;
+    }
+    let in_flight = screen.checks.rerunning();
+    Some(
+        div()
+            .flex_none()
+            .px_2()
+            .py_1()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(rerun_button(screen.weak_self.clone(), false, in_flight))
+                    .child(rerun_button(screen.weak_self.clone(), true, in_flight)),
+            )
+            .into_any_element(),
+    )
+}
+
+/// One of the re-run pair: `failed_only` picks the ask — every job of
+/// the workflow runs behind the head's failed checks, or only the
+/// failed ones. The label names the action; the tooltip names its
+/// scope. While a re-run rides, both stand down and the pressed one
+/// carries the spinner.
+fn rerun_button(
+    weak: Option<WeakEntity<ReviewScreen>>,
+    failed_only: bool,
+    in_flight: Option<bool>,
+) -> Button {
+    let id = if failed_only {
+        "rerun-failed-jobs".to_owned()
+    } else {
+        "rerun-all-jobs".to_owned()
+    };
+    let (label, tooltip) = if failed_only {
+        (
+            "Re-run failed",
+            "Re-run only the failed jobs of the workflow runs behind the head's failed or cancelled checks",
+        )
+    } else {
+        (
+            "Re-run all",
+            "Re-run every job of the workflow runs behind the head's failed or cancelled checks",
+        )
+    };
+    Button::new(id.clone())
+        .debug_selector(move || id)
+        .ghost()
+        .small()
+        .flex_1()
+        .icon(IconName::RefreshCw)
+        .label(label)
+        .tooltip(tooltip)
+        .disabled(in_flight.is_some())
+        .loading(in_flight == Some(failed_only))
+        .on_click(move |_, _, cx| {
+            let weak = weak.clone();
+            entity::with_weak(weak.as_ref(), cx, move |screen, cx| {
+                screen.rerun_workflow_runs(failed_only, cx);
+            });
+        })
+}
+
 /// The Checks section's header badge (D5): the runs awaiting approval
 /// first — the section's "something for you to do" signal, folded or
 /// open, since a waiting run carries no check runs of its own and the
@@ -1292,6 +1538,160 @@ mod tests {
             started_at: None,
             completed_at: None,
         }
+    }
+
+    /// An Actions check run for the re-run tests: the app slug and the
+    /// suite the re-run's chain anchors on, over the readings' fields.
+    fn actions_run(
+        id: u64,
+        name: &str,
+        status: &str,
+        conclusion: Option<&str>,
+        check_suite_id: Option<u64>,
+    ) -> CheckRun {
+        CheckRun {
+            app_slug: Some("github-actions".to_owned()),
+            check_suite_id,
+            ..run(id, name, status, conclusion)
+        }
+    }
+
+    /// The re-run controls' stand: every check completed and a failed
+    /// Actions one carrying a suite — and nothing about the head
+    /// unsettled, unrerunnable, or unread stands them.
+    #[test]
+    fn the_rerun_controls_stand_when_the_head_settled_and_failed() {
+        let mut checks = Checks::default();
+        // Nothing fetched yet: no stand.
+        assert!(
+            !checks.rerun_stands(),
+            "an unfetched section stands no controls"
+        );
+
+        // A settled head with nothing failed.
+        checks.land(
+            Ok(vec![actions_run(
+                1,
+                "build",
+                "completed",
+                Some("success"),
+                Some(10),
+            )]),
+            Ok(vec![]),
+        );
+        assert!(
+            !checks.rerun_stands(),
+            "a clean settled head stands no controls"
+        );
+
+        // Every check completed and one failed: the pair stands.
+        checks.land(
+            Ok(vec![
+                actions_run(1, "build", "completed", Some("success"), Some(10)),
+                actions_run(2, "test", "completed", Some("failure"), Some(10)),
+            ]),
+            Ok(vec![]),
+        );
+        assert!(
+            checks.rerun_stands(),
+            "settled and failed — the pair stands"
+        );
+
+        // A check still running: the head has not settled.
+        checks.land(
+            Ok(vec![
+                actions_run(1, "build", "completed", Some("success"), Some(10)),
+                actions_run(2, "test", "in_progress", None, Some(10)),
+            ]),
+            Ok(vec![]),
+        );
+        assert!(!checks.rerun_stands(), "a running check unsettles the head");
+
+        // Settled and failed again, but a run awaits approval: the
+        // head's CI has not fully started.
+        checks.land(
+            Ok(vec![actions_run(
+                2,
+                "test",
+                "completed",
+                Some("failure"),
+                Some(10),
+            )]),
+            Ok(vec![PendingWorkflowRun {
+                id: 7,
+                name: "CI".to_owned(),
+                html_url: None,
+            }]),
+        );
+        assert!(
+            !checks.rerun_stands(),
+            "a run awaiting approval stands the controls down"
+        );
+
+        // Settled, nothing pending — but the failure is a third-party
+        // check: no workflow run rides for it to re-run.
+        checks.land(
+            Ok(vec![run(3, "codecov", "completed", Some("failure"))]),
+            Ok(vec![]),
+        );
+        assert!(
+            !checks.rerun_stands(),
+            "a third-party failure re-runs no run"
+        );
+
+        // Settled and cancelled: a cancelled Actions check stands the
+        // pair up too — its run is worth re-running all the same.
+        checks.land(
+            Ok(vec![
+                actions_run(1, "build", "completed", Some("success"), Some(10)),
+                actions_run(2, "test", "completed", Some("cancelled"), Some(10)),
+            ]),
+            Ok(vec![]),
+        );
+        assert!(
+            checks.rerun_stands(),
+            "settled and cancelled — the pair stands"
+        );
+
+        // The failed Actions check stands again, but the fetch's
+        // complaint stands with it: the list reads stale.
+        checks.land(
+            Ok(vec![actions_run(
+                2,
+                "test",
+                "completed",
+                Some("failure"),
+                Some(10),
+            )]),
+            Ok(vec![]),
+        );
+        checks.land(Err("the API refused".to_owned()), Ok(vec![]));
+        assert!(
+            !checks.rerun_stands(),
+            "the fetch's complaint stands the controls down"
+        );
+    }
+
+    /// The re-run's scope: the failed or cancelled Actions checks
+    /// carrying a suite — settled successes, running checks,
+    /// third-party failures, and suite-less rows all stand out.
+    #[test]
+    fn the_re_run_scope_is_the_failed_or_cancelled_actions_checks_carrying_a_suite() {
+        let checks = vec![
+            actions_run(1, "build", "completed", Some("success"), Some(10)),
+            actions_run(2, "test", "completed", Some("failure"), Some(10)),
+            actions_run(3, "lint", "completed", Some("timed_out"), None),
+            run(4, "codecov", "completed", Some("failure")),
+            actions_run(5, "flakey", "in_progress", None, Some(10)),
+            actions_run(6, "deploy", "completed", Some("cancelled"), Some(11)),
+        ];
+        let scope = failed_or_cancelled_actions_checks(&checks);
+        let ids: Vec<u64> = scope.iter().map(|run| run.id).collect();
+        assert_eq!(
+            ids,
+            vec![2, 6],
+            "only the failed or cancelled Actions checks with a suite stand in scope"
+        );
     }
 
     /// The folding covers every spelling GitHub carries — and the
