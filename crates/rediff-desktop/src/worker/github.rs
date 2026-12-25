@@ -2,11 +2,12 @@
 //! the reads (the pull-request list, the conversation, the reviews, the
 //! threads, the checks and their logs, the sign-in's face), the writes
 //! (the thread's resolve, the comment's reply, edit, and delete, the
-//! run's approval), and the publish — together with the access module
-//! they all ride: the repo path to an authenticated client with a fresh
-//! token, the store kept current. The pool's loop routes the jobs here
-//! — the list alone rides the worker, its guard reading the session;
-//! the protocol (`Job`, `Outcome`) stays in the worker's root.
+//! run's approval, the request's merge and close), and the publish —
+//! together with the access module they all ride: the repo path to an
+//! authenticated client with a fresh token, the store kept current. The
+//! pool's loop routes the jobs here — the list alone rides the worker,
+//! its guard reading the session; the protocol (`Job`, `Outcome`) stays
+//! in the worker's root.
 
 use futures::channel::oneshot;
 use rediff_core::{
@@ -132,6 +133,40 @@ pub(super) fn dispatch_github_job(runtime: &tokio::runtime::Runtime, job: Job) {
             let _ = reply.send(outcome);
         }
         _ => unreachable!("only the GitHub's jobs arrive"),
+    }
+}
+
+/// The request's final disposition: the merge and the close stood out
+/// of the dispatcher's arms like the checks family — each posts its
+/// call on the origin URL and the stored sign-in and answers its
+/// reply, GitHub's refusal riding back as the outcome's complaint.
+pub(super) fn dispatch_disposition_job(runtime: &tokio::runtime::Runtime, job: Job) {
+    match job {
+        Job::MergePullRequest {
+            repo,
+            number,
+            reply,
+        } => {
+            let outcome = runtime.block_on(merge_pull_request(
+                &repo,
+                number,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::PullRequestMerged(outcome));
+        }
+        Job::ClosePullRequest {
+            repo,
+            number,
+            reply,
+        } => {
+            let outcome = runtime.block_on(close_pull_request(
+                &repo,
+                number,
+                github_auth::default_path().as_deref(),
+            ));
+            let _ = reply.send(Outcome::PullRequestClosed(outcome));
+        }
+        _ => unreachable!("only the disposition's jobs arrive"),
     }
 }
 
@@ -505,6 +540,48 @@ async fn rerun_workflow_runs(
             .map_err(|err| err.to_string())?;
     }
     Ok(())
+}
+
+/// The merge: pull request `number` merges into the branch it merges
+/// into — the repository's origin URL and the stored sign-in carrying
+/// the call, the repo path alone. The method rides GitHub's own pick
+/// for the request: the read weighing the repository's flags, the
+/// base branch's rules, and the viewer's default answers what the
+/// merge endpoint will take — best-effort, a read that fell standing
+/// the endpoint's default in the merge's place, GitHub's refusal then
+/// naming what it stands against. GitHub's refusal to merge (a
+/// conflict, a protection rule, or a reviewer without the repository's
+/// write access) answers as the error: nothing here fakes the merge.
+async fn merge_pull_request(
+    repo: &std::path::Path,
+    number: u64,
+    auth_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    let method = client
+        .fetch_merge_method(&github_repo, number)
+        .await
+        .unwrap_or_default();
+    client
+        .merge_pull_request(&github_repo, number, method)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The close: pull request `number` closes without merging — the same
+/// context every GitHub write rides, the sign-in standing behind the
+/// bearer token. GitHub's refusal answers as the error: nothing here
+/// fakes the close.
+async fn close_pull_request(
+    repo: &std::path::Path,
+    number: u64,
+    auth_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (client, github_repo) = github_context(repo, auth_file).await?;
+    client
+        .close_pull_request(&github_repo, number)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 /// The thread's resolved stand: the mutation keys on the thread's

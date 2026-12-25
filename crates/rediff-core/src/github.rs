@@ -145,6 +145,30 @@ const REVIEW_THREADS_QUERY: &str = r"query ReviewThreads($owner: String!, $name:
     }
   }
 }";
+/// The GraphQL query the merge method rides: the repository's three
+/// merge flags, the merge method GitHub proposes for the viewer, and
+/// the pull request's base branch — its rules (the rulesets' own
+/// evaluation, `REQUIRED_LINEAR_HISTORY` standing merge commits out
+/// whatever the repository's flags say) and its classic branch
+/// protection rule's linear-history stand. The request GitHub does
+/// not carry stands the answer without a pull request — the read
+/// stands the repository's flags alone for it.
+const MERGE_METHOD_QUERY: &str = r"query MergeMethod($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    mergeCommitAllowed
+    squashMergeAllowed
+    rebaseMergeAllowed
+    viewerDefaultMergeMethod
+    pullRequest(number: $number) {
+      baseRef {
+        branchProtectionRule { requiresLinearHistory }
+        rules(first: 100) {
+          nodes { type }
+        }
+      }
+    }
+  }
+}";
 /// The GraphQL mutation that resolves a review thread: the thread's
 /// node ID is the whole input — the ID is global, the repository
 /// follows from it. The answer carries the thread back, its resolved
@@ -264,6 +288,60 @@ impl ReviewEvent {
         match self {
             Self::Approve => "APPROVE",
             Self::RequestChanges => "REQUEST_CHANGES",
+        }
+    }
+}
+
+/// The method a pull request merges by — GitHub's own three: a merge
+/// commit, a squash, or a rebase.
+///
+/// The REST merge endpoint's `merge_method`, the GraphQL repository's
+/// merge flags (`mergeCommitAllowed`, `squashMergeAllowed`,
+/// `rebaseMergeAllowed`), and the viewer's default spell the same
+/// three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMethod {
+    /// A merge commit — the branch's whole history stands.
+    Merge,
+    /// The head's commits squashed into one on the base.
+    Squash,
+    /// The head rebased onto the base branch.
+    Rebase,
+}
+
+impl MergeMethod {
+    /// The method as the REST merge endpoint spells it: `merge` /
+    /// `squash` / `rebase`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
+
+    /// The first of `methods` GitHub's own order prefers — the merge
+    /// commit before the squash before the rebase, the order GitHub's
+    /// merge box lists the allowed methods in. `None` when no method
+    /// stands: the merge endpoint's own default rides then, and
+    /// GitHub's refusal names what it stands against.
+    #[must_use]
+    pub fn preferred(methods: &[Self]) -> Option<Self> {
+        [Self::Merge, Self::Squash, Self::Rebase]
+            .into_iter()
+            .find(|method| methods.contains(method))
+    }
+
+    /// The GraphQL read's spelling — `MERGE`, `SQUASH`, `REBASE` —
+    /// into the method; a spelling GitHub has not stood stands
+    /// nothing.
+    fn from_graphql(spelling: &str) -> Option<Self> {
+        match spelling.trim().to_uppercase().as_str() {
+            "MERGE" => Some(Self::Merge),
+            "SQUASH" => Some(Self::Squash),
+            "REBASE" => Some(Self::Rebase),
+            _ => None,
         }
     }
 }
@@ -1547,6 +1625,89 @@ impl GithubClient {
             .patch(&url, Some(&payload))
             .await
             .map_err(|err| github_error(&err, "is not an edited comment"))?;
+        Ok(())
+    }
+
+    /// The merge method GitHub takes for pull request `number`: the
+    /// viewer's default when the repository allows it, else the first
+    /// allowed in GitHub's preference order — the repository's flags
+    /// and the base branch's rules (linear history standing merge
+    /// commits out) weighed together in one read. `None` when no
+    /// method stands allowed: the merge endpoint's own default rides
+    /// then, and GitHub's refusal names what it stands against.
+    pub async fn fetch_merge_method(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+    ) -> RediffResult<Option<MergeMethod>> {
+        let payload = serde_json::json!({
+            "query": MERGE_METHOD_QUERY,
+            "variables": { "owner": repo.owner, "name": repo.name, "number": number },
+        });
+        let envelope: ApiMergeMethodEnvelope = self
+            .octo
+            .post(&format!("{API_BASE}/graphql"), Some(&payload))
+            .await
+            .map_err(|err| github_error(&err, "is not a merge-method answer"))?;
+        merge_method_from_envelope(envelope)
+    }
+
+    /// Merge pull request `number` into the branch it merges into —
+    /// the request's own merge endpoint, `method` standing the merge
+    /// method to merge by (`None` standing the endpoint's own
+    /// default). GitHub answers `200` with the merge commit when the
+    /// merge lands; a request that will not merge (a method the
+    /// repository stands against, a conflict, a branch-protection
+    /// rule, or a reviewer without the repository's write access)
+    /// refuses as the error map reads it.
+    pub async fn merge_pull_request(
+        &self,
+        repo: &GithubRepo,
+        number: u64,
+        method: Option<MergeMethod>,
+    ) -> RediffResult<()> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/pulls/{number}/merge",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        // The merge answers with the merge commit itself — a JSON value
+        // the caller has no use for; the status carries the whole
+        // story, and any complaint travels the error map. The method
+        // rides the body when one stands; the endpoint's own default
+        // rides when none does.
+        let payload = method.map_or_else(
+            || serde_json::json!({}),
+            |method| serde_json::json!({ "merge_method": method.as_str() }),
+        );
+        let _: serde_json::Value = self
+            .octo
+            .put(&url, Some(&payload))
+            .await
+            .map_err(|err| github_error(&err, "is not a merged pull request"))?;
+        Ok(())
+    }
+
+    /// Close pull request `number` without merging it — the request's
+    /// own update endpoint, the state standing closed. GitHub answers
+    /// with the updated request when the close lands; a request that
+    /// will not close (already merged, or a reviewer without the
+    /// repository's write access) refuses as the error map reads it.
+    pub async fn close_pull_request(&self, repo: &GithubRepo, number: u64) -> RediffResult<()> {
+        let url = format!(
+            "{API_BASE}/repos/{}/{}/pulls/{number}",
+            urlencoding::encode(&repo.owner),
+            urlencoding::encode(&repo.name),
+        );
+        let payload = serde_json::json!({ "state": "closed" });
+        // The close answers with the updated request itself — a JSON
+        // value the caller has no use for; the status carries the whole
+        // story, and any complaint travels the error map.
+        let _: serde_json::Value = self
+            .octo
+            .patch(&url, Some(&payload))
+            .await
+            .map_err(|err| github_error(&err, "is not a closed pull request"))?;
         Ok(())
     }
 
@@ -3088,6 +3249,152 @@ fn decisions_from_envelope(
 }
 
 // ----------------------------------------------------------------------
+// The merge method's GraphQL shapes
+// ----------------------------------------------------------------------
+
+/// The merge-method query's answer envelope: `data` stands when the
+/// query ran and `errors` names what failed — GitHub answers both
+/// with 200, so the envelope decides. The same shape every GraphQL
+/// read of this module reads.
+#[derive(serde::Deserialize)]
+struct ApiMergeMethodEnvelope {
+    #[serde(default)]
+    data: Option<ApiMergeMethodData>,
+    #[serde(default)]
+    errors: Vec<ApiGraphQLError>,
+}
+
+/// The merge-method query's `data`: the repository the query named.
+#[derive(serde::Deserialize)]
+struct ApiMergeMethodData {
+    #[serde(default)]
+    repository: Option<ApiMergeMethodRepository>,
+}
+
+/// The repository's merge standing — GraphQL's camelCase spelling
+/// rides the struct. The three flags stand the repository's settings;
+/// the viewer's default stands the method GitHub proposes for it. A
+/// flag the API reports without a stand stands `None` — the read
+/// stands it out of the allowed methods rather than guess.
+#[derive(serde::Deserialize)]
+struct ApiMergeMethodRepository {
+    #[serde(rename = "mergeCommitAllowed", default)]
+    merge_commit_allowed: Option<bool>,
+    #[serde(rename = "squashMergeAllowed", default)]
+    squash_merge_allowed: Option<bool>,
+    #[serde(rename = "rebaseMergeAllowed", default)]
+    rebase_merge_allowed: Option<bool>,
+    #[serde(rename = "viewerDefaultMergeMethod", default)]
+    viewer_default_merge_method: Option<String>,
+    #[serde(rename = "pullRequest", default)]
+    pull_request: Option<ApiMergeMethodPullRequest>,
+}
+
+/// The repository's pull request. A request GitHub does not carry
+/// stands `None` — the read stands the repository's flags alone for
+/// it, the merge call's own refusal naming the missing request.
+#[derive(serde::Deserialize)]
+struct ApiMergeMethodPullRequest {
+    #[serde(rename = "baseRef", default)]
+    base_ref: Option<ApiMergeMethodBaseRef>,
+}
+
+/// The pull request's base branch — GraphQL's camelCase spelling
+/// rides the struct.
+#[derive(serde::Deserialize)]
+struct ApiMergeMethodBaseRef {
+    /// The branch's classic branch-protection rule, when one stands.
+    #[serde(rename = "branchProtectionRule", default)]
+    branch_protection_rule: Option<ApiMergeMethodProtectionRule>,
+    /// The branch's rules — the repository rulesets' own evaluation
+    /// of what stands on it.
+    #[serde(default)]
+    rules: Option<ApiMergeMethodRules>,
+}
+
+/// The base branch's classic branch-protection rule.
+#[derive(serde::Deserialize)]
+struct ApiMergeMethodProtectionRule {
+    #[serde(rename = "requiresLinearHistory", default)]
+    requires_linear_history: Option<bool>,
+}
+
+/// The base branch's rules connection.
+#[derive(serde::Deserialize)]
+struct ApiMergeMethodRules {
+    #[serde(default)]
+    nodes: Vec<ApiMergeMethodRule>,
+}
+
+/// One rule standing on the base branch — its type as the schema's
+/// `RepositoryRuleType` spells it.
+#[derive(serde::Deserialize)]
+struct ApiMergeMethodRule {
+    #[serde(rename = "type", default)]
+    r#type: String,
+}
+
+/// The merge-method answer read into the method the merge should
+/// ride: the errors fail the read in as many words — GraphQL carries
+/// them with 200. The repository's three flags stand the methods the
+/// repository allows; linear history on the base branch — the
+/// rulesets' own evaluation or the classic rule's stand — stands the
+/// merge commit out whatever the flag says. The pick: the viewer's
+/// default when it stands among the allowed methods, else the first
+/// allowed in GitHub's preference order, else `None` — the merge
+/// endpoint's own default rides then, and GitHub's refusal names
+/// what it stands against.
+fn merge_method_from_envelope(
+    envelope: ApiMergeMethodEnvelope,
+) -> RediffResult<Option<MergeMethod>> {
+    if let Some(error) = envelope.errors.first() {
+        return Err(RediffError::GitHub(format!(
+            "the GitHub API's GraphQL answer carries an error: {}",
+            error.message
+        )));
+    }
+    let Some(repository) = envelope.data.and_then(|data| data.repository) else {
+        return Ok(None);
+    };
+    // Linear history stands merge commits out: the base branch's own
+    // rules carry it — a ruleset's `REQUIRED_LINEAR_HISTORY` — or the
+    // classic branch-protection rule requires it.
+    let linear_history = repository
+        .pull_request
+        .and_then(|pull_request| pull_request.base_ref)
+        .is_some_and(|base_ref| {
+            base_ref
+                .branch_protection_rule
+                .is_some_and(|rule| rule.requires_linear_history.unwrap_or(false))
+                || base_ref.rules.is_some_and(|rules| {
+                    rules
+                        .nodes
+                        .iter()
+                        .any(|rule| r#rule.r#type == "REQUIRED_LINEAR_HISTORY")
+                })
+        });
+    let mut allowed: Vec<MergeMethod> = Vec::with_capacity(3);
+    if repository.merge_commit_allowed.unwrap_or(false) && !linear_history {
+        allowed.push(MergeMethod::Merge);
+    }
+    if repository.squash_merge_allowed.unwrap_or(false) {
+        allowed.push(MergeMethod::Squash);
+    }
+    if repository.rebase_merge_allowed.unwrap_or(false) {
+        allowed.push(MergeMethod::Rebase);
+    }
+    // The pick: the viewer's default when the repository allows it,
+    // else GitHub's preference order's first.
+    let default = repository
+        .viewer_default_merge_method
+        .as_deref()
+        .and_then(MergeMethod::from_graphql);
+    Ok(default
+        .filter(|method| allowed.contains(method))
+        .or_else(|| MergeMethod::preferred(&allowed)))
+}
+
+// ----------------------------------------------------------------------
 // The review threads' GraphQL shapes
 // ----------------------------------------------------------------------
 
@@ -3552,6 +3859,198 @@ mod tests {
             decisions_from_envelope(envelope).expect("stands").len(),
             0,
             "the empty answer stands nothing"
+        );
+    }
+
+    /// Linear history on the base branch stands the merge commit out
+    /// whatever the repository's flag says — the ruleset's own rule on
+    /// the branch or the classic protection rule's stand — and the
+    /// viewer's default rides among what stands allowed.
+    #[test]
+    fn the_linear_history_rule_stands_the_merge_commit_out() {
+        // The repository allows all three and its ruleset stands
+        // linear history on the base branch: the merge commit stands
+        // out, and the viewer's squash default rides.
+        let envelope: ApiMergeMethodEnvelope = serde_json::from_str(
+            r#"{
+                "data": {
+                    "repository": {
+                        "mergeCommitAllowed": true,
+                        "squashMergeAllowed": true,
+                        "rebaseMergeAllowed": true,
+                        "viewerDefaultMergeMethod": "SQUASH",
+                        "pullRequest": {
+                            "baseRef": {
+                                "rules": {
+                                    "nodes": [
+                                        { "type": "REQUIRED_LINEAR_HISTORY" },
+                                        { "type": "NON_FAST_FORWARD" }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("the answer parses");
+        assert_eq!(
+            merge_method_from_envelope(envelope).expect("the answer stands"),
+            Some(MergeMethod::Squash),
+            "linear history stands the merge commit out; the viewer's default rides"
+        );
+
+        // The classic branch-protection rule stands linear history:
+        // the merge commit stands out with no ruleset in sight.
+        let envelope: ApiMergeMethodEnvelope = serde_json::from_str(
+            r#"{
+                "data": {
+                    "repository": {
+                        "mergeCommitAllowed": true,
+                        "squashMergeAllowed": true,
+                        "rebaseMergeAllowed": false,
+                        "viewerDefaultMergeMethod": "MERGE",
+                        "pullRequest": {
+                            "baseRef": {
+                                "branchProtectionRule": { "requiresLinearHistory": true },
+                                "rules": { "nodes": [] }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("the answer parses");
+        assert_eq!(
+            merge_method_from_envelope(envelope).expect("the answer stands"),
+            Some(MergeMethod::Squash),
+            "the classic rule stands the merge commit out too"
+        );
+    }
+
+    /// The viewer's default rides when the repository allows it, and
+    /// GitHub's preference order picks when it stands against the
+    /// repository — a disallowed default stands out of the pick.
+    #[test]
+    fn the_viewer_default_rides_when_the_repository_allows_it() {
+        // No linear history and the viewer's default stands allowed:
+        // the default rides.
+        let envelope: ApiMergeMethodEnvelope = serde_json::from_str(
+            r#"{
+                "data": {
+                    "repository": {
+                        "mergeCommitAllowed": true,
+                        "squashMergeAllowed": false,
+                        "rebaseMergeAllowed": false,
+                        "viewerDefaultMergeMethod": "MERGE",
+                        "pullRequest": { "baseRef": { "rules": { "nodes": [] } } }
+                    }
+                }
+            }"#,
+        )
+        .expect("the answer parses");
+        assert_eq!(
+            merge_method_from_envelope(envelope).expect("the answer stands"),
+            Some(MergeMethod::Merge),
+            "the viewer's default rides when the repository allows it"
+        );
+
+        // The viewer's default stands against the repository — merge
+        // commits disallowed: GitHub's preference order picks the
+        // squash instead.
+        let envelope: ApiMergeMethodEnvelope = serde_json::from_str(
+            r#"{
+                "data": {
+                    "repository": {
+                        "mergeCommitAllowed": false,
+                        "squashMergeAllowed": true,
+                        "rebaseMergeAllowed": true,
+                        "viewerDefaultMergeMethod": "MERGE",
+                        "pullRequest": { "baseRef": null }
+                    }
+                }
+            }"#,
+        )
+        .expect("the answer parses");
+        assert_eq!(
+            merge_method_from_envelope(envelope).expect("the answer stands"),
+            Some(MergeMethod::Squash),
+            "the disallowed default stands out; the preference order picks"
+        );
+    }
+
+    /// The merge-method answer stands nothing when nothing stands
+    /// allowed, fails on an `errors` entry in as many words, and
+    /// stands nothing on an answer carrying neither data nor errors.
+    #[test]
+    fn the_merge_method_answer_fails_on_errors_and_stands_nothing() {
+        // Nothing stands allowed: no method rides — the endpoint's
+        // default takes the merge, and GitHub's refusal speaks.
+        let envelope: ApiMergeMethodEnvelope = serde_json::from_str(
+            r#"{
+                "data": {
+                    "repository": {
+                        "mergeCommitAllowed": false,
+                        "squashMergeAllowed": false,
+                        "rebaseMergeAllowed": false,
+                        "viewerDefaultMergeMethod": null,
+                        "pullRequest": null
+                    }
+                }
+            }"#,
+        )
+        .expect("the answer parses");
+        assert_eq!(
+            merge_method_from_envelope(envelope).expect("the answer stands"),
+            None,
+            "nothing allowed stands nothing"
+        );
+
+        // The errors entry fails the read in as many words.
+        let envelope: ApiMergeMethodEnvelope =
+            serde_json::from_str(r#"{"errors": [{"message": "Something broke"}], "data": null}"#)
+                .expect("the answer parses");
+        let err = merge_method_from_envelope(envelope).expect_err("the error fails the read");
+        assert!(
+            err.to_string().contains("Something broke"),
+            "the complaint names itself: {err}"
+        );
+
+        // An answer carrying neither data nor errors stands nothing.
+        let envelope: ApiMergeMethodEnvelope =
+            serde_json::from_str(r#"{"data": {"repository": null}}"#).expect("the answer parses");
+        assert_eq!(
+            merge_method_from_envelope(envelope).expect("stands"),
+            None,
+            "the empty answer stands nothing"
+        );
+    }
+
+    /// GitHub's preference order picks the merge method: the merge
+    /// commit before the squash before the rebase — the order GitHub's
+    /// merge box lists the allowed methods in — whatever order the
+    /// answer arrived in, and nothing allowed picking nothing.
+    #[test]
+    fn the_preferred_merge_method_follows_githubs_order() {
+        assert_eq!(
+            MergeMethod::preferred(&[MergeMethod::Rebase, MergeMethod::Squash]),
+            Some(MergeMethod::Squash),
+            "the squash outranks the rebase"
+        );
+        assert_eq!(
+            MergeMethod::preferred(&[MergeMethod::Merge, MergeMethod::Squash]),
+            Some(MergeMethod::Merge),
+            "the merge commit outranks the squash"
+        );
+        assert_eq!(
+            MergeMethod::preferred(&[MergeMethod::Rebase]),
+            Some(MergeMethod::Rebase),
+            "the one allowed method stands for its own"
+        );
+        assert_eq!(
+            MergeMethod::preferred(&[]),
+            None,
+            "nothing allowed picks nothing — the endpoint's default rides"
         );
     }
 

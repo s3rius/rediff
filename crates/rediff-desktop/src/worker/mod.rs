@@ -405,6 +405,26 @@ pub enum Job {
         comments: Vec<ReviewComment>,
         reply: oneshot::Sender<Outcome>,
     },
+    /// Merge pull request `number` on GitHub into the branch it merges
+    /// into — the pull-request section's merge button posts it. The
+    /// merge method rides GitHub's own pick for the request: its
+    /// proposed default among the allowed, else its preference order.
+    /// Replies with how it landed; GitHub's refusal (a conflict, a
+    /// protection rule, or no write access) travels as the outcome's
+    /// complaint.
+    MergePullRequest {
+        repo: PathBuf,
+        number: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Close pull request `number` on GitHub without merging it — the
+    /// pull-request section's close button posts it. Replies with how it
+    /// landed; GitHub's refusal travels as the outcome's complaint.
+    ClosePullRequest {
+        repo: PathBuf,
+        number: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
     /// The signed-in account's face for the reviewer: the login and the
     /// avatar image the API reports, the store's sign-in asking for
     /// them — and the avatar standing back in the store when the
@@ -505,6 +525,8 @@ impl Job {
                 | Self::UpdateReviewComment { .. }
                 | Self::FetchUserAvatar { .. }
                 | Self::SubmitPullRequestReview { .. }
+                | Self::MergePullRequest { .. }
+                | Self::ClosePullRequest { .. }
                 | Self::FetchChecks { .. }
                 | Self::FetchCheckLogs { .. }
                 | Self::ApproveWorkflowRun { .. }
@@ -550,6 +572,8 @@ impl Job {
             | Self::UpdateReviewComment { .. }
             | Self::FetchUserAvatar { .. }
             | Self::SubmitPullRequestReview { .. }
+            | Self::MergePullRequest { .. }
+            | Self::ClosePullRequest { .. }
             | Self::FetchChecks { .. }
             | Self::FetchCheckLogs { .. }
             | Self::ApproveWorkflowRun { .. }
@@ -583,6 +607,8 @@ impl Job {
             Self::StageAll { .. } => "stage-all",
             Self::FetchPrBase { .. } => "fetch-pr-base",
             Self::SubmitPullRequestReview { .. } => "submit-pr-review",
+            Self::MergePullRequest { .. } => "merge-pr",
+            Self::ClosePullRequest { .. } => "close-pr",
             Self::FetchUserAvatar { .. } => "fetch-user-avatar",
             Self::RepoFingerprint { .. } => "repo-fingerprint",
             Self::Review { .. } => "review",
@@ -851,6 +877,15 @@ pub enum Outcome {
     /// with the API's complaint. The screen removes the published
     /// comments from the store and toasts either way.
     Published(Result<(), String>),
+    /// The merge's answer: `Ok` when the pull request merged into the
+    /// branch it merges into, `Err` with the API's refusal when it will
+    /// not (a conflict, a protection rule, or no write access). The
+    /// screen toasts either.
+    PullRequestMerged(Result<(), String>),
+    /// The close's answer: `Ok` when the pull request closed without
+    /// merging, `Err` with the API's refusal when it will not. The
+    /// screen toasts either.
+    PullRequestClosed(Result<(), String>),
     /// The signed-in account's face, via the API: `Ok` with the login
     /// and the avatar image — the review screen stamps the avatar onto
     /// its reviewer — `Err` when no sign-in stands or the API refused.
@@ -1086,6 +1121,8 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
         | Job::UpdateReviewComment { .. }
         | Job::FetchUserAvatar { .. }
         | Job::SubmitPullRequestReview { .. }
+        | Job::MergePullRequest { .. }
+        | Job::ClosePullRequest { .. }
         | Job::FetchChecks { .. }
         | Job::FetchCheckLogs { .. }
         | Job::ApproveWorkflowRun { .. }

@@ -63,6 +63,7 @@ use super::{
         OptimisticReply, ThreadPinReason, is_file_thread_annotation, is_line_thread_annotation,
         thread_anchor_resolves, thread_file_annotation_id, thread_line_annotation_id,
     },
+    github::PrAction,
     hover,
     menu::{layout_dropdown, tests_dropdown, wrap_switch},
     peek,
@@ -328,18 +329,20 @@ fn reviewing_title(target: &ReviewTarget) -> String {
 impl ReviewScreen {
     /// The review screen's one sidebar, down the window's left edge: the
     /// fold toggle on the top strip and the collapsible sections —
-    /// reviews, patches, files, comments, view — plus the review
-    /// controls a pull-request review carries alone. Each section
-    /// carries its own actions: the re-generate control closes the
-    /// patches list, the copy control heads the comments, and the view
-    /// section carries the diff viewer's settings. It rides in the flex
-    /// row beside the diff: it never overlays the diff, the diff takes
-    /// the width that is left, and every section stays open until its
-    /// own button closes it. The patches list starts open; the reviews,
-    /// files, comments, the view settings, and the review controls
-    /// start closed. Folded — the top strip's toggle — it shrinks to a
-    /// slim rail whose one button unfolds it, and the diff takes the
-    /// window's whole width.
+    /// reviews, patches, files, comments — plus what a pull-request
+    /// review carries alone at the bottom: the review controls, the
+    /// request's merge and close after them, and the view settings as
+    /// the last section. Each section carries its own actions: the
+    /// re-generate control closes the patches list, the copy control
+    /// heads the comments, and the view section carries the diff
+    /// viewer's settings. It rides in the flex row beside the diff: it
+    /// never overlays the diff, the diff takes the width that is left,
+    /// and every section stays open until its own button closes it. The
+    /// patches list starts open; the reviews, files, comments, the two
+    /// pull-request sections, and the view settings start closed.
+    /// Folded — the top strip's toggle — it shrinks to a slim rail
+    /// whose one button unfolds it, and the diff takes the window's
+    /// whole width.
     fn sidebar(&self, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
         let weak = self.weak_self.clone();
         if self.sidebar.collapsed() {
@@ -429,33 +432,26 @@ impl ReviewScreen {
                 this.when(has_copyable, |this| this.child(copy_comments_strip(self)))
                     .child(comment_rows(self, cx))
             })
-            // View: the diff viewer's settings — Tests, layout, wrap.
+            // The pull-request review's bottom sections: the review
+            // controls — the verdict buttons and the review comment —
+            // and, after them, the request's own section: its merge
+            // and close. A branch or working-tree review carries
+            // neither: there is nothing to publish to.
+            .when_some(
+                pr_sections(self, weak.as_ref(), cx),
+                gpui_kit::ParentElement::child,
+            )
+            // View: the diff viewer's settings — Tests, layout, wrap —
+            // the sidebar's last section.
             .child(section_header(
                 SidebarSection::View,
                 "View",
                 None,
                 self.sidebar.section_open(SidebarSection::View),
-                weak.clone(),
+                weak,
             ))
             .when(self.sidebar.section_open(SidebarSection::View), |this| {
                 this.child(view_settings_rows(self, cx))
-            })
-            // Pull Request: the GitHub review controls — the verdict
-            // buttons and the review comment — at the sidebar's bottom.
-            // Only a pull-request review carries the section: a branch
-            // or working-tree review has nothing to publish to.
-            .when(self.pr_number().is_some(), |this| {
-                this.child(section_header(
-                    SidebarSection::PullRequest,
-                    "Pull Request",
-                    None,
-                    self.sidebar.section_open(SidebarSection::PullRequest),
-                    weak,
-                ))
-                .when(
-                    self.sidebar.section_open(SidebarSection::PullRequest),
-                    |this| this.child(pr_review_rows(self, cx)),
-                )
             })
             .into_any_element()
     }
@@ -479,8 +475,9 @@ fn section_header(
         SidebarSection::Patches => "sidebar-patches-toggle",
         SidebarSection::Files => "sidebar-files-toggle",
         SidebarSection::Comments => "sidebar-comments-toggle",
-        SidebarSection::View => "sidebar-view-toggle",
+        SidebarSection::Review => "sidebar-review-toggle",
         SidebarSection::PullRequest => "sidebar-pr-toggle",
+        SidebarSection::View => "sidebar-view-toggle",
     };
     let verb = if open { "Hide" } else { "Show" };
     let mut button = Button::new(id)
@@ -1359,12 +1356,11 @@ fn view_setting_row(label: &'static str, control: impl IntoElement) -> gpui_kit:
         .into_any_element()
 }
 
-/// The Pull Request section's rows: the review comment the verdict
-/// carries, and the verdict itself — Approve and Request changes, the
-/// API's word for rejecting. Every comment in the store rides along
-/// with the review; the muted line under the buttons counts them. One
-/// publish stands at a time: both buttons stand down while it is in
-/// flight.
+/// The review section's rows: the review comment the verdict carries,
+/// and the verdict itself — Approve and Request changes, the API's
+/// word for rejecting. Every comment in the store rides along with the
+/// review; the muted line under the buttons counts them. One publish
+/// stands at a time: both buttons stand down while it is in flight.
 fn pr_review_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     let muted = cx.theme().muted_foreground;
     let drafts = screen.draft_comments().len();
@@ -1426,6 +1422,102 @@ fn pr_review_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyEle
         } else {
             format!("{drafts} comments will ride along with the review")
         }))
+        .into_any_element()
+}
+
+/// The pull-request review's two bottom sections: the review section —
+/// the verdict buttons and the review comment — and, after it, the
+/// request's own section: its merge and close. `None` for a branch or
+/// working-tree review, which carries neither: there is nothing to
+/// publish to.
+fn pr_sections(
+    screen: &ReviewScreen,
+    weak: Option<&WeakEntity<ReviewScreen>>,
+    cx: &gpui_kit::App,
+) -> Option<gpui_kit::AnyElement> {
+    // No pull request stands: neither section rides — a branch or
+    // working-tree review has nothing to publish to.
+    screen.pr_number()?;
+    let review_open = screen.sidebar.section_open(SidebarSection::Review);
+    let pull_request_open = screen.sidebar.section_open(SidebarSection::PullRequest);
+    Some(
+        v_flex()
+            .debug_selector(|| "pr-sections".to_owned())
+            .flex_none()
+            .child(section_header(
+                SidebarSection::Review,
+                "Review",
+                None,
+                review_open,
+                weak.cloned(),
+            ))
+            .when(review_open, |this| this.child(pr_review_rows(screen, cx)))
+            .child(section_header(
+                SidebarSection::PullRequest,
+                "Pull Request",
+                None,
+                pull_request_open,
+                weak.cloned(),
+            ))
+            .when(pull_request_open, |this| {
+                this.child(pr_disposition_rows(screen))
+            })
+            .into_any_element(),
+    )
+}
+
+/// The pull-request section's rows: the request's two ends — merge it
+/// into the branch it merges into, or close it without merging. They
+/// share the row evenly on the review section's own footing; one
+/// disposition rides at a time — the pressed button stands the spinner,
+/// its sibling stands down until the answer lands.
+fn pr_disposition_rows(screen: &ReviewScreen) -> gpui_kit::AnyElement {
+    let in_flight = screen.pr_action;
+    let weak_merge = screen.weak_self.clone();
+    let weak_close = screen.weak_self.clone();
+    let merge = Button::new("pr-merge")
+        .debug_selector(|| "pr-merge".to_owned())
+        .small()
+        .flex_1()
+        // Beyond the default bundle's reach: the catalog's own merge
+        // icon, stood in main.rs's asset list beside it.
+        .icon(gpui_kit::assets::IconName::GitMerge)
+        .label("Merge")
+        .tooltip("Merge the pull request into the branch it merges into")
+        .accessibility_label("Merge the pull request")
+        .disabled(in_flight.is_some())
+        .loading(in_flight == Some(PrAction::Merge))
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak_merge.as_ref(), cx, |screen, cx| {
+                screen.finalize_pull_request(PrAction::Merge, cx);
+            });
+        });
+    let close = Button::new("pr-close")
+        .debug_selector(|| "pr-close".to_owned())
+        .outline()
+        .small()
+        .flex_1()
+        // The catalog's closed-request icon — the bundle stands none.
+        .icon(gpui_kit::assets::IconName::GitPullRequestClosed)
+        .label("Close")
+        .tooltip("Close the pull request without merging it")
+        .accessibility_label("Close the pull request")
+        .disabled(in_flight.is_some())
+        .loading(in_flight == Some(PrAction::Close))
+        .on_click(move |_, _, cx| {
+            entity::with_weak(weak_close.as_ref(), cx, |screen, cx| {
+                screen.finalize_pull_request(PrAction::Close, cx);
+            });
+        });
+    h_flex()
+        .debug_selector(|| "pr-disposition-rows".to_owned())
+        .flex_none()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .pb_2()
+        .child(merge)
+        .child(close)
         .into_any_element()
 }
 

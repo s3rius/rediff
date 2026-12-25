@@ -1,14 +1,17 @@
 //! The GitHub side of the review screen: publishing the review's
 //! comments — and the review's verdict — to the pull request being
-//! reviewed, and the reviewer's own avatar — asked of the API when the
-//! stored sign-in carries no image yet. One publish rides from here:
-//! the approve/reject review, which carries every comment in the store
-//! as inline review comments under the verdict. A publish in flight
-//! stands the buttons down until its answer lands; the comments it
-//! carried leave the store by their very identity once it does —
-//! GitHub carries them now, and the refetch that follows stands them
-//! up as threads — so a comment written mid-flight is never swept
-//! along, and the store keeps only what is new after the publish.
+//! reviewed, the request's own merge and close, and the reviewer's own
+//! avatar — asked of the API when the stored sign-in carries no image
+//! yet. One publish rides from here: the approve/reject review, which
+//! carries every comment in the store as inline review comments under
+//! the verdict. Beside it stand the request's two ends — the merge into
+//! the base branch and the close without merging — each riding one at a
+//! time under the pull-request section's buttons. A publish in flight stands
+//! the buttons down until its answer lands; the comments it carried
+//! leave the store by their very identity once it does — GitHub carries
+//! them now, and the refetch that follows stands them up as threads — so
+//! a comment written mid-flight is never swept along, and the store
+//! keeps only what is new after the publish.
 
 use std::rc::Rc;
 
@@ -18,6 +21,19 @@ use rediff_core::github::{ReviewComment, ReviewCommentSide, ReviewEvent};
 use crate::{activity::Activity, app::Toast, comments::DiffComment, dispatch, worker};
 
 use super::ReviewScreen;
+
+/// The pull request's final disposition the pull-request section's
+/// buttons post — the request's two ends: merged into the branch it
+/// merges into, or closed without merging. One rides at a time: the
+/// pressed button stands the spinner while its sibling stands down
+/// until the answer lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrAction {
+    /// Merge the pull request into its base branch.
+    Merge,
+    /// Close the pull request without merging it.
+    Close,
+}
 
 impl ReviewScreen {
     /// The pull request number this review reviews, `None` for a target
@@ -210,6 +226,112 @@ impl ReviewScreen {
                 }),
             },
         );
+    }
+
+    /// The pull request's final disposition — the pull-request
+    /// section's merge and close buttons fire it. The merge posts the request
+    /// into the branch it merges into ([`PrAction::Merge`]); the close
+    /// stands it closed without merging ([`PrAction::Close`]). One
+    /// disposition rides at a time: the pressed button stands the
+    /// spinner and its sibling stands down until the answer lands. The
+    /// success toasts; GitHub's refusal toasts too — the reviewer asked
+    /// for this directly, unlike the background reads' standing
+    /// complaints. A landed merge takes the trip home as well — the
+    /// request has left for its base branch, and the review has
+    /// nothing left to review ([`note_pull_request_merged`](Self::note_pull_request_merged)).
+    pub(super) fn finalize_pull_request(&mut self, action: PrAction, cx: &mut Context<Self>) {
+        let Some(number) = self.pr_number() else {
+            return;
+        };
+        // One disposition at a time: a second press while the first
+        // rides would post two ends of one request.
+        if self.pr_action.is_some() {
+            return;
+        }
+        self.pr_action = Some(action);
+        cx.notify();
+        let repo = self.repo_root.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let job = match action {
+            PrAction::Merge => worker::Job::MergePullRequest {
+                repo,
+                number,
+                reply: tx,
+            },
+            PrAction::Close => worker::Job::ClosePullRequest {
+                repo,
+                number,
+                reply: tx,
+            },
+        };
+        if !self.worker.send(job) {
+            self.pr_action = None;
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the review worker is gone — restart the app",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| {
+                    screen.pr_action = None;
+                    match outcome {
+                        Some(worker::Outcome::PullRequestMerged(Ok(()))) => {
+                            screen.note_pull_request_merged(cx);
+                        }
+                        Some(worker::Outcome::PullRequestMerged(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("could not merge the pull request: {err}"),
+                                cx,
+                            );
+                        }
+                        Some(worker::Outcome::PullRequestClosed(Ok(()))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Success,
+                                "Pull request closed",
+                                cx,
+                            );
+                        }
+                        Some(worker::Outcome::PullRequestClosed(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("could not close the pull request: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped or the worker went away:
+                        // the section stands as it was, the next press
+                        // asks again.
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The merge landed: the request has left for its base branch —
+    /// the review has nothing left to review. The toast stands over
+    /// the root; the trip home is the back button's own, the page
+    /// underneath — the picker — the landing spot.
+    pub(super) fn note_pull_request_merged(&mut self, cx: &mut Context<Self>) {
+        crate::app::toast(
+            self.weak.as_ref(),
+            Toast::Success,
+            "Pull request merged",
+            cx,
+        );
+        self.go_back(cx);
     }
 
     /// The publish is under way: the buttons stand down until the
