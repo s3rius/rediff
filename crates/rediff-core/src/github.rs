@@ -272,22 +272,28 @@ pub enum ReviewDecision {
 }
 
 /// The event a submitted pull-request review carries: the verdict the
-/// reviewer renders — approve, or request changes (the API's rejection).
+/// reviewer renders — approve, request changes (the API's rejection),
+/// or comment without a verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewEvent {
     /// Approve the pull request.
     Approve,
     /// Request changes — the API's word for rejecting a review.
     RequestChanges,
+    /// Comment without a verdict — the review body and its comments
+    /// stand alone, approving nothing.
+    Comment,
 }
 
 impl ReviewEvent {
-    /// The event as the API spells it: `APPROVE` / `REQUEST_CHANGES`.
+    /// The event as the API spells it: `APPROVE` / `REQUEST_CHANGES` /
+    /// `COMMENT`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Approve => "APPROVE",
             Self::RequestChanges => "REQUEST_CHANGES",
+            Self::Comment => "COMMENT",
         }
     }
 }
@@ -1514,7 +1520,7 @@ impl GithubClient {
             })
     }
 
-    /// Submit a review for pull request `number`: the verdict event,
+    /// Submit a review for pull request `number`: the review event,
     /// the optional review body, and the inline comments — all published
     /// as one review against `commit_id`, the head the review weighs.
     pub async fn submit_review(
@@ -5072,6 +5078,7 @@ mod tests {
     fn the_review_event_spells_as_the_api_wants_it() {
         assert_eq!(ReviewEvent::Approve.as_str(), "APPROVE");
         assert_eq!(ReviewEvent::RequestChanges.as_str(), "REQUEST_CHANGES");
+        assert_eq!(ReviewEvent::Comment.as_str(), "COMMENT");
     }
 
     #[test]

@@ -3675,9 +3675,9 @@ mod tests {
     }
 
     /// The Review section's controls: the review comment box and the
-    /// Approve and Request changes buttons — drawn once the section
-    /// opens, waiting behind the toggle while it stands closed. The
-    /// constructor builds the review comment box through the window
+    /// Approve, Request changes, and Comment buttons — drawn once the
+    /// section opens, waiting behind the toggle while it stands closed.
+    /// The constructor builds the review comment box through the window
     /// handle; the test's window is not registered yet at construction,
     /// so the fixture installs the box the same way the constructor
     /// would — over a real window.
@@ -3706,21 +3706,29 @@ mod tests {
             cx.debug_bounds("pr-approve").is_none(),
             "the verdict controls wait behind the closed section"
         );
+        assert!(
+            cx.debug_bounds("pr-comment").is_none(),
+            "the Comment button waits behind the closed section too"
+        );
         screen.update(cx, |screen, cx| {
             screen.sidebar.toggle_section(SidebarSection::Review);
             cx.notify();
         });
         settle(cx);
-        // Both verdict buttons draw — and both stand where the eye can
-        // reach: each button's bounds fit inside the sidebar's, and the
-        // two do not overlap. A bounds check alone would not catch a
-        // button laid out past the sidebar's edge under the diff pane.
+        // All three buttons draw — and all stand where the eye can
+        // reach: each button's bounds fit inside the sidebar's, and no
+        // two stand over one another. A bounds check alone would not
+        // catch a button laid out past the sidebar's edge under the
+        // diff pane.
         let approve = cx
             .debug_bounds("pr-approve")
             .expect("the Approve button draws in the open section");
         let reject = cx
             .debug_bounds("pr-request-changes")
             .expect("the Request changes button draws in the open section");
+        let comment = cx
+            .debug_bounds("pr-comment")
+            .expect("the Comment button draws in the open section");
         let sidebar = cx
             .debug_bounds("review-sidebar")
             .expect("the sidebar draws");
@@ -3734,9 +3742,21 @@ mod tests {
             "the Request changes button stays inside the sidebar: {reject:?} vs {sidebar:?}"
         );
         assert!(
+            comment.origin.x + comment.size.width <= sidebar_right,
+            "the Comment button stays inside the sidebar: {comment:?} vs {sidebar:?}"
+        );
+        assert!(
             approve.origin.x + approve.size.width <= reject.origin.x,
-            "the two buttons stand side by side, not over one another: \
-             approve {approve:?}, reject {reject:?}"
+            "Approve and Request changes stand side by side, not over \
+             one another: approve {approve:?}, reject {reject:?}"
+        );
+        // The three content widths do not fit the sidebar's default
+        // width, so the row wraps: the Comment button stands beneath
+        // the verdict buttons, clear of them — never over one another.
+        assert!(
+            reject.origin.y + reject.size.height <= comment.origin.y,
+            "the Comment button wraps beneath the verdict buttons, \
+             clear of them: reject {reject:?}, comment {comment:?}"
         );
         // The review comment box rides with them.
         let has_body = cx.update(|_window, cx| screen.read(cx).review_body.is_some());
