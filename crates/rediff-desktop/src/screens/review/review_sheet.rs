@@ -56,7 +56,9 @@ use crate::{
 
 use super::{
     ReviewScreen,
-    comment_controls::{CommentSurface, comment_action_row, edit_composer, reply_composer},
+    comment_controls::{
+        CommentSurface, comment_action_row, comment_copy_control, edit_composer, reply_composer,
+    },
     discussion,
     feedback::{OptimisticReply, ThreadPinReason, reply_roots, thread_anchor_resolves},
     sheet,
@@ -490,10 +492,10 @@ impl Render for ReviewSheetView {
 }
 
 /// One message as the sheet draws it: the author's face, name, and
-/// posting time over the body, the jump arrow at the corner when the
-/// anchor line stands in the installed view, the reason's tag above
-/// the message when the anchor moved out of it, and the reply control
-/// — with the composer and the replies beneath.
+/// posting time over the body, the copy control and the jump arrow at
+/// the line's right when the anchor line stands in the installed view,
+/// the reason's tag above the message when the anchor moved out of it,
+/// and the reply control — with the composer and the replies beneath.
 fn sheet_message(
     message: &SheetMessage,
     snapshot: &SheetSnapshot,
@@ -505,10 +507,17 @@ fn sheet_message(
     let body = discussion::replace_emoji_shortcodes(&message.body);
     // The placement: the anchor's verdict over the split.
     let placement = sheet_placement(message, snapshot);
-    // The author line, the jump's arrow riding at its right.
+    // The author line, the copy control and the jump's arrow riding at
+    // its right — the copy at the message's top, the arrow in the
+    // corner.
     let author_line = sheet_author_line(message, snapshot, cx)
+        .child(div().flex_1())
+        .when_some(
+            comment_copy_control(message.database_id, &message.body, CommentSurface::Sheet),
+            gpui_kit::ParentElement::child,
+        )
         .when_some(sheet_jump(message, placement, weak_screen), |this, jump| {
-            this.child(div().flex_1()).child(jump)
+            this.child(jump)
         });
     // The controls — Reply on every comment GitHub carries, Edit and
     // Delete on the reviewer's own — the shared row both surfaces ride.
@@ -1582,6 +1591,35 @@ mod tests {
             cx.debug_bounds("review-sheet-message-optimistic-1")
                 .is_some(),
             "the optimistic card stands in the sheet"
+        );
+    }
+
+    /// The sheet's messages carry the copy control: a message's own
+    /// text rides to the clipboard at one click.
+    #[gpui_kit::test]
+    fn the_sheet_messages_carry_the_copy_control(cx: &mut gpui_kit::TestAppContext) {
+        let (screen, cx) = sheet_over(cx);
+        // This test reads what the click stands up: the worker's answer
+        // must not land mid-read, so the inbox is drained but never
+        // answered.
+        screen.update(cx, |screen, _| {
+            screen.worker = crate::worker::spawn_silent();
+        });
+        let row = cx
+            .debug_bounds("review-sidebar-row-50")
+            .expect("the review's row stands in the sidebar");
+        cx.simulate_click(row.center(), Modifiers::default());
+        settle(cx);
+        let copy = cx
+            .debug_bounds("review-sheet-copy-10")
+            .expect("the sheet's message carries its copy control");
+        cx.simulate_click(copy.center(), Modifiers::default());
+        settle(cx);
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            clipboard.as_deref(),
+            Some("comment 10"),
+            "the message's own text rides the copy"
         );
     }
 }

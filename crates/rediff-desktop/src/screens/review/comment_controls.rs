@@ -3,13 +3,14 @@
 //! inline draft beneath a commented line, and the overview sheet's
 //! conversation box.
 //!
-//! One implementation rides every surface. The Reply/Edit/Delete row
-//! and the composers were written once per surface — and the copies
-//! drifted: the sheet's control row stood gated on its Reply button,
-//! so a message without one carried no Edit or Delete at all, while
-//! the thread's cards carried the row whole. This module is the single
-//! writing: [`comment_action_row`], [`draft_composer`],
-//! [`reply_composer`], and [`edit_composer`], parameterised only by
+//! One implementation rides every surface. The Reply/Edit/Delete row,
+//! the copy control, and the composers were written once per surface —
+//! and the copies drifted: the sheet's control row stood gated on its
+//! Reply button, so a message without one carried no Edit or Delete at
+//! all, while the thread's cards carried the row whole. This module is
+//! the single writing: [`comment_action_row`], [`comment_copy_control`],
+//! [`draft_composer`], [`reply_composer`], and [`edit_composer`],
+//! parameterised only by
 //! [`CommentSurface`], which names the handlers the controls dispatch
 //! and the ids they carry. The shape, the gating, and the labels live
 //! here once — a fix lands for every surface at once.
@@ -92,7 +93,8 @@ impl CommentSurface {
 /// never drift apart again. The row stands whole — Edit and Delete are
 /// never gated on Reply's presence. The conversation's comments carry
 /// no Reply: the conversation is flat, and the overview sheet's
-/// comment box answers anew.
+/// comment box answers anew. The copy control stands elsewhere — at the
+/// comment's top, on [`comment_copy_control`].
 ///
 /// `database_id` is the comment's GitHub ID (`None` for the reviewer's
 /// in-flight replies, which carry no controls); `body` is the comment's
@@ -197,6 +199,29 @@ pub(super) fn comment_action_row(
             .when_some(delete, gpui_kit::ParentElement::child)
             .into_any_element(),
     )
+}
+
+/// The copy control over one comment GitHub carries: the comment's own
+/// text rides to the clipboard at one click — the shared copy control's
+/// own shape and its "Copied!" receipt. It stands at the comment's top,
+/// at the author line's right — the code block's copy riding the
+/// block's own corner — while the Reply/Edit/Delete row stands beneath
+/// the body. Whose words they are makes no difference: the text is the
+/// comment's to carry.
+pub(super) fn comment_copy_control(
+    database_id: Option<u64>,
+    body: &str,
+    surface: CommentSurface,
+) -> Option<gpui_kit::AnyElement> {
+    let prefix = surface.id_prefix();
+    database_id.map(|id| {
+        crate::ui::copy::copy_button(
+            format!("{prefix}-copy-{id}"),
+            body.to_owned(),
+            "Copy this comment",
+        )
+        .into_any_element()
+    })
 }
 
 /// The composer box: the rich textarea over its Cancel and primary

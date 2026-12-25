@@ -4452,6 +4452,42 @@ mod tests {
         );
     }
 
+    /// The thread card's comments carry the copy control: the comment's
+    /// own text rides to the clipboard at one click, and the word
+    /// answers beside the control. Whose words they are makes no
+    /// difference — the fixture's comment stands another author's, and
+    /// it carries the control all the same.
+    #[gpui_kit::test]
+    fn the_thread_comments_carry_the_copy_control(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.feedback.stand_cached_threads(vec![thread_fixture(
+                vec![thread_comment_fixture(10, Some(10))],
+                false,
+            )]);
+            cx.notify();
+        });
+        settle(cx);
+        let copy = cx
+            .debug_bounds("thread-copy-10")
+            .expect("the thread comment carries its copy control");
+        cx.simulate_click(copy.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            clipboard.as_deref(),
+            Some("check this"),
+            "the comment's own text rides the copy"
+        );
+        assert!(
+            cx.debug_bounds("thread-copy-10-copied").is_some(),
+            "the word answers beside the control"
+        );
+    }
+
     /// A resolved thread stands collapsed by nature: the strip names
     /// the comments it carries, and the strip's click expands the
     /// thread into its full card.

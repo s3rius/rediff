@@ -1097,11 +1097,11 @@ fn github_account_group(
                     Some(sign_in_button(weak.clone())),
                     muted,
                 )),
-                GithubAuthView::Starting => {
-                    v_flex()
-                        .gap_2()
-                        .child(status_line("Starting the GitHub sign-in…", None, muted))
-                }
+                GithubAuthView::Starting => v_flex().gap_2().child(status_line(
+                    "Starting the GitHub sign-in…",
+                    None::<Button>,
+                    muted,
+                )),
                 GithubAuthView::Waiting {
                     user_code,
                     verification_uri,
@@ -1165,8 +1165,13 @@ fn github_account_group(
 
 /// A row's standing shape: the status text and, when one stands, the
 /// control beside it — status left, control right. The GitHub account
-/// and the updates group both ride it.
-fn status_line(status: &str, control: Option<Button>, muted: gpui_kit::Hsla) -> impl IntoElement {
+/// and the updates group both ride it. The control rides any element —
+/// the sign-in button and the copy control alike.
+fn status_line(
+    status: &str,
+    control: Option<impl IntoElement>,
+    muted: gpui_kit::Hsla,
+) -> impl IntoElement {
     h_flex()
         .items_center()
         .justify_between()
@@ -1695,11 +1700,11 @@ fn updates_group(
                     Some(check_update_button(weak.clone(), "Check for updates")),
                     muted,
                 )),
-                UpdateView::Checking => {
-                    v_flex()
-                        .gap_2()
-                        .child(status_line("Checking for updates…", None, muted))
-                }
+                UpdateView::Checking => v_flex().gap_2().child(status_line(
+                    "Checking for updates…",
+                    None::<Button>,
+                    muted,
+                )),
                 UpdateView::UpToDate => v_flex().gap_2().child(status_line(
                     &format!(
                         "Up to date — rediff {} is the latest.",
@@ -1730,7 +1735,7 @@ fn updates_group(
                                 "{latest} is available — you are on {}.",
                                 update::current_version()
                             ),
-                            None,
+                            None::<Button>,
                             muted,
                         ))
                         .child(
@@ -1742,7 +1747,7 @@ fn updates_group(
                 },
                 UpdateView::Installing { latest } => v_flex().gap_2().child(status_line(
                     &format!("Installing rediff {latest}…"),
-                    None,
+                    None::<Button>,
                     muted,
                 )),
                 UpdateView::Installed { version } => v_flex().gap_2().child(status_line(
