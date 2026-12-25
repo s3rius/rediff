@@ -238,10 +238,10 @@ impl ReviewScreen {
     /// Every review splits at once — the page stands on the diff from
     /// its open. A pull-request review's first open rides the
     /// description's, the reviews', and the threads' fetches beside the
-    /// split: the session stands the description's answer (rendered
-    /// nowhere on the page) and the sidebar lists the reviews from the
-    /// first answer on. Every later open — a re-split, a retry, the
-    /// base's fetch — splits at once.
+    /// split: the session stands the description's answer (the
+    /// Overview sheet reads it) and the sidebar lists the reviews from
+    /// the first answer on. Every later open — a re-split, a retry,
+    /// the base's fetch — splits at once.
     pub fn start(&mut self, cx: &mut Context<Self>) -> bool {
         self.session.bump_generation();
         // The stored comments of this review, read back once its identity

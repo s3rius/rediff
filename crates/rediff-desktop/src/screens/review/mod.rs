@@ -14,9 +14,9 @@
 //! close after them, and the view settings as the last section. Every
 //! review — pull request included — stands
 //! on the diff from its open: the pull request's description rides the
-//! open's fetch but stands rendered nowhere on the page, and its
-//! reviews ride it for the header's verdict badge and the sidebar's
-//! list. The sidebar rides beside the diff in the flex row: it never
+//! open's fetch and the header's Overview button opens it as a sheet,
+//! and its reviews ride it for the header's verdict badge and the
+//! sidebar's list. The sidebar rides beside the diff in the flex row: it never
 //! overlays the diff, and each section stays open until its own button
 //! closes it. Comments belong to this review alone — the target's file
 //! on disk — and carry the lines' content they were written against,
@@ -40,9 +40,9 @@
 //!   diff's lines, its matches and their highlights;
 //! - [`comments`] — the reviewer's comments: the store, its persistence,
 //!   the outdated judgement, and the inline composer;
-//! - [`discussion`] — the pull request's description: the fetch from
-//!   GitHub, the header's item, and the watcher's refresh — beside the
-//!   text helpers the page's Markdown bodies share;
+//! - [`discussion`] — the pull request's own page: the fetch from
+//!   GitHub, the Overview sheet's answer, and the watcher's refresh —
+//!   beside the text helpers the page's Markdown bodies share;
 //! - [`reviews`] — the pull request's submitted reviews: their fetch,
 //!   the standing answers, and the verdict the header's badge reads;
 //! - [`review_sheet`] — the review sheet: the left-side drawer a
@@ -59,9 +59,13 @@
 //! - [`check_sheet`] — the checks sheet: the right-side drawer a
 //!   completed Actions row opens, carrying the workflow run's jobs
 //!   and the completed ones' logs;
-//! - [`sheet`] — the sheet module: the stand the review's three sheets
-//!   ride — the single top's close, the builder scaffold, and the
-//!   view-entity liveness discipline;
+//! - [`overview_sheet`] — the overview sheet: the left-side drawer the
+//!   header's Overview button opens, carrying the request's two ends,
+//!   its description, and the conversation comments;
+//! - [`sheet`] — the sheet module: the stand the review's four sheets
+//!   ride — peek, review, checks, and overview — the single top's
+//!   close, the builder scaffold, and the view-entity liveness
+//!   discipline;
 //! - [`github`] — publishing the review's comments to GitHub: the
 //!   approve/reject review carrying every comment in the store as its
 //!   inline comments, and the request's merge and close;
@@ -91,6 +95,7 @@ mod find;
 mod github;
 mod hover;
 mod menu;
+mod overview_sheet;
 mod peek;
 mod peek_hover;
 mod repo_watch;
@@ -314,6 +319,14 @@ pub struct ReviewScreen {
     /// time, the pressed button standing the spinner while its sibling
     /// stands down. See [`PrAction`].
     pr_action: Option<PrAction>,
+    /// The overview sheet's comment box — the conversation comment's
+    /// text. The box stands up once at the sheet's first open and is
+    /// kept across opens: a draft survives the sheet's close.
+    overview_comment_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    /// A conversation comment's post is in flight: the box's post
+    /// stands down until the answer lands — a second press would queue
+    /// a duplicate comment.
+    posting_comment: bool,
     /// The peek & hover group: the stacked peek sheets and the hover
     /// gesture's stands. See [`PeekHover`].
     peek_hover: PeekHover,
@@ -383,6 +396,10 @@ impl ReviewScreen {
             review_body: None,
             publishing: false,
             pr_action: None,
+            // The overview sheet's comment box stands up at the
+            // sheet's first open.
+            overview_comment_input: None,
+            posting_comment: false,
             // The peek & hover group: the stacked sheets and the hover
             // gesture's stands.
             peek_hover: PeekHover::default(),
@@ -3120,7 +3137,7 @@ mod tests {
     /// A pull-request review's first open stands on the diff: the
     /// split dispatches at once like every other review's, and the
     /// description's and the reviews' fetches ride beside it — the
-    /// header carries the description once and the sidebar lists the
+    /// overview sheet reads the description and the sidebar lists the
     /// reviews. The working-tree review splits at once the same way.
     #[gpui_kit::test]
     fn the_first_open_splits_at_once(cx: &mut gpui_kit::TestAppContext) {
@@ -3184,8 +3201,9 @@ mod tests {
 
     /// The page stands on the diff from the open — no tab bar rides it,
     /// the diff's sidebar stands beside it — and the pull request's
-    /// description stands rendered nowhere on it: the fetch's answer
-    /// lands and the page stands unchanged.
+    /// description stands rendered nowhere on the page: the fetch's
+    /// answer lands for the Overview sheet alone, and the page stands
+    /// unchanged.
     #[gpui_kit::test]
     fn the_page_stands_on_the_diff_from_the_open(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -3202,14 +3220,19 @@ mod tests {
             cx.debug_bounds("sidebar-patches-toggle").is_some(),
             "the diff's sidebar stands from the open"
         );
-        // The description lands: the page stands unchanged — no
-        // description rides it, the header's row the whole of it.
+        // The description lands: the page stands unchanged — the
+        // description rides the overview sheet alone, never the page.
         screen.update(cx, |screen, _| {
             screen.note_discussion_landed(PullRequestDiscussion {
                 body: "Fixes the thing.".to_owned(),
                 author: "octo".to_owned(),
                 author_avatar: None,
                 created_at: "2026-12-01T10:00:00Z".to_owned(),
+                head_repo: None,
+                head_ref: "feature".to_owned(),
+                base_ref: "main".to_owned(),
+                fork: false,
+                comments: Vec::new(),
             });
         });
         settle(cx);
@@ -3260,6 +3283,11 @@ mod tests {
                 author: "octo".to_owned(),
                 author_avatar: None,
                 created_at: "2026-12-24T10:00:00Z".to_owned(),
+                head_repo: None,
+                head_ref: String::new(),
+                base_ref: "main".to_owned(),
+                fork: false,
+                comments: Vec::new(),
             });
             screen.note_pr_request_updated(cx);
             assert!(

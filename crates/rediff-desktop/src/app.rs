@@ -2834,6 +2834,11 @@ mod tests {
                     author: "octo".to_owned(),
                     author_avatar: None,
                     created_at: "2026-12-01T10:00:00Z".to_owned(),
+                    head_repo: None,
+                    head_ref: "feature".to_owned(),
+                    base_ref: "main".to_owned(),
+                    fork: false,
+                    comments: Vec::new(),
                 });
             });
             let stack = app.read(cx).stack.clone();

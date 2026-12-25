@@ -129,8 +129,9 @@ impl ThreadPinReason {
 #[derive(Default)]
 pub(super) struct FeedbackStore {
     // — The fetched feedback: the description, the reviews, the threads —
-    /// The pull request's description — the request's own opening — as
-    /// the last fetch or refresh landed it.
+    /// The pull request's own page — its description, the two ends it
+    /// stands between, and the conversation comments — as the last
+    /// fetch or refresh landed it. The Overview sheet reads it.
     discussion: Option<PullRequestDiscussion>,
     /// Whether a description fetch has landed since the session
     /// started — the watcher's refresh reads whether one ever did.
@@ -231,6 +232,11 @@ pub(super) struct FeedbackStore {
     /// beside the inline threads', never shared with it: the sheet's
     /// edits are written in the sheet.
     sheet_edit_draft: Option<ReplyDraft>,
+    /// The overview sheet's open edit composer — the conversation
+    /// comment being edited and its box, standing beside the review
+    /// sheet's own, never shared with it: the sheet's edits are
+    /// written in the sheet.
+    overview_edit_draft: Option<ReplyDraft>,
     /// The open reply composer — the thread comment being answered and
     /// its box. One reply at a time, the same footing the draft
     /// composer rides.
@@ -269,11 +275,61 @@ impl FeedbackStore {
     }
 
     /// A description fetch is in flight: a second fetch does not queue
-    /// behind it. The fetches' own guards stand the production read;
-    /// the tests read the flag to judge the watcher's refresh.
-    #[cfg(test)]
+    /// behind it — the Overview sheet's spinner reads the stand, and
+    /// the watcher's refresh judges on it.
     pub(super) const fn discussion_fetching(&self) -> bool {
         self.discussion_fetching
+    }
+
+    /// The pull request's own page as the last landing stood it —
+    /// `None` until one lands.
+    pub(super) const fn discussion(&self) -> Option<&PullRequestDiscussion> {
+        self.discussion.as_ref()
+    }
+
+    /// The conversation comment `comment_id` carries' body, from the
+    /// discussion — a comment the discussion does not carry stands as
+    /// none.
+    pub(super) fn conversation_comment_body(&self, comment_id: u64) -> Option<String> {
+        self.discussion.as_ref().and_then(|discussion| {
+            discussion
+                .comments
+                .iter()
+                .find(|comment| comment.id == comment_id)
+                .map(|comment| comment.body.clone())
+        })
+    }
+
+    /// Rewrite the conversation comment `comment_id` carries' body —
+    /// the discussion's own, the overview sheet standing the one text.
+    pub(super) fn set_conversation_comment_body(&mut self, comment_id: u64, body: &str) {
+        if let Some(discussion) = self.discussion.as_mut() {
+            for comment in &mut discussion.comments {
+                if comment.id == comment_id {
+                    body.clone_into(&mut comment.body);
+                }
+            }
+        }
+    }
+
+    /// Withdraw the conversation comment `comment_id` carries from the
+    /// discussion — the overview sheet's optimistic removal. Returns
+    /// whether the comment stood: one the discussion no longer carries
+    /// withdraws nothing.
+    pub(super) fn remove_conversation_comment(&mut self, comment_id: u64) -> bool {
+        let Some(discussion) = self.discussion.as_mut() else {
+            return false;
+        };
+        let stood = discussion
+            .comments
+            .iter()
+            .any(|comment| comment.id == comment_id);
+        if stood {
+            discussion
+                .comments
+                .retain(|comment| comment.id != comment_id);
+        }
+        stood
     }
 
     /// A description fetch landed with an answer: the session's state
@@ -765,6 +821,35 @@ impl FeedbackStore {
     /// Take the sheet's open edit composer — its save rides it.
     pub(super) const fn take_sheet_edit_draft(&mut self) -> Option<ReplyDraft> {
         self.sheet_edit_draft.take()
+    }
+
+    /// The overview sheet's open edit composer, if any — the sheet's
+    /// own, standing beside the review sheet's, never shared with it.
+    pub(super) const fn overview_edit_draft(&self) -> Option<&ReplyDraft> {
+        self.overview_edit_draft.as_ref()
+    }
+
+    /// The sheet's edit composer stands beneath the conversation
+    /// comment `comment_id` carries.
+    pub(super) fn open_overview_edit_draft(
+        &mut self,
+        comment_id: u64,
+        input: Entity<TextareaState>,
+    ) {
+        self.overview_edit_draft = Some(ReplyDraft {
+            parent_database_id: comment_id,
+            input,
+        });
+    }
+
+    /// Discard the sheet's open edit composer without saving.
+    pub(super) fn close_overview_edit_draft(&mut self) {
+        self.overview_edit_draft = None;
+    }
+
+    /// Take the sheet's open edit composer — its save rides it.
+    pub(super) const fn take_overview_edit_draft(&mut self) -> Option<ReplyDraft> {
+        self.overview_edit_draft.take()
     }
 
     // ------------------------------------------------------------------

@@ -1,6 +1,6 @@
-//! The sheet module: the review's three sheets — peek, review, checks —
-//! ride the window's sheet layer with one stand, and this module owns
-//! it. The layer keeps a single top: an opener that would stand a new
+//! The sheet module: the review's four sheets — peek, review, checks,
+//! overview — ride the window's sheet layer with one stand, and this
+//! module owns it. The layer keeps a single top: an opener that would stand a new
 //! sheet lowers whatever stands first ([`close_active`]). The builder
 //! scaffold ([`scaffold`]) owns the rest of the discipline — the sheet
 //! at its fraction of the window, and the view-entity liveness: the

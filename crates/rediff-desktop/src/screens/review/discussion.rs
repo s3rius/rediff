@@ -1,14 +1,16 @@
-//! The pull request's description — the request's own opening, fetched
-//! from GitHub — beside the text helpers the page's Markdown bodies
-//! share: the posting-time reading and the emoji shortcodes. These are
-//! the request's own words, not the diff's feedback: the review
-//! threads and the reviews ride their own fetches ([`super::threads`],
-//! [`super::reviews`]), and the conversation comments the pane once
-//! carried are dropped from the UI entirely.
+//! The pull request's own page — the request's opening, fetched from
+//! GitHub — beside the text helpers the page's Markdown bodies share:
+//! the posting-time reading and the emoji shortcodes. These are the
+//! request's own words, not the diff's feedback: the review threads
+//! and the reviews ride their own fetches ([`super::threads`],
+//! [`super::reviews`]), and the conversation comments — the ones
+//! posted on the request itself — ride this fetch too, read by the
+//! overview sheet ([`super::overview_sheet`]) alone. The sheet's
+//! comment box posts anew onto the same conversation from here.
 //!
 //! The fetch stands up on the session's start and keeps its answer on
-//! the session's state — the page renders no description of it, the
-//! header's row the whole of it. The root's PR watcher raises
+//! the session's state — the overview sheet reads it, no other surface
+//! of the page does. The root's PR watcher raises
 //! [`note_pr_request_updated`](ReviewScreen::note_pr_request_updated)
 //! when the request the page reviews moves: a fetch already landed
 //! refreshes, keeping the answer current.
@@ -16,15 +18,17 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use gpui_kit::Context;
+use gpui_kit::{
+    AppContext as _, Context, Focusable as _, WeakEntity, Window, component::input::TextareaState,
+};
 
 use crate::{activity::Activity, app::Toast, dispatch, worker};
 
 use super::ReviewScreen;
 
 impl ReviewScreen {
-    /// Fetch the pull request's description: the answer stands on the
-    /// session's state — the page renders no description of it. Guarded
+    /// Fetch the pull request's own page: the answer stands on the
+    /// session's state — the overview sheet reads it. Guarded
     /// — a fetch in flight is not queued behind, and a target that is no
     /// pull request has nothing to fetch. The status bar carries the
     /// fetch from its start to its end. The failure toasts the API's
@@ -79,7 +83,7 @@ impl ReviewScreen {
                             crate::app::toast(
                                 screen.weak.as_ref(),
                                 Toast::Error,
-                                format!("could not load the pull request's description: {err}"),
+                                format!("could not load the pull request's overview: {err}"),
                                 cx,
                             );
                         }
@@ -123,6 +127,318 @@ impl ReviewScreen {
         if self.feedback.reviews_fetched() {
             self.fetch_reviews(cx);
         }
+    }
+
+    /// The overview sheet's comment box's post: the textarea's text
+    /// rides the worker to GitHub as a conversation comment on the
+    /// request — posted on the request itself, the shape the sheet's
+    /// conversation carries. One post stands at a time: a second press
+    /// while the first runs stands down, and an empty box posts
+    /// nothing. The status bar carries the post from its start to its
+    /// end. The answer: success empties the box and refreshes the
+    /// discussion, so the comment stands in the conversation a moment
+    /// later; the failure toasts the API's complaint and leaves the
+    /// text standing for another try.
+    pub(super) fn post_overview_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(number) = self.pr_number() else {
+            return;
+        };
+        let Some(input) = self.overview_comment_input.clone() else {
+            return;
+        };
+        let body = input.read(cx).value().trim().to_owned();
+        if body.is_empty() || self.posting_comment {
+            return;
+        }
+        self.posting_comment = true;
+        cx.notify();
+        let repo = self.repo_root.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let weak_root = self.weak.clone();
+        let handle = self.worker.clone();
+        dispatch::cross(
+            cx,
+            self,
+            weak_root.as_ref(),
+            &handle,
+            worker::Job::PostPullRequestComment {
+                repo,
+                number,
+                body,
+                reply: tx,
+            },
+            rx,
+            dispatch::Crossing {
+                bar: Some((Activity::PostComment, "Posting comment…".to_owned())),
+                on_gone: Some(Rc::new(|screen: &mut Self, cx| {
+                    screen.posting_comment = false;
+                    crate::app::toast(
+                        screen.weak.as_ref(),
+                        Toast::Error,
+                        "the review worker is gone — restart the app",
+                        cx,
+                    );
+                })),
+                on_outcome: Rc::new(move |screen: &mut Self, outcome, cx| {
+                    // The post's business ends with the answer, whatever
+                    // the answer was.
+                    screen.posting_comment = false;
+                    match outcome {
+                        Some(worker::Outcome::CommentPosted(Ok(()))) => {
+                            // The box empties — the round trip rides the
+                            // window handle — and the discussion refreshes:
+                            // the comment stands in it a moment later.
+                            if let Some(input) = screen.overview_comment_input.clone() {
+                                let window_handle = screen.window_handle;
+                                let _ = window_handle.update(cx, |_, window, cx| {
+                                    input.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                    });
+                                });
+                            }
+                            screen.fetch_discussion(cx);
+                        }
+                        Some(worker::Outcome::CommentPosted(Err(err))) => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("could not post the comment: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped or the worker went away
+                        // mid-post: the text stands for another try.
+                        _ => {}
+                    }
+                    cx.notify();
+                }),
+            },
+        );
+    }
+
+    /// The comment box's cancel: the text goes, the box stands empty
+    /// for another try.
+    pub(super) fn cancel_overview_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.overview_comment_input.clone() else {
+            return;
+        };
+        let window_handle = self.window_handle;
+        let _ = window_handle.update(cx, |_, window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        });
+    }
+
+    /// Open the edit composer beneath the conversation comment
+    /// `comment_id` carries: the box takes the comment's current text
+    /// and focuses itself. The composer is written where it sits,
+    /// never in a popup — the review sheet's edit composer's own
+    /// shape.
+    pub(super) fn start_overview_edit(
+        &mut self,
+        comment_id: u64,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a comment…"));
+        input.update(cx, |input, cx| {
+            input.set_value(body, window, cx);
+        });
+        input.focus_handle(cx).focus(window, cx);
+        self.feedback.open_overview_edit_draft(comment_id, input);
+        cx.notify();
+    }
+
+    /// Discard the open edit composer without saving.
+    pub(super) fn cancel_overview_edit(&mut self, cx: &mut Context<Self>) {
+        self.feedback.close_overview_edit_draft();
+        cx.notify();
+    }
+
+    /// Save the open edit composer: the box's text rewrites the
+    /// conversation comment it stands beneath — the composer closes
+    /// either way, the new body standing over the comment at once, and
+    /// the refusal restoring the old, toasting the API's complaint in
+    /// as many words.
+    pub(super) fn save_overview_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.feedback.take_overview_edit_draft() else {
+            return;
+        };
+        let body = draft.input.read(cx).value().trim().to_owned();
+        cx.notify();
+        if body.is_empty() {
+            // Nothing to edit with: the composer simply closes.
+            return;
+        }
+        self.update_conversation_comment(draft.parent_database_id, body, cx);
+    }
+
+    /// Rewrite the conversation comment `comment_id` carries: the new
+    /// body stands over it at once, the old body standing against the
+    /// refusal's restore — the thread's edit's own footing, on the
+    /// conversation's own endpoint.
+    pub(super) fn update_conversation_comment(
+        &mut self,
+        comment_id: u64,
+        new_body: String,
+        cx: &mut Context<Self>,
+    ) {
+        // The edit keys on the comment's ID alone — a target that is
+        // no pull request carries no conversation to edit.
+        if self.pr_number().is_none() {
+            return;
+        }
+        // The comment's old body stands against the restore; a comment
+        // the discussion no longer carries stands no edit.
+        let Some(old_body) = self.feedback.conversation_comment_body(comment_id) else {
+            return;
+        };
+        if old_body == new_body {
+            // Nothing changed: the comment stands as it is.
+            return;
+        }
+        self.feedback
+            .set_conversation_comment_body(comment_id, &new_body);
+        cx.notify();
+        let repo = self.repo_root.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::UpdatePullRequestComment {
+            repo,
+            comment_id,
+            body: new_body,
+            reply: tx,
+        }) {
+            // The worker is gone: the edit reverts with the toast.
+            self.feedback
+                .set_conversation_comment_body(comment_id, &old_body);
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the review worker is gone — restart the app",
+                cx,
+            );
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| {
+                    match outcome {
+                        Some(worker::Outcome::CommentUpdated(Ok(()))) => {
+                            // The edit is on GitHub: the next fetch
+                            // carries the new body as its own.
+                        }
+                        Some(worker::Outcome::CommentUpdated(Err(err))) => {
+                            // The refusal reverts the body and toasts
+                            // its complaint.
+                            screen
+                                .feedback
+                                .set_conversation_comment_body(comment_id, &old_body);
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("could not edit the comment: {err}"),
+                                cx,
+                            );
+                        }
+                        // The job was dropped or the worker went away
+                        // mid-edit: the body restores, with the loss's
+                        // own word.
+                        _ => {
+                            screen
+                                .feedback
+                                .set_conversation_comment_body(comment_id, &old_body);
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                "the edit was lost — try again",
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Withdraw the conversation comment `comment_id` carries: the
+    /// comment leaves the discussion at once — the removal stands
+    /// optimistic — and the refusal reverts it through the refetch,
+    /// toasting the API's complaint in as many words.
+    pub(super) fn delete_conversation_comment(&mut self, comment_id: u64, cx: &mut Context<Self>) {
+        // A target that is no pull request carries no conversation to
+        // withdraw from.
+        if self.pr_number().is_none() {
+            return;
+        }
+        // The comment leaves the conversation at once; one the
+        // discussion no longer carries stands no withdrawal.
+        if !self.feedback.remove_conversation_comment(comment_id) {
+            return;
+        }
+        cx.notify();
+        let repo = self.repo_root.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        if !self.worker.send(worker::Job::DeletePullRequestComment {
+            repo,
+            comment_id,
+            reply: tx,
+        }) {
+            // The worker is gone: the removal reverts with the toast —
+            // the refetch stands the comment back up.
+            crate::app::toast(
+                self.weak.as_ref(),
+                Toast::Error,
+                "the review worker is gone — restart the app",
+                cx,
+            );
+            self.fetch_discussion(cx);
+            return;
+        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome = rx.await.ok();
+            if let Some(screen) = this.upgrade() {
+                screen.update(cx, |screen, cx| {
+                    match outcome {
+                        Some(worker::Outcome::CommentDeleted(Ok(()))) => {
+                            // The comment is gone from GitHub: nothing
+                            // stands — the next fetch carries no news
+                            // of it.
+                        }
+                        Some(worker::Outcome::CommentDeleted(Err(err))) => {
+                            // The refusal reverts through the refetch —
+                            // GitHub still carries the comment — and
+                            // toasts its complaint.
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                format!("could not delete the comment: {err}"),
+                                cx,
+                            );
+                            screen.fetch_discussion(cx);
+                        }
+                        // The job was dropped or the worker went away
+                        // mid-deletion: the refetch restores, with the
+                        // loss's own word.
+                        _ => {
+                            crate::app::toast(
+                                screen.weak.as_ref(),
+                                Toast::Error,
+                                "the deletion was lost — try again",
+                                cx,
+                            );
+                            screen.fetch_discussion(cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 }
 

@@ -248,11 +248,12 @@ pub enum Job {
         repo: PathBuf,
         reply: oneshot::Sender<Outcome>,
     },
-    /// The pull request `number`'s description: the request's own
-    /// details — the description, its author, the opening time. The
-    /// review header carries it once; best-effort like every GitHub
-    /// read, the screen toasting the failure and standing with
-    /// whatever it held before.
+    /// The pull request `number`'s own page: the request's details —
+    /// the description, its author, the opening time, the two ends it
+    /// stands between — over the conversation comments. The review's
+    /// Overview sheet reads it; best-effort like every GitHub read,
+    /// the screen toasting the failure and standing with whatever it
+    /// held before.
     FetchPullRequestDiscussion {
         repo: PathBuf,
         number: u64,
@@ -370,6 +371,38 @@ pub enum Job {
     UpdateReviewComment {
         repo: PathBuf,
         database_id: u64,
+        body: String,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Post one conversation comment on `repo`'s pull request `number`
+    /// — the overview sheet's comment box rides it, the comment posted
+    /// on the request itself rather than on a line of its diff. The
+    /// screen refreshes the discussion once the post lands, the
+    /// comment standing in the conversation a moment later.
+    PostPullRequestComment {
+        repo: PathBuf,
+        number: u64,
+        body: String,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Withdraw the conversation comment `comment_id` carries from
+    /// `repo`'s pull request — the overview sheet's row's withdrawal,
+    /// the comment posted on the request itself rather than on a line
+    /// of its diff. The screen stands the removal optimistically; the
+    /// refusal reverts it through the refetch and toasts.
+    DeletePullRequestComment {
+        repo: PathBuf,
+        comment_id: u64,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Rewrite the conversation comment `comment_id` carries' body on
+    /// `repo`'s pull request — the overview sheet's row's edit, the
+    /// reviewer's own comment under their own sign-in. The screen
+    /// stands the edit optimistically; the refusal restores the old
+    /// body and toasts.
+    UpdatePullRequestComment {
+        repo: PathBuf,
+        comment_id: u64,
         body: String,
         reply: oneshot::Sender<Outcome>,
     },
@@ -523,6 +556,9 @@ impl Job {
                 | Self::ReplyReviewComment { .. }
                 | Self::DeleteReviewComment { .. }
                 | Self::UpdateReviewComment { .. }
+                | Self::PostPullRequestComment { .. }
+                | Self::DeletePullRequestComment { .. }
+                | Self::UpdatePullRequestComment { .. }
                 | Self::FetchUserAvatar { .. }
                 | Self::SubmitPullRequestReview { .. }
                 | Self::MergePullRequest { .. }
@@ -570,6 +606,9 @@ impl Job {
             | Self::ReplyReviewComment { .. }
             | Self::DeleteReviewComment { .. }
             | Self::UpdateReviewComment { .. }
+            | Self::PostPullRequestComment { .. }
+            | Self::DeletePullRequestComment { .. }
+            | Self::UpdatePullRequestComment { .. }
             | Self::FetchUserAvatar { .. }
             | Self::SubmitPullRequestReview { .. }
             | Self::MergePullRequest { .. }
@@ -604,6 +643,9 @@ impl Job {
             Self::ReplyReviewComment { .. } => "reply-review-comment",
             Self::DeleteReviewComment { .. } => "delete-review-comment",
             Self::UpdateReviewComment { .. } => "update-review-comment",
+            Self::PostPullRequestComment { .. } => "post-pull-request-comment",
+            Self::DeletePullRequestComment { .. } => "delete-pull-request-comment",
+            Self::UpdatePullRequestComment { .. } => "update-pull-request-comment",
             Self::StageAll { .. } => "stage-all",
             Self::FetchPrBase { .. } => "fetch-pr-base",
             Self::SubmitPullRequestReview { .. } => "submit-pr-review",
@@ -814,9 +856,10 @@ pub enum Outcome {
     /// picker hides the section then; `Err` when the fetch itself
     /// failed or the sign-in died.
     PullRequests(Result<Option<Vec<PullRequest>>, String>),
-    /// The pull request's description: `Ok` with the request's details
-    /// — its description, author, and opening time — `Err` when the
-    /// fetch itself failed. The review header carries it once.
+    /// The pull request's own page: `Ok` with the request's details —
+    /// its description, author, opening time, two ends, and the
+    /// conversation comments — `Err` when the fetch itself failed.
+    /// The review's Overview sheet reads it.
     PullRequestDiscussion(Result<PullRequestDiscussion, String>),
     /// The pull request's submitted reviews: `Ok` with each review
     /// over the verdict it carries and its inline comments — an empty
@@ -870,6 +913,11 @@ pub enum Outcome {
     /// with the API's refusal when it will not. The screen restores the
     /// old body and toasts the refusal.
     CommentUpdated(Result<(), String>),
+    /// The conversation comment's post: `Ok` when GitHub carries the
+    /// comment, `Err` with the API's refusal when it will not. The
+    /// screen empties its box on the success and refreshes the
+    /// discussion; the refusal toasts and leaves the text standing.
+    CommentPosted(Result<(), String>),
     /// The stage-all job's answer: `Ok` when `git add -A` landed,
     /// `Err` with git's complaint — the screen toasts either.
     Staged(Result<(), String>),
@@ -1119,6 +1167,9 @@ fn run_job(runtime: &tokio::runtime::Runtime, session: &mut Option<ProjectSessio
         | Job::ReplyReviewComment { .. }
         | Job::DeleteReviewComment { .. }
         | Job::UpdateReviewComment { .. }
+        | Job::PostPullRequestComment { .. }
+        | Job::DeletePullRequestComment { .. }
+        | Job::UpdatePullRequestComment { .. }
         | Job::FetchUserAvatar { .. }
         | Job::SubmitPullRequestReview { .. }
         | Job::MergePullRequest { .. }

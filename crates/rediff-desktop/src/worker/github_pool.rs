@@ -67,6 +67,9 @@ fn run_job(runtime: &tokio::runtime::Runtime, job: Job) {
         | Job::ReplyReviewComment { .. }
         | Job::DeleteReviewComment { .. }
         | Job::UpdateReviewComment { .. }
+        | Job::PostPullRequestComment { .. }
+        | Job::DeletePullRequestComment { .. }
+        | Job::UpdatePullRequestComment { .. }
         | Job::FetchUserAvatar { .. }
         | Job::SubmitPullRequestReview { .. } => {
             github::dispatch_github_job(runtime, job);
@@ -178,6 +181,23 @@ mod tests {
                 repo: repo.to_path_buf(),
                 database_id: 7,
                 body: "edit".to_owned(),
+                reply: oneshot::channel().0,
+            },
+            Job::PostPullRequestComment {
+                repo: repo.to_path_buf(),
+                number: 1,
+                body: "A thought.".to_owned(),
+                reply: oneshot::channel().0,
+            },
+            Job::DeletePullRequestComment {
+                repo: repo.to_path_buf(),
+                comment_id: 7,
+                reply: oneshot::channel().0,
+            },
+            Job::UpdatePullRequestComment {
+                repo: repo.to_path_buf(),
+                comment_id: 7,
+                body: "An edit.".to_owned(),
                 reply: oneshot::channel().0,
             },
             Job::FetchUserAvatar {

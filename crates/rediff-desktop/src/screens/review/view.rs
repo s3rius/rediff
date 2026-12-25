@@ -71,9 +71,9 @@ use super::{
 
 /// The entry: the whole review page.
 pub(super) fn render(screen: &ReviewScreen, cx: &Context<ReviewScreen>) -> gpui_kit::AnyElement {
-    // Every review stands on the diff from its open: the header carries
-    // the pull request's description once, the sidebar lists the
-    // reviews, and the diff carries the threads inline.
+    // Every review stands on the diff from its open: the header's
+    // Overview button opens the pull request's own page, the sidebar
+    // lists the reviews, and the diff carries the threads inline.
     v_flex()
         .size_full()
         .child(screen.header())
@@ -158,7 +158,9 @@ impl ReviewScreen {
     /// the sidebar's View section now: they belong beside the review's
     /// own panels, not in a corner icon far from them. A pull request's
     /// verdict rides the row too — approved or changes requested: the
-    /// answer the request carries is the review page's first question.
+    /// answer the request carries is the review page's first question —
+    /// and so does its Overview button, opening the request's own page
+    /// as a sheet.
     fn header(&self) -> gpui_kit::AnyElement {
         // The handler outlives the render — own the handle.
         let weak_back = self.weak_self.clone();
@@ -183,6 +185,29 @@ impl ReviewScreen {
                     .font_weight(FontWeight::MEDIUM)
                     .child(reviewing_title(&self.target)),
             )
+            // The request's own page: the Overview button stands beside
+            // the request it names, opening the sheet — its two ends,
+            // its description, and its conversation. A branch or
+            // working-tree review carries no request, and stands no
+            // button.
+            .when(self.pr_number().is_some(), |this| {
+                // The handler outlives the render — own the handle.
+                let weak_overview = self.weak_self.clone();
+                this.child(
+                    Button::new("overview")
+                        .debug_selector(|| "overview-button".to_owned())
+                        .ghost()
+                        .small()
+                        .icon(IconName::BookOpen)
+                        .label("Overview…")
+                        .tooltip("Show the pull request's overview — its ends, description, and conversation")
+                        .on_click(move |_, window, cx| {
+                            entity::with_weak(weak_overview.as_ref(), cx, move |screen, cx| {
+                                screen.open_overview_sheet(window, cx);
+                            });
+                        }),
+                )
+            })
             .when_some(
                 self.feedback
                     .reviews()
