@@ -67,11 +67,13 @@ pub fn clear(weak: Option<&WeakEntity<RediffApp>>, cx: &mut impl AppContext) {
 }
 
 /// Whether the standing card holds the pointer at `point`: inside the
-/// card's keep-open region — the reach from the gesture's word to the
-/// card as it stands, the travel between them included. The review's
-/// hover watcher asks before it stands anything down: a pointer resting
-/// over the card is reading, not gesturing — the card stands until the
-/// pointer leaves the reach, and the word rules take over from there.
+/// card's keep-open region — the hold around the gesture's word, the
+/// travel to the card as it stands, and the card itself. The review's
+/// hover watcher asks before it stands anything down, and only where
+/// no word stands under the pointer: a pointer over the card, in the
+/// travel's gaps, or wandering near the word is reading, not
+/// gesturing — but a word under the pointer is a gesture the reach
+/// does not hold, wherever it stands.
 pub fn holds(
     weak: Option<&WeakEntity<RediffApp>>,
     point: Point<Pixels>,
@@ -106,20 +108,22 @@ const EDGE: Pixels = px(8.);
 /// the card instead of stretching it — the card stays a card, and every
 /// line stays reachable by the pointer.
 const BODY_MAX_HEIGHT: Pixels = px(360.);
-/// The card's worst-case stand — body cap, wash, and border — for the
-/// bottom-edge clamp: a raised card never reaches past it, whatever
-/// the docs hold.
-const MAX_HEIGHT: f32 = 386.;
 /// The reach around the card's keep-open region: the slop that lets a
 /// pointer travel to the card and settle inside it without the edges
 /// of the reach deciding the card's fate on their own.
 const REACH: Pixels = px(16.);
+/// The hold around the word the gesture raised the card for: the
+/// pointer may leave the word in any direction and keep reading — the
+/// card stands while the pointer wanders near the symbol it was raised
+/// for, and only a trip beyond the hold, a word of its own under the
+/// pointer, or the reach's own edges lower it.
+const HOLD: Pixels = px(64.);
 
 /// The hover docs card: the docs beside the mouse, popover-washed like
-/// the copy bubble, clamped inside the window so a hover near an edge
-/// still shows the answer. The render pairs it with its keep-open
-/// region — the reach that holds the card while the pointer travels
-/// from the word to it and rests inside ([`holds`]).
+/// the copy bubble, stood next to the pointer and clamped inside the
+/// window so a hover near an edge still shows the answer. The render
+/// pairs it with its keep-open region — the reach that holds it while
+/// the pointer travels from the word to it and rests inside ([`holds`]).
 pub fn element(
     card: &HoverCard,
     size_cache: &mut Option<Size<Pixels>>,
@@ -127,13 +131,11 @@ pub fn element(
     cx: &mut Context<RediffApp>,
 ) -> (AnyElement, Bounds<Pixels>) {
     let bounds = window.bounds().size;
-    let max_left = (bounds.width - MAX_WIDTH - EDGE).max(EDGE);
-    let max_top = (bounds.height - px(MAX_HEIGHT) - EDGE).max(EDGE);
-    let left = (card.anchor.x + OFFSET).min(max_left);
-    let top = (card.anchor.y + OFFSET).min(max_top);
     // The card's stand as it measures, taken once per raise: the docs
     // stand still while the card does, so the first render's
-    // measurement serves every redraw after it.
+    // measurement serves every redraw after it. Measured before the
+    // stand is computed — the clamp holds the card as it is, not as
+    // the widest and tallest answer it could have been.
     let size = if let Some(size) = size_cache {
         *size
     } else {
@@ -141,6 +143,13 @@ pub fn element(
         *size_cache = Some(size);
         size
     };
+    // The card stands beside the mouse: below-right of it by default,
+    // flipped to the opposite side when that side has no room and the
+    // other does — the card stays next to the word the gesture raised
+    // it for rather than covering it, and clamps to the edge when it
+    // fits nowhere.
+    let left = stand(card.anchor.x, size.width, bounds.width);
+    let top = stand(card.anchor.y, size.height, bounds.height);
     let region = keep_open_region(card.anchor, Point::new(left, top), size);
     let element = div()
         .debug_selector(|| "hover-card".to_owned())
@@ -164,6 +173,23 @@ pub fn element(
         .child(docs_body(&card.docs))
         .into_any_element();
     (element, region)
+}
+
+/// One axis's stand for the card: the spot beside the anchor on the
+/// preferred side when the card fits there whole, the opposite side
+/// when it does not fit here but fits there — the card stays next to
+/// the word the gesture raised it for instead of covering it — and the
+/// far edge clamped when it fits neither.
+fn stand(anchor: Pixels, extent: Pixels, span: Pixels) -> Pixels {
+    let preferred = anchor + OFFSET;
+    if preferred + extent <= span - EDGE {
+        return preferred;
+    }
+    let flipped = anchor - extent - OFFSET;
+    if flipped >= EDGE {
+        return flipped;
+    }
+    (span - extent - EDGE).max(EDGE)
 }
 
 /// The card's stand as it will measure: the docs laid out at the
@@ -202,18 +228,23 @@ fn measure(docs: &HoverDocs, window: &mut Window, cx: &mut App) -> Size<Pixels> 
     Size::new(width + wash, height + wash)
 }
 
-/// The card's keep-open region: the reach around the travel from the
-/// gesture's word — the anchor's spot — to the card as it stands, and
-/// the card itself. The pointer anywhere inside holds the card up;
-/// outside it, the word rules take over again.
+/// The card's keep-open region: the hold around the gesture's word —
+/// the pointer leaving it in any direction stays held near the
+/// symbol — unioned with the travel to the card as it stands and the
+/// card itself, and the reach of slop around them all. The pointer
+/// anywhere inside holds the card up; outside it, the word rules take
+/// over again.
 fn keep_open_region(
     anchor: Point<Pixels>,
     origin: Point<Pixels>,
     size: Size<Pixels>,
 ) -> Bounds<Pixels> {
-    let travel = Bounds::new(anchor, Size::default());
+    let word = Bounds::new(
+        Point::new(anchor.x - HOLD, anchor.y - HOLD),
+        Size::new(HOLD * 2., HOLD * 2.),
+    );
     let card = Bounds::new(origin, size);
-    let region = travel.union(&card);
+    let region = word.union(&card);
     Bounds::new(
         Point::new(region.origin.x - REACH, region.origin.y - REACH),
         Size::new(

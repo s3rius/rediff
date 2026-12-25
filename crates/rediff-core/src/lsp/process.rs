@@ -657,8 +657,9 @@ where
 }
 
 /// The `initialize` request's params: the root and the workspace folders
-/// it is also listed under, rediff's identity, and the (empty) client
-/// capabilities. Split out for testing.
+/// it is also listed under, rediff's identity, and the client
+/// capabilities — nothing but the hover's content formats. Split out for
+/// testing.
 fn initialize_params(root: &Path, workspace_folders: &[PathBuf]) -> Value {
     let folders: Vec<Value> = workspace_folders
         .iter()
@@ -675,12 +676,21 @@ fn initialize_params(root: &Path, workspace_folders: &[PathBuf]) -> Value {
     json!({
         "processId": std::process::id(),
         "clientInfo": { "name": "rediff", "version": env!("CARGO_PKG_VERSION") },
-        // Rediff asks plain questions and reads plain answers; it acts on
-        // no dynamic registration, progress, or edit application, so it
-        // advertises nothing — exactly the effective (ignored) capability
-        // set lsp-bridge sent, which is what every server here was
-        // already answering against.
-        "capabilities": {},
+        // Rediff asks plain questions and reads plain answers; it acts
+        // on no dynamic registration, progress, or edit application.
+        // The one capability it names is the hover's content formats:
+        // the card renders markdown through the app's text view, and
+        // servers that can answer hover richer than plaintext — `ty`
+        // dumps raw signatures behind dashed rules otherwise — answer
+        // what the card reads whole once the client names it.
+        // Markdown first: the card reads it in full.
+        "capabilities": {
+            "textDocument": {
+                "hover": {
+                    "contentFormat": ["markdown", "plaintext"],
+                },
+            },
+        },
         "trace": "off",
         "workspaceFolders": folders,
         "rootPath": root.to_string_lossy(),
@@ -800,8 +810,16 @@ mod tests {
             params["workspaceFolders"][1]["uri"],
             json!("file:///repo/apps/api")
         );
-        // Rediff advertises no capabilities — lsp-bridge's effective set.
-        assert_eq!(params["capabilities"], json!({}));
+        // Rediff names the one capability it needs — the hover's
+        // content formats, markdown first — and advertises nothing else.
+        assert_eq!(
+            params["capabilities"],
+            json!({
+                "textDocument": {
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                },
+            })
+        );
         assert_eq!(params["trace"], json!("off"));
     }
 

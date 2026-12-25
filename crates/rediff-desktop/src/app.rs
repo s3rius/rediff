@@ -3008,10 +3008,89 @@ mod tests {
         );
     }
 
-    /// The card's keep-open reach: the region from the word's spot to
-    /// the card as it stands — the travel between them included —
-    /// holds the pointer, so it can reach the card to read and scroll
-    /// it; away from the reach, the card holds nothing.
+    /// A short answer near the window's bottom edge stands beside the
+    /// pointer, not across it: the card flips above the mouse when the
+    /// room below runs out. The stand is held by the card's own
+    /// measure — a worst-case clamp would have flung it hundreds of
+    /// pixels up, far from the word the gesture raised it for.
+    #[gpui_kit::test]
+    fn a_short_card_near_the_bottom_edge_stands_above_the_pointer(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let height = cx.update(|window, _| window.bounds().size.height);
+        let anchor = gpui_kit::Point::new(gpui_kit::px(400.), height - gpui_kit::px(40.));
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.hover_card = Some(hover_card::HoverCard {
+                    docs: HoverDocs {
+                        markdown: false,
+                        text: "docs".to_owned(),
+                    },
+                    anchor,
+                });
+                cx.notify();
+            });
+        });
+        settle(cx);
+        let card = cx.debug_bounds("hover-card").expect("the card draws");
+        assert!(
+            card.origin.y >= gpui_kit::px(0.),
+            "the flipped card stays inside the window: {card:?}"
+        );
+        assert!(
+            card.origin.y + card.size.height < anchor.y,
+            "the card stands above the pointer near the bottom edge: {card:?} vs {anchor:?}"
+        );
+        assert!(
+            anchor.y - (card.origin.y + card.size.height) < hover_card::OFFSET * 3.,
+            "the card stands next to the pointer, not far from it: {card:?} vs {anchor:?}"
+        );
+    }
+
+    /// The same stand on the other axis: a card near the window's
+    /// right edge flips to the pointer's left rather than being
+    /// squeezed against it by a width the docs never take.
+    #[gpui_kit::test]
+    fn a_card_near_the_right_edge_stands_left_of_the_pointer(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (app, cx) = cx.add_window_view(|window, cx| RediffApp::new(None, window, cx));
+        let width = cx.update(|window, _| window.bounds().size.width);
+        let anchor = gpui_kit::Point::new(width - gpui_kit::px(20.), gpui_kit::px(300.));
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.hover_card = Some(hover_card::HoverCard {
+                    docs: HoverDocs {
+                        markdown: false,
+                        text: "docs".to_owned(),
+                    },
+                    anchor,
+                });
+                cx.notify();
+            });
+        });
+        settle(cx);
+        let card = cx.debug_bounds("hover-card").expect("the card draws");
+        assert!(
+            card.origin.x >= gpui_kit::px(0.),
+            "the flipped card stays inside the window: {card:?}"
+        );
+        assert!(
+            card.origin.x + card.size.width < anchor.x,
+            "the card stands left of the pointer near the right edge: {card:?} vs {anchor:?}"
+        );
+        assert!(
+            anchor.x - (card.origin.x + card.size.width) < hover_card::OFFSET * 3.,
+            "the card stands next to the pointer, not far from it: {card:?} vs {anchor:?}"
+        );
+    }
+
+    /// The card's keep-open reach: the hold around the word's spot,
+    /// the travel from it to the card as it stands, and the card
+    /// itself — together they hold the pointer, so it can wander near
+    /// the symbol, reach the card to read and scroll it; away from the
+    /// reach, the card holds nothing.
     #[gpui_kit::test]
     fn the_hover_cards_reach_holds_the_travel(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -3038,6 +3117,19 @@ mod tests {
             region.contains(&anchor),
             "the word's spot stands in the reach"
         );
+        // The hold around the word: the pointer leaving it in any
+        // direction stays held near the symbol — a spot within the
+        // hold stands inside the region, above the word and away from
+        // the card's reach.
+        let held = gpui_kit::Point::new(anchor.x - gpui_kit::px(50.), anchor.y - gpui_kit::px(50.));
+        assert!(
+            region.contains(&held),
+            "the hold around the word stands in the reach"
+        );
+        // A trip beyond the hold falls out of it — the card's country
+        // ends there.
+        let beyond = gpui_kit::Point::new(anchor.x - gpui_kit::px(200.), anchor.y);
+        assert!(!region.contains(&beyond), "beyond the hold, the reach ends");
         // The travel: a spot between the word and the card's corner —
         // inside the union, though no card covers it yet.
         let midway = gpui_kit::Point::new(
