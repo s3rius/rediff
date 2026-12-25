@@ -8,9 +8,11 @@
 //! covered.
 //!
 //! The left sidebar is the session's one panel — collapsible sections
-//! (reviews, patches, files, comments, view) over the copy control and
-//! the re-generate footer, plus the review controls a pull-request
-//! review carries alone. Every review — pull request included — stands
+//! (reviews, patches, files, comments) over the copy control and the
+//! re-generate footer, plus the sections a pull-request review carries
+//! alone at the bottom: the review controls, the request's merge and
+//! close after them, and the view settings as the last section. Every
+//! review — pull request included — stands
 //! on the diff from its open: the pull request's description rides the
 //! open's fetch but stands rendered nowhere on the page, and its
 //! reviews ride it for the header's verdict badge and the sidebar's
@@ -62,7 +64,7 @@
 //!   view-entity liveness discipline;
 //! - [`github`] — publishing the review's comments to GitHub: the
 //!   approve/reject review carrying every comment in the store as its
-//!   inline comments;
+//!   inline comments, and the request's merge and close;
 //! - [`peek`] — the peek sheets: Ctrl/Cmd+click on a symbol resolves it
 //!   through the language servers and slides the answer in from the
 //!   right, sheet stacking as the reviewer travels deeper;
@@ -155,6 +157,7 @@ pub use actions::{
 use checks::Checks;
 use chunks::DiffView;
 use feedback::FeedbackStore;
+use github::PrAction;
 use peek_hover::PeekHover;
 use repo_watch::RepoWatch;
 use session::Session;
@@ -164,8 +167,9 @@ use view::render;
 /// One collapsible section of the review screen's left sidebar: the
 /// patches list, the current chunk's files, the review's comments, the
 /// diff viewer's view settings, or — on a pull-request review — the
-/// GitHub review controls. Each section has its own toggle — opening one
-/// never closes another, and none of them overlays the diff.
+/// review controls and the request's merge and close. Each section has
+/// its own toggle — opening one never closes another, and none of them
+/// overlays the diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarSection {
     /// The head commit's check runs — every check GitHub carries on
@@ -181,10 +185,15 @@ pub(super) enum SidebarSection {
     Patches,
     Files,
     Comments,
-    View,
-    /// The pull-request review controls: the verdict buttons and the
-    /// review comment. Only a pull-request review carries it.
+    /// The review section: the verdict buttons and the review comment.
+    /// Only a pull-request review carries it.
+    Review,
+    /// The pull-request section: the request's merge and close — its
+    /// two ends — standing after the review section. Only a
+    /// pull-request review carries it.
     PullRequest,
+    /// The diff viewer's view settings — the sidebar's last section.
+    View,
 }
 
 /// One row of the sidebar's reviews list: a review the list renders,
@@ -300,6 +309,11 @@ pub struct ReviewScreen {
     /// down until the answer lands — a second click would queue a
     /// duplicate publish.
     publishing: bool,
+    /// The pull request's disposition in flight: the merge or the
+    /// close the pull-request section's buttons posted — one at a
+    /// time, the pressed button standing the spinner while its sibling
+    /// stands down. See [`PrAction`].
+    pr_action: Option<PrAction>,
     /// The peek & hover group: the stacked peek sheets and the hover
     /// gesture's stands. See [`PeekHover`].
     peek_hover: PeekHover,
@@ -368,6 +382,7 @@ impl ReviewScreen {
             // up once the dispatch that raised this page has landed.
             review_body: None,
             publishing: false,
+            pr_action: None,
             // The peek & hover group: the stacked sheets and the hover
             // gesture's stands.
             peek_hover: PeekHover::default(),
@@ -1902,6 +1917,83 @@ mod tests {
         });
     }
 
+    /// The pull-request section's disposition rides one at a time: the
+    /// in-flight press stands the screen's busy state and a second
+    /// press stands down until the answer lands. The repo has no
+    /// origin, so the job fails before any network; parking stands
+    /// allowed or the test races the landing, and the section stands
+    /// back up once the answer does.
+    #[gpui_kit::test]
+    fn the_pull_request_disposition_rides_one_at_a_time(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        let repo = crate::testutil::repo_with_branches();
+        screen.update(cx, |screen, _| {
+            screen.repo_root = repo.path().to_path_buf();
+        });
+        cx.cx.dispatcher.allow_parking();
+        screen.update(cx, |screen, cx| {
+            screen.finalize_pull_request(PrAction::Merge, cx);
+            assert_eq!(
+                screen.pr_action,
+                Some(PrAction::Merge),
+                "the merge went out"
+            );
+            // …and a second press with one in flight stands down.
+            screen.finalize_pull_request(PrAction::Close, cx);
+            assert_eq!(
+                screen.pr_action,
+                Some(PrAction::Merge),
+                "the in-flight merge stands, the close never rides"
+            );
+        });
+        // The worker's answer lands: the section stands back up.
+        wait_for(cx, |cx| {
+            cx.update(|_window, cx| screen.read(cx).pr_action).is_none()
+        });
+        assert!(
+            cx.update(|_window, cx| screen.read(cx).pr_action).is_none(),
+            "the disposition's answer stands the buttons back up"
+        );
+    }
+
+    /// The merge's landing takes the trip home: the request has left
+    /// for its base branch, and the review — nothing left to review —
+    /// pops to the picker, the back button's own trip, landing on the
+    /// page underneath.
+    #[gpui_kit::test]
+    fn the_merge_lands_the_trip_home(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // The pop's landing spot: a page underneath, as the project
+        // screen stands under a real review — the review rides the
+        // stack above it.
+        let stack = cx.update(|_window, cx| screen.read(cx).stack.clone());
+        stack.update(cx, |stack, cx| {
+            let under = cx.new(|_| UnderPage);
+            stack.push(under, NavMotion::Immediate, cx);
+            stack.push(screen.clone(), NavMotion::Immediate, cx);
+        });
+        screen.update(cx, ReviewScreen::note_pull_request_merged);
+        let on_under = cx.update(|_window, cx| {
+            stack
+                .read(cx)
+                .current()
+                .cloned()
+                .is_some_and(|view| view.downcast::<UnderPage>().is_ok())
+        });
+        assert!(
+            on_under,
+            "the merged review went home to the page underneath"
+        );
+    }
+
     /// The whole sidebar folds and unfolds: folded by default stands
     /// open, the fold hides it without touching the sections' own state,
     /// and unfolding brings every section back exactly as it was.
@@ -2900,15 +2992,16 @@ mod tests {
         }
     }
 
-    /// The pull-request section exists for pull-request reviews alone:
-    /// a working-tree review carries no toggle, a PR review carries it
-    /// at the sidebar's bottom.
+    /// The Review and Pull Request sections exist for pull-request
+    /// reviews alone: a working-tree review carries neither toggle, a
+    /// PR review carries both at the sidebar's bottom — the request's
+    /// section standing after the review section.
     #[gpui_kit::test]
-    fn the_pull_request_section_exists_for_pull_requests_alone(cx: &mut gpui_kit::TestAppContext) {
+    fn the_pr_sections_exist_for_pull_requests_alone(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
-        // The working-tree review: no PR section at all.
+        // The working-tree review: no PR sections at all.
         let (_screen, cx) = review_over(
             cx,
             DiffMode::Unified,
@@ -2917,10 +3010,14 @@ mod tests {
         );
         settle(cx);
         assert!(
+            cx.debug_bounds("sidebar-review-toggle").is_none(),
+            "a working-tree review carries no review section"
+        );
+        assert!(
             cx.debug_bounds("sidebar-pr-toggle").is_none(),
             "a working-tree review carries no pull-request section"
         );
-        // The pull-request review: the section stands — the page over
+        // The pull-request review: both sections stand — the page over
         // the diff, the split having run.
         let (screen, cx) =
             review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
@@ -2929,17 +3026,25 @@ mod tests {
         });
         settle(cx);
         assert!(
-            cx.debug_bounds("sidebar-pr-toggle").is_some(),
-            "a pull-request review carries the section"
+            cx.debug_bounds("sidebar-review-toggle").is_some(),
+            "a pull-request review carries the review section"
         );
-        // It starts closed like the other secondary sections.
+        assert!(
+            cx.debug_bounds("sidebar-pr-toggle").is_some(),
+            "a pull-request review carries the pull-request section"
+        );
+        // Both start closed like the other secondary sections.
         let open = cx.update(|_window, cx| {
-            screen
-                .read(cx)
-                .sidebar
-                .section_open(SidebarSection::PullRequest)
+            let sidebar = &screen.read(cx).sidebar;
+            (
+                sidebar.section_open(SidebarSection::Review),
+                sidebar.section_open(SidebarSection::PullRequest),
+            )
         });
-        assert!(!open, "the pull-request section starts closed");
+        assert!(
+            !open.0 && !open.1,
+            "both pull-request sections start closed"
+        );
     }
 
     /// The discussion fetch stands on the pull-request review's open:
@@ -3569,15 +3674,15 @@ mod tests {
         );
     }
 
-    /// The pull-request section's controls: the review comment box, the
-    /// Approve and Request changes buttons, and the draft count —
-    /// drawn once the section opens, waiting behind the toggle while it
-    /// stands closed. The constructor builds the review comment box
-    /// through the window handle; the test's window is not registered
-    /// yet at construction, so the fixture installs the box the same
-    /// way the constructor would — over a real window.
+    /// The Review section's controls: the review comment box and the
+    /// Approve and Request changes buttons — drawn once the section
+    /// opens, waiting behind the toggle while it stands closed. The
+    /// constructor builds the review comment box through the window
+    /// handle; the test's window is not registered yet at construction,
+    /// so the fixture installs the box the same way the constructor
+    /// would — over a real window.
     #[gpui_kit::test]
-    fn the_pull_request_section_draws_its_verdict_controls(cx: &mut gpui_kit::TestAppContext) {
+    fn the_review_section_draws_its_verdict_controls(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         let display = chunk_display::fixtures::display_patch();
         let first = chunk_display::fixtures::chunk_patch(10, "TEN");
@@ -3602,7 +3707,7 @@ mod tests {
             "the verdict controls wait behind the closed section"
         );
         screen.update(cx, |screen, cx| {
-            screen.sidebar.toggle_section(SidebarSection::PullRequest);
+            screen.sidebar.toggle_section(SidebarSection::Review);
             cx.notify();
         });
         settle(cx);
@@ -3638,6 +3743,78 @@ mod tests {
         assert!(
             has_body,
             "a pull-request review carries the review comment box"
+        );
+    }
+
+    /// The Pull Request section's controls: the request's Merge and
+    /// Close — drawn once the section opens, waiting behind its own
+    /// toggle while it stands closed, and standing after the Review
+    /// section's toggle beneath them.
+    #[gpui_kit::test]
+    fn the_pull_request_section_draws_its_merge_and_close(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) =
+            review_over_target(cx, DiffMode::Unified, pr_target(), &display, &[first]);
+        // The page stands over the diff — the split has run.
+        screen.update(cx, |screen, _| {
+            screen.session.note_split_started();
+        });
+        settle(cx);
+        // Closed by default: the buttons wait behind the toggle.
+        assert!(
+            cx.debug_bounds("pr-merge").is_none(),
+            "the disposition buttons wait behind the closed section"
+        );
+        screen.update(cx, |screen, cx| {
+            screen.sidebar.toggle_section(SidebarSection::PullRequest);
+            cx.notify();
+        });
+        settle(cx);
+        // Both buttons draw — and both stand where the eye can reach:
+        // each button's bounds fit inside the sidebar's, and the two do
+        // not overlap.
+        let merge = cx
+            .debug_bounds("pr-merge")
+            .expect("the Merge button draws in the open section");
+        let close = cx
+            .debug_bounds("pr-close")
+            .expect("the Close button draws in the open section");
+        let sidebar = cx
+            .debug_bounds("review-sidebar")
+            .expect("the sidebar draws");
+        let sidebar_right = sidebar.origin.x + sidebar.size.width;
+        assert!(
+            merge.origin.x + merge.size.width <= sidebar_right,
+            "the Merge button stays inside the sidebar: {merge:?} vs {sidebar:?}"
+        );
+        assert!(
+            close.origin.x + close.size.width <= sidebar_right,
+            "the Close button stays inside the sidebar: {close:?} vs {sidebar:?}"
+        );
+        assert!(
+            merge.origin.x + merge.size.width <= close.origin.x,
+            "the two buttons stand side by side, not over one another: \
+             merge {merge:?}, close {close:?}"
+        );
+        // The section stands after the Review section: its toggle sits
+        // beneath the review toggle, and the buttons beneath that.
+        let review_toggle = cx
+            .debug_bounds("sidebar-review-toggle")
+            .expect("the Review section's toggle draws");
+        let pr_toggle = cx
+            .debug_bounds("sidebar-pr-toggle")
+            .expect("the Pull Request section's toggle draws");
+        assert!(
+            review_toggle.origin.y + review_toggle.size.height <= pr_toggle.origin.y,
+            "the pull-request section stands after the review section: \
+             pr {pr_toggle:?}, review {review_toggle:?}"
+        );
+        assert!(
+            pr_toggle.origin.y + pr_toggle.size.height <= merge.origin.y,
+            "the disposition buttons ride beneath their own toggle: \
+             merge {merge:?}, pr {pr_toggle:?}"
         );
     }
 

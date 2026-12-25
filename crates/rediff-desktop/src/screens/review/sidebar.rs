@@ -16,7 +16,7 @@ use super::{SidebarReviewRow, SidebarSection};
 /// wide, which sections open, and the lists' standing answers. Every
 /// access rides its interface — the snapshots read, the operations
 /// write.
-// The bools are the fold and the seven sections' own toggles: each
+// The bools are the fold and the eight sections' own toggles: each
 // section carries its open/closed stand apiece — one bool a section,
 // the same shape the review screen's flags ride.
 #[expect(clippy::struct_excessive_bools)]
@@ -41,17 +41,22 @@ pub(super) struct Sidebar {
     /// and the rest start closed: the checks' header carries the head's
     /// CI standing as its per-state mini-badges, folded or not, so the
     /// section announces itself shut. The reviews, the files, the
-    /// comments, and the view settings stay as the reviewer left them.
+    /// comments, the two pull-request sections, and the view settings
+    /// stay as the reviewer left them.
     checks_open: bool,
     reviews_open: bool,
     patches_open: bool,
     files_open: bool,
     comments_open: bool,
+    /// The review section's own toggle — the GitHub review controls.
+    /// Only a pull-request review draws the section; the flag stands
+    /// for it alone.
+    review_open: bool,
+    /// The pull-request section's own toggle — the request's merge and
+    /// close, standing after the review section. Only a pull-request
+    /// review draws the section; the flag stands for it alone.
+    pull_request_open: bool,
     view_open: bool,
-    /// The pull-request section's own toggle — the GitHub review
-    /// controls at the sidebar's bottom. Only a pull-request review
-    /// draws the section; the flag stands for it alone.
-    pr_open: bool,
     /// The files sidebar's highlighted row: the file the reviewer last
     /// clicked. A new chunk's files have no row to stay on, so
     /// installing a chunk clears it.
@@ -77,8 +82,9 @@ impl Default for Sidebar {
             patches_open: true,
             files_open: false,
             comments_open: false,
+            review_open: false,
+            pull_request_open: false,
             view_open: false,
-            pr_open: false,
             selected_file: None,
             reviews: None,
         }
@@ -143,8 +149,9 @@ impl Sidebar {
             SidebarSection::Patches => self.patches_open,
             SidebarSection::Files => self.files_open,
             SidebarSection::Comments => self.comments_open,
+            SidebarSection::Review => self.review_open,
+            SidebarSection::PullRequest => self.pull_request_open,
             SidebarSection::View => self.view_open,
-            SidebarSection::PullRequest => self.pr_open,
         }
     }
 
@@ -159,8 +166,9 @@ impl Sidebar {
             SidebarSection::Patches => self.patches_open = !self.patches_open,
             SidebarSection::Files => self.files_open = !self.files_open,
             SidebarSection::Comments => self.comments_open = !self.comments_open,
+            SidebarSection::Review => self.review_open = !self.review_open,
+            SidebarSection::PullRequest => self.pull_request_open = !self.pull_request_open,
             SidebarSection::View => self.view_open = !self.view_open,
-            SidebarSection::PullRequest => self.pr_open = !self.pr_open,
         }
     }
 

@@ -56,7 +56,8 @@ fn run(rx: &Receiver<Job>) {
 
 /// One pool job's dispatch: the GitHub reads and writes — the publish
 /// among them — ride [`github::dispatch_github_job`], the checks
-/// family [`github::dispatch_check_job`].
+/// family [`github::dispatch_check_job`], and the request's merge and
+/// close [`github::dispatch_disposition_job`].
 fn run_job(runtime: &tokio::runtime::Runtime, job: Job) {
     match job {
         Job::FetchPullRequestDiscussion { .. }
@@ -69,6 +70,9 @@ fn run_job(runtime: &tokio::runtime::Runtime, job: Job) {
         | Job::FetchUserAvatar { .. }
         | Job::SubmitPullRequestReview { .. } => {
             github::dispatch_github_job(runtime, job);
+        }
+        Job::MergePullRequest { .. } | Job::ClosePullRequest { .. } => {
+            github::dispatch_disposition_job(runtime, job);
         }
         Job::FetchChecks { .. }
         | Job::FetchCheckLogs { .. }
@@ -185,6 +189,16 @@ mod tests {
                 event: rediff_core::github::ReviewEvent::Approve,
                 body: None,
                 comments: vec![],
+                reply: oneshot::channel().0,
+            },
+            Job::MergePullRequest {
+                repo: repo.to_path_buf(),
+                number: 1,
+                reply: oneshot::channel().0,
+            },
+            Job::ClosePullRequest {
+                repo: repo.to_path_buf(),
+                number: 1,
                 reply: oneshot::channel().0,
             },
             Job::FetchChecks {

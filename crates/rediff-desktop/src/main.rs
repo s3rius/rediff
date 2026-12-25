@@ -44,13 +44,14 @@ use gpui_kit::{
 // The default component bundle carries every icon the components reach
 // for; the app reaches beyond it: the sidebar's projects-list item
 // wants the catalog's List, the command palette the PackagePlus,
-// FolderPlus, and Git's trio, the review sheet's jump arrow the
-// ArrowUpRight, the checks sheet's download button the Download, and
-// the sidebar's Checks section the status icons — Clock, X, Circle,
-// CircleDot, and CircleMinus — none of them in the bundle, and each
-// left out of this list drawing blank. `with_assets` takes a single
-// source, so the two compose here: the bundle answers first, the extra
-// second.
+// FolderPlus, and Git's trio, the pull-request section's merge and
+// close buttons the GitMerge and GitPullRequestClosed, the review sheet's
+// jump arrow the ArrowUpRight, the checks sheet's download button the
+// Download, and the sidebar's Checks section the status icons — Clock,
+// X, Circle, CircleDot, and CircleMinus — none of them in the bundle,
+// and each left out of this list drawing blank. `with_assets` takes a
+// single source, so the two compose here: the bundle answers first, the
+// extra second.
 gpui_kit::assets::icon_assets!(
     CatalogIcons,
     [
@@ -61,6 +62,8 @@ gpui_kit::assets::icon_assets!(
         GitPullRequest,
         GitBranch,
         GitFork,
+        GitMerge,
+        GitPullRequestClosed,
         Clock,
         X,
         Circle,
@@ -246,6 +249,8 @@ mod tests {
             "icons/git-pull-request.svg",
             "icons/git-branch.svg",
             "icons/git-fork.svg",
+            "icons/git-merge.svg",
+            "icons/git-pull-request-closed.svg",
             "icons/clock.svg",
             "icons/x.svg",
             "icons/circle.svg",
