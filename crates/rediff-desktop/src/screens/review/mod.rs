@@ -3528,7 +3528,10 @@ mod tests {
 
     /// The comments section's heading carries the copy control alone —
     /// on a pull-request review included: publishing rides the review
-    /// itself, so there is no sync control of its own anymore.
+    /// itself, so there is no sync control of its own anymore. The
+    /// control stands only while a comment is worth copying: an empty
+    /// section draws none, and neither does one whose comments all
+    /// went outdated.
     #[gpui_kit::test]
     fn the_comments_strip_heads_with_the_copy_control_alone(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -3546,12 +3549,56 @@ mod tests {
         });
         settle(cx);
         assert!(
-            cx.debug_bounds("copy-comments").is_some(),
-            "the copy control heads the open section"
+            cx.debug_bounds("copy-comments").is_none(),
+            "no comment stands to copy — the control waits"
         );
         assert!(
             cx.debug_bounds("sync-comments").is_none(),
             "the sync control is gone — publishing rides the review"
+        );
+
+        // The first comment lands: the control heads the section now.
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "check this",
+                cx,
+            );
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("copy-comments").is_some(),
+            "the copy control heads the section once a comment stands"
+        );
+
+        // The split moves on: the comment goes outdated — nothing
+        // stands to copy, the control waits again while the row and
+        // its tag stand on.
+        screen.update(cx, |screen, cx| {
+            screen.diff_view.set_chunks(Some(vec![SplitChunk {
+                title: "chunk 0".to_owned(),
+                diff: chunk_display::fixtures::chunk_patch(10, "TEN2"),
+                diff_without_tests: String::new(),
+                diff_only_tests: String::new(),
+                hunk_ids: vec![0],
+                test_hunks: Vec::new(),
+            }]));
+            screen.refresh_comment_outdated(cx);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("copy-comments").is_none(),
+            "every comment outdated — nothing to copy, the control waits"
+        );
+        assert!(
+            cx.debug_bounds("comment-row-comment-f.txt-modified-10-10")
+                .is_some(),
+            "the outdated comment's row stands"
         );
     }
 
@@ -3583,6 +3630,46 @@ mod tests {
         assert!(
             cx.debug_bounds("copy-comment").is_some(),
             "the row carries its copy control"
+        );
+    }
+
+    /// Every comment row carries its own delete control: the withdrawal
+    /// stands on the row itself, keyed to the comment it removes — two
+    /// rows stand two controls, each named by its own comment.
+    #[gpui_kit::test]
+    fn every_comment_row_carries_a_delete_control(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let chunks = [file_chunk("a.txt", "NEW_A"), file_chunk("b.txt", "NEW_B")];
+        let display = chunk_display::fixtures::display_patch();
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &chunks);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment("a.txt".to_owned(), DiffSide::Modified, 2, 2, "first", cx);
+            screen.save_comment("b.txt".to_owned(), DiffSide::Modified, 2, 2, "second", cx);
+            screen.sidebar.toggle_section(SidebarSection::Comments);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("comment-row-comment-a.txt-modified-2-2")
+                .is_some(),
+            "the first row draws"
+        );
+        assert!(
+            cx.debug_bounds("comment-row-comment-b.txt-modified-2-2")
+                .is_some(),
+            "the second row draws"
+        );
+        // The delete control stands on each row's author line, named
+        // by the comment it withdraws.
+        assert!(
+            cx.debug_bounds("delete-comment-comment-a.txt-modified-2-2")
+                .is_some(),
+            "the first row carries its delete control"
+        );
+        assert!(
+            cx.debug_bounds("delete-comment-comment-b.txt-modified-2-2")
+                .is_some(),
+            "the second row carries its delete control"
         );
     }
 
@@ -3632,6 +3719,61 @@ mod tests {
             cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
             0,
             "the row's jump never saw the copy button's press"
+        );
+        assert!(
+            cx.update(|_window, cx| screen.read(cx).comment_flash.is_none()),
+            "no card flashed — the jump never ran"
+        );
+    }
+
+    /// The delete control's click stays out of the row's: pressing the
+    /// button withdraws the comment — the store loses it, the row goes
+    /// with it, and the section's copy control waits behind the emptied
+    /// list. The row beneath never sees the press: the selection stands
+    /// where it was and no card flashes.
+    #[gpui_kit::test]
+    fn the_delete_control_removes_the_comment_without_jumping_the_row(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let chunks = [file_chunk("a.txt", "NEW_A"), file_chunk("b.txt", "NEW_B")];
+        let display = chunk_display::fixtures::display_patch();
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &chunks);
+        screen.update(cx, |screen, cx| {
+            // The comment sits on the second patch's line; the reviewer
+            // stands on the first — a row click would travel across.
+            screen.save_comment("b.txt".to_owned(), DiffSide::Modified, 2, 2, "look", cx);
+            screen.sidebar.toggle_section(SidebarSection::Comments);
+            cx.notify();
+        });
+        settle(cx);
+        let row = "comment-row-comment-b.txt-modified-2-2";
+        assert!(cx.debug_bounds(row).is_some(), "the row draws");
+
+        // The real click on the row's delete control.
+        let button = cx
+            .debug_bounds("delete-comment-comment-b.txt-modified-2-2")
+            .expect("the delete control draws");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+
+        // The comment left the store — and with it the row and the
+        // section's copy control.
+        let comments = cx.update(|_window, cx| screen.read(cx).feedback.comments().len());
+        assert_eq!(comments, 0, "the delete withdrew the comment");
+        assert!(
+            cx.debug_bounds(row).is_none(),
+            "the withdrawn comment's row is gone"
+        );
+        assert!(
+            cx.debug_bounds("copy-comments").is_none(),
+            "nothing stands to copy — the section's control waits"
+        );
+        // The row did not jump: the selection stands, no card flashed.
+        assert_eq!(
+            cx.update(|_window, cx| screen.read(cx).diff_view.selected_chunk()),
+            0,
+            "the row's jump never saw the delete button's press"
         );
         assert!(
             cx.update(|_window, cx| screen.read(cx).comment_flash.is_none()),

@@ -347,7 +347,9 @@ impl ReviewScreen {
         }
         let patches_count = self.visible_chunk_indices(cx).len();
         let files_count = self.diff_view.diff_state().read(cx).files().len();
-        let comments_count = self.feedback.comments().len();
+        let comments_open = self.sidebar.section_open(SidebarSection::Comments);
+        // The copy control stands only while a comment is worth copying.
+        let has_copyable = !self.copyable_comments().is_empty();
 
         v_flex()
             .debug_selector(|| "review-sidebar".to_owned())
@@ -414,21 +416,19 @@ impl ReviewScreen {
             .when(self.sidebar.section_open(SidebarSection::Files), |this| {
                 this.child(file_sidebar_rows(self, cx))
             })
-            // Comments: headed by the copy control, over the rows.
+            // Comments: the rows, headed by the copy control — the
+            // control stands only while a comment is worth copying.
             .child(section_header(
                 SidebarSection::Comments,
                 "Comments",
-                Some(sidebar_count(comments_count, cx)),
-                self.sidebar.section_open(SidebarSection::Comments),
+                Some(sidebar_count(self.feedback.comments().len(), cx)),
+                comments_open,
                 weak.clone(),
             ))
-            .when(
-                self.sidebar.section_open(SidebarSection::Comments),
-                |this| {
-                    this.child(copy_comments_strip(self))
-                        .child(comment_rows(self, cx))
-                },
-            )
+            .when(comments_open, |this| {
+                this.when(has_copyable, |this| this.child(copy_comments_strip(self)))
+                    .child(comment_rows(self, cx))
+            })
             // View: the diff viewer's settings — Tests, layout, wrap.
             .child(section_header(
                 SidebarSection::View,
@@ -866,10 +866,10 @@ fn comment_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyEleme
 
 /// One comment row: it reads as its author — the avatar or the initial,
 /// the name — over the position (path, lines, side) and the comment's
-/// text, with the outlined tags at the author's right and the copy
-/// control beside them. A click travels to the comment: its patch
-/// installs and the diff scrolls to the line; the copy button's own
-/// click stays out of the row's.
+/// text, with the outlined tags at the author's right and the copy and
+/// delete controls beside them. A click travels to the comment: its
+/// patch installs and the diff scrolls to the line; the controls' own
+/// clicks stay out of the row's.
 fn comment_row(
     screen: &ReviewScreen,
     comment: &DiffComment,
@@ -904,6 +904,15 @@ fn comment_row(
     // worth, position and text alike.
     let weak_copy = screen.weak_self.clone();
     let copied = comments_clipboard(std::iter::once(comment));
+    // The delete handler owns the comment's coordinates — the range
+    // the empty-text write withdraws it by.
+    let weak_delete = screen.weak_self.clone();
+    let (path_delete, side_delete, start_delete, end_delete) = (
+        comment.path.clone(),
+        comment.side,
+        comment.start,
+        comment.end,
+    );
     ui::row::Row::new(id.clone())
         .debug_selector(format!("comment-row-{id}"))
         // The click drives the screen's open flow: the selection
@@ -917,7 +926,8 @@ fn comment_row(
             });
         })
         // The author's line: the face, the name, and — at the
-        // right — the outdated tag and the copy control.
+        // right — the outdated tag, the copy control, and the
+        // delete control.
         .child(
             h_flex()
                 .gap_1()
@@ -937,7 +947,15 @@ fn comment_row(
                         .child(author),
                 )
                 .when(outdated, |this| this.child(outdated_tag()))
-                .child(copy_comment_button(weak_copy, &id, copied)),
+                .child(copy_comment_button(weak_copy, &id, copied))
+                .child(delete_comment_button(
+                    weak_delete,
+                    &id,
+                    path_delete,
+                    side_delete,
+                    start_delete,
+                    end_delete,
+                )),
         )
         // The position — filename, lines, side — recedes as muted
         // grey; no ellipsis, so a long one wraps to whole lines.
@@ -986,6 +1004,45 @@ fn copy_comment_button(
                             "Comment copied",
                             cx,
                         );
+                    });
+                }),
+        )
+}
+
+/// One comment row's delete control: the comment leaves the store —
+/// the empty-text write the inline card's delete rides, the file and
+/// the verdicts behind it. Every comment the store carries is a draft
+/// until its publish lands, so the withdrawal loses the comment
+/// outright — there is nothing on GitHub for it to take with it. The
+/// row beneath it is clickable (a click travels to the comment), so
+/// the button's press stops its propagation: deleting a comment must
+/// not jump to it.
+fn delete_comment_button(
+    weak: Option<WeakEntity<ReviewScreen>>,
+    id: &str,
+    path: String,
+    side: DiffSide,
+    start: usize,
+    end: usize,
+) -> gpui_kit::Div {
+    let selector = format!("delete-comment-{id}");
+    div()
+        .flex_none()
+        // The press belongs to the button alone — the row's jump never
+        // sees it.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            Button::new(selector.clone())
+                .debug_selector(move || selector)
+                .ghost()
+                .xsmall()
+                .label("Delete")
+                .tooltip("Delete the comment")
+                .on_click(move |_, _, cx| {
+                    entity::with_weak(weak.as_ref(), cx, |screen, cx| {
+                        // The empty text withdraws the comment — the
+                        // store simply loses it.
+                        screen.save_comment(path.clone(), side, start, end, "", cx);
                     });
                 }),
         )
@@ -1393,8 +1450,10 @@ fn sidebar_top_strip(
 /// The comments section's heading control: copies this review's comments
 /// — and only the ones that are not outdated; another review's comments
 /// are not in this store to begin with. It heads the section, over the
-/// rows. Publishing rides the review itself: the verdict's buttons carry
-/// the comments to GitHub — there is no sync control of its own anymore.
+/// rows, and stands only while a comment is worth copying — an empty
+/// section, or one whose comments all went outdated, draws no control.
+/// Publishing rides the review itself: the verdict's buttons carry the
+/// comments to GitHub — there is no sync control of its own anymore.
 fn copy_comments_strip(screen: &ReviewScreen) -> gpui_kit::AnyElement {
     let weak_copy = screen.weak_self.clone();
     let row = h_flex().gap_1().child(copy_comments_button(weak_copy));
