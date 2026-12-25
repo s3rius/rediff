@@ -175,6 +175,11 @@ jobs:
       - name: Build the AppImage
         env:
           LDAI_OUTPUT: rediff-desktop-${{ github.ref_name }}-x86_64.AppImage
+          # appimagetool defaults to zstd, but the libappimage bundled in
+          # older AppImageLaunchers only reads xz and zlib payloads and
+          # fails every integration check on a zstd one. xz keeps the
+          # AppImage installable everywhere.
+          LDAI_COMP: xz
         run: |
           ${{ steps.linuxdeploy.outputs.linuxdeploy }} --appdir AppDir --output appimage \
             --exclude-library='libxcb*' --exclude-library='libxkbcommon*' \
