@@ -1,8 +1,9 @@
 name: release
 
 # Attaches the release artifacts to a GitHub Release as soon as that
-# release is published: the desktop app for macOS, Windows, and Linux
-# (AppImage/FHS tarball). 
+# release is published: the desktop app for macOS, Windows, and Linux.
+# Linux ships an AppImage, an FHS tarball, and — on x86_64 and aarch64 —
+# a .deb and a .rpm next to them.
 # github.ref_name is the release's tag, which is the version verbatim.
 on:
   release:
@@ -101,7 +102,23 @@ jobs:
           if-no-files-found: error
 
   linux:
-    runs-on: ubuntu-latest
+    name: Linux (${{ matrix.arch }})
+    # Both legs build natively — x86_64 on the classic runner, aarch64 on
+    # GitHub's ARM runner — so no cross toolchain is involved anywhere.
+    # The AppImage ships from the x86_64 leg only: linuxdeploy and
+    # appimagetool are x86_64 binaries. The tarball, the .deb, and the .rpm
+    # ship from both.
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            deb_arch: amd64
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            deb_arch: arm64
     env:
       # The runners have no FUSE, so the linuxdeploy AppImages run
       # unpacked instead of being mounted.
@@ -113,6 +130,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Keeps the two matrix legs from sharing one cache entry.
+          key: ${{ matrix.arch }}
 
       # Build-time system libraries for the gpui stack:
       #   fontconfig           zed-font-kit's Linux font source probes
@@ -125,8 +145,9 @@ jobs:
       #                        #[link]s, so the final link resolves
       #                        against their .so symlinks, which only
       #                        the -dev packages ship.
+      #   rpm                  rpmbuild, for the .rpm step below.
       - name: Install system libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev rpm
 
       # REDIFF_VERSION carries the release tag into the build: build.rs
       # reads it (falling back to the workspace version) and stamps it
@@ -139,30 +160,86 @@ jobs:
         run: cargo build --release --locked -p rediff-desktop
 
       # The AppDir layout linuxdeploy and appimagetool expect: the FHS
-      # tree — which doubles as the tarball the AUR -bin package
-      # repackages — plus the root-level desktop file and icon that
-      # appimagetool looks for.
+      # tree — which doubles as the tarball's source (the AUR -bin package
+      # repackages it) — plus the root-level desktop file and icon that
+      # appimagetool looks for. pkgroot mirrors the usr tree for the .deb
+      # and the .rpm: both package the staging root wholesale, so the
+      # appimagetool extras at AppDir's top level must not ride along.
+      # dist/ collects everything the upload step publishes.
       - name: Stage the AppDir
         run: |
           crate=crates/rediff-desktop
-          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons \
-            AppDir/usr/share/licenses/rediff
+          mkdir -p dist AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons \
+            AppDir/usr/share/licenses/rediff pkgroot
           cp target/release/rediff-desktop AppDir/usr/bin/
           cp "$crate/packaging/linux/rediff.desktop" AppDir/usr/share/applications/
           cp -a "$crate/icons/hicolor" AppDir/usr/share/icons/
           cp LICENSE AppDir/usr/share/licenses/rediff/LICENSE
           cp AppDir/usr/share/applications/rediff.desktop AppDir/
           cp "$crate/icons/rediff.svg" AppDir/
+          cp -a AppDir/usr pkgroot/
 
       - name: Create the FHS tarball
         uses: TheDoctor0/zip-release@b57d897cb5d60cb78b51a507f63fa184cfe35554 # 0.7.6
         with:
           type: tar
           directory: AppDir
+          # The whole usr tree, not just the binary: the AUR -bin package
+          # repackages this tarball and installs the desktop file, the
+          # icons, and the license out of it.
           path: usr
-          filename: ../rediff-desktop-${{ github.ref_name }}-x86_64.tar.gz
+          filename: ../dist/rediff-desktop-${{ github.ref_name }}-${{ matrix.arch }}.tar.gz
 
+      # The .deb rides jiro4989/build-deb-action, which generates the
+      # control file from these inputs and runs dpkg-deb over the staged
+      # tree. The action's image is amd64-only, so the aarch64 leg
+      # registers qemu's binfmt handlers first — the payload is plain
+      # files, so an emulated dpkg-deb produces the same archive a native
+      # one would.
+      - name: Register qemu for the amd64-only deb action
+        if: matrix.arch == 'aarch64'
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          platforms: linux/amd64
+
+      # The dependency list is the binary's NEEDED closure (readelf -d)
+      # mapped to Ubuntu/Debian package names, plus git, which the app
+      # spawns rather than links. wgpu's Vulkan and OpenGL drivers are
+      # dlopened at runtime and deliberately not listed.
+      - name: Build the .deb
+        id: deb
+        uses: jiro4989/build-deb-action@a883c65147d80579cb359548b9a902ff0a35ae5b # v4.3.0
+        with:
+          package: rediff-desktop
+          package_root: pkgroot
+          maintainer: s3rius <rediff-release-bot@users.noreply.github.com>
+          version: ${{ github.ref_name }}
+          arch: ${{ matrix.deb_arch }}
+          depends: libc6, libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libbz2-1.0, liblzma5, git
+          homepage: https://github.com/s3rius/rediff
+          section: devel
+          priority: optional
+          desc: Desktop front-end for rediff — review and refine AI-assisted code changes in git repositories
+
+      # No maintained rpmbuild action covers a prebuilt binary on both
+      # architectures — the marketplace options are amd64-only CentOS
+      # wrappers or source-build flows — so rpmbuild runs directly against
+      # the in-repo spec, which carries the rpm's metadata. The version and
+      # the staged tree ride in as macros; the throwaway topdir keeps the
+      # build off the system rpm configuration. rpmbuild stamps the host's
+      # architecture, which is the matrix arch by construction.
+      - name: Build the .rpm
+        run: |
+          mkdir -p rpm-topdir/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          rpmbuild --define "_topdir $PWD/rpm-topdir" \
+            --define "rediff_version ${{ github.ref_name }}" \
+            --define "staged_dir $PWD/pkgroot" \
+            -bb crates/rediff-desktop/packaging/linux/rediff-desktop.spec
+          mv rpm-topdir/RPMS/*/*.rpm dist/
+
+      # x86_64 only — see the job comment above.
       - name: Install linuxdeploy
+        if: matrix.arch == 'x86_64'
         id: linuxdeploy
         uses: miurahr/install-linuxdeploy-action@4e0e2563942963739823dc5b9ea3bb11a8063182 # v1.8.0
         with:
@@ -173,19 +250,21 @@ jobs:
       # libXdmcp) is present on every desktop with X11 or XWayland — a
       # partial bundle would only be false comfort.
       - name: Build the AppImage
+        if: matrix.arch == 'x86_64'
         env:
           LDAI_OUTPUT: rediff-desktop-${{ github.ref_name }}-x86_64.AppImage
         run: |
           ${{ steps.linuxdeploy.outputs.linuxdeploy }} --appdir AppDir --output appimage \
             --exclude-library='libxcb*' --exclude-library='libxkbcommon*' \
             --exclude-library='libXau*' --exclude-library='libXdmcp*'
+          mv rediff-desktop-${{ github.ref_name }}-x86_64.AppImage dist/
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rediff-desktop-${{ github.ref_name }}-x86_64-linux
+          name: rediff-desktop-${{ github.ref_name }}-${{ matrix.arch }}-linux
           path: |
-            rediff-desktop-${{ github.ref_name }}-x86_64.AppImage
-            rediff-desktop-${{ github.ref_name }}-x86_64.tar.gz
+            dist/*
+            rediff-desktop_*.deb
           if-no-files-found: error
 
   release:

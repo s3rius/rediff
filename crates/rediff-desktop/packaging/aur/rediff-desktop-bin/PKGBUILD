@@ -19,8 +19,11 @@ conflicts=('rediff-desktop-git')
 #                                    pulls in libxau + libxdmcp)
 #   libxkbcommon.so.0     libxkbcommon
 #   libxkbcommon-x11.so.0 libxkbcommon-x11 (separate package!)
+#   libbz2.so.1.0         bzip2     (zip's bzip2-sys, for the zip LSP
+#                                    release assets)
+#   liblzma.so.5          xz        (xz2, for the tar.xz ones)
 # plus `git`, which the app spawns.
-depends=('gcc-libs' 'git' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11')
+depends=('bzip2' 'gcc-libs' 'git' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'xz')
 # wgpu renders through Vulkan or OpenGL, both dlopened at runtime — they
 # never show up in ldd, so the loaders are optional, not hard deps. One of
 # the two is enough; desktop systems ship both.
