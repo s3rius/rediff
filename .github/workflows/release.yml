@@ -321,3 +321,70 @@ jobs:
           commit_email: rediff-release-bot@users.noreply.github.com
           ssh_private_key: ${{ secrets.AUR_SSH_KEY }}
           commit_message: ${{ github.ref_name }}
+
+  # Publishes the stamped cask to the Homebrew tap right after a release:
+  # the zip digests only exist now, and the tap lives in its own repo
+  # (s3rius/homebrew-rediff) rather than this one — the same split as the
+  # AUR packages above. The tap must exist beforehand (a README is
+  # enough; actions/checkout refuses an empty repo). Needs its deploy key
+  # (write access) as the HOMEBREW_TAP_SSH_KEY secret.
+  brew-sync:
+    name: Publish cask to the Homebrew tap
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The macOS zips the macos job built for this release, straight
+      # from this run's artifacts — no re-fetching the published release.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rediff-desktop-${{ github.ref_name }}-*-apple-darwin
+          path: dist
+          merge-multiple: true
+
+      # Hash both zips and substitute the template's quoted {version},
+      # {arm_sha}, and {intel_sha} tokens with the real values — the
+      # exact ones the tap's copy must carry. Quote-anchored on purpose:
+      # a bare {version} pattern would also eat the url's #{version}
+      # Ruby interpolation. The greps fail the step on a missed
+      # substitution rather than publishing a half-stamped cask.
+      - name: Stamp the cask
+        run: |
+          cask=crates/rediff-desktop/packaging/homebrew/Casks/rediff.rb
+          arm_sha=$(sha256sum "dist/rediff-desktop-${{ github.ref_name }}-arm64-apple-darwin.zip" | cut -d " " -f 1)
+          intel_sha=$(sha256sum "dist/rediff-desktop-${{ github.ref_name }}-x86_64-apple-darwin.zip" | cut -d " " -f 1)
+          sed -i \
+            -e "s|\"{version}\"|\"${{ github.ref_name }}\"|g" \
+            -e "s|\"{arm_sha}\"|\"$arm_sha\"|g" \
+            -e "s|\"{intel_sha}\"|\"$intel_sha\"|g" \
+            "$cask"
+          grep -qF "$arm_sha" "$cask"
+          grep -qF "$intel_sha" "$cask"
+          grep -qF "version \"${{ github.ref_name }}\"" "$cask"
+
+      # The tap repo, over its deploy key: checkout lands the key in the
+      # local git config, so the commit step's push authenticates with it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: s3rius/homebrew-rediff
+          ssh-key: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+          path: tap
+
+      - name: Place the stamped cask in the tap
+        run: |
+          mkdir -p tap/Casks
+          cp crates/rediff-desktop/packaging/homebrew/Casks/rediff.rb tap/Casks/rediff.rb
+
+      # Commits and pushes in the tap's checkout. Identical content (a
+      # re-published release) leaves nothing staged — the action skips
+      # the commit instead of failing.
+      - uses: EndBug/add-and-commit@cc9c08ba6c8df3b93a8f2db63e89b98368ae2ae8 # v11.1.1
+        with:
+          cwd: tap
+          add: Casks/rediff.rb
+          message: ${{ github.ref_name }}
+          author_name: rediff release bot
+          author_email: rediff-release-bot@users.noreply.github.com
+          committer_name: rediff release bot
+          committer_email: rediff-release-bot@users.noreply.github.com
