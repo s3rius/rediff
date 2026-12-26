@@ -135,7 +135,7 @@ impl ReviewScreen {
         let body = self
             .review_body
             .as_ref()
-            .map(|body| body.read(cx).value().trim().to_owned())
+            .map(|body| body.read(cx).value(cx).trim().to_owned())
             .filter(|body| !body.is_empty());
         let comments = self.review_comments();
         let ids = self.draft_comment_ids();

@@ -34,7 +34,6 @@ use gpui_kit::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
         diff::DiffSide,
-        input::TextareaState,
         notification::Notification,
     },
 };
@@ -42,7 +41,7 @@ use rediff_core::github::{PullRequestReview, ReviewCommentSide, ThreadComment};
 
 use crate::{app::Toast, cache, entity, worker};
 
-use super::ReviewScreen;
+use super::{CommentInput, ReviewScreen};
 
 /// The review screen's feedback poll: the threads' fetch, the reviews'
 /// fetch beside it, the toasts their landings raise, and the replies
@@ -584,7 +583,8 @@ impl ReviewScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a comment…"));
+        let weak = self.weak_self.clone();
+        let input = cx.new(|cx| CommentInput::new(window, cx, "Write a comment…", weak));
         input.update(cx, |input, cx| {
             input.set_value(body, window, cx);
         });
@@ -607,7 +607,7 @@ impl ReviewScreen {
         let Some(draft) = self.feedback.take_edit_draft() else {
             return;
         };
-        let body = draft.input.read(cx).value().trim().to_owned();
+        let body = draft.input.read(cx).value(cx).trim().to_owned();
         cx.notify();
         if body.is_empty() {
             // Nothing to edit with: the composer simply closes.
@@ -825,7 +825,8 @@ impl ReviewScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a reply…"));
+        let weak = self.weak_self.clone();
+        let input = cx.new(|cx| CommentInput::new(window, cx, "Write a reply…", weak));
         input.focus_handle(cx).focus(window, cx);
         self.feedback.open_reply_draft(database_id, input);
         cx.notify();
@@ -844,7 +845,7 @@ impl ReviewScreen {
         let Some(draft) = self.feedback.take_reply_draft() else {
             return;
         };
-        let body = draft.input.read(cx).value().trim().to_owned();
+        let body = draft.input.read(cx).value(cx).trim().to_owned();
         cx.notify();
         if body.is_empty() {
             // Nothing to post: the composer simply closes.

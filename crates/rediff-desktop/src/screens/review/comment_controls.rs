@@ -14,6 +14,11 @@
 //! [`CommentSurface`], which names the handlers the controls dispatch
 //! and the ids they carry. The shape, the gating, and the labels live
 //! here once — a fix lands for every surface at once.
+//!
+//! Every composer's box is one [`CommentInput`](super::comment_input::CommentInput)
+//! — the Write/Preview input the whole page rides — so the tabs, the
+//! focus-driven expansion, and the Markdown preview stand alike on the
+//! draft, the reply, the edit, and the conversation's comment.
 
 use std::rc::Rc;
 
@@ -22,18 +27,15 @@ use gpui_kit::{
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
-        h_flex,
-        input::{Textarea, TextareaState},
-        v_flex,
+        h_flex, v_flex,
     },
     div,
     prelude::*,
-    rems,
 };
 
 use crate::entity;
 
-use super::{ReviewScreen, SaveComment};
+use super::{CommentInput, ReviewScreen, SaveComment};
 
 /// The surface a comment's controls and composers stand on: the diff's
 /// thread cards, the review sheet's messages, or the overview sheet's
@@ -224,9 +226,11 @@ pub(super) fn comment_copy_control(
     })
 }
 
-/// The composer box: the rich textarea over its Cancel and primary
-/// buttons — the shape every composer rides, written once. The box's
-/// context carries the Ctrl+Enter save binding, and the binding's
+/// The composer box: the [`CommentInput`] over its Cancel and primary
+/// buttons — the shape every composer rides, written once. The input
+/// brings its own Write/Preview tabs and the focus-driven expansion;
+/// the box stands the controls and the save binding around it. The
+/// box's context carries the Ctrl+Enter save binding, and the binding's
 /// handler lives here — local to the composer, not at the app's root.
 /// A press inside the box must not start a line selection — the
 /// controls own their presses.
@@ -238,7 +242,7 @@ pub(super) fn comment_copy_control(
 /// alike, one handler per door.
 pub(super) fn composer_box(
     id_base: &str,
-    input: &Entity<TextareaState>,
+    input: &Entity<CommentInput>,
     save_label: &'static str,
     cancel: impl Fn(&mut App) + 'static,
     save: impl Fn(&mut App) + 'static,
@@ -269,7 +273,7 @@ pub(super) fn composer_box(
         .key_context("CommentComposer")
         .on_action(move |_: &SaveComment, _window, cx| action_save(cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(Textarea::new(input).w_full().h(rems(4.)))
+        .child(input.clone())
         .child(
             h_flex()
                 .gap_1()
@@ -284,7 +288,7 @@ pub(super) fn composer_box(
 /// rich box plus its controls — a comment is written where it sits,
 /// never in a popup. Save writes the store, Cancel discards the draft.
 pub(super) fn draft_composer(
-    input: &Entity<TextareaState>,
+    input: &Entity<CommentInput>,
     weak: Option<&WeakEntity<ReviewScreen>>,
 ) -> gpui_kit::AnyElement {
     let weak_cancel = weak.cloned();
@@ -308,7 +312,7 @@ pub(super) fn draft_composer(
 /// surface that carries a reply: the surface names the handlers and
 /// the ids. The composer is written where it sits, never in a popup.
 pub(super) fn reply_composer(
-    input: Option<&Entity<TextareaState>>,
+    input: Option<&Entity<CommentInput>>,
     surface: CommentSurface,
     weak: Option<&WeakEntity<ReviewScreen>>,
 ) -> gpui_kit::AnyElement {
@@ -347,7 +351,7 @@ pub(super) fn reply_composer(
 /// One composer, every surface: the surface names the handlers and the
 /// ids. The composer is written where it sits, never in a popup.
 pub(super) fn edit_composer(
-    input: Option<&Entity<TextareaState>>,
+    input: Option<&Entity<CommentInput>>,
     surface: CommentSurface,
     weak: Option<&WeakEntity<ReviewScreen>>,
 ) -> gpui_kit::AnyElement {

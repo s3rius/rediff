@@ -18,15 +18,12 @@ use std::time::Duration;
 
 use gpui_kit::{
     AppContext as _, Context, Focusable as _, WeakEntity, Window,
-    component::{
-        diff::{DiffLinePosition, DiffSide},
-        input::TextareaState,
-    },
+    component::diff::{DiffLinePosition, DiffSide},
 };
 
 use crate::{app::Toast, comments};
 
-use super::{ReviewScreen, feedback, feedback::DraftComment};
+use super::{CommentInput, ReviewScreen, feedback, feedback::DraftComment};
 
 /// How long a jumped-to comment's card stays flashed before it lapses —
 /// a moment, long enough for the eye to catch it among the diff's lines.
@@ -147,11 +144,11 @@ impl ReviewScreen {
             .feedback
             .comment_at(&path, side, start, end)
             .map_or_default(|comment| comment.text.clone());
-        let input =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder("What should change here?"));
+        let weak = self.weak_self.clone();
+        let input = cx.new(|cx| CommentInput::new(window, cx, "What should change here?", weak));
         if !existing.is_empty() {
-            input.update(cx, |state, cx| {
-                state.set_value(existing.as_str(), window, cx);
+            input.update(cx, |input, cx| {
+                input.set_value(existing.as_str(), window, cx);
             });
         }
         input.focus_handle(cx).focus(window, cx);
@@ -172,7 +169,7 @@ impl ReviewScreen {
         let Some(draft) = self.feedback.take_draft() else {
             return;
         };
-        let text = draft.input.read(cx).value().to_string();
+        let text = draft.input.read(cx).value(cx).to_string();
         self.save_comment(draft.path, draft.side, draft.start, draft.end, &text, cx);
     }
 

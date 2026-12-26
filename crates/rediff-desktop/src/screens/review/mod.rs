@@ -87,6 +87,7 @@ mod check_sheet;
 mod checks;
 mod chunks;
 mod comment_controls;
+mod comment_input;
 mod comments;
 mod details;
 mod discussion;
@@ -161,6 +162,7 @@ pub use actions::{
 
 use checks::Checks;
 use chunks::DiffView;
+use comment_input::CommentInput;
 use feedback::FeedbackStore;
 use github::PrAction;
 use peek_hover::PeekHover;
@@ -309,7 +311,7 @@ pub struct ReviewScreen {
     /// the approve/reject review carries. `None` outside a pull-request
     /// review, which has no section to collect one in — and until the
     /// deferred build lands it (see [`spawn_window_bound`](Self::spawn_window_bound)).
-    review_body: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    review_body: Option<Entity<CommentInput>>,
     /// A GitHub publish is in flight: the approve/reject buttons stand
     /// down until the answer lands — a second click would queue a
     /// duplicate publish.
@@ -322,7 +324,7 @@ pub struct ReviewScreen {
     /// The overview sheet's comment box — the conversation comment's
     /// text. The box stands up once at the sheet's first open and is
     /// kept across opens: a draft survives the sheet's close.
-    overview_comment_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    overview_comment_input: Option<Entity<CommentInput>>,
     /// A conversation comment's post is in flight: the box's post
     /// stands down until the answer lands — a second press would queue
     /// a duplicate comment.
@@ -465,6 +467,10 @@ impl ReviewScreen {
     /// search off the page during its own render.
     fn spawn_window_bound(cx: &Context<Self>, window_handle: AnyWindowHandle, pull_request: bool) {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            // The review comment box's handle rides the page's, for the
+            // Preview tab's details folds — cloned off `this`, which the
+            // landing below still reads.
+            let body_weak = this.clone();
             let Some((search, review_body)) = window_handle
                 .update(cx, |_view, window, cx| {
                     // The search filters the chunks — the page's one
@@ -475,9 +481,9 @@ impl ReviewScreen {
                         input
                     });
                     let review_body = pull_request.then(|| {
+                        let weak = body_weak.clone();
                         cx.new(|cx| {
-                            gpui_kit::component::input::TextareaState::new(window, cx)
-                                .placeholder("Comment on the review…")
+                            CommentInput::new(window, cx, "Comment on the review…", Some(weak))
                         })
                     });
                     (search, review_body)
@@ -959,6 +965,43 @@ mod tests {
         );
     }
 
+    /// The local card stands its comment's Markdown up through the page's
+    /// one pipeline — not as plain text. A `<details>` block in a saved
+    /// comment rises as the foldable box, the witness that the card rides
+    /// `render_body_segments` rather than printing the raw body.
+    #[gpui_kit::test]
+    fn a_saved_comment_stands_its_markdown_up(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let display = chunk_display::fixtures::display_patch();
+        let first = chunk_display::fixtures::chunk_patch(10, "TEN");
+        let (screen, cx) = review_over(cx, DiffMode::Unified, &display, &[first]);
+        screen.update(cx, |screen, cx| {
+            screen.save_comment(
+                "f.txt".to_owned(),
+                DiffSide::Modified,
+                10,
+                10,
+                "<details>\n<summary>Click me</summary>\n\nhidden body\n\n</details>",
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(
+            cx.debug_bounds("comment-card").is_some(),
+            "the saved comment's card stands"
+        );
+        // The card's owner namespace keys the block apart from every
+        // thread comment's: `comment-card-` over the annotation's id,
+        // the block's path `0` at the top.
+        let annotation_id = crate::comments::comment_id("f.txt", DiffSide::Modified, 10, 10);
+        let details_box =
+            Box::leak(format!("details-box-comment-card-{annotation_id}/0").into_boxed_str());
+        assert!(
+            cx.debug_bounds(details_box).is_some(),
+            "the card stands the comment's details block up as Markdown, not plain text"
+        );
+    }
+
     /// The creation path end to end: the composer opens over the line,
     /// the reviewer types with real key events, Ctrl+Enter saves — the
     /// text must reach the store through the binding, the composer must
@@ -989,7 +1032,7 @@ mod tests {
                 .read(cx)
                 .feedback
                 .draft()
-                .map(|draft| draft.input.read(cx).value().to_string())
+                .map(|draft| draft.input.read(cx).value(cx).to_string())
         });
         assert_eq!(
             typed.as_deref(),
@@ -3722,10 +3765,10 @@ mod tests {
         });
         cx.update(|window, cx| {
             screen.update(cx, |screen, cx| {
-                screen.review_body = Some(cx.new(|cx| {
-                    gpui_kit::component::input::TextareaState::new(window, cx)
-                        .placeholder("Comment on the review…")
-                }));
+                let weak = screen.weak_self.clone();
+                screen.review_body = Some(
+                    cx.new(|cx| CommentInput::new(window, cx, "Comment on the review…", weak)),
+                );
             });
         });
         settle(cx);
@@ -5014,7 +5057,7 @@ mod tests {
                 .read(cx)
                 .feedback
                 .edit_draft()
-                .map(|draft| draft.input.read(cx).value().to_string())
+                .map(|draft| draft.input.read(cx).value(cx).to_string())
         });
         assert_eq!(
             prefill.as_deref(),
