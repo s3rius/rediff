@@ -24,12 +24,14 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     Entity,
-    component::{diff::DiffFile, diff::DiffSide, input::TextareaState},
+    component::{diff::DiffFile, diff::DiffSide},
 };
 use rediff_core::SplitChunk;
 use rediff_core::github::{PullRequestDiscussion, PullRequestReview, ReviewThread, ThreadComment};
 
 use crate::comments::{self, DiffComment, Reviewer};
+
+use super::CommentInput;
 
 // ----------------------------------------------------------------------
 // The store's shapes
@@ -43,7 +45,7 @@ pub(super) struct ReplyDraft {
     /// The database ID of the comment being answered.
     pub parent_database_id: u64,
     /// The box collecting the reply's text.
-    pub input: Entity<TextareaState>,
+    pub input: Entity<CommentInput>,
 }
 
 /// A reply the reviewer posted that GitHub has not carried back yet:
@@ -80,7 +82,7 @@ pub(super) struct DraftComment {
     pub side: DiffSide,
     pub start: usize,
     pub end: usize,
-    pub input: Entity<TextareaState>,
+    pub input: Entity<CommentInput>,
 }
 
 /// Why a thread rides displaced: the reason tag its pin carries. The
@@ -717,7 +719,7 @@ impl FeedbackStore {
     pub(super) fn open_reply_draft(
         &mut self,
         parent_database_id: u64,
-        input: Entity<TextareaState>,
+        input: Entity<CommentInput>,
     ) {
         self.reply_draft = Some(ReplyDraft {
             parent_database_id,
@@ -743,11 +745,7 @@ impl FeedbackStore {
 
     /// The edit composer stands beneath the comment `database_id`
     /// carries.
-    pub(super) fn open_edit_draft(
-        &mut self,
-        parent_database_id: u64,
-        input: Entity<TextareaState>,
-    ) {
+    pub(super) fn open_edit_draft(&mut self, parent_database_id: u64, input: Entity<CommentInput>) {
         self.edit_draft = Some(ReplyDraft {
             parent_database_id,
             input,
@@ -776,7 +774,7 @@ impl FeedbackStore {
     pub(super) fn open_sheet_reply_draft(
         &mut self,
         parent_database_id: u64,
-        input: Entity<TextareaState>,
+        input: Entity<CommentInput>,
     ) {
         self.sheet_reply_draft = Some(ReplyDraft {
             parent_database_id,
@@ -805,7 +803,7 @@ impl FeedbackStore {
     pub(super) fn open_sheet_edit_draft(
         &mut self,
         parent_database_id: u64,
-        input: Entity<TextareaState>,
+        input: Entity<CommentInput>,
     ) {
         self.sheet_edit_draft = Some(ReplyDraft {
             parent_database_id,
@@ -834,7 +832,7 @@ impl FeedbackStore {
     pub(super) fn open_overview_edit_draft(
         &mut self,
         comment_id: u64,
-        input: Entity<TextareaState>,
+        input: Entity<CommentInput>,
     ) {
         self.overview_edit_draft = Some(ReplyDraft {
             parent_database_id: comment_id,

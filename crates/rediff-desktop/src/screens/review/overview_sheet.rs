@@ -24,7 +24,7 @@ use gpui_kit::{
     App, Context, Entity, InteractiveElement as _, IntoElement, Render, WeakEntity, Window,
     component::{
         ActiveTheme as _, Icon, IconName, Placement, WindowExt as _, button::Button, h_flex,
-        input::TextareaState, scroll::ScrollableElement as _, sheet::Sheet, v_flex,
+        scroll::ScrollableElement as _, sheet::Sheet, v_flex,
     },
     div,
     prelude::*,
@@ -38,7 +38,7 @@ use crate::{
 };
 
 use super::{
-    ReviewScreen,
+    CommentInput, ReviewScreen,
     comment_controls::{
         CommentSurface, comment_action_row, comment_copy_control, composer_box, edit_composer,
     },
@@ -65,8 +65,9 @@ impl ReviewScreen {
         // The comment box stands up once, here — the sheet's own, kept
         // across opens: a draft survives the sheet's close.
         if self.overview_comment_input.is_none() {
+            let weak = self.weak_self.clone();
             self.overview_comment_input =
-                Some(cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a comment…")));
+                Some(cx.new(|cx| CommentInput::new(window, cx, "Write a comment…", weak)));
         }
         // The screen's own handle rides the sheet: the view reads the
         // screen through it. A session without one stands no sheet —
@@ -118,10 +119,10 @@ struct OverviewSnapshot {
     discussion: Option<PullRequestDiscussion>,
     fetching: bool,
     details_open: HashMap<String, bool>,
-    input: Option<Entity<TextareaState>>,
+    input: Option<Entity<CommentInput>>,
     reviewer_login: Option<String>,
     edit_parent: Option<u64>,
-    edit_input: Option<Entity<TextareaState>>,
+    edit_input: Option<Entity<CommentInput>>,
 }
 
 /// The sheet's stands over the conversation's comments: the reviewer's
@@ -130,7 +131,7 @@ struct OverviewSnapshot {
 struct OverviewControls<'a> {
     reviewer_login: Option<&'a str>,
     edit_parent: Option<u64>,
-    edit_input: Option<&'a Entity<TextareaState>>,
+    edit_input: Option<&'a Entity<CommentInput>>,
 }
 
 impl Render for OverviewSheetView {
@@ -497,7 +498,7 @@ fn overview_failure(weak: &WeakEntity<ReviewScreen>, cx: &App) -> gpui_kit::AnyE
 /// another try. The box stands up at the sheet's open; until one
 /// stands, the footer stands nothing.
 fn overview_composer_footer(
-    input: Option<&Entity<TextareaState>>,
+    input: Option<&Entity<CommentInput>>,
     weak: &WeakEntity<ReviewScreen>,
     cx: &App,
 ) -> gpui_kit::AnyElement {
@@ -793,7 +794,7 @@ mod tests {
     /// stroke lands it.
     fn type_into_box(
         cx: &mut gpui_kit::VisualTestContext,
-        input: &Entity<TextareaState>,
+        input: &Entity<CommentInput>,
         text: &str,
     ) {
         let input = input.clone();
@@ -840,7 +841,7 @@ mod tests {
             screen_for_wait.update(cx, |screen, _| !screen.posting_comment)
         });
         // …and the text stands for another try.
-        let stands = input.update(cx, |input, _| input.value());
+        let stands = input.update(cx, |input, cx| input.value(cx));
         assert_eq!(stands, "A thought.", "the text stands for another try");
     }
 
@@ -867,7 +868,7 @@ mod tests {
             .expect("the open stood the box up");
         type_into_box(cx, &input, "A thought.");
         screen.update(cx, ReviewScreen::cancel_overview_comment);
-        let stands = input.update(cx, |input, _| input.value());
+        let stands = input.update(cx, |input, cx| input.value(cx));
         assert_eq!(stands, "", "the box stands empty");
     }
 

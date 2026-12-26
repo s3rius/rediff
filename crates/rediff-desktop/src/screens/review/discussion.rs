@@ -18,13 +18,11 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use gpui_kit::{
-    AppContext as _, Context, Focusable as _, WeakEntity, Window, component::input::TextareaState,
-};
+use gpui_kit::{AppContext as _, Context, Focusable as _, WeakEntity, Window};
 
 use crate::{activity::Activity, app::Toast, dispatch, worker};
 
-use super::ReviewScreen;
+use super::{CommentInput, ReviewScreen};
 
 impl ReviewScreen {
     /// Fetch the pull request's own page: the answer stands on the
@@ -146,7 +144,7 @@ impl ReviewScreen {
         let Some(input) = self.overview_comment_input.clone() else {
             return;
         };
-        let body = input.read(cx).value().trim().to_owned();
+        let body = input.read(cx).value(cx).trim().to_owned();
         if body.is_empty() || self.posting_comment {
             return;
         }
@@ -242,7 +240,8 @@ impl ReviewScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a comment…"));
+        let weak = self.weak_self.clone();
+        let input = cx.new(|cx| CommentInput::new(window, cx, "Write a comment…", weak));
         input.update(cx, |input, cx| {
             input.set_value(body, window, cx);
         });
@@ -266,7 +265,7 @@ impl ReviewScreen {
         let Some(draft) = self.feedback.take_overview_edit_draft() else {
             return;
         };
-        let body = draft.input.read(cx).value().trim().to_owned();
+        let body = draft.input.read(cx).value(cx).trim().to_owned();
         cx.notify();
         if body.is_empty() {
             // Nothing to edit with: the composer simply closes.

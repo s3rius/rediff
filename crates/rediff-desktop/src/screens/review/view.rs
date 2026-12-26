@@ -25,7 +25,7 @@ use gpui_kit::{
             DiffLineRange, DiffSide, DiffSpanHighlight, DiffTextPosition,
         },
         h_flex,
-        input::{Enter, Input, InputState, Textarea, TextareaState},
+        input::{Enter, Input, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
         scroll::ScrollableElement as _,
         spinner::Spinner,
@@ -54,7 +54,7 @@ use crate::{
 };
 
 use super::{
-    ReviewScreen, SidebarSection, checks,
+    CommentInput, ReviewScreen, SidebarSection, checks,
     comment_controls::{
         CommentSurface, comment_action_row, comment_copy_control, draft_composer, edit_composer,
         reply_composer,
@@ -1461,10 +1461,10 @@ fn pr_review_rows(screen: &ReviewScreen, cx: &gpui_kit::App) -> gpui_kit::AnyEle
         .py_1()
         .pb_2()
         // The review comment the verdict carries — optional, GitHub
-        // accepts an approval without one.
-        .when_some(screen.review_body.clone(), |this, body| {
-            this.child(Textarea::new(&body).w_full().h(rems(3.)))
-        })
+        // accepts an approval without one. The comment input's own
+        // shape: the Write/Preview tabs and the focus-driven expansion
+        // ride it alike.
+        .when_some(screen.review_body.clone(), gpui_kit::ParentElement::child)
         .child(
             h_flex()
                 .gap_1()
@@ -2660,7 +2660,7 @@ type DraftAt = (String, DiffSide, usize, usize);
 
 /// The open composer's position and box: the render callback draws the
 /// box at its position and nowhere else.
-fn draft_snapshot(screen: &ReviewScreen) -> (Option<DraftAt>, Option<Entity<TextareaState>>) {
+fn draft_snapshot(screen: &ReviewScreen) -> (Option<DraftAt>, Option<Entity<CommentInput>>) {
     (
         screen
             .feedback
@@ -2777,7 +2777,7 @@ fn render_annotation_content(
     threads: &ThreadRenderState,
     flash: Option<&str>,
     draft_at: Option<&DraftAt>,
-    draft_input: Option<&Entity<TextareaState>>,
+    draft_input: Option<&Entity<CommentInput>>,
     weak: Option<&WeakEntity<ReviewScreen>>,
     reviewer_avatar: Option<&str>,
     cx: &gpui_kit::App,
@@ -2809,22 +2809,36 @@ fn render_annotation_content(
                 id == comment_id(path, *side, *start, *end)
             });
             draft_input.as_ref().filter(|_| draft_here).map_or_else(
-                || render_comment_card(&id, comments, outdated, flash, weak, reviewer_avatar, cx),
+                || {
+                    render_comment_card(
+                        &id,
+                        comments,
+                        outdated,
+                        flash,
+                        &threads.details_open,
+                        weak,
+                        reviewer_avatar,
+                        cx,
+                    )
+                },
                 |input| draft_composer(input, weak),
             )
         },
     )
 }
 
-/// The comment card beneath an annotated line: the comment's text with
-/// the edit and delete controls — controls inside annotation content own
-/// their actions. A comment whose lines no longer read as it spoke to
-/// them carries the outlined warning tag between its text and controls.
+/// The comment card beneath an annotated line: the comment's body as
+/// Markdown through the page's one pipeline, with the edit and delete
+/// controls — controls inside annotation content own their actions. A
+/// comment whose lines no longer read as it spoke to them carries the
+/// outlined warning tag between its text and controls.
+#[allow(clippy::too_many_arguments)]
 fn render_comment_card(
     annotation_id: &str,
     comments: &Rc<Vec<DiffComment>>,
     outdated: &Rc<HashSet<String>>,
     flash: Option<&str>,
+    details_open: &HashMap<String, bool>,
     weak: Option<&WeakEntity<ReviewScreen>>,
     reviewer_avatar: Option<&str>,
     cx: &gpui_kit::App,
@@ -2841,6 +2855,14 @@ fn render_comment_card(
     let path = comment.path.clone();
     let (side, start, end) = (comment.side, comment.start, comment.end);
     let text = comment.text.clone();
+    // GitHub's shape: the emoji shortcodes stand up as the emoji
+    // themselves before the Markdown reads them — the same order every
+    // body rides.
+    let body = discussion::replace_emoji_shortcodes(&text);
+    // The owner namespace keys the card's own `<details>` folds apart
+    // from every thread comment's and sheet's — the annotation's id
+    // names this comment alone.
+    let owner = format!("comment-card-{annotation_id}");
     let author = comment.author.clone();
     let avatar_url = comment.avatar_url.clone();
     let is_outdated = outdated.contains(annotation_id);
@@ -2924,7 +2946,18 @@ fn render_comment_card(
             h_flex()
                 .items_start()
                 .gap_2()
-                .child(div().flex_1().min_w_0().text_sm().child(text))
+                // The body as Markdown through the page's one pipeline —
+                // the card was standing the text up plain, so a table or
+                // any GFM read as literal pipes. The details folds ride
+                // the screen's own map under this card's owner namespace.
+                .child(div().flex_1().min_w_0().child(render_body_segments(
+                    &body,
+                    &owner,
+                    "",
+                    details_open,
+                    weak,
+                    cx,
+                )))
                 .child(edit)
                 .child(delete),
         )
@@ -3035,13 +3068,13 @@ pub(super) struct ThreadRenderState {
     pub optimistic: Rc<Vec<OptimisticReply>>,
     /// The comment the open reply composer answers, and its box.
     pub reply_parent: Option<u64>,
-    pub reply_input: Option<Entity<TextareaState>>,
+    pub reply_input: Option<Entity<CommentInput>>,
     /// The reviewer's login — the comments their own name stands on
     /// carry the edit and the withdrawal.
     pub my_login: Option<String>,
     /// The comment the open edit composer stands beneath, and its box.
     pub edit_parent: Option<u64>,
-    pub edit_input: Option<Entity<TextareaState>>,
+    pub edit_input: Option<Entity<CommentInput>>,
 }
 
 /// The thread rendering's state over the screen: the card snapshots,

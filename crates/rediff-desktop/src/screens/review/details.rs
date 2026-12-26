@@ -9,11 +9,14 @@
 //!
 //! The reading follows `CommonMark`'s own: a `<details>` at a line's
 //! head opens an HTML block that runs to the next blank line, so the
-//! group spans several nodes — the opening tag and summary in one HTML
-//! block, the hidden Markdown parsed between them, the closing tag in
-//! another. Depth counts the details tags inside the HTML blocks
-//! alone: a tag written inside the hidden Markdown's prose or code
-//! stands as content, not structure — the way GitHub reads it.
+//! group spans several nodes — the opening tag and the summary where
+//! the block carries them, the hidden Markdown parsed between them,
+//! the closing tag in another. A blank line breaks the opening block
+//! away from the summary's own block, and the summary stands up across
+//! the break the way GitHub's reading does. Depth counts the details
+//! tags inside the HTML blocks alone: a tag written inside the hidden
+//! Markdown's prose or code stands as content, not structure — the way
+//! GitHub reads it.
 
 use std::ops::Range;
 
@@ -127,33 +130,45 @@ fn details_group(children: &[mdast::Node], ix: usize) -> Option<DetailsGroup> {
     // The opening tag: the block's stand and the summary's start.
     let (tag_start, tag_end) = find_tag(value, DETAILS, 0, false)?;
     let initially_open = has_open_attribute(&value[tag_start..tag_end]);
-    let (summary, inner_start_rel) = extract_summary(value, tag_end);
+    let (mut summary, inner_start_rel) = extract_summary(value, tag_end);
     let mut inner_start = offset + inner_start_rel;
     // The opening tag stands one disclosure open; the scan reads the
     // tags after it.
     let (mut depth, closer) = scan_details(value, tag_end, 1);
     // The closing tag may stand in the opening node itself — the
-    // one-line form — or in a later HTML block. Prose or code between
-    // the blocks stands as the body's Markdown, never structure of the
-    // group: only the HTML blocks' tags count.
-    let (close_node_offset, close_start, close_end, next) = match closer {
-        Some((close_start, close_end)) => (offset, close_start, close_end, ix + 1),
-        None => children
-            .iter()
-            .enumerate()
-            .skip(ix + 1)
-            .find_map(|(later_ix, later)| {
+    // one-line form — or in a later HTML block. So may the summary: a
+    // blank line breaks the opening block away from it, and GitHub's
+    // own reading stands the summary up across the break, the hidden
+    // slice starting past it. Prose or code between the blocks stands
+    // as the body's Markdown, never structure of the group: only the
+    // HTML blocks' tags count.
+    let (close_node_offset, close_start, close_end, next) =
+        if let Some((close_start, close_end)) = closer {
+            (offset, close_start, close_end, ix + 1)
+        } else {
+            let mut found = None;
+            for (later_ix, later) in children.iter().enumerate().skip(ix + 1) {
                 let mdast::Node::Html(later_html) = later else {
-                    return None;
+                    continue;
                 };
                 let later_offset = later.position()?.start.offset;
-                let (new_depth, later_closer) = scan_details(later_html.value.as_str(), 0, depth);
+                let later_value = later_html.value.as_str();
+                if summary.is_none() {
+                    let (found_summary, sum_inner_rel) = extract_summary(later_value, 0);
+                    if found_summary.is_some() {
+                        summary = found_summary;
+                        inner_start = later_offset + sum_inner_rel;
+                    }
+                }
+                let (new_depth, later_closer) = scan_details(later_value, 0, depth);
                 depth = new_depth;
-                later_closer.map(|(close_start, close_end)| {
-                    (later_offset, close_start, close_end, later_ix + 1)
-                })
-            })?,
-    };
+                if let Some((close_start, close_end)) = later_closer {
+                    found = Some((later_offset, close_start, close_end, later_ix + 1));
+                    break;
+                }
+            }
+            found?
+        };
     // A summary left unclosed swallows the fragment whole; the clamp
     // keeps the hidden slice sane — an empty block rather than a panic.
     inner_start = inner_start.min(close_node_offset + close_start);
@@ -161,7 +176,7 @@ fn details_group(children: &[mdast::Node], ix: usize) -> Option<DetailsGroup> {
         start: offset,
         end: close_node_offset + close_end,
         next,
-        summary,
+        summary: summary.unwrap_or_default(),
         initially_open,
         inner_start,
         inner_end: close_node_offset + close_start,
@@ -241,15 +256,16 @@ fn scan_details(value: &str, from: usize, mut depth: i32) -> (i32, Option<(usize
 /// The summary block of a `<details>` opening: the raw Markdown between
 /// `<summary>` and `</summary>` — HTML and all, GitHub's shape — and
 /// the offset the hidden content starts at: past `</summary>`, or past
-/// the `<details>` tag when no summary stands. An unclosed `<summary>`
-/// swallows the rest of the fragment.
-fn extract_summary(value: &str, from: usize) -> (String, usize) {
+/// the tag the summary stands in when the opening block carries none.
+/// An unclosed `<summary>` swallows the rest of the fragment. `None`
+/// stands for no summary in this fragment at all.
+fn extract_summary(value: &str, from: usize) -> (Option<String>, usize) {
     let Some((_, sum_end)) = find_tag(value, SUMMARY, from, false) else {
-        return (String::new(), from);
+        return (None, from);
     };
     match find_tag(value, SUMMARY, sum_end, true) {
-        Some((close_start, close_end)) => (value[sum_end..close_start].to_owned(), close_end),
-        None => (value[sum_end..].to_owned(), value.len()),
+        Some((close_start, close_end)) => (Some(value[sum_end..close_start].to_owned()), close_end),
+        None => (Some(value[sum_end..].to_owned()), value.len()),
     }
 }
 
@@ -476,5 +492,38 @@ mod tests {
         let body = "<details><summary>x</details>";
         let segments = split_details(body);
         assert_eq!(segments.len(), 1, "the malformed block stands once");
+    }
+
+    /// The summary stands up across a blank line: the break gives the
+    /// opening tag and the summary blocks of their own, and GitHub's
+    /// reading stands the summary up regardless — the label rides the
+    /// block, not the hidden slice that would otherwise carry the tag
+    /// through whole.
+    #[test]
+    fn the_summary_stands_across_a_blank_line() {
+        let body = "| one | two |\n| --- | --- |\n| shit | piss |\n\n\n## ONe \n\n<details>\n\n<summary>shiiiit</summary>\n\n\n# Two \n\n# Three\n\n# Four\n\n</details> \n";
+        let segments = split_details(body);
+        assert_eq!(
+            segments.len(),
+            2,
+            "the prose before stands as its own segment: {segments:?}"
+        );
+        match &segments[1] {
+            BodySegment::Details { summary, inner, .. } => {
+                assert_eq!(
+                    summary, "shiiiit",
+                    "the summary stands across the break: {segments:?}"
+                );
+                assert!(
+                    inner.contains("# Two"),
+                    "the hidden Markdown rides: {inner:?}"
+                );
+                assert!(
+                    !inner.contains("<summary>"),
+                    "the summary does not ride twice: {inner:?}"
+                );
+            }
+            other @ BodySegment::Markdown(_) => panic!("the block stands: {other:?}"),
+        }
     }
 }

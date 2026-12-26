@@ -34,7 +34,6 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         diff::DiffSide,
         h_flex,
-        input::TextareaState,
         scroll::ScrollableElement as _,
         sheet::Sheet,
         tag::Tag,
@@ -55,7 +54,7 @@ use crate::{
 };
 
 use super::{
-    ReviewScreen,
+    CommentInput, ReviewScreen,
     comment_controls::{
         CommentSurface, comment_action_row, comment_copy_control, edit_composer, reply_composer,
     },
@@ -314,7 +313,7 @@ struct SheetSnapshot {
     /// The comment the sheet's open composer answers, and its box —
     /// the screen's sheet-side draft, read once per render.
     reply_parent: Option<u64>,
-    reply_input: Option<Entity<TextareaState>>,
+    reply_input: Option<Entity<CommentInput>>,
     /// Which of the messages' anchor lines the split's chunks still
     /// carry — the verdict the jump and the outdated mark ride, keyed
     /// by the comment's database ID.
@@ -328,7 +327,7 @@ struct SheetSnapshot {
     /// The message the sheet's open edit composer stands beneath, and
     /// its box — the screen's sheet-side draft, read once per render.
     edit_parent: Option<u64>,
-    edit_input: Option<Entity<TextareaState>>,
+    edit_input: Option<Entity<CommentInput>>,
 }
 
 /// One render's read of the screen for the sheet `review_id` carries:
@@ -758,7 +757,8 @@ impl ReviewScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a reply…"));
+        let weak = self.weak_self.clone();
+        let input = cx.new(|cx| CommentInput::new(window, cx, "Write a reply…", weak));
         input.focus_handle(cx).focus(window, cx);
         self.feedback.open_sheet_reply_draft(database_id, input);
         cx.notify();
@@ -777,7 +777,7 @@ impl ReviewScreen {
         let Some(draft) = self.feedback.take_sheet_reply_draft() else {
             return;
         };
-        let body = draft.input.read(cx).value().trim().to_owned();
+        let body = draft.input.read(cx).value(cx).trim().to_owned();
         cx.notify();
         if body.is_empty() {
             // Nothing to post: the composer simply closes.
@@ -797,7 +797,8 @@ impl ReviewScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a comment…"));
+        let weak = self.weak_self.clone();
+        let input = cx.new(|cx| CommentInput::new(window, cx, "Write a comment…", weak));
         input.update(cx, |input, cx| {
             input.set_value(body, window, cx);
         });
@@ -820,7 +821,7 @@ impl ReviewScreen {
         let Some(draft) = self.feedback.take_sheet_edit_draft() else {
             return;
         };
-        let body = draft.input.read(cx).value().trim().to_owned();
+        let body = draft.input.read(cx).value(cx).trim().to_owned();
         cx.notify();
         if body.is_empty() {
             // Nothing to edit with: the composer simply closes.
